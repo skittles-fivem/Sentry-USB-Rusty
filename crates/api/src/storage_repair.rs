@@ -314,6 +314,9 @@ fn clear_marker(path: &str) {
 enum BootAction {
     /// Feature off or storage not eligible — do nothing.
     Skip(&'static str),
+    /// Auto repair is off but the drive is corrupt: tell the owner (the
+    /// health monitor sends it once per incident).
+    NotifyCorrupt,
     /// Storage healthy — clear any stale incident marker.
     ClearMarker,
     /// Corrupt again after a previous auto attempt — notify, never loop.
@@ -329,9 +332,6 @@ fn decide_boot_action(
     mounted: bool,
     marker_present: bool,
 ) -> BootAction {
-    if !auto_enabled {
-        return BootAction::Skip("storage_auto_repair disabled");
-    }
     if !device_found {
         return BootAction::Skip("no backingfiles device found");
     }
@@ -340,6 +340,9 @@ fn decide_boot_action(
     }
     if mounted {
         return BootAction::ClearMarker;
+    }
+    if !auto_enabled {
+        return BootAction::NotifyCorrupt;
     }
     if marker_present {
         return BootAction::NotifyRepeatCorruption;
@@ -494,10 +497,6 @@ async fn boot_check(hub: sentryusb_ws::Hub, marker: &str) {
     let force_allowed =
         crate::notification_center::bool_pref(&prefs, "storage_auto_force_repair", false);
 
-    if !auto_enabled {
-        tracing::info!("[storage-boot] auto repair skipped: storage_auto_repair disabled");
-        return;
-    }
     let permit = match REPAIR_LOCK.try_lock() {
         Ok(permit) => permit,
         Err(_) => {
@@ -520,7 +519,7 @@ async fn boot_check(hub: sentryusb_ws::Hub, marker: &str) {
     let mut mounted = resolve_mount_source(&read_proc_mounts().await, BACKINGFILES).is_some();
 
     // Mount retry: separates "corrupt" from "wasn't there when fstab ran".
-    if auto_enabled && repairable && !mounted {
+    if repairable && !mounted {
         if let Some(d) = &device {
             let r = run_capture(CMD_TIMEOUT, "mount", &[d.as_str(), BACKINGFILES]).await;
             if r.ok {
@@ -535,6 +534,15 @@ async fn boot_check(hub: sentryusb_ws::Hub, marker: &str) {
     match decide_boot_action(auto_enabled, device.is_some(), repairable, mounted, marker_exists(marker)) {
         BootAction::Skip(reason) => {
             tracing::info!("[storage-boot] auto repair skipped: {reason}");
+        }
+        BootAction::NotifyCorrupt => {
+            drop(permit);
+            tracing::warn!("[storage-boot] /backingfiles didn't mount (corrupt); automatic repair is off, telling the owner");
+            crate::storage_health::report(
+                crate::storage_health::Severity::Failed,
+                "it didn't mount at boot because it's damaged, so the car has no USB drive (automatic storage repair is off: open Settings → System → Repair Storage)",
+                "/backingfiles failed to mount at boot, and a retry failed",
+            );
         }
         BootAction::ClearMarker => {
             clear_marker(marker);
@@ -586,6 +594,16 @@ async fn root_disk() -> Option<String> {
     let mounts = read_proc_mounts().await;
     let src = resolve_mount_source(&mounts, "/")?;
     Some(parent_disk(&canonicalize_dev(&src)))
+}
+
+/// The footage partition's device (for the health monitor).
+pub(crate) async fn backing_device() -> Option<String> {
+    resolve_backing_device().await
+}
+
+/// The disk a partition is on, e.g. `mmcblk0` for `mmcblk0p3`.
+pub(crate) fn disk_of(part: &str) -> String {
+    parent_disk(part)
 }
 
 /// Resolve the device backing `/backingfiles`. Prefers the live mount; falls
@@ -803,7 +821,7 @@ fn latest_repair_log() -> Option<String> {
 
 #[derive(Serialize)]
 struct StorageHealth {
-    /// `healthy` | `unmounted` | `corrupt` | `missing_images` | `not_repairable`
+    /// `healthy` | `shut_down` | `unmounted` | `corrupt` | `missing_images` | `not_repairable`
     state: String,
     /// Whether `/backingfiles` is on a separate external drive.
     external: bool,
@@ -820,6 +838,8 @@ struct StorageHealth {
     dmesg_errors: Vec<String>,
     /// Filename of the most recent persisted repair transcript, if any.
     last_repair_log: Option<String>,
+    /// The footage-drive health monitor (crate::storage_health).
+    monitor: serde_json::Value,
 }
 
 /// GET /api/storage/health
@@ -850,8 +870,12 @@ pub async fn storage_health() -> (StatusCode, Json<serde_json::Value>) {
         vec![]
     };
 
+    let shut_down = mounted && crate::storage_health::is_failed();
     let state = if !repairable {
         "not_repairable"
+    } else if shut_down {
+        // Still listed in /proc/mounts, but XFS has stopped serving it.
+        "shut_down"
     } else if mounted {
         if cam { "healthy" } else { "missing_images" }
     } else if !dmesg_errors.is_empty() {
@@ -872,6 +896,7 @@ pub async fn storage_health() -> (StatusCode, Json<serde_json::Value>) {
         cam_disk_present: cam,
         dmesg_errors,
         last_repair_log: latest_repair_log(),
+        monitor: crate::storage_health::status_json(),
     };
     (
         StatusCode::OK,
@@ -1660,8 +1685,13 @@ tmpfs /run tmpfs rw 0 0";
     #[test]
     fn decide_boot_action_covers_all_branches() {
         use BootAction::*;
-        // Toggle off → never touch anything.
-        assert_eq!(decide_boot_action(false, true, true, false, false), Skip("storage_auto_repair disabled"));
+        // Toggle off and corrupt → no repair, but tell the owner.
+        assert_eq!(decide_boot_action(false, true, true, false, false), NotifyCorrupt);
+        assert_eq!(decide_boot_action(false, true, true, false, true), NotifyCorrupt);
+        // Toggle off and healthy → only stale markers are cleared.
+        assert_eq!(decide_boot_action(false, true, true, true, false), ClearMarker);
+        // Toggle off, no device or not a data partition → skip, as before.
+        assert_eq!(decide_boot_action(false, false, false, false, false), Skip("no backingfiles device found"));
         // No device (SSD unplugged / setup incomplete) → skip.
         assert_eq!(decide_boot_action(true, false, false, false, false), Skip("no backingfiles device found"));
         // Not a repairable data partition → skip (same gate as the manual card).

@@ -49,6 +49,7 @@ pub mod keep_accessory;
 pub mod charging;
 pub mod climate;
 pub mod storage_repair;
+pub mod storage_health;
 pub mod profile;
 pub mod wifi_firmware;
 pub mod device_status;

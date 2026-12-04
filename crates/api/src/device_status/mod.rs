@@ -69,6 +69,9 @@ pub struct Facts {
     pub drives: Vec<(String, u64)>,
     pub cpu_temp_c: Option<f64>,
     pub car: Option<Value>,
+    /// The footage-drive health monitor: `{state, since_unix?, reason?,
+    /// first_line?}` (crate::storage_health).
+    pub storage_health: Option<Value>,
 }
 
 fn round1(n: f64) -> f64 {
@@ -109,6 +112,9 @@ pub fn document(f: &Facts) -> Value {
         .filter(|t| t.is_finite() && (-40.0..=125.0).contains(t))
     {
         m.insert("cpu_temp_c".into(), round1(t).into());
+    }
+    if let Some(h) = f.storage_health.as_ref().filter(|h| h.get("state").is_some_and(Value::is_string)) {
+        m.insert("storage_health".into(), h.clone());
     }
     if let Some(car) = f.car.as_ref().filter(|c| c.as_object().is_some_and(|o| !o.is_empty())) {
         m.insert("car".into(), car.clone());
@@ -257,6 +263,7 @@ async fn collect(router: &axum::Router) -> Facts {
         drives,
         cpu_temp_c,
         car: car_object(router).await,
+        storage_health: Some(crate::storage_health::device_status_value()),
     }
 }
 
@@ -408,6 +415,7 @@ mod tests {
             drives: vec![("cam".into(), 64_424_509_440), ("music".into(), 4_294_967_296)],
             cpu_temp_c: Some(51.23),
             car: Some(json!({"battery": {"pct": 89.0, "charging": false, "at": NOW}})),
+            storage_health: Some(json!({"state": "ok"})),
         }
     }
 
@@ -422,9 +430,22 @@ mod tests {
                 "storage": {"total_bytes": 256_060_514_304u64, "used_bytes": 98_100_000_000u64, "free_bytes": 157_960_514_304u64},
                 "drives": [{"name": "cam", "size_bytes": 64_424_509_440u64}, {"name": "music", "size_bytes": 4_294_967_296u64}],
                 "cpu_temp_c": 51.2,
+                "storage_health": {"state": "ok"},
                 "car": {"battery": {"pct": 89.0, "charging": false, "at": NOW}},
             })
         );
+    }
+
+    #[test]
+    fn a_failed_footage_drive_is_reported() {
+        let f = Facts {
+            storage_health: Some(json!({"state": "failed", "since_unix": NOW, "reason": "XFS shut it down"})),
+            ..full()
+        };
+        assert_eq!(document(&f)["storage_health"]["state"], "failed");
+        // Without a state string it's left out.
+        let f = Facts { storage_health: Some(json!({"reason": "x"})), ..full() };
+        assert!(document(&f).get("storage_health").is_none());
     }
 
     #[test]
@@ -438,6 +459,7 @@ mod tests {
             drives: vec![("usb".into(), 10), ("cam".into(), 0)],
             cpu_temp_c: Some(f64::NAN),
             car: Some(json!({})),
+            storage_health: None,
         };
         assert_eq!(document(&odd), json!({"schema": 1, "written_unix": NOW}));
         let hot = Facts { cpu_temp_c: Some(130.0), ..bare.clone() };

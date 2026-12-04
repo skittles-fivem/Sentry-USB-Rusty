@@ -159,6 +159,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/wifi-firmware/offer", post(crate::wifi_firmware::set_offer))
         // Storage repair
         .route("/api/storage/health", get(crate::storage_repair::storage_health))
+        .route("/api/storage/health/dismiss", post(crate::storage_health::dismiss))
         .route("/api/storage/repair", get(crate::storage_repair::repair_status).post(crate::storage_repair::storage_repair))
         // Preferences
         .route("/api/config/preference", get(crate::preferences::get_preference).put(crate::preferences::set_preference))

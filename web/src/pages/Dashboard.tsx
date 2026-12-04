@@ -25,6 +25,7 @@ import { useKeepAwake } from "@/hooks/useKeepAwake"
 import { useAwayMode } from "@/hooks/useAwayMode"
 import { useUpdateAvailable } from "@/hooks/useUpdateAvailable"
 import { useWifiFirmware } from "@/hooks/useWifiFirmware"
+import { useStorageHealth } from "@/hooks/useStorageHealth"
 import { WifiFirmwareModal } from "@/components/dashboard/WifiFirmwareModal"
 import { fetchCurrentCharge } from "@/api/charging"
 import type { CurrentCharge } from "@/types/charging"
@@ -153,6 +154,7 @@ export default function Dashboard() {
 
   const updateInfo = useUpdateAvailable()
   const wifiFirmware = useWifiFirmware()
+  const storageHealth = useStorageHealth()
   const [wifiFwOpen, setWifiFwOpen] = useState(false)
   const { status: awayStatus } = useAwayMode()
   const { mode: keepAwakeMode } = useKeepAwake()
@@ -438,6 +440,30 @@ export default function Dashboard() {
       icon: <WarningIcon className="h-4 w-4" />,
       title: "RTC Battery Warning",
       sub: rtcWarning,
+    })
+  }
+  if (storageHealth.monitor && storageHealth.monitor.state !== "ok") {
+    // The footage drive is failing or has shut down: the car may have no USB
+    // drive. Shown until it's dismissed or the Pi restarts healthy.
+    const failed = storageHealth.monitor.state === "failed"
+    banners.push({
+      id: "storage-health",
+      kind: failed ? "error" : "warn",
+      icon: <HardDriveIcon className="h-4 w-4" />,
+      title: failed ? "Footage drive failed: the car has no USB drive" : "Footage drive reported errors",
+      sub: failed
+        ? `${storageHealth.monitor.reason ?? "XFS shut the drive down"}. Reboot the Pi; if the drive doesn't come back, use Repair Storage.`
+        : `${storageHealth.monitor.reason ?? "Errors on the footage drive"}. It's still recording, but the drive may be failing.`,
+      action: (
+        <div className="flex shrink-0 gap-2">
+          <Link to="/settings?tab=System" className="action-chip action-chip--accent">
+            Details <ChevronRightIcon className="h-3.5 w-3.5" />
+          </Link>
+          <button onClick={storageHealth.dismiss} className="action-chip">
+            Dismiss
+          </button>
+        </div>
+      ),
     })
   }
   if (wifiFirmware.installing) {

@@ -209,6 +209,9 @@ async fn main() {
     // the server in degraded mode, which is exactly when repair is needed.
     if !args.dev {
         sentryusb_api::storage_repair::spawn_boot_check(hub.clone());
+        // Watches the footage drive for XFS corruption, shutdown and I/O
+        // errors while running, and alerts the owner.
+        sentryusb_api::storage_health::spawn();
     }
 
     // Drive store (SQLite)

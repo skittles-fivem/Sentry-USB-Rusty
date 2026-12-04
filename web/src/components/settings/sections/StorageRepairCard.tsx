@@ -11,9 +11,11 @@ import {
 import { cn } from "@/lib/utils"
 import { PrefCard } from "@/components/settings/PrefCard"
 import { wsClient } from "@/lib/ws"
+import type { StorageMonitor } from "@/hooks/useStorageHealth"
 
 type HealthState =
   | "healthy"
+  | "shut_down"
   | "unmounted"
   | "corrupt"
   | "missing_images"
@@ -34,6 +36,8 @@ interface StorageHealth {
   cam_disk_present: boolean
   dmesg_errors: string[]
   last_repair_log: string | null
+  /** The footage-drive monitor; absent on older servers. */
+  monitor?: StorageMonitor
 }
 
 /** Mirrors the backend `storage_repair` WS payloads. */
@@ -61,6 +65,7 @@ interface RepairRecord {
 
 const STATE_META: Record<HealthState, { label: string; tone: string }> = {
   healthy: { label: "Healthy", tone: "bg-emerald-500/15 text-emerald-300" },
+  shut_down: { label: "Shut down", tone: "bg-red-500/15 text-red-300" },
   unmounted: { label: "Not mounted", tone: "bg-amber-500/15 text-amber-300" },
   corrupt: { label: "Corrupt", tone: "bg-red-500/15 text-red-300" },
   missing_images: { label: "Images missing", tone: "bg-amber-500/15 text-amber-300" },
@@ -346,7 +351,7 @@ export function StorageRepairCard() {
   return (
     <PrefCard
       icon={<HardDriveIcon className="h-3.5 w-3.5" />}
-      halo={health?.state === "corrupt" ? "red" : "amber"}
+      halo={health?.state === "corrupt" || health?.state === "shut_down" ? "red" : "amber"}
       title="Repair Storage"
       badge={
         meta && (
@@ -396,7 +401,24 @@ export function StorageRepairCard() {
         </details>
       )}
 
-      {health?.state === "healthy" && phase === "idle" && (
+      {health?.state === "shut_down" && phase === "idle" && (
+        <p className="text-[11px] text-red-300/90">
+          XFS found damage and shut the footage drive down, so the car has no USB drive. Reboot the Pi:
+          the drive is checked as it mounts, and if it doesn't come back, Repair Storage is offered here.
+        </p>
+      )}
+
+      {health?.monitor && health.monitor.state === "warning" && phase === "idle" && (
+        <p className="text-[11px] text-amber-300/90">
+          The footage drive reported errors{health.monitor.reason ? `: ${health.monitor.reason}` : ""}.
+          It's still in use, but it may be failing.
+          {health.monitor.first_line && (
+            <span className="mt-1 block font-mono text-[10px] text-slate-400">{health.monitor.first_line}</span>
+          )}
+        </p>
+      )}
+
+      {health?.state === "healthy" && phase === "idle" && health.monitor?.state !== "warning" && (
         <p className="flex items-center gap-1.5 text-[11px] text-emerald-300/90">
           <CheckCircleIcon className="h-3.5 w-3.5" />
           Storage is mounted and healthy — no repair needed.

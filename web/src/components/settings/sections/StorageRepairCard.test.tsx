@@ -10,7 +10,13 @@ type Card = {
   requests: RequestInit[]
 }
 
-async function withCard(repair: () => Promise<Response>, check: (card: Card) => Promise<void>, saved: unknown = null, persisted = true) {
+const CORRUPT = {
+  state: 'corrupt', external: true, device: '/dev/fixture', fstype: 'xfs',
+  mounted: false, mountpoint: '/backingfiles', cam_disk_present: false,
+  dmesg_errors: [], last_repair_log: null,
+}
+
+async function withCard(repair: () => Promise<Response>, check: (card: Card) => Promise<void>, saved: unknown = null, persisted = true, health: unknown = CORRUPT) {
   const win = new Window({ url: 'http://localhost/settings' })
   const values = { window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true }
   const descriptors = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
@@ -28,11 +34,7 @@ async function withCard(repair: () => Promise<Response>, check: (card: Card) => 
   }
   globalThis.fetch = async (input, init) => {
     const url = String(input)
-    if (url === '/api/storage/health') return Response.json({
-      state: 'corrupt', external: true, device: '/dev/fixture', fstype: 'xfs',
-      mounted: false, mountpoint: '/backingfiles', cam_disk_present: false,
-      dmesg_errors: [], last_repair_log: null,
-    })
+    if (url === '/api/storage/health') return Response.json(health)
     if (url.startsWith('/api/config/preference?')) return Response.json({ value: false })
     assert.equal(url, '/api/storage/repair')
     if ((init?.method || 'GET') === 'GET') return Response.json({ active: false, record: saved, saved: persisted })
@@ -179,4 +181,29 @@ test('an outcome the Pi could not save says so', async () => {
     assert.ok(card.container.textContent?.includes('Repair failed.'))
     assert.ok(card.container.textContent?.includes("won't be shown again after a restart"))
   }, saved, false)
+})
+
+test('a footage drive XFS shut down shows as shut down, not healthy, and offers no repair yet', async () => {
+  await withCard(async () => Response.json({}), async card => {
+    const text = card.container.textContent ?? ''
+    assert.ok(text.includes('Shut down'), text)
+    assert.ok(text.includes('Reboot the Pi'), text)
+    assert.ok(!text.includes('no repair needed'), text)
+    assert.ok(![...card.container.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Repair storage'))
+  }, null, true, {
+    ...CORRUPT, state: 'shut_down', mounted: true, cam_disk_present: true,
+    monitor: { state: 'failed', since_unix: 1, device: 'mmcblk0p3', reason: 'XFS shut it down', first_line: 'XFS (mmcblk0p3): Metadata CRC error', last_line: null, events: 4 },
+  })
+})
+
+test('a drive that reported errors but still works says so instead of "healthy"', async () => {
+  await withCard(async () => Response.json({}), async card => {
+    const text = card.container.textContent ?? ''
+    assert.ok(text.includes('reported errors'), text)
+    assert.ok(text.includes('XFS (mmcblk0p3): Metadata CRC error'), text)
+    assert.ok(!text.includes('no repair needed'), text)
+  }, null, true, {
+    ...CORRUPT, state: 'healthy', mounted: true, cam_disk_present: true,
+    monitor: { state: 'warning', since_unix: 1, device: 'mmcblk0p3', reason: 'XFS reported damage', first_line: 'XFS (mmcblk0p3): Metadata CRC error', last_line: null, events: 1 },
+  })
 })

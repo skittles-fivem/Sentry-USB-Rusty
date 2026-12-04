@@ -312,6 +312,7 @@ temp file, then renames.) At most 16 KiB.
   "storage": { "total_bytes": 256060514304, "used_bytes": 98100000000, "free_bytes": 157960514304 },
   "drives": [ { "name": "cam", "size_bytes": 64424509440 }, { "name": "music", "size_bytes": 4294967296 } ],
   "cpu_temp_c": 51.2,
+  "storage_health": { "state": "ok" },
   "car": {
     "battery":  { "pct": 89, "charging": false, "at": 1762800000 },
     "interior": { "c": 9.4, "at": 1762800000 },
@@ -333,6 +334,24 @@ field is optional and left out when the Pi doesn't know it:
   `lightshow`, `boombox`, `size_bytes` the size the car sees. Only drives
   that exist.
 - `cpu_temp_c`: the Pi's CPU temperature in °C, one decimal, -40 to 125.
+- `storage_health`: the Pi's footage-drive monitor (the backing-files
+  filesystem that holds the car's drive images and snapshots). `state` is
+  always there when the field is:
+  - `ok`: no errors seen this boot.
+  - `warning`: the kernel reported XFS damage (CRC errors, corrupted
+    metadata) or read/write errors on that drive, but it's still in use.
+    The drive may be failing; footage is still recorded.
+  - `failed`: XFS shut the drive down, it answers every access with an I/O
+    error, or it didn't mount at boot. **The car has no USB drive**, so
+    nothing is being recorded until the Pi is rebooted or the drive repaired.
+
+  With `warning` or `failed` it also has `since_unix` (when it started),
+  `reason` (one plain sentence) and `first_line` (the first kernel line
+  behind it, at most 300 characters), each when known. Show `failed` as an
+  urgent Sentry USB problem ("the car isn't recording"), not as missing
+  footage. A `failed` Pi often can't write this file at all (its drive is
+  gone): an old `written_unix` together with a last `storage_health` of
+  `warning` is a strong hint.
 - `car`: the car's latest readings from the Pi's Tesla BLE telemetry. No
   `car` key when there are none; inside it, unknown readings are left out.
   - `battery`: `pct` (0-100), `charging` (when known), `at`.
