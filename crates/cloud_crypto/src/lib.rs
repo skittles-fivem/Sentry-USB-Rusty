@@ -3,6 +3,7 @@ pub mod aead;
 pub mod blob;
 pub mod credentials;
 pub mod errors;
+pub mod hybrid;
 pub mod ids;
 pub mod kdf;
 pub mod x25519;

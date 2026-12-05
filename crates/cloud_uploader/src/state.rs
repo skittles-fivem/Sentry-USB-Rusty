@@ -395,6 +395,7 @@ impl CloudStateInner {
         if creds_guard.is_some() {
 
             sentryusb_cloud_crypto::credentials::secure_delete(&self.credentials_path)?;
+            crate::pq::delete_long_term(&self.credentials_path);
         }
         *creds_guard = None;
         drop(creds_guard);
@@ -451,6 +452,7 @@ impl CloudStateInner {
         {
             warn!("remote revoke: secure_delete failed: {}", e);
         }
+        crate::pq::delete_long_term(&self.credentials_path);
         *guard = None;
         drop(guard);
 

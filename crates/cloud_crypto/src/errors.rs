@@ -25,6 +25,9 @@ pub enum CryptoError {
 
     #[error("base64 decode failed")]
     Base64Decode,
+
+    #[error("ML-KEM-768 operation failed")]
+    MlKemFailed,
 }
 
 #[derive(Debug, Error)]

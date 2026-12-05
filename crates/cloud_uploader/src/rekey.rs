@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde::Deserialize;
 use tracing::info;
 
-use sentryusb_cloud_crypto::{aad, aead, credentials, ids, kdf};
+use sentryusb_cloud_crypto::{aad, aead, credentials, ids};
 
 use crate::client::{body_excerpt, classify_rejection, CloudClient, Rejection};
 use crate::credentials_store::UnlockedCreds;
@@ -84,7 +84,21 @@ pub async fn poll_and_apply(state: Arc<CloudStateInner>) -> Result<bool> {
         &creds_snapshot.pi_id,
         parsed.new_generation,
     );
-    let kek_bytes = kdf::derive_32(&shared, HKDF_SALT_REKEY, &info)
+    // Post-quantum rotation: the browser encapsulated to the Pi's long-term
+    // ML-KEM key (saved at a post-quantum pairing).
+    let pq_mode = crate::pq::PqMode::configured();
+    let pq_key = match pq_mode {
+        crate::pq::PqMode::Off => None,
+        _ => {
+            let serial = ids::read_serial_number(ids::SERIAL_PATH)
+                .or_else(|_| std::env::var("SENTRYCLOUD_DEV_SERIAL").map(|s| s.into_bytes()))
+                .map_err(|_| anyhow!("SBC serial-number missing and SENTRYCLOUD_DEV_SERIAL unset"))?;
+            let wrap = ids::derive_pi_local_wrap_key(&serial).map_err(|e| anyhow!("local wrap key: {}", e))?;
+            crate::pq::load_long_term(&state.credentials_path, &creds_snapshot.pi_id, &wrap)?
+        }
+    };
+    let pq_secret = crate::pq::browser_secret(pq_mode, pq_key.as_ref(), parsed.browser_mlkem_ct.as_deref(), "rekey")?;
+    let kek_bytes = sentryusb_cloud_crypto::hybrid::derive_kek(&shared, pq_secret.as_ref(), HKDF_SALT_REKEY, &info)
         .map_err(|e| anyhow!("rekey HKDF: {}", e))?;
     let kek = aead::Key::from_bytes(&kek_bytes).map_err(|e| anyhow!("rekey kek: {}", e))?;
     let aad_bytes = aad::rekey(
@@ -161,6 +175,10 @@ struct PollOk {
     wrapped_new_pi_key: String,
     #[serde(rename = "newGeneration")]
     new_generation: u32,
+    /// ML-KEM-768 ciphertext to the Pi's long-term piMlKemPub, from browsers
+    /// with post-quantum rotation.
+    #[serde(rename = "browserMlKemCt", default)]
+    browser_mlkem_ct: Option<String>,
 }
 
 #[cfg(test)]

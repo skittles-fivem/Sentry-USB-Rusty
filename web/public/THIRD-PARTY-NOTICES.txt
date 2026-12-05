@@ -4043,6 +4043,11 @@ https://github.com/RustCrypto/sponges
 Copyright (c) 2018-2026 The RustCrypto Project Developers
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+kem (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/traits
+Copyright (c) 2021-2026 RustCrypto Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 lazy_static (MIT OR Apache-2.0)
 https://github.com/rust-lang-nursery/lazy-static.rs
 Copyright (c) 2010 The Rust Project Developers
@@ -4154,6 +4159,11 @@ MIT: the standard text in "Standard licence texts: MIT", above.
 
 ml-dsa (Apache-2.0 OR MIT)
 https://github.com/RustCrypto/signatures
+Copyright (c) 2024-2026 RustCrypto Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+ml-kem (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/KEMs
 Copyright (c) 2024-2026 RustCrypto Developers
 MIT: the standard text in "Standard licence texts: MIT", above.
 
@@ -4552,6 +4562,15 @@ sha2 0.11.x (MIT OR Apache-2.0)
 https://github.com/RustCrypto/hashes
 Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
+Copyright (c) 2009-2013 Mozilla Foundation
+Copyright (c) 2006-2009 Graydon Hoare
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+sha3 (MIT OR Apache-2.0)
+https://github.com/RustCrypto/hashes
+Copyright (c) 2020-2026 The RustCrypto Project Developers
+Copyright (c) 2016-2023 Artyom Pavlov, Marek Kotewicz
+Copyright (c) 2014 Sébastien Martini
 Copyright (c) 2009-2013 Mozilla Foundation
 Copyright (c) 2006-2009 Graydon Hoare
 MIT: the standard text in "Standard licence texts: MIT", above.

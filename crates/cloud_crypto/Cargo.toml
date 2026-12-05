@@ -15,6 +15,9 @@ ring = "0.17"
 # ring::agreement does not expose long-term private keys; a small dalek dep is the trade.
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 
+# Post-quantum pairing (hybrid X25519 + ML-KEM-768, FIPS 203), pure Rust.
+ml-kem = { version = "0.3.4", features = ["getrandom"] }
+
 base64 = "0.23"
 hex = "0.4"
 

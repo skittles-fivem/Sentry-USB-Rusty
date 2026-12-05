@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tracing::info;
 
-use sentryusb_cloud_crypto::{aad, aead, credentials, ids, kdf, x25519};
+use sentryusb_cloud_crypto::{aad, aead, credentials, ids, x25519};
 
 use crate::client::CloudClient;
 use crate::state::{CloudStateInner, PairingState};
@@ -54,11 +54,25 @@ async fn run_attempt(state:Arc<CloudStateInner>,code:String,cancel:Arc<Notify>)-
         .map_err(|e| anyhow!("long-term keypair: {}", e))?;
     let pi_long_term_pub = pi_long_term.public_bytes();
 
+    // Post-quantum (SENTRYCLOUD_PQ): ML-KEM-768 keys next to the X25519 ones,
+    // an ephemeral one for this pairing and a long-term one for rotations.
+    let pq_mode = crate::pq::PqMode::configured();
+    let (pq_eph, pq_long_term) = if pq_mode == crate::pq::PqMode::Off {
+        (None, None)
+    } else {
+        (
+            Some(sentryusb_cloud_crypto::hybrid::MlKemKeyPair::generate().map_err(|e| anyhow!("ML-KEM keypair: {}", e))?),
+            Some(sentryusb_cloud_crypto::hybrid::MlKemKeyPair::generate().map_err(|e| anyhow!("ML-KEM keypair: {}", e))?),
+        )
+    };
+
     let metadata = pi_metadata();
     let body = HandshakeBody {
         code: code.clone(),
         pi_eph_pub: B64.encode(pi_eph_pub),
         pi_pub_key: B64.encode(pi_long_term_pub),
+        pi_mlkem_eph_pub: pq_eph.as_ref().map(|k| k.public_b64()),
+        pi_mlkem_pub: pq_long_term.as_ref().map(|k| k.public_b64()),
         pi_metadata: metadata,
     };
     let client = CloudClient::new(&state.cloud_base_url);
@@ -114,8 +128,14 @@ async fn run_attempt(state:Arc<CloudStateInner>,code:String,cancel:Arc<Notify>)-
         .compute_shared(&browser_eph_pub)
         .map_err(|e| anyhow!("ECDH: {}", e))?;
     let info = pair_kek_info(&poll_resp.user_id, &poll_resp.pi_id);
-    let kek_bytes = kdf::derive_32(&shared, HKDF_SALT_PAIR, &info)
+    let pq_secret = crate::pq::browser_secret(
+        pq_mode, pq_eph.as_ref(), poll_resp.browser_mlkem_ct.as_deref(), "pairing",
+    )?;
+    let kek_bytes = sentryusb_cloud_crypto::hybrid::derive_kek(&shared, pq_secret.as_ref(), HKDF_SALT_PAIR, &info)
         .map_err(|e| anyhow!("HKDF kek: {}", e))?;
+    if pq_secret.is_some() {
+        info!("cloud pairing: post-quantum key agreement (X25519 + ML-KEM-768)");
+    }
     let kek = aead::Key::from_bytes(&kek_bytes).map_err(|e| anyhow!("kek key: {}", e))?;
     let pair_aad = aad::pair(&poll_resp.user_id, &poll_resp.pi_id);
     let pi_key_bytes = aead::open(&kek, &pair_aad, &wrapped_pi_key)
@@ -147,6 +167,13 @@ async fn run_attempt(state:Arc<CloudStateInner>,code:String,cancel:Arc<Notify>)-
         0,
     )
     .map_err(|e| anyhow!("build credentials: {}", e))?;
+    // Keep the long-term ML-KEM key only if the browser did post-quantum
+    // pairing (it then has our public key for future rotations).
+    match (&pq_long_term, pq_secret.is_some()) {
+        (Some(kp), true) => crate::pq::save_long_term(&state.credentials_path, &poll_resp.pi_id, &local_wrap_key, kp)
+            .context("save long-term ML-KEM key")?,
+        _ => crate::pq::delete_long_term(&state.credentials_path),
+    }
 
     state.complete_pairing(&cancel,creds).await.context("complete pairing")?;
 
@@ -166,6 +193,11 @@ struct HandshakeBody {
     pi_eph_pub: String,
     #[serde(rename = "piPubKey")]
     pi_pub_key: String,
+    /// Post-quantum pairing only (docs/sentry-cloud-post-quantum.md).
+    #[serde(rename = "piMlKemEphPub", skip_serializing_if = "Option::is_none")]
+    pi_mlkem_eph_pub: Option<String>,
+    #[serde(rename = "piMlKemPub", skip_serializing_if = "Option::is_none")]
+    pi_mlkem_pub: Option<String>,
     #[serde(rename = "piMetadata")]
     pi_metadata: serde_json::Value,
 }
@@ -184,6 +216,10 @@ struct PollResponse {
     pi_auth_token: String,
     #[serde(rename = "cloudBaseUrl")]
     cloud_base_url: String,
+    /// ML-KEM-768 ciphertext to piMlKemEphPub; absent from browsers without
+    /// post-quantum pairing.
+    #[serde(rename = "browserMlKemCt", default)]
+    browser_mlkem_ct: Option<String>,
 }
 
 fn decode_b64_32(s: &str) -> Option<[u8; 32]> {

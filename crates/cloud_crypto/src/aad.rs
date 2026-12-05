@@ -24,6 +24,7 @@ const STR_PAIR: &[u8] = b"sentrycloud-pair-v1";
 const STR_PI_LOCAL: &[u8] = b"sentrycloud-pi-local-v1";
 
 const STR_PI_LOCAL_X25519: &[u8] = b"sentrycloud-pi-local-x25519-v1";
+const STR_PI_LOCAL_MLKEM: &[u8] = b"sentrycloud-pi-local-mlkem768-v1";
 
 const STR_REKEY: &[u8] = b"sentrycloud-rekey-v2";
 
@@ -73,6 +74,11 @@ pub fn pi_local(pi_id: &str) -> Vec<u8> {
 
 pub fn pi_local_x25519(pi_id: &str) -> Vec<u8> {
     concat(&[STR_PI_LOCAL_X25519, pi_id.as_bytes()])
+}
+
+/// AAD for the Pi's long-term ML-KEM-768 seed, sealed with the local wrap key.
+pub fn pi_local_mlkem(pi_id: &str) -> Vec<u8> {
+    concat(&[STR_PI_LOCAL_MLKEM, pi_id.as_bytes()])
 }
 
 pub fn rekey(user_id: &str, pi_id: &str, new_generation: u32) -> Vec<u8> {

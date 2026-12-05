@@ -590,3 +590,11 @@ export TEMPERATURE_POSTARCHIVE=true
 
 # Uncomment and change if you want a different branch than main-dev
 # export BRANCH=main-dev
+
+# Post-quantum Sentry Cloud pairing and key rotation (hybrid X25519 +
+# ML-KEM-768). off (default): as before. offer: also send ML-KEM keys and use
+# them when Sentry Cloud answers with them. require: refuse pairing or key
+# rotation without them. Only use offer/require once Sentry Cloud and Sentry
+# Connect support it (docs/sentry-cloud-post-quantum.md); with require, pairing
+# fails until they do.
+#export SENTRYCLOUD_PQ=off

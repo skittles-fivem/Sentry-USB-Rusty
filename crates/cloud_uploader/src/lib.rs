@@ -8,6 +8,7 @@ pub mod db_ext;
 pub mod encrypt;
 pub(crate) mod locations;
 pub mod pairing;
+pub mod pq;
 pub mod rekey;
 pub mod state;
 pub mod sync;
