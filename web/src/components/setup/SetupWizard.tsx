@@ -91,6 +91,10 @@ function archiveError(data: SetupFormData): string | null {
   } else if (system === "nfs") {
     if (!data.ARCHIVE_SERVER?.trim()) return "NFS Server is required."
     if (!data.SHARE_NAME?.trim()) return "Export Path is required."
+    // Only a hand-edited or imported config can hold another value; the
+    // setup runner rejects it server-side too.
+    const version = data.NFS_VERSION?.trim()
+    if (version && version !== "3" && version !== "4.1") return "NFS Version must be 3 or 4.1."
   }
   return null
 }
@@ -309,6 +313,7 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
     ARCHIVE_SAVEDCLIPS: "true",
     ARCHIVE_SENTRYCLIPS: "true",
     ARCHIVE_RECENTCLIPS: "true",
+    ARCHIVE_RECENTCLIPS_DRIVING_ONLY: "false",
     ARCHIVE_TRACKMODECLIPS: "true",
     DRIVE_MAP_ENABLED: "true",
     DRIVE_MAP_WHILE_AWAY: "true",

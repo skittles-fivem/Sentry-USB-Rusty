@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 sentryusb-pqc = { path = "../pqc" }
+sentryusb-tls = { path = "../tls" }
 tokio = { workspace = true }
 libc = "0.2"
 tracing = { workspace = true }

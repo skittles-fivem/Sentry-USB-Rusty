@@ -3,9 +3,9 @@ Copyright 2025-2026 Jhoan Romero, Scott Vandereems, and Jason Perez
 
 This product is licensed under the PolyForm Noncommercial License 1.0.0 (see
 LICENSE), EXCEPT for the third-party and derived files listed below, which
-remain under their original licenses (MIT, BSD 2-Clause, or Apache 2.0 as
-noted per section). The PolyForm Noncommercial terms do NOT apply to those
-files; the terms named in each section below do.
+remain under their original licenses (MIT, BSD 2-Clause, Apache 2.0, or SIL
+Open Font License 1.1 as noted per section). The PolyForm Noncommercial terms
+do NOT apply to those files; the terms named in each section below do.
 
 If a file is not listed below, it is original work of the Sentry-USB-Rusty
 authors and is covered by the PolyForm Noncommercial License 1.0.0.
@@ -77,13 +77,19 @@ remain under MIT alongside their sibling archive scripts:
   run/rsync_archive/copy-music.sh
 
 ================================================================================
-2. Vendored npm dependencies  --  see web/node_modules
+2. Bundled npm packages and Rust crates  --  their own licenses
 ================================================================================
 
-Files under web/node_modules/ are third-party packages installed by npm and
-are not part of this project's source. Each carries its own license (e.g.
-web/node_modules/flatted is ISC). node_modules should be excluded from
-distribution; build from package.json / package-lock.json instead.
+The web UI bundles npm packages (React, MapLibre GL, Leaflet, xterm.js,
+Recharts and their dependencies), and the Pi binaries link Rust crates. Each
+keeps its own license. web/public/THIRD-PARTY-NOTICES.txt lists every one with
+its license text, after this NOTICE. tools/third-party-notices.py generates it
+from web/package-lock.json and Cargo.lock, and CI fails when it is out of
+date. The web UI serves it at /THIRD-PARTY-NOTICES.txt, linked from Settings >
+System > Resources.
+
+Files under web/node_modules/ are installed by npm and are not part of this
+project's source; build from package.json / package-lock.json instead.
 
 ================================================================================
 MIT License  (applies to the TeslaUSB-derived files in section 1)
@@ -112,7 +118,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-2. Vendored xfuse XFS parser  --  BSD 2-Clause License
+3. Vendored xfuse XFS parser  --  BSD 2-Clause License
 ================================================================================
 
 The files under crates/disk_reader/src/xfs/ (except fs.rs, reader.rs,
@@ -125,7 +131,7 @@ shim (see shim.rs) and the FUSE server replaced with a path-based read-only
 API (fs.rs).
 
 ================================================================================
-3. Vendored exfat crate  --  MIT License
+4. Vendored exfat crate  --  MIT License
 ================================================================================
 
 The files under crates/disk_reader/vendor/exfat/ are vendored from the
@@ -137,7 +143,7 @@ primary entries (e.g. Volume GUID) are ignored instead of failing — both
 required to read Tesla-written filesystems.
 
 ================================================================================
-4. Vendored Material Symbols icons  --  Apache License 2.0
+5. Vendored Material Symbols icons  --  Apache License 2.0
 ================================================================================
 
 The SVG path data in web/src/components/icons.tsx and the preserved glyphs in
@@ -149,3 +155,47 @@ Copyright Google LLC, licensed under the Apache License, Version 2.0
 SVG so the UI ships no icon font and makes no external request. Local
 modifications: `battery_full_alt` is mirrored horizontally so the battery
 terminal faces right.
+
+================================================================================
+6. Bundled web fonts  --  SIL Open Font License 1.1
+================================================================================
+
+The web UI ships two font files, served from web/public/fonts/. Each font's
+full license text sits next to it and is served with the web UI.
+
+  web/public/fonts/inter-latin.woff2
+    Inter (https://github.com/rsms/inter)
+    Copyright (c) 2016 The Inter Project Authors
+    SIL Open Font License 1.1, see web/public/fonts/Inter-OFL.txt
+
+  web/public/fonts/jetbrains-mono-latin.woff2
+    JetBrains Mono (https://github.com/JetBrains/JetBrainsMono)
+    Copyright 2020 The JetBrains Mono Project Authors
+    SIL Open Font License 1.1, see web/public/fonts/JetBrainsMono-OFL.txt
+
+================================================================================
+7. Raspberry Pi OS in the SD card images  --  GPL and other licenses
+================================================================================
+
+The Sentry USB SD card images (sentryusb-raspberry-pi-image.img.xz, on stable
+releases and listed in Raspberry Pi Imager) are built on Raspberry Pi OS Lite
+(64-bit), plus the Debian packages that install-pi.sh adds. Those programs
+keep their own licenses, many of them the GNU General Public License. Each
+image is built from the Raspberry Pi OS release named in Raspberry Pi's Imager
+OS list on the day it was built.
+
+Source code for these programs:
+
+  Linux kernel and Raspberry Pi firmware
+    https://github.com/raspberrypi/linux
+    https://github.com/raspberrypi/firmware
+  Raspberry Pi OS packages
+    https://archive.raspberrypi.com/debian/  (source packages)
+  Debian packages
+    https://deb.debian.org/debian/  (source packages)
+    https://sources.debian.org/
+
+Written offer: for at least three years after we last distribute an image,
+anyone may email info@sentry-six.com to get the complete corresponding source
+code for the GPL-licensed programs in that image, on a physical medium or as
+a download, for no more than the cost of providing it.

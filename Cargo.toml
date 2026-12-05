@@ -19,6 +19,7 @@ members = [
     "crates/tesla_ble",
     "crates/disk_reader",
     "crates/pqc",
+    "crates/tls",
 ]
 
 [workspace.package]

@@ -42,6 +42,20 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Archive: drop parked RecentClips recordings from a list of files to
+    /// archive ("Recent Clips: only while driving"). Prints a summary to stderr.
+    FilterRecentDriving {
+        /// Where the archive's file list is rooted (the merged snapshot view).
+        #[arg(long)]
+        root: std::path::PathBuf,
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+        /// Verdicts remembered between runs.
+        #[arg(long, default_value = "/mutable/archive-recentclips-checked")]
+        remember: std::path::PathBuf,
+    },
     /// Restore LED triggers after an abnormal server exit (systemd cleanup).
     StatusLedRestore,
     /// Refresh only bundled archive scripts; does not restart services or run setup.
@@ -146,13 +160,11 @@ async fn main() {
     }
     phase!("tracing_initialized");
 
-    // Every HTTPS connection this process makes (updates, Sentry Cloud,
-    // notifications) offers hybrid post-quantum key exchange,
-    // X25519 + ML-KEM-768, falling back to X25519 for servers without it.
-    // Must run before any HTTP client is built.
-    if sentryusb_pqc::tls::install_default() {
-        info!("TLS: post-quantum key exchange (X25519MLKEM768) offered on all HTTPS connections");
-    }
+    // Every HTTPS connection offers hybrid post-quantum key exchange
+    // (X25519MLKEM768, aws-lc-rs) first; see crates/tls. Installed here too so
+    // the provider is in place before anything else touches rustls.
+    sentryusb_tls::ensure_provider();
+    info!("TLS: post-quantum key exchange (X25519MLKEM768) offered on all HTTPS connections");
 
     let args = Args::parse();
     phase!("args_parsed");
@@ -335,10 +347,13 @@ async fn main() {
     // through the bash make_snapshot.sh, which never reaches the Rust
     // snapshot code — the daemon is the only OTA-updatable place this
     // can run. No-op unless the manifest changed since the last pass.
+    // The prune beside it runs every pass: rolling footage ages out without
+    // the manifest changing, leaving older days holding only event links.
     processor.set_after_process(Arc::new(|| {
         if let Err(e) = sentryusb_gadget::snapshot::backfill_gapfill_links() {
             tracing::warn!("gap-fill backfill: {}", e);
         }
+        sentryusb_gadget::snapshot::prune_event_only_recent_days();
     }));
     let processor = Arc::new(processor);
 
@@ -622,6 +637,12 @@ async fn shutdown_signal() {
 /// existing `ERROR: make_snapshot.sh failed (exit $?)` log lines stay useful.
 async fn run_subcommand(cmd: Command) -> i32 {
     match cmd {
+        Command::FilterRecentDriving { root, input, output, remember } => {
+            match sentryusb_drives::recent_driving::filter_file(&root, &input, &output, &remember) {
+                Ok(summary) => { eprintln!("{summary}"); 0 }
+                Err(error) => { eprintln!("Recent Clips check failed: {error:#}"); 1 }
+            }
+        }
         Command::StatusLedRestore => { sentryusb_status_led::restore(); 0 }
         Command::RefreshArchiveScripts { directory } => {
             let result = sentryusb_setup::archive_runtime::refresh_configured(&directory);

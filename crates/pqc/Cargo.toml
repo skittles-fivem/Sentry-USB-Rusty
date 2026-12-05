@@ -2,13 +2,9 @@
 name = "sentryusb-pqc"
 version = "0.1.0"
 edition = "2024"
-description = "Post-quantum cryptography for Sentry USB: hybrid TLS key exchange and hybrid release signatures"
+description = "Post-quantum cryptography for Sentry USB: hybrid Ed25519 + ML-DSA-65 release signatures"
 
 [dependencies]
-# Same provider as reqwest's rustls-tls (ring); only the key-exchange groups change.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
-# Pure-Rust ML-KEM (FIPS 203): cross-compiles to every Pi target without a C toolchain.
-ml-kem = { version = "0.3.4", features = ["getrandom"] }
 # Pure-Rust ML-DSA (FIPS 204) for release signatures; Ed25519 comes from ring.
 ml-dsa = { version = "0.1.2", features = ["getrandom"] }
 ring = "0.17"
