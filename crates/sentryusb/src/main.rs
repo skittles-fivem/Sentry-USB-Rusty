@@ -16,6 +16,7 @@ use tower_http::compression::{
 use tracing::info;
 
 mod embed;
+mod https;
 mod migrate;
 
 #[derive(Parser)]
@@ -565,6 +566,14 @@ async fn serve_with_common_layers(
     app = app.layer(axum::middleware::from_fn(
         sentryusb_api::router::slow_request_log,
     ));
+
+    // The same web UI over HTTPS (post-quantum key exchange preferred) on
+    // WEB_HTTPS_PORT, default 443; plain HTTP below stays as it is.
+    if !dev {
+        if let Some(https_port) = https::configured_port() {
+            tokio::spawn(https::serve(app.clone(), https_port));
+        }
+    }
 
     let addr = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
     info!("SentryUSB server listening on {}", addr);

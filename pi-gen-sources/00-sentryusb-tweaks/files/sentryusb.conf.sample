@@ -598,3 +598,9 @@ export TEMPERATURE_POSTARCHIVE=true
 # Connect support it (docs/sentry-cloud-post-quantum.md); with require, pairing
 # fails until they do.
 #export SENTRYCLOUD_PQ=off
+
+# The web UI is also served over HTTPS (TLS 1.3, post-quantum X25519MLKEM768
+# key exchange preferred) on this port, with a self-signed certificate made on
+# first start (/mutable/sentryusb-web-tls); browsers warn the first time.
+# Plain HTTP stays on port 80. 0 or off turns HTTPS off. Default 443.
+#export WEB_HTTPS_PORT=443

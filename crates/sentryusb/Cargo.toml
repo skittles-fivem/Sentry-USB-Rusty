@@ -6,6 +6,13 @@ edition = "2024"
 [dependencies]
 sentryusb-pqc = { path = "../pqc" }
 sentryusb-tls = { path = "../tls" }
+sentryusb-config = { path = "../config", package = "sentryusb-config" }
+anyhow = { workspace = true }
+# HTTPS for the web UI (src/https.rs): aws-lc-rs as in crates/tls, so the
+# hybrid post-quantum key exchange is preferred.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true }
 libc = "0.2"
 tracing = { workspace = true }
@@ -28,6 +35,9 @@ sentryusb-setup = { path = "../setup", package = "sentryusb-setup" }
 sentryusb-gadget = { path = "../usb_gadget", package = "sentryusb-gadget" }
 sentryusb-status-led = { path = "../status_led" }
 sentryusb-cloud-uploader = { path = "../cloud_uploader", package = "sentryusb-cloud-uploader" }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true
