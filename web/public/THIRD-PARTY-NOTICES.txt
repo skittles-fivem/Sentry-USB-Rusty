@@ -3437,6 +3437,11 @@ https://github.com/clap-rs/clap
 Copyright (c) Individual contributors
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+cmov (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/utils
+Copyright (c) 2022-2026 The RustCrypto Project Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 colorchoice (MIT OR Apache-2.0)
 https://github.com/rust-cli/anstyle.git
 Copyright (c) Individual contributors
@@ -3503,6 +3508,11 @@ Copyright (c) 2018-2022 RustCrypto Developers
 Copyright (c) 2018 Artyom Pavlov
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+ctutils (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/utils
+Copyright (c) 2025-2026 The RustCrypto Project Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 curve25519-dalek (BSD-3-Clause)
 https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
 --- curve25519-dalek: LICENSE ---
@@ -3557,9 +3567,14 @@ https://github.com/diwic/dbus-rs
 Copyright (c) 2014-2018 David Henningsson <diwic@ubuntu.com> and other contributors
 MIT: the standard text in "Standard licence texts: MIT", above.
 
-der (Apache-2.0 OR MIT)
+der 0.7.x (Apache-2.0 OR MIT)
 https://github.com/RustCrypto/formats/tree/master/der
 Copyright (c) 2020-2023 The RustCrypto Project Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+der 0.8.x (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/formats
+Copyright (c) 2020-2026 The RustCrypto Project Developers
 MIT: the standard text in "Standard licence texts: MIT", above.
 
 digest 0.10.x (MIT OR Apache-2.0)
@@ -4023,6 +4038,11 @@ itoa (MIT OR Apache-2.0)
 https://github.com/dtolnay/itoa
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+keccak (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/sponges
+Copyright (c) 2018-2026 The RustCrypto Project Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 lazy_static (MIT OR Apache-2.0)
 https://github.com/rust-lang-nursery/lazy-static.rs
 Copyright (c) 2010 The Rust Project Developers
@@ -4132,6 +4152,16 @@ https://github.com/tokio-rs/mio
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+ml-dsa (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/signatures
+Copyright (c) 2024-2026 RustCrypto Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+module-lattice (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/KEMs
+Copyright (c) 2024-2026 RustCrypto Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 multer (MIT)
 https://github.com/rwf2/multer
 Copyright (c) 2020 Rousan Ali
@@ -4191,9 +4221,14 @@ pin-project-lite (Apache-2.0 OR MIT)
 https://github.com/taiki-e/pin-project-lite
 MIT: the standard text in "Standard licence texts: MIT", above.
 
-pkcs8 (Apache-2.0 OR MIT)
+pkcs8 0.10.x (Apache-2.0 OR MIT)
 https://github.com/RustCrypto/formats/tree/master/pkcs8
 Copyright (c) 2020-2023 The RustCrypto Project Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+pkcs8 0.11.x (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/formats
+Copyright (c) 2020-2026 The RustCrypto Project Developers
 MIT: the standard text in "Standard licence texts: MIT", above.
 
 polyval (Apache-2.0 OR MIT)
@@ -4521,6 +4556,11 @@ Copyright (c) 2009-2013 Mozilla Foundation
 Copyright (c) 2006-2009 Graydon Hoare
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+shake (MIT OR Apache-2.0)
+https://github.com/RustCrypto/XOFs
+Copyright (c) 2026 The RustCrypto Project Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 sharded-slab (MIT)
 https://github.com/hawkw/sharded-slab
 Copyright (c) 2019 Eliza Weisman
@@ -4536,9 +4576,14 @@ https://github.com/vorner/signal-hook
 Copyright (c) 2017 tokio-jsonrpc developers
 MIT: the standard text in "Standard licence texts: MIT", above.
 
-signature (Apache-2.0 OR MIT)
+signature 2.x (Apache-2.0 OR MIT)
 https://github.com/RustCrypto/traits/tree/master/signature
 Copyright (c) 2018-2023 RustCrypto Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+signature 3.x (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/traits
+Copyright (c) 2018-2026 RustCrypto Developers
 MIT: the standard text in "Standard licence texts: MIT", above.
 
 simd-adler32 (MIT)
@@ -4566,9 +4611,19 @@ https://github.com/mvdnes/spin-rs.git
 Copyright (c) 2014 Mathijs van de Nes
 MIT: the standard text in "Standard licence texts: MIT", above.
 
-spki (Apache-2.0 OR MIT)
+spki 0.7.x (Apache-2.0 OR MIT)
 https://github.com/RustCrypto/formats/tree/master/spki
 Copyright (c) 2021-2023 The RustCrypto Project Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+spki 0.8.x (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/formats
+Copyright (c) 2021-2026 The RustCrypto Project Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+sponge-cursor (MIT OR Apache-2.0)
+https://github.com/RustCrypto/utils
+Copyright (c) 2026 The RustCrypto Project Developers
 MIT: the standard text in "Standard licence texts: MIT", above.
 
 stable_deref_trait (MIT OR Apache-2.0)
