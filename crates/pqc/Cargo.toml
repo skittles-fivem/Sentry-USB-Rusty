@@ -1,0 +1,14 @@
+[package]
+name = "sentryusb-pqc"
+version = "0.1.0"
+edition = "2024"
+description = "Post-quantum cryptography for Sentry USB: hybrid X25519 + ML-KEM-768 TLS key exchange"
+
+[dependencies]
+# Same provider as reqwest's rustls-tls (ring); only the key-exchange groups change.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+# Pure-Rust ML-KEM (FIPS 203): cross-compiles to every Pi target without a C toolchain.
+ml-kem = { version = "0.3.4", features = ["getrandom"] }
+
+[lints]
+workspace = true

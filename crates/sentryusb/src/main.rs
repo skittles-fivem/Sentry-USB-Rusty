@@ -142,6 +142,14 @@ async fn main() {
     }
     phase!("tracing_initialized");
 
+    // Every HTTPS connection this process makes (updates, Sentry Cloud,
+    // notifications) offers hybrid post-quantum key exchange,
+    // X25519 + ML-KEM-768, falling back to X25519 for servers without it.
+    // Must run before any HTTP client is built.
+    if sentryusb_pqc::tls::install_default() {
+        info!("TLS: post-quantum key exchange (X25519MLKEM768) offered on all HTTPS connections");
+    }
+
     let args = Args::parse();
     phase!("args_parsed");
 
