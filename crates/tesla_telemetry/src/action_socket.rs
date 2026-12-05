@@ -14,11 +14,13 @@
 //!   `charge-start`, `charge-stop`, `set-charging-amps:<n>`,
 //!   `set-charge-limit:<n>`, `climate-on`, `climate-off`,
 //!   `climate-set-temp:<celsius>`,
-//!   `session-info`, `drive-state`, `sentry-state`,
+//!   `session-info`, `drive-state`, `sentry-state`, `sleep-state`,
 //!   `pair` (Owner), `pair-driver` (experimental Driver).
 //!
 //! `session-info` returns pairing status; `drive-state` returns `P`, `R`, `N`,
-//! or `D`; `sentry-state` returns `Off` or `On`. Unknown state fails.
+//! or `D`; `sentry-state` returns `Off` or `On`; `sleep-state` returns `Awake`
+//! or `Asleep` (from the body controller, without waking the car). Unknown
+//! state fails.
 //! The socket is mode 0600.
 
 use std::time::Duration;

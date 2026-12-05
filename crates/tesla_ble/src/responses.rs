@@ -115,9 +115,27 @@ pub fn sentry_mode_token(closures: &ClosuresState) -> Option<&'static str> {
     }
 }
 
+/// The body controller's sleep state as a token: `Awake` or `Asleep`
+/// (VehicleSleepStatus_E: 1 = AWAKE, 2 = ASLEEP). Unknown is `None`. The
+/// body controller (VCSEC) answers without waking the car.
+pub fn sleep_state_token(vehicle_sleep_status: i32) -> Option<&'static str> {
+    match vehicle_sleep_status {
+        1 => Some("Awake"),
+        2 => Some("Asleep"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod update_state_tests {
     use super::*;
+    #[test]
+    fn sleep_state_tokens() {
+        assert_eq!(sleep_state_token(1), Some("Awake"));
+        assert_eq!(sleep_state_token(2), Some("Asleep"));
+        assert_eq!(sleep_state_token(0), None);
+        assert_eq!(sleep_state_token(7), None);
+    }
     #[test]
     fn sentry_state_never_treats_an_absent_reading_as_off() {
         use crate::proto::car_server::closures_state::{SentryModeState, sentry_mode_state::Type};

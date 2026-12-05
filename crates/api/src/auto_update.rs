@@ -56,19 +56,65 @@ async fn final_sentry_check(paired: bool, sentry_keep_awake: bool, query: impl s
     Ok(())
 }
 
-async fn final_install_gate(
+/// The car's body controller (VCSEC) says it's asleep. Asked without waking
+/// the car; any other answer, or none, is "not known to be asleep".
+async fn car_asleep<F, Fut>(asleep: &F) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    matches!(asleep().await, Ok(state) if state.trim() == "Asleep")
+}
+
+/// A Sentry or gear query that got no answer stands for "Off" / "P" when the
+/// car is asleep: Sentry Mode keeps a car awake and so does driving, so a
+/// sleeping car is parked with Sentry off. A real answer ("On", "D", ...)
+/// is never replaced.
+async fn or_if_asleep<F, Fut>(
+    query: impl std::future::Future<Output = Result<String>>,
+    asleep: &F,
+    asleep_answer: &str,
+) -> Result<String>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    match query.await {
+        Ok(state) => Ok(state),
+        Err(e) if car_asleep(asleep).await => {
+            tracing::info!("[auto-update] the car didn't answer ({e:#}) but it's asleep, so it's parked with Sentry Mode off");
+            Ok(asleep_answer.to_string())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn final_install_gate<F, Fut>(
     paired: bool, sentry_keep_awake: bool,
     stop_keep_awake: impl std::future::Future<Output = Result<()>>,
     sentry: impl std::future::Future<Output = Result<String>>,
     gear: impl std::future::Future<Output = Result<String>>,
+    asleep: F,
     archive: impl std::future::Future<Output = Result<()>>,
-) -> Result<()> {
+) -> Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
     // A successful reboot never returns to archiveloop's awake_stop. Perform
     // its normal teardown now, while no installed files have been replaced.
     stop_keep_awake.await?;
-    final_sentry_check(paired, sentry_keep_awake, sentry).await?;
+    // With the keep-awake stopped the car often goes to sleep, and a sleeping
+    // car's infotainment can't answer the Sentry and gear queries (they used
+    // to time out after 60 s every time, so the update was never installed).
+    // Ask the body controller first: asleep means parked with Sentry off.
+    if paired && car_asleep(&asleep).await {
+        tracing::info!("[auto-update] the car is asleep, so it's parked with Sentry Mode off; installing");
+        return archive.await;
+    }
+    final_sentry_check(paired, sentry_keep_awake, or_if_asleep(sentry, &asleep, "Off")).await?;
     // Gear follows the Sentry query; reachability follows both BLE requests.
-    final_drive_check(paired, gear).await?;
+    final_drive_check(paired, or_if_asleep(gear, &asleep, "P")).await?;
     archive.await
 }
 
@@ -217,6 +263,10 @@ async fn coordinate(state: &AppState) -> Result<()> {
         }, async {
             sentryusb_shell::run_with_timeout(Duration::from_secs(65),
                 "/root/bin/sentryusb-ble-action", &["drive-state"]).await
+        }, || async {
+            // Body controller only: answers without waking the car.
+            sentryusb_shell::run_with_timeout(Duration::from_secs(30),
+                "/root/bin/sentryusb-ble-action", &["sleep-state"]).await
         }, recheck(state, &c)).await?;
         let _cycle_lock = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
             Path::new("/tmp/archive-cycle.lock"), Duration::from_secs(5))).await??;
@@ -435,14 +485,61 @@ mod tests {
                 async { calls.borrow_mut().push("stop"); ensure!(fail_at != "stop", "stop failed"); Ok(()) },
                 async { calls.borrow_mut().push("sentry"); Ok(if fail_at == "sentry" { "On" } else { "Off" }.into()) },
                 async { calls.borrow_mut().push("gear"); Ok(if fail_at == "gear" { "D" } else { "P" }.into()) },
+                || async { calls.borrow_mut().push("asleep?"); Ok("Awake".to_string()) },
                 async { calls.borrow_mut().push("archive"); ensure!(fail_at != "archive", "archive lost"); Ok(()) },
             ).await;
             assert_eq!(result.is_ok(), fail_at == "none");
-            let expected = match fail_at { "stop" => 1, "sentry" => 2, "gear" => 3, _ => 4 };
-            assert_eq!(&*calls.borrow(), &["stop", "sentry", "gear", "archive"][..expected]);
+            let expected = match fail_at { "stop" => 1, "sentry" => 3, "gear" => 4, _ => 5 };
+            assert_eq!(&*calls.borrow(), &["stop", "asleep?", "sentry", "gear", "archive"][..expected]);
         }
         final_install_gate(false, false, async { Ok(()) }, async { panic!("unpaired Sentry query") },
-            async { panic!("unpaired gear query") }, async { Ok(()) }).await.unwrap();
+            async { panic!("unpaired gear query") }, || async { panic!("unpaired sleep query") },
+            async { Ok(()) }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sleeping_car_is_parked_with_sentry_off() {
+        // The reported case: keep-awake stopped, the car went to sleep, and
+        // the Sentry query timed out every time. Asleep now installs, without
+        // asking infotainment at all.
+        final_install_gate(true, false, async { Ok(()) },
+            async { panic!("must not ask a sleeping car's infotainment") },
+            async { panic!("must not ask a sleeping car's infotainment") },
+            || async { Ok("Asleep\n".to_string()) }, async { Ok(()) }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_car_that_falls_asleep_during_the_checks_still_installs() {
+        use std::cell::Cell;
+        let asks = Cell::new(0);
+        // Awake at first; the Sentry query then times out because it fell asleep.
+        final_install_gate(true, false, async { Ok(()) },
+            async { anyhow::bail!("command failed (exit 3): daemon did not respond within 60s") },
+            async { anyhow::bail!("UNREACHABLE: car reported no gear (may be asleep)") },
+            || { asks.set(asks.get() + 1); let n = asks.get(); async move { Ok(if n == 1 { "Awake" } else { "Asleep" }.to_string()) } },
+            async { Ok(()) }).await.unwrap();
+        assert_eq!(asks.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn real_answers_and_unknown_sleep_still_block_the_update() {
+        // Sentry On or a driving gear is never overridden, asleep or not.
+        for (sentry, gear) in [("On", "P"), ("Off", "D"), ("Off", "R")] {
+            let r = final_install_gate(true, false, async { Ok(()) },
+                async move { Ok(sentry.to_string()) }, async move { Ok(gear.to_string()) },
+                || async { Ok("Awake".to_string()) }, async { Ok(()) }).await;
+            assert!(r.is_err(), "{sentry}/{gear} must block");
+        }
+        // No answer and the car not known to be asleep: skip, as before.
+        for sleep in [Ok("Awake".to_string()), Err(anyhow::anyhow!("UNREACHABLE")), Ok(String::new())] {
+            let sleep = std::cell::RefCell::new(Some(sleep));
+            let r = final_install_gate(true, false, async { Ok(()) },
+                async { anyhow::bail!("daemon did not respond within 60s") },
+                async { Ok("P".to_string()) },
+                || { let s = sleep.borrow_mut().take().unwrap_or_else(|| Ok("Awake".into())); async move { s } },
+                async { Ok(()) }).await;
+            assert!(r.is_err());
+        }
     }
     #[tokio::test]
     async fn final_ble_check_requires_live_park_when_paired() {

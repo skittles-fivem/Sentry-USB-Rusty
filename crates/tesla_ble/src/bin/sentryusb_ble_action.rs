@@ -44,6 +44,8 @@
 //!   session-info       - pairing probe (see below)
 //!   drive-state        - current gear query (see below)
 //!   sentry-state       - current Sentry Mode query (Off/On; missing state fails)
+//!   sleep-state        - is the car asleep? (Awake/Asleep, from the body
+//!                        controller, without waking the car)
 //!   pair               - pair as Owner (prompts for NFC tap)
 //!   pair-driver        - pair as Driver (experimental; may restrict functions)
 //!   keygen             - generate the BLE P-256 keypair (replaces tesla-keygen)
@@ -78,7 +80,7 @@ use sentryusb_tesla_ble::{
     keys::KeyPair,
     manager::{PairingStatus, PersistentSession},
     pairing::PairingRole,
-    responses::{shift_state_token, sentry_mode_token},
+    responses::{shift_state_token, sentry_mode_token, sleep_state_token},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -104,7 +106,7 @@ async fn main() -> ExitCode {
         Some(v) => v,
         None => {
             eprintln!(
-                "usage: sentryusb-ble-action <wake|sentry-on|sentry-off|charge-port-open|charge-port-close|keep-accessory-on|keep-accessory-off|charge-start|charge-stop|set-charging-amps:N|set-charge-limit:N|climate-on|climate-off|climate-set-temp:C|session-info|drive-state|sentry-state|pair|pair-driver|keygen>"
+                "usage: sentryusb-ble-action <wake|sentry-on|sentry-off|charge-port-open|charge-port-close|keep-accessory-on|keep-accessory-off|charge-start|charge-stop|set-charging-amps:N|set-charge-limit:N|climate-on|climate-off|climate-set-temp:C|session-info|drive-state|sentry-state|sleep-state|pair|pair-driver|keygen>"
             );
             return ExitCode::from(1);
         }
@@ -117,7 +119,7 @@ async fn main() -> ExitCode {
     }
     // `drive-state` is a query too — prints the gear token and uses
     // distinct exit codes, so handle it before the action dispatch.
-    if matches!(verb.as_str(), "drive-state" | "sentry-state") {
+    if matches!(verb.as_str(), "drive-state" | "sentry-state" | "sleep-state") {
         return run_state_query(&verb).await;
     }
     // `pair` is a fire-and-forget add-key-to-whitelist request — it has
@@ -571,7 +573,10 @@ async fn run_state_query(verb: &str) -> ExitCode {
     };
     let session = PersistentSession::start(keypair, vin, adapter);
     let result = tokio::time::timeout(Duration::from_secs(60), async {
-        if verb == "sentry-state" {
+        if verb == "sleep-state" {
+            let status = session.body_controller_state().await?;
+            sleep_state_token(status.vehicle_sleep_status).map(str::to_owned).context("car reported no sleep state")
+        } else if verb == "sentry-state" {
             let state = session.get_closures().await?;
             sentry_mode_token(&state).map(str::to_owned).context("car reported no Sentry state")
         } else {

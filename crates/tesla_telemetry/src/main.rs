@@ -1813,6 +1813,7 @@ async fn handle_action_request(
         SessionInfo,
         DriveState,
         SentryState,
+        SleepState,
         Pair(sentryusb_tesla_ble::pairing::PairingRole),
         Action(sentryusb_tesla_ble::actions::ActionPayload),
     }
@@ -1823,6 +1824,7 @@ async fn handle_action_request(
             "session-info" => Dispatch::SessionInfo,
             "drive-state" => Dispatch::DriveState,
             "sentry-state" => Dispatch::SentryState,
+            "sleep-state" => Dispatch::SleepState,
             _ => match action_socket::parse_verb(&verb) {
                 Ok(a) => Dispatch::Action(a),
                 Err(e) => {
@@ -1929,6 +1931,25 @@ async fn handle_action_request(
                         "action_socket: verb=drive-state failed after {}ms: {:#}",
                         elapsed_ms, e
                     );
+                    Err(anyhow::anyhow!("UNREACHABLE: {e:#}"))
+                }
+            }
+        }
+        // Sleep probe: the body controller (VCSEC) answers whether the car
+        // is asleep without waking it (`OK Awake` / `OK Asleep`).
+        Dispatch::SleepState => {
+            let status = session.body_controller_state().await;
+            let elapsed_ms = started.elapsed().as_millis();
+            match status {
+                Ok(s) => match sentryusb_tesla_ble::responses::sleep_state_token(s.vehicle_sleep_status) {
+                    Some(tok) => {
+                        info!("action_socket: verb=sleep-state -> {} ({}ms)", tok, elapsed_ms);
+                        Ok(tok.to_string())
+                    }
+                    None => Err(anyhow::anyhow!("UNREACHABLE: car reported no sleep state")),
+                },
+                Err(e) => {
+                    warn!("action_socket: verb=sleep-state failed after {}ms: {:#}", elapsed_ms, e);
                     Err(anyhow::anyhow!("UNREACHABLE: {e:#}"))
                 }
             }
