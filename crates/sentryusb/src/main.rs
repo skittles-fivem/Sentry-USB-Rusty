@@ -64,6 +64,10 @@ enum Command {
         #[command(subcommand)]
         action: SpaceAction,
     },
+    /// Make a new post-quantum release signing key pair (Ed25519 + ML-DSA-65):
+    /// the secret key goes into the GitHub secret SENTRYUSB_RELEASE_SIGNING_KEY,
+    /// the public key into the repository variable SENTRYUSB_RELEASE_PUBKEY.
+    ReleaseKeyGenerate,
 }
 
 #[derive(Subcommand)]
@@ -629,6 +633,16 @@ async fn run_subcommand(cmd: Command) -> i32 {
         Command::Gadget { action } => run_gadget(action).await,
         Command::Snapshot { action } => run_snapshot(action).await,
         Command::Space { action } => run_space(action).await,
+        Command::ReleaseKeyGenerate => {
+            let (secret, public) = sentryusb_pqc::sign::generate();
+            let id = sentryusb_pqc::sign::key_id(&public).unwrap_or_default();
+            println!("Release signing key pair (Ed25519 + ML-DSA-65), key id {id}\n");
+            println!("1. GitHub → Settings → Secrets and variables → Actions → Secrets → New repository secret");
+            println!("   Name: SENTRYUSB_RELEASE_SIGNING_KEY   Value (keep it private, back it up):\n{secret}\n");
+            println!("2. Same page → Variables → New repository variable");
+            println!("   Name: SENTRYUSB_RELEASE_PUBKEY   Value:\n{public}");
+            0
+        }
     }
 }
 

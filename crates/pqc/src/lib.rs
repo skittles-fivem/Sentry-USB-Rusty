@@ -5,5 +5,9 @@
 //!   today's traffic stays safe even against a future quantum computer, as
 //!   long as either X25519 or ML-KEM holds. Servers that don't support it
 //!   negotiate plain X25519 as before.
+//! - [`sign`]: hybrid Ed25519 + ML-DSA-65 signatures on a release's
+//!   `SHA256SUMS`, so the Pi installs only releases signed with the owner's
+//!   key, even if the GitHub account or a download is tampered with.
 
+pub mod sign;
 pub mod tls;

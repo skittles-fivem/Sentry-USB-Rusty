@@ -491,10 +491,21 @@ async fn self_update(
 
     // Same-filesystem staging makes the final rename atomic across power loss.
     sentryusb_shell::run("mkdir", &["-p", "/opt/sentryusb"]).await?;
+    // Post-quantum release signature (when this build carries a release key):
+    // checked before anything is replaced.
+    let signed = crate::release_signature::fetch(
+        &repo, release.as_ref(), file_tag.as_deref(), std::path::Path::new("/opt/sentryusb/.release-signature"),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}. {UNCHANGED}"))?;
     let tmp = "/opt/sentryusb/.sentryusb-update.new";
     download_with_progress(hub, &main, tmp)
         .await
         .map_err(|e| anyhow::anyhow!("Couldn't download the update. {} {UNCHANGED}", e.sentence()))?;
+    if let Err(e) = crate::release_signature::check_file(signed.as_ref(), &main_name, std::path::Path::new(tmp)) {
+        let _ = std::fs::remove_file(tmp);
+        anyhow::bail!("{e}. {UNCHANGED}");
+    }
 
     hub.broadcast(
         "update_status",
@@ -546,7 +557,18 @@ async fn self_update(
     let telemetry_name = format!("sentryusb-tesla-telemetry-{suffix}");
     // Stage beside the destination for an atomic rename.
     let telemetry_tmp = "/opt/sentryusb/.sentryusb-tesla-telemetry-update.new";
-    match fetch_optional(source_for(&telemetry_name), &telemetry_name, telemetry_tmp, &installing).await {
+    let telemetry_ok = match fetch_optional(source_for(&telemetry_name), &telemetry_name, telemetry_tmp, &installing).await {
+        Ok(true) => match crate::release_signature::check_file(signed.as_ref(), &telemetry_name, std::path::Path::new(telemetry_tmp)) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                let _ = std::fs::remove_file(telemetry_tmp);
+                install_warnings.push(format!("telemetry: not installed: {e}"));
+                Ok(false)
+            }
+        },
+        other => other,
+    };
+    match telemetry_ok {
         Ok(true) => {
             // The picker repairs this per-CPU symlink when an SD card moves hosts.
             if let Err(e) =
@@ -628,7 +650,18 @@ async fn self_update(
     let action_name = format!("sentryusb-ble-action-{suffix}");
     // Stage beside the destination for an atomic rename.
     let action_tmp = "/opt/sentryusb/.sentryusb-ble-action-update.new";
-    match fetch_optional(source_for(&action_name), &action_name, action_tmp, &installing).await {
+    let action_ok = match fetch_optional(source_for(&action_name), &action_name, action_tmp, &installing).await {
+        Ok(true) => match crate::release_signature::check_file(signed.as_ref(), &action_name, std::path::Path::new(action_tmp)) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                let _ = std::fs::remove_file(action_tmp);
+                install_warnings.push(format!("ble-action: not installed: {e}"));
+                Ok(false)
+            }
+        },
+        other => other,
+    };
+    match action_ok {
         Ok(true) => {
             if let Err(e) =
                 sentryusb_shell::run("mkdir", &["-p", "/root/bin"]).await
@@ -777,7 +810,17 @@ async fn self_update(
                 .unwrap_or(false)
             {
                 // Validate permissions and syntax before replacing the live helper.
-                let staged_ok = sentryusb_shell::run("chmod", &["+x", patches_tmp])
+                // Signed releases: the helper must match the signed list.
+                let signature_ok = match crate::release_signature::check_file(
+                    signed.as_ref(), "src/setup/pi/apply-runtime-patches.sh", std::path::Path::new(patches_tmp),
+                ) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        install_warnings.push(format!("runtime-patches script not replaced: {e}"));
+                        false
+                    }
+                };
+                let staged_ok = signature_ok && sentryusb_shell::run("chmod", &["+x", patches_tmp])
                     .await
                     .is_ok()
                     && sentryusb_shell::run("bash", &["-n", patches_tmp]).await.is_ok();
@@ -908,6 +951,7 @@ pub async fn get_version() -> (StatusCode, Json<serde_json::Value>) {
 
     (StatusCode::OK, Json(serde_json::json!({
         "version": installed.trim(),
+        "release_signature": crate::release_signature::status(),
         "binary_version": version,
         "sbc_model": sbc_model,
         // The version file changes before reboot, so clients compare boot IDs.

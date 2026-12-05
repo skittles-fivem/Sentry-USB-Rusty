@@ -109,6 +109,8 @@ pub(super) async fn stage(hub: &sentryusb_ws::Hub, a: &Attempt) -> Result<Staged
     ensure!(available >= 768 * 1024, "At least 768 MiB free space is required for staged automatic updates");
     let dir = PathBuf::from("/opt/sentryusb").join(format!("stage-{}", a.id));
     std::fs::create_dir(&dir)?;
+    // Post-quantum release signature, when this build carries a release key.
+    let signed = crate::release_signature::fetch(&repo, Some(&release), Some(&a.target), &dir.join(".signature")).await?;
     hub.broadcast("update_status", serde_json::json!({"status":"downloading", "message":format!("Preparing {}", a.target)}));
     let mut files = Vec::new();
     for component in ["sentryusb", "sentryusb-tesla-telemetry", "sentryusb-ble-action"] {
@@ -116,6 +118,7 @@ pub(super) async fn stage(hub: &sentryusb_ws::Hub, a: &Attempt) -> Result<Staged
         let staged = dir.join(&name);
         let source = release.source(&repo, &name).context("Required release asset is not published")?;
         download(&source, &name, &staged).await?;
+        crate::release_signature::check_file(signed.as_ref(), &name, &staged)?;
         validate_elf(&staged, &suffix)?;
         let dest = if component == "sentryusb" && !Path::new("/opt/sentryusb/sentryusb-current").exists() {
             PathBuf::from("/opt/sentryusb/sentryusb")
@@ -141,6 +144,11 @@ pub(super) async fn stage(hub: &sentryusb_ws::Hub, a: &Attempt) -> Result<Staged
 
     sentryusb_shell::run_with_timeout(Duration::from_secs(60), "python3", &["-c", EXTRACT_RELEASE,
         source.to_str().context("Invalid staging path")?, dir.to_str().context("Invalid staging path")?]).await?;
+    // Every extracted script must match the signed list (src/<path>).
+    let checked = crate::release_signature::check_tree(signed.as_ref(), &dir, &["run", "setup"])?;
+    if signed.is_some() {
+        tracing::info!("[auto-update] {checked} release scripts match the signed file list");
+    }
     let (config, _) = sentryusb_config::parse_file(sentryusb_config::find_config_path())?;
     let system = sentryusb_setup::archive::ArchiveSystem::from_config(
         config.get("ARCHIVE_SYSTEM").map(String::as_str).unwrap_or("none"))?;

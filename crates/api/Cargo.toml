@@ -28,6 +28,7 @@ rusqlite = { version = "0.41", features = ["bundled", "chrono", "blob"] }
 tower = { version = "0.5", features = ["util"] }
 
 sentryusb-config = { path = "../config", package = "sentryusb-config" }
+sentryusb-pqc = { path = "../pqc" }
 sentryusb-vehicle-profile = { path = "../vehicle_profile", package = "sentryusb-vehicle-profile" }
 sentryusb-shell = { path = "../shell", package = "sentryusb-shell" }
 sentryusb-ws = { path = "../ws", package = "sentryusb-ws" }
