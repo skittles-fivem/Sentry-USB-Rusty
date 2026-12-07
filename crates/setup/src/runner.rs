@@ -19,6 +19,9 @@ const SETUP_LOG: &str = "/sentryusb/sentryusb-setup.log";
 const SETUP_PHASES_FILE: &str = "/sentryusb/setup-phases.jsonl";
 const SETUP_FINISHED_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_FINISHED";
 const SETUP_STARTED_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_STARTED";
+/// Written by the API when a run fails. Cleared here, where the boot
+/// partition is known to be writable, so a good run never leaves it behind.
+pub const SETUP_ERROR_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_ERROR";
 /// Records the DATA_DRIVE that successfully completed setup, so a
 /// subsequent re-run can detect a swap to a different external disk
 /// and only format the new one (Change 7). Empty file for SD-card
@@ -97,6 +100,8 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     let already_finished = Path::new(SETUP_FINISHED_MARKER).exists();
 
     let _ = std::fs::remove_file(SETUP_FINISHED_MARKER);
+    // A new attempt supersedes the prior failure.
+    let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
     let _ = std::fs::create_dir_all("/sentryusb");
     let _ = std::fs::write(SETUP_STARTED_MARKER, "");
 
@@ -180,7 +185,16 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     }
 
     // Package index refresh.
-    update_package_index(&emitter).await?;
+    if let Err(e) = update_package_index(&emitter).await {
+        // A finished setup already has its packages, so a re-run goes on
+        // without the refresh: a run that was left for the next restart can
+        // start in the car, with no internet. A step further on that does
+        // need a new package still fails with its own message.
+        if !already_finished {
+            return Err(e);
+        }
+        emitter.progress("Package index not refreshed (no internet?). Continuing with the packages already installed.");
+    }
 
     // cmdline.txt modules — reboots if changed.
     if fix_cmdline_modules(&env, &emitter).await? {
@@ -277,6 +291,13 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     // Tesla BLE peripheral (silent if VIN unset or already configured).
     crate::archive::configure_tesla_ble(&env, &emitter).await?;
 
+    // No swap from the operating system: it would keep root from being made
+    // read-only again after a settings save. Done on every run, as
+    // make_readonly returns early on a Pi that is already read-only.
+    if crate::readonly::disable_os_swap() {
+        emitter.progress("Turned off the operating system's swap (takes effect after the restart).");
+    }
+
     // Read-only filesystem.
     crate::readonly::make_readonly(&env, &emitter).await?;
 
@@ -305,6 +326,7 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     // actually lands, and don't swallow its error.
     crate::readonly::ensure_boot_rw().await;
     let _ = std::fs::remove_file(SETUP_STARTED_MARKER);
+    let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
     if let Err(e) = std::fs::write(SETUP_FINISHED_MARKER, "") {
         error!(
             "[setup] CRITICAL: failed to write {} ({e}). Setup will re-run on \

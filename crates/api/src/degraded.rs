@@ -107,6 +107,9 @@ pub fn build_degraded_router(state: DegradedState) -> Router {
         // The share's device-status file (archiveloop asks for it each cycle).
         .route("/api/system/device-status", get(crate::device_status::get_document))
         .route("/api/system/device-status/write", post(crate::device_status::post_write))
+        // Home Assistant can still tell which Pi this is and sign in; the
+        // status itself needs the database and answers 503 below.
+        .merge(crate::integration::routes())
         .route("/api/{*rest}", axum::routing::any(unavailable))
         .with_state(state)
 }
@@ -142,6 +145,21 @@ mod tests {
         assert!(text.contains("recording mount startup"));
         assert!(text.contains("load: migrate: recording mount unavailable"));
         assert!(text.contains("database_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn home_assistant_can_identify_the_pi_but_not_read_its_status() {
+        let response = app().oneshot(Request::get(crate::integration::INFO_PATH)
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info["api"], 1);
+        assert_eq!(info["auth_required"], false);
+
+        let response = app().oneshot(Request::get(crate::integration::STATUS_PATH)
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

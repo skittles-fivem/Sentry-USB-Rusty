@@ -26,6 +26,22 @@ const SETUP_STARTED_PATHS: &[&str] = &[
     "/boot/SENTRYUSB_SETUP_STARTED",
 ];
 
+/// Left by "Apply at next restart": the saved config is applied by a setup
+/// run when the Pi next starts. On /mutable, so leaving it needs no writable
+/// root.
+const APPLY_ON_RESTART_MARKER: &str = "/mutable/sentryusb-apply-on-restart";
+
+fn apply_on_restart_pending() -> bool {
+    std::path::Path::new(APPLY_ON_RESTART_MARKER).exists()
+}
+
+/// Whether a setup run left for this restart should start now. A run is
+/// started only once its marker is gone: a marker that cannot be removed
+/// would otherwise start a run, and a restart, on every boot.
+fn should_apply_on_restart(finished: bool, marker_removed: bool) -> bool {
+    finished && marker_removed
+}
+
 fn is_setup_finished() -> bool {
     SETUP_FINISHED_PATHS.iter().any(|p| std::path::Path::new(p).exists())
 }
@@ -43,7 +59,7 @@ fn is_setup_started() -> bool {
 }
 
 /// Persistent failure state for page reloads and auto-resume decisions.
-const SETUP_ERROR_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_ERROR";
+use sentryusb_setup::runner::SETUP_ERROR_MARKER;
 
 #[derive(Debug, Clone, PartialEq)]
 struct SetupFailure {
@@ -86,6 +102,13 @@ impl SetupFailure {
     }
 }
 
+/// Whether a recorded failure still applies. An active retry supersedes it,
+/// and so does a finished setup: releases before the runner cleared the
+/// marker could leave one behind after a good run.
+fn failure_applies(running: bool, finished: bool) -> bool {
+    !running && !finished
+}
+
 /// Resume interrupted or transient failures, but wait for user correction of
 /// configuration failures.
 fn should_auto_resume(started: bool, finished: bool, failure: Option<&SetupFailure>) -> bool {
@@ -97,21 +120,27 @@ fn read_setup_failure() -> Option<SetupFailure> {
 }
 
 fn write_setup_failure(f: &SetupFailure) {
-    let _ = std::process::Command::new("bash")
-        .args(["-c", "/root/bin/remountfs_rw"])
-        .status();
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     let _ = std::fs::write(SETUP_ERROR_MARKER, f.to_json().to_string());
 }
 
+/// Best effort only: the boot partition is usually read-only here. The setup
+/// runner clears the marker again once it has made the partition writable.
 fn clear_setup_failure() {
     let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
 }
 
 /// Call at server startup to resume an interrupted setup after reboot.
 pub fn auto_resume_setup(hub: sentryusb_ws::Hub) {
-    let failure = read_setup_failure();
-    if should_auto_resume(is_setup_started(), is_setup_finished(), failure.as_ref()) {
+    let finished = is_setup_finished();
+    let failure = if failure_applies(false, finished) { read_setup_failure() } else { None };
+    if should_auto_resume(is_setup_started(), finished, failure.as_ref()) {
         info!("[setup] Detected interrupted setup (STARTED marker present, no FINISHED). Auto-resuming...");
+        spawn_setup(hub);
+    } else if apply_on_restart_pending()
+        && should_apply_on_restart(finished, std::fs::remove_file(APPLY_ON_RESTART_MARKER).is_ok())
+    {
+        info!("[setup] Applying the settings saved for this restart...");
         spawn_setup(hub);
     } else if let Some(f) = failure.filter(|f| f.kind == "config") {
         // Leave configuration failures visible for an explicit retry.
@@ -134,8 +163,7 @@ pub async fn get_setup_status() -> (StatusCode, Json<serde_json::Value>) {
         }
     };
 
-    // An active retry supersedes the prior failure marker.
-    let failure = if running { None } else { read_setup_failure() };
+    let failure = if failure_applies(running, finished) { read_setup_failure() } else { None };
 
     // A recorded failure makes STARTED terminal until the next retry.
     let effective_running = running || (!finished && is_setup_started() && failure.is_none());
@@ -143,6 +171,7 @@ pub async fn get_setup_status() -> (StatusCode, Json<serde_json::Value>) {
     let mut body = serde_json::json!({
         "setup_finished": finished,
         "setup_running": effective_running,
+        "apply_on_restart": !effective_running && apply_on_restart_pending(),
     });
     // Lets the wizard tell that the final reboot has happened even when it
     // never saw the Pi go offline (a fast reboot can hide behind a request
@@ -190,19 +219,62 @@ pub async fn get_setup_config(State(_s): State<AppState>) -> axum::response::Res
 
 /// PUT /api/setup/config
 pub async fn save_setup_config(
-    State(_s): State<AppState>,
+    State(s): State<AppState>,
     Json(body): Json<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let _ = sentryusb_shell::run("mount", &["/", "-o", "remount,rw"]).await;
-
     // Archive reachability probes consume ARCHIVE_SERVER; derive it for rsync
     // without overwriting an explicit value.
     let body = mirror_archive_server(body);
 
+    let hostname = hostname_to_apply(&body, is_setup_finished());
     let config_path = sentryusb_config::find_config_path();
-    match sentryusb_config::write_file(config_path, &body) {
-        Ok(()) => crate::json_ok(),
+    let written = tokio::task::spawn_blocking(move || {
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        let written = sentryusb_config::write_file(config_path, &body);
+        if written.is_ok() {
+            apply_kernel_settings(&body);
+        }
+        written
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("config write task failed: {e}")));
+    match written {
+        Ok(()) => {
+            // HOME_ASSISTANT_ENABLED applies as soon as it is saved.
+            crate::integration::reload_setting(&s.auth);
+            apply_saved_hostname(hostname).await;
+            crate::json_ok()
+        }
         Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write config: {}", e)),
+    }
+}
+
+/// The hostname a config save should apply at once: the saved name. None
+/// when no name is saved (a Pi renamed by hand keeps its name until a setup
+/// run), while the first setup is still to run (it sets the name itself),
+/// and for a name that is not a valid one, which is left for the user to
+/// correct.
+fn hostname_to_apply(body: &std::collections::HashMap<String, String>, setup_finished: bool) -> Option<String> {
+    if !setup_finished {
+        return None;
+    }
+    let name = body.get("SENTRYUSB_HOSTNAME").map(|v| v.trim()).filter(|v| !v.is_empty())?;
+    sentryusb_setup::system::is_valid_hostname(name).then(|| name.to_string())
+}
+
+/// The hostname applies as soon as it is saved: the Pi answers at the new
+/// `<name>.local` without a restart. Nothing happens when it already has
+/// the name.
+async fn apply_saved_hostname(hostname: Option<String>) {
+    let Some(hostname) = hostname else { return };
+    if std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim() == hostname {
+        return;
+    }
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    match sentryusb_setup::system::apply_hostname(&hostname).await {
+        Ok(true) => info!("[setup] Hostname is now {hostname}"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("[setup] Could not apply hostname {hostname}: {e:#}"),
     }
 }
 
@@ -242,8 +314,24 @@ fn spawn_setup(hub: sentryusb_ws::Hub) {
     }
 
     tokio::spawn(async move {
-        // A new attempt supersedes the prior failure.
+        // Setup writes everywhere; a settings save finishing meanwhile must
+        // not make root read-only under it. Held through the failure record
+        // and its log line below, released when this task ends.
+        let rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        if !rw.is_held() {
+            SETUP_RUNNING.store(false, Ordering::SeqCst);
+            tracing::error!("[setup] Not starting: the filesystem could not be made writable safely");
+            hub.broadcast("setup", &serde_json::json!({
+                "status": "error",
+                "error": "The filesystem could not be made writable. Restart the Pi and try again.",
+                "kind": "transient",
+            }));
+            return;
+        }
+        // A new attempt supersedes the prior failure, and is the run that
+        // was left for the next restart.
         clear_setup_failure();
+        let _ = std::fs::remove_file(APPLY_ON_RESTART_MARKER);
         hub.broadcast("setup_status", &serde_json::json!({"status": "running"}));
         info!("[setup] Starting native Rust setup");
 
@@ -343,6 +431,47 @@ pub async fn run_setup(State(s): State<AppState>) -> (StatusCode, Json<serde_jso
     (StatusCode::OK, Json(serde_json::json!({"status": "started"})))
 }
 
+/// POST /api/setup/run-on-restart: the saved config is applied by a setup
+/// run the next time the Pi starts, instead of now.
+pub async fn run_on_restart() -> (StatusCode, Json<serde_json::Value>) {
+    if SETUP_RUNNING.load(Ordering::SeqCst) {
+        return crate::json_error(StatusCode::CONFLICT, "Setup is already running");
+    }
+    if !is_setup_finished() {
+        return crate::json_error(StatusCode::CONFLICT, "Finish the first setup before leaving changes for a restart");
+    }
+    match std::fs::write(APPLY_ON_RESTART_MARKER, "") {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"status": "pending"}))),
+        Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not save the pending restart: {e}")),
+    }
+}
+
+/// The two kernel settings the archive loop sets when it starts, applied as
+/// soon as they are saved. Same rule as archiveloop's set_sys_param: an
+/// unset value gets the default, and "default" leaves the kernel's own.
+fn kernel_setting_writes(body: &std::collections::HashMap<String, String>) -> Vec<(&'static str, String)> {
+    const SETTINGS: &[(&str, &str, &str)] = &[
+        ("DIRTY_BACKGROUND_BYTES", "/proc/sys/vm/dirty_background_bytes", "65536"),
+        ("CPU_GOVERNOR", "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "conservative"),
+    ];
+    SETTINGS
+        .iter()
+        .filter_map(|(key, path, default)| {
+            let value = body.get(*key).map(|v| v.trim()).filter(|v| !v.is_empty()).unwrap_or(default);
+            // One plain word only: this goes into a kernel file as it is.
+            let plain = value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            (value != "default" && plain).then(|| (*path, value.to_string()))
+        })
+        .collect()
+}
+
+fn apply_kernel_settings(body: &std::collections::HashMap<String, String>) {
+    for (path, value) in kernel_setting_writes(body) {
+        // Best effort, as in the archive loop: not every board has the file.
+        let _ = std::fs::write(path, format!("{value}\n"));
+    }
+}
+
 // NFS and CIFS probes require their userspace helpers. Install them
 // idempotently and broadcast progress during the same request.
 async fn ensure_mount_helper(
@@ -357,6 +486,9 @@ async fn ensure_mount_helper(
         "archive_test_status",
         &serde_json::json!({ "stage": "installing", "package": pkg }),
     );
+    // apt writes under /usr and /var on the root filesystem; read-only again
+    // when this returns.
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     // Wait for concurrent setup package work; bound the shell beyond apt's lock wait.
     sentryusb_shell::run_with_timeout(
         std::time::Duration::from_secs(240),
@@ -1057,8 +1189,9 @@ pub async fn find_shares(
 
 /// POST /api/setup/preflight
 ///
-/// Body: JSON map of `*_SIZE` keys (CAM_SIZE, MUSIC_SIZE, etc.) as
-/// human-readable size strings ("40G", "4GB", "100M").
+/// Body: the proposed config. The `*_SIZE` keys (CAM_SIZE, MUSIC_SIZE, etc.)
+/// are read as human-readable size strings ("40G", "4GB", "100M") and
+/// `USE_EXFAT` as the filesystem the drive images should hold.
 ///
 /// Returns whether the proposed sizes will fit on the backingfiles
 /// partition with the runtime safety reserve. Used by the wizard to
@@ -1104,9 +1237,10 @@ pub async fn preflight(
     }
 
     // Setup skips the disk-image step when every image already exists at its
-    // requested size, so nothing new has to fit. Asking for that much free
-    // space anyway blocked re-running setup on any drive that had filled up.
-    if sentryusb_setup::disk_images::images_already_match(|key| body.get(key).cloned().unwrap_or_default()) {
+    // requested size with the requested filesystem, so nothing new has to
+    // fit. Asking for that much free space anyway blocked re-running setup
+    // on any drive that had filled up.
+    if sentryusb_setup::disk_images::images_already_match(|key| body.get(key).cloned().unwrap_or_default()).await {
         return (StatusCode::OK, Json(serde_json::json!({
             "ok": true,
             "checked": true,
@@ -1194,6 +1328,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finished_or_running_setup_hides_an_old_failure() {
+        assert!(failure_applies(false, false));
+        assert!(!failure_applies(true, false));
+        assert!(!failure_applies(false, true));
+        assert!(!failure_applies(true, true));
+    }
+
+    #[test]
     fn classifies_config_error() {
         let e: anyhow::Error = sentryusb_setup::ConfigError("two providers".into()).into();
         assert_eq!(SetupFailure::from_error(&e).kind, "config");
@@ -1245,6 +1387,48 @@ mod tests {
         let phases = dedup_phases("not json\n{\"id\":\"a\",\"label\":\"A\"}\n");
         assert_eq!(phases.len(), 1);
         assert_eq!(phases[0]["id"], "a");
+    }
+
+    #[test]
+    fn a_saved_hostname_applies_only_after_first_setup_and_only_when_valid() {
+        let body = |name: Option<&str>| -> std::collections::HashMap<String, String> {
+            name.map(|n| ("SENTRYUSB_HOSTNAME".to_string(), n.to_string())).into_iter().collect()
+        };
+        assert_eq!(hostname_to_apply(&body(Some("garage-pi")), true).as_deref(), Some("garage-pi"));
+        assert_eq!(hostname_to_apply(&body(Some(" garage-pi ")), true).as_deref(), Some("garage-pi"));
+        // No name saved: nothing to apply.
+        assert_eq!(hostname_to_apply(&body(None), true), None);
+        assert_eq!(hostname_to_apply(&body(Some("")), true), None);
+        // The first setup sets the name itself.
+        assert_eq!(hostname_to_apply(&body(Some("garage-pi")), false), None);
+        for bad in ["my pi", "pi.local", "-pi", "pi-", "pi_1", "pi;reboot", "$(reboot)", &"a".repeat(64)] {
+            assert_eq!(hostname_to_apply(&body(Some(bad)), true), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_run_left_for_the_restart_starts_once() {
+        assert!(should_apply_on_restart(true, true));
+        // The marker could not be removed: starting would repeat every boot.
+        assert!(!should_apply_on_restart(true, false));
+        // A first setup still in progress is resumed by its own marker.
+        assert!(!should_apply_on_restart(false, true));
+    }
+
+    #[test]
+    fn kernel_settings_follow_the_archive_loop_rule() {
+        let body = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let governor = "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor";
+        let dirty = "/proc/sys/vm/dirty_background_bytes";
+        // Unset: the archive loop's defaults.
+        assert_eq!(kernel_setting_writes(&body(&[])),
+            vec![(dirty, "65536".to_string()), (governor, "conservative".to_string())]);
+        assert_eq!(kernel_setting_writes(&body(&[("CPU_GOVERNOR", "ondemand"), ("DIRTY_BACKGROUND_BYTES", " 131072 ")])),
+            vec![(dirty, "131072".to_string()), (governor, "ondemand".to_string())]);
+        // "default" leaves the kernel's own value; anything odd is not written.
+        assert_eq!(kernel_setting_writes(&body(&[("CPU_GOVERNOR", "default"), ("DIRTY_BACKGROUND_BYTES", "1; reboot")])), vec![]);
     }
 
     #[test]

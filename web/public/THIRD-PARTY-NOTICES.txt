@@ -3174,6 +3174,11 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+bumpalo (MIT OR Apache-2.0)
+https://github.com/fitzgen/bumpalo
+Copyright (c) 2019 Nick Fitzgerald
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 bytes (MIT)
 https://github.com/tokio-rs/bytes
 Copyright (c) 2018 Carl Lerche
@@ -5153,6 +5158,10 @@ Copyright (c) 2017 Alexey Galakhov
 Copyright (c) 2016 Jason Housley
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+typed-path (MIT OR Apache-2.0)
+https://github.com/chipsenkbeil/typed-path
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 typenum (MIT OR Apache-2.0)
 https://github.com/paholg/typenum
 Copyright (c) 2014 Paho Lurie-Gregg
@@ -5476,6 +5485,11 @@ zerovec-derive (Unicode-3.0)
 https://github.com/unicode-org/icu4x
 zerovec-derive: LICENSE: the same text as icu_collections: LICENSE, above.
 
+zip (MIT)
+https://github.com/zip-rs/zip2
+Copyright (c) 2014 Mathijs van de Nes
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 zlib-rs (Zlib)
 https://github.com/trifectatechfoundation/zlib-rs
 --- zlib-rs: LICENSE ---
@@ -5502,6 +5516,11 @@ freely, subject to the following restrictions:
 zmij (MIT)
 https://github.com/dtolnay/zmij
 MIT: the standard text in "Standard licence texts: MIT", above.
+
+zopfli (Apache-2.0)
+https://github.com/zopfli-rs/zopfli
+Copyright 2011 Google Inc.
+Apache-2.0: the standard text in "Standard licence texts: Apache-2.0", above.
 
 zstd (MIT)
 https://github.com/gyscos/zstd-rs

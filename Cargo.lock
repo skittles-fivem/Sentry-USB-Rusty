@@ -2916,6 +2916,7 @@ name = "sentryusb-config"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "tracing",
 ]
 
 [[package]]
@@ -3034,6 +3035,7 @@ dependencies = [
  "protoc-bin-vendored",
  "rand 0.10.4",
  "sentryusb-ble-health",
+ "sentryusb-config",
  "sha1 0.11.0",
  "sha2 0.11.1",
  "tempfile",

@@ -39,6 +39,7 @@ pub mod teslacam_media;
 pub mod preferences;
 pub mod auto_update;
 pub mod update_attempt;
+pub mod update_file;
 pub mod ttl_cache;
 pub mod memory;
 pub mod logs;
@@ -54,6 +55,7 @@ pub mod storage_health;
 pub mod profile;
 pub mod wifi_firmware;
 pub mod device_status;
+pub mod integration;
 
 pub use auth::{AuthState, init_auth};
 pub use router::build_router;

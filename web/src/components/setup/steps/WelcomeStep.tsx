@@ -14,6 +14,7 @@ import {
 } from "@/components/icons"
 import type { StepProps } from "../SetupWizard"
 import { cn } from "@/lib/utils"
+import { parseConfFile } from "@/lib/setup/confFile"
 
 /** Known config keys grouped by wizard step for display */
 const CONFIG_GROUPS: Record<string, { label: string; keys: string[] }> = {
@@ -57,7 +58,7 @@ const CONFIG_GROUPS: Record<string, { label: string; keys: string[] }> = {
   },
   security: {
     label: "Security",
-    keys: ["WEB_PASSWORD", "SSH_PUBLIC_KEY", "DISABLE_SSH_PASSWORD"],
+    keys: ["WEB_PASSWORD", "SSH_PUBLIC_KEY", "DISABLE_SSH_PASSWORD", "HOME_ASSISTANT_ENABLED"],
   },
   advanced: {
     label: "Advanced",
@@ -66,89 +67,6 @@ const CONFIG_GROUPS: Record<string, { label: string; keys: string[] }> = {
       "CPU_GOVERNOR", "REPO", "BRANCH",
     ],
   },
-}
-
-/** Map legacy lowercase config keys to their current canonical names.
- *  Mirrors `migrate_legacy_config_keys` in crates/setup/src/env.rs so the
- *  wizard inputs (which read CAM_SIZE, ARCHIVE_SERVER, etc.) actually
- *  populate from teslausb-era .conf files that still use camsize,
- *  archiveserver, etc. Without this, uploading an old config silently
- *  drops every legacy key into an unread keyspace and the user sees
- *  blank inputs despite a successful "Imported N keys" toast.
- *  New-name wins: if both old and new are present, keep the new value.
- */
-const LEGACY_KEY_MAP: Record<string, string> = {
-  archiveserver: "ARCHIVE_SERVER",
-  camsize: "CAM_SIZE",
-  musicsize: "MUSIC_SIZE",
-  lightshowsize: "LIGHTSHOW_SIZE",
-  boomboxsize: "BOOMBOX_SIZE",
-  sharename: "SHARE_NAME",
-  musicsharename: "MUSIC_SHARE_NAME",
-  shareuser: "SHARE_USER",
-  sharepassword: "SHARE_PASSWORD",
-  sharepath: "SHARE_PATH",
-  tesla_email: "TESLA_EMAIL",
-  tesla_password: "TESLA_PASSWORD",
-  tesla_vin: "TESLA_VIN",
-  timezone: "TIME_ZONE",
-  usb_drive: "DATA_DRIVE",
-  USB_DRIVE: "DATA_DRIVE",
-  archivedelay: "ARCHIVE_DELAY",
-  trigger_file_saved: "TRIGGER_FILE_SAVED",
-  trigger_file_sentry: "TRIGGER_FILE_SENTRY",
-  trigger_file_any: "TRIGGER_FILE_ANY",
-  pushover_enabled: "PUSHOVER_ENABLED",
-  pushover_user_key: "PUSHOVER_USER_KEY",
-  pushover_app_key: "PUSHOVER_APP_KEY",
-  gotify_enabled: "GOTIFY_ENABLED",
-  gotify_domain: "GOTIFY_DOMAIN",
-  gotify_app_token: "GOTIFY_APP_TOKEN",
-  gotify_priority: "GOTIFY_PRIORITY",
-  ifttt_enabled: "IFTTT_ENABLED",
-  ifttt_event_name: "IFTTT_EVENT_NAME",
-  ifttt_key: "IFTTT_KEY",
-  sns_enabled: "SNS_ENABLED",
-  aws_region: "AWS_REGION",
-  aws_access_key_id: "AWS_ACCESS_KEY_ID",
-  aws_secret_key: "AWS_SECRET_ACCESS_KEY",
-  aws_sns_topic_arn: "AWS_SNS_TOPIC_ARN",
-}
-
-function migrateLegacyKeys(parsed: Record<string, string>): Record<string, string> {
-  const out = { ...parsed }
-  for (const [oldKey, newKey] of Object.entries(LEGACY_KEY_MAP)) {
-    if (Object.prototype.hasOwnProperty.call(out, newKey)) continue
-    if (Object.prototype.hasOwnProperty.call(out, oldKey)) {
-      out[newKey] = out[oldKey]
-      delete out[oldKey]
-    }
-  }
-  return out
-}
-
-/** Parse a sentryusb.conf file (export KEY=VALUE lines) */
-function parseConfFile(text: string): Record<string, string> {
-  const result: Record<string, string> = {}
-  const exportRegex = /^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/
-
-  for (const line of text.split("\n")) {
-    const match = line.match(exportRegex)
-    if (match) {
-      const key = match[1]
-      let val = match[2].trim()
-      // Unquote
-      if (val.length >= 2) {
-        if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith('"') && val.endsWith('"'))) {
-          val = val.slice(1, -1)
-        } else if (val.startsWith("$'") && val.endsWith("'")) {
-          val = val.slice(2, -1)
-        }
-      }
-      result[key] = val
-    }
-  }
-  return migrateLegacyKeys(result)
 }
 
 /** Mask sensitive values for display */
@@ -160,7 +78,8 @@ function maskValue(key: string, value: string): string {
     "MATRIX_TOKEN", "IFTTT_KEY", "AWS_SNS_TOPIC_ARN", "SSH_PUBLIC_KEY",
     "SLACK_WEBHOOK_URL", "DISCORD_WEBHOOK_URL", "NOTIFICATION_WEBHOOK_URL",
   ]
-  if (sensitiveKeys.some((k) => k === key) && value.length > 0) {
+  const secret = sensitiveKeys.some((k) => k === key) || /PASS|TOKEN|SECRET|KEY|WEBHOOK/i.test(key)
+  if (secret && value.length > 0) {
     return value.slice(0, 2) + "•".repeat(Math.min(value.length - 2, 12))
   }
   return value
@@ -717,8 +636,8 @@ export function WelcomeStep({ data: _data, onChange: _onChange, onBatchChange }:
           desc="Everything is configured right here in your browser."
         />
         <InfoCard
-          title="Safe to Re-run"
-          desc="You can re-run this wizard anytime to change settings."
+          title="Change It Later"
+          desc="Everything here can be changed later in Settings."
         />
         <InfoCard
           title="Preserves Comments"

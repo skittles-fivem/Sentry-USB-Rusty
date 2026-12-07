@@ -38,6 +38,7 @@ impl axum::extract::FromRef<AppState> for sentryusb_ws::Hub {
 pub fn build_router(state: AppState) -> Router {
     crate::status::start_network_sampler(state.net_sampler.clone());
     crate::live_status::spawn(state.clone());
+    crate::update_file::spawn_housekeeping();
     let api = Router::new()
         // Status & config
         .route("/api/health", get(crate::status::liveness))
@@ -58,6 +59,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/setup/status", get(crate::setup::get_setup_status))
         .route("/api/setup/config", get(crate::setup::get_setup_config).put(crate::setup::save_setup_config))
         .route("/api/setup/run", post(crate::setup::run_setup))
+        .route("/api/setup/run-on-restart", post(crate::setup::run_on_restart))
         .route("/api/setup/phases", get(crate::setup::get_setup_phases))
         .route("/api/setup/test-archive", post(crate::setup::test_archive))
         .route("/api/setup/find-shares", post(crate::setup::find_shares))
@@ -152,6 +154,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/after-archive", post(crate::auto_update::after_archive))
         .route("/api/system/update-status", get(crate::update::get_update_status))
         .route("/api/system/update-source", get(crate::update::get_update_source).put(crate::update::set_update_source))
+        // Install from a file. The upload handler streams the zip to
+        // /mutable and caps the body itself.
+        .route(
+            "/api/system/update-file",
+            get(crate::update_file::status)
+                .delete(crate::update_file::discard)
+                .merge(post(crate::update_file::upload).layer(DefaultBodyLimit::disable())),
+        )
+        .route("/api/system/update-file/install", post(crate::update_file::install))
         .route("/api/system/block-devices", get(crate::devices::list_block_devices))
         // Wi-Fi radio firmware (CYW43455 on the Pi 5)
         .route("/api/system/wifi-firmware", get(crate::wifi_firmware::get_status))
@@ -342,7 +353,12 @@ pub fn build_router(state: AppState) -> Router {
         // .sentryusb/device-status.json on the archive share (archiveloop
         // asks for it at the start and end of each archive cycle).
         .route("/api/system/device-status", get(crate::device_status::get_document))
-        .route("/api/system/device-status/write", post(crate::device_status::post_write));
+        .route("/api/system/device-status/write", post(crate::device_status::post_write))
+        // Home Assistant: a read-only status behind its own access key, the
+        // sign-in that issues the key, and the Settings page's list of
+        // connections. The auth middleware gates `/api/integration/*`.
+        .route(crate::integration::STATUS_PATH, get(crate::integration::status))
+        .merge(crate::integration::routes());
 
     api.with_state(state)
 }

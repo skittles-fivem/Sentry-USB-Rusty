@@ -1940,6 +1940,135 @@ apply_fstab_bind_nofail() {
     return 0
 }
 
+# ── No swap from the operating system (Raspberry Pi OS with rpi-swap) ──
+#
+# Sentry USB runs without swap: its root is read-only, and setup removes the
+# swap file. Raspberry Pi OS based on Debian trixie ships rpi-swap, whose
+# default is compressed-RAM swap backed by a file at /var/swap. With root
+# read-only that cannot start, so the Pi has no swap, but systemd tries again
+# every time root is made writable for a settings save. Once /var/swap is in
+# use through a loop device, root cannot be made read-only again, and it
+# stays writable until the next restart: exposed to corruption if the car
+# cuts power.
+#
+# `Mechanism=none` tells rpi-swap to set up no swap at all. Its generator
+# reads the file at boot, so this takes effect from the next restart. Boards
+# without rpi-swap (older Raspberry Pi OS, Armbian) are left alone.
+apply_swap_off() {
+    local conf_dir=${SENTRYUSB_RPI_SWAP_DIR:-/etc/rpi}
+    local generators=${SENTRYUSB_GENERATOR_DIRS:-/usr/lib/systemd/system-generators /lib/systemd/system-generators}
+    local dropin=$conf_dir/swap.conf.d/90-sentryusb-no-swap.conf
+    local want='# Managed by Sentry USB: no swap. A swap file on the system drive would
+# keep it from being made read-only again after a settings save.
+[Main]
+Mechanism=none'
+
+    local present=no dir
+    [ -e "$conf_dir/swap.conf" ] && present=yes
+    for dir in $generators; do
+        [ -e "$dir/rpi-swap-generator" ] && present=yes
+    done
+    if [ "$present" != yes ]; then
+        log "swap-off: rpi-swap is not installed — nothing to do"
+        return 0
+    fi
+    if [ "$(cat "$dropin" 2>/dev/null)" = "$want" ]; then
+        log "swap-off: setting already current"
+        return 0
+    fi
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    # Remount root directly: remountfs_rw would also unlock the boot
+    # partition, which nothing here locks again.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    mkdir -p "$conf_dir/swap.conf.d" 2>/dev/null || true
+    printf '%s\n' "$want" > "$dropin" 2>/dev/null || true
+    local written=no
+    [ "$(cat "$dropin" 2>/dev/null)" = "$want" ] && written=yes
+    if [ "$ro_before" = yes ]; then
+        sync
+        # This may not succeed if swap started while root was writable just
+        # now; the restart that follows an update puts it right.
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    if [ "$written" != yes ]; then
+        err "swap-off: failed to write $dropin (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    log "swap-off: the operating system sets up no swap from the next restart"
+    return 0
+}
+
+# ── The archive loop stops at shutdown ──────────────────────────────────
+#
+# The archive service has no default dependencies (it starts early, so the
+# car gets its drives without waiting for the network), and systemd leaves
+# such a unit running at shutdown. A transfer in progress then keeps the
+# NFS or SMB share busy, the share cannot be unmounted before the network
+# goes down, and the final sync waits on the unreachable server until the
+# hardware watchdog resets the Pi two minutes later: every restart during an
+# archive, an update's included, took over two minutes.
+#
+# The unit now asks to be stopped at shutdown, before the shares are
+# unmounted, with a bounded stop. Same text as ARCHIVE_SERVICE in
+# crates/setup/src/system.rs. A unit someone has edited (another ExecStart)
+# is left alone.
+apply_archive_service_shutdown() {
+    local unit=${SENTRYUSB_ARCHIVE_UNIT:-/lib/systemd/system/sentryusb-archive.service}
+    local want='[Unit]
+Description=SentryUSB archiveloop service
+DefaultDependencies=no
+After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /root/bin/archiveloop
+Restart=always
+TimeoutStopSec=25
+
+[Install]
+WantedBy=backingfiles.mount'
+
+    [ -f "$unit" ] || { log "archive-shutdown: no archive service — skipping"; return 0; }
+    if [ "$(cat "$unit" 2>/dev/null)" = "$want" ]; then
+        log "archive-shutdown: unit already current"
+        return 0
+    fi
+    if ! grep -qx 'ExecStart=/bin/bash /root/bin/archiveloop' "$unit"; then
+        log "archive-shutdown: the archive service is not the standard one — leaving it alone"
+        return 0
+    fi
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    printf '%s\n' "$want" > "$unit.sentryusb-new" 2>/dev/null && mv -f "$unit.sentryusb-new" "$unit" 2>/dev/null || true
+    local written=no
+    [ "$(cat "$unit" 2>/dev/null)" = "$want" ] && written=yes
+    if [ "$ro_before" = yes ]; then
+        sync
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    if [ "$written" != yes ]; then
+        rm -f "$unit.sentryusb-new" 2>/dev/null || true
+        err "archive-shutdown: failed to write $unit (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    # The running loop keeps running; the new ordering applies to its stop.
+    systemctl daemon-reload 2>/dev/null || true
+    log "archive-shutdown: the archive loop now stops at shutdown, before its shares are unmounted"
+    return 0
+}
+
 # The offline refresh comes first; then cap inode reserves to prevent data loss
 # on single-disk installs
 # running v3.20.0-v3.20.8, and the updater bounds this whole script
@@ -1965,6 +2094,8 @@ run_patch apply_snapshot_eviction_by_age
 run_patch apply_snapshot_slot_pick_hardening
 run_patch apply_malloc_arena_cap
 run_patch apply_wifi_powersave_off
+run_patch apply_swap_off
+run_patch apply_archive_service_shutdown
 
 # Future patches that must survive an OTA update get appended here. Each
 # one self-checks board / precondition / marker so the whole script stays

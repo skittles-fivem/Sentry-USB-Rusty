@@ -27,6 +27,9 @@ tokio-util = { version = "0.7", features = ["io"] }
 rusqlite = { version = "0.43", features = ["bundled", "chrono", "blob"] }
 # In-process GETs against the router for .sentryusb/device-status.json.
 tower = { version = "0.5", features = ["util"] }
+# Reads an update zip uploaded through Settings (update_file.rs). Inflates
+# with the flate2 build the binaries already carry.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 sentryusb-config = { path = "../config", package = "sentryusb-config" }
 sentryusb-pqc = { path = "../pqc" }

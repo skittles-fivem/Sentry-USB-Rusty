@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Version embedded in the release artifacts (for example v3.24.8)'
+        description: 'Version embedded in the release artifacts (for example v3.24.8); unpublished runs also pack them into the sentryusb-update-zip artifact'
         required: false
         type: string
       # A manual run can also publish: it creates the tag (at the commit the
@@ -22,6 +22,10 @@ on:
         default: false
       release_notes:
         description: 'Release notes for a published run (Markdown, optional)'
+        required: false
+        type: string
+      update_note:
+        description: 'Note shown before the update zip is installed (what this build is for)'
         required: false
         type: string
 
@@ -370,20 +374,26 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test release artifact extraction
         run: python3 -m unittest discover -s .github/scripts -p test_extract_release_artifacts.py
+      - name: Test update zip tool
+        run: python3 test/make-update-zip.test.py
       - name: Test archive runtime and notifications
         run: |
           bash -n run/archiveloop setup/pi/apply-runtime-patches.sh
           bash test/archive-runtime-update.test.sh
           bash test/manage-free-space-age.test.sh
           bash test/archive-eta.test.sh
+          bash test/saved-settings.test.sh
           bash test/notification-messages.test.sh
           bash test/notification-dispatch.test.sh
           bash test/archive-cancel.test.sh
           bash test/live-activity-processing.test.sh
           bash test/archive-retry.test.sh
           bash test/archive-transport-recovery.test.sh
+          bash test/rsync-archive-reachable.test.sh
           bash test/wifi-watchdog.test.sh
           bash test/wifi-powersave.test.sh
+          bash test/swap-off.test.sh
+          bash test/archive-service-shutdown.test.sh
           bash test/fstab-bind-nofail.test.sh
           bash test/cifs-compatibility.test.sh
           bash test/nfs-version.test.sh
@@ -515,6 +525,31 @@ jobs:
             fi
           fi
           echo "Publishing $RELEASE_TAG at $GITHUB_SHA"
+
+      # A manual run for an unpublished version also packs its binaries into
+      # one zip for Settings > Updates > Install from a file (BUILD.md,
+      # "Developer builds"). It is written outside release/, so a tagged
+      # release publishes exactly the files it did before.
+      - name: Build update zip
+        if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
+        env:
+          UPDATE_VERSION: ${{ inputs.release_version }}
+          UPDATE_NOTE: ${{ inputs.update_note }}
+        run: |
+          python3 -I tools/make-update-zip.py \
+            --programs release \
+            --version "$UPDATE_VERSION" \
+            --note "${UPDATE_NOTE:-Built by GitHub Actions run $GITHUB_RUN_ID}" \
+            --commit "${GITHUB_SHA::12}" \
+            --out "$RUNNER_TEMP/update-zip"
+
+      - name: Upload update zip
+        if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sentryusb-update-zip
+          path: ${{ runner.temp }}/update-zip/*.zip
+          if-no-files-found: error
 
       # Preserve an existing manual pre-release flag; abort unexpected gh errors.
       - name: Read existing pre-release flag
