@@ -2208,8 +2208,11 @@ function precompute_local_hashes () {
 #     moov is missing or points past the end);
 #   - the SHA-256 of four 64 KiB slices of the video data (mdat) at 20, 40,
 #     60 and 80 %, to catch corruption inside the video.
-# It can miss damage confined to video data between the slices; the full
-# check can't. ARCHIVE_VERIFY_MODE=full forces the full read-back (Settings).
+# It can miss damage confined to video data between the slices. The old
+# ARCHIVE_VERIFY_MODE=full setting, which read every clip back whole instead,
+# was removed: Sentry Manager checks the clips it receives, so a leftover
+# "full" now means the quick check. A whole read-back is left only as the
+# fallback when the quick check can't run (no Pi copy to fingerprint).
 # Files under 2 MiB, or that aren't readable MP4s on the Pi, are hashed whole.
 ARCHIVE_QUICK_WHOLE_BELOW=2097152
 
@@ -2351,12 +2354,11 @@ function archive_quick_result () {
 }
 
 # True when this cycle checks SMB/NFS copies with the quick check rather
-# than reading them back whole. Read fresh, like the other settings.
+# than reading them back whole: always on a mounted share (basic mode has
+# its own path and never gets here). Kept as a function so the callers read
+# the same as before.
 function archive_verify_quick_mode () {
-  case "${ARCHIVE_SYSTEM:-none}" in cifs|nfs) ;; *) return 1 ;; esac
-  local v
-  v=$(archive_conf_value ARCHIVE_VERIFY_MODE)
-  [ "${v,,}" != full ]
+  case "${ARCHIVE_SYSTEM:-none}" in cifs|nfs) return 0 ;; *) return 1 ;; esac
 }
 
 # ARCHIVE_VERIFY_MODE=basic on an SMB/NFS share: compare size and frames

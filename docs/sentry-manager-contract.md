@@ -99,18 +99,24 @@ untouched and needs none of this.
 
 ### Manager's record comes first (no read-back)
 
-On an SMB/NFS share, the Pi's only other way to hash the share's copy is to
-read all of it back over the network. So when the record file exists, the
-Pi looks there first:
+On an SMB/NFS share the Pi can't hash the share's copy without reading all
+of it back over the network, which it no longer does as a setting. So when
+the record file exists, the Pi looks there first:
 
 - **A clip with a line:** the Pi compares the line with its own hash, and
   reads nothing back. An equal line means the share held exactly the
   uploaded bytes when Manager converted them.
 - **A clip without a line yet:** it waits in the Pi's queue for Manager to
   convert it, for up to 24 hours (`ARCHIVE_VERIFY_MANAGER_WAIT_HOURS`; 0 =
-  don't wait). Only then is it read back. While parked at home, the Pi
-  checks the record again every 15 minutes.
-- **Clips Manager never converts** fall back to read-back after the wait.
+  don't wait). Only then does it get the quick check: the size, the SHA-256
+  of the MP4 `moov` box and four 64 KiB video samples, about 300 KB per clip
+  (status `ok_quick`). While parked at home, the Pi checks the record again
+  every 15 minutes.
+- **Clips Manager never converts** get the quick check after the wait. A
+  whole-clip read-back is used only when the quick check can't run (the
+  Pi's copy is gone and only its stored hash is left). The old
+  `ARCHIVE_VERIFY_MODE=full` setting that forced a read-back of every clip
+  was removed; a leftover value now means the quick check.
   Optional, to save that traffic: Manager could also append a line for clips
   it decides not to convert, in the same format. The Pi treats any line as
   the uploaded bytes' hash.
@@ -121,7 +127,8 @@ Pi looks there first:
 |---|---|---|
 | (not read) | equals the Pi's hash | `converted`: verified, no read-back |
 | (not read) | none yet, under 24 h | waits in the queue |
-| matches the Pi's hash | none, or no record file | `ok`: verified (read back) |
+| matches the Pi's quick fingerprint | none, or no record file | `ok_quick`: verified (quick check) |
+| matches the Pi's hash | none, and no Pi copy for the quick check | `ok`: verified (read back) |
 | re-encoded | equals the Pi's hash | `converted`: verified, counts toward auto-delete |
 | re-encoded | differs from the Pi's hash | `mismatch`: Manager converted a bad upload. Its output is renamed to `.mismatch-<time>` and the original is re-uploaded, so expect it back to convert again. |
 | re-encoded | none, but the clip matched before it was converted | `converted`: verified |

@@ -8,7 +8,7 @@ import { Toggle } from "@/components/ui/Toggle"
 type VerifyMode = "full" | "basic"
 
 const MODE_OPTIONS: { value: VerifyMode; label: string }[] = [
-  { value: "full", label: "Full (SHA-256)" },
+  { value: "full", label: "Quick (checksums and samples)" },
   { value: "basic", label: "Basic (size and frames)" },
 ]
 
@@ -19,8 +19,7 @@ interface ArchiveVerifySettings {
   verify: boolean
   auto_delete: boolean
   trust_unconfirmed?: boolean
-  full_readback?: boolean
-  /** "basic": size and frames; "full": SHA-256. */
+  /** "basic": size and frames; "full": SHA-256 when available, else the quick check. */
   mode?: VerifyMode
   /** Clips checked at once, 1-32. */
   parallel?: number
@@ -48,7 +47,7 @@ export function ArchiveVerifySection() {
     return () => { active = false }
   }, [])
 
-  async function save(change: Partial<Pick<ArchiveVerifySettings, "verify" | "auto_delete" | "trust_unconfirmed" | "full_readback" | "mode" | "parallel">>) {
+  async function save(change: Partial<Pick<ArchiveVerifySettings, "verify" | "auto_delete" | "trust_unconfirmed" | "mode" | "parallel">>) {
     setSaving(true)
     setError(null)
     try {
@@ -87,8 +86,9 @@ export function ArchiveVerifySection() {
             mismatched server copy is renamed with a “.mismatch” suffix, never deleted.
           </p>
           <p>
-            Checking runs after the car has its USB drive back. On a mounted share (SMB/NFS) the Pi reads each
-            clip back from the server; over rsync the server computes the checksums itself.
+            Checking runs after the car has its USB drive back. Over rsync the server computes the checksums
+            itself. On a mounted share (SMB/NFS) the Pi uses Sentry Manager's checksum record when it's there,
+            and otherwise the quick check; it doesn't download whole clips again.
           </p>
         </InfoButton>
       }
@@ -132,11 +132,14 @@ export function ArchiveVerifySection() {
         <div className="space-y-1.5">
           <div className="flex items-center gap-1.5">
             <p className="text-sm text-slate-200">Verification method</p>
-            <InfoButton title="Full or basic verification">
+            <InfoButton title="Quick or basic verification">
               <p>
-                <strong>Full</strong> compares SHA-256 checksums. When Sentry Manager's checksum record is on the share,
-                the Pi uses it and reads nothing back. Clips without a record line yet wait for Sentry Manager, up to
-                24 hours, and are then checked by the quick check, or read back whole if that option is on.
+                <strong>Quick</strong> compares SHA-256 checksums when Sentry Manager's checksum record is on the share,
+                and reads nothing back. Clips without a record line yet wait for Sentry Manager, up to 24 hours, and
+                are then checked by the quick check: the clip's size, its frame index (the MP4 "moov" box, so frame
+                count and frame rate must match) and four 64 KB samples of the video, about 300 KB per clip. A
+                cut-off or truncated copy can't pass; damage confined to video between the samples can, and Sentry
+                Manager checks the clips it receives itself.
               </p>
               <p>
                 <strong>Basic</strong> compares each clip's size and its frame index on the Pi and on the server: the video
@@ -161,8 +164,8 @@ export function ArchiveVerifySection() {
           />
           <p className="t-xs">
             {mode === "basic"
-              ? "Fast: compares size and frames. Well under a second per clip."
-              : "Thorough: SHA-256, using Sentry Manager's record when it's there."}
+              ? "Fastest: compares size and frames. Well under a second per clip."
+              : "SHA-256 from Sentry Manager's record when it's there, else size, frame index and video samples."}
           </p>
         </div>
       )}
@@ -176,8 +179,7 @@ export function ArchiveVerifySection() {
                 the same time. More at once finishes sooner and uses more of the network and the server.
               </p>
               <p>
-                Lower it if the Pi or the archive server is sluggish while verification runs. Reading whole clips back
-                (Full mode with read-back on) uses at most 4 at once, one per CPU core, whatever this says.
+                Lower it if the Pi or the archive server is sluggish while verification runs.
               </p>
               <p>Saved as ARCHIVE_VERIFY_PARALLEL in sentryusb.conf (1 to 32, default 32).</p>
             </InfoButton>
@@ -189,30 +191,6 @@ export function ArchiveVerifySection() {
             disabled={!settings || saving || !settings.verify}
           />
         </div>
-      )}
-      {mountedShare && mode === "full" && (
-        <Toggle
-          checked={!!settings?.full_readback}
-          disabled={!settings || saving || !settings.verify}
-          onChange={(full_readback) => void save({ full_readback })}
-          label="Read back whole clips (SMB/NFS)"
-          sub="Slower, and downloads every clip again. Off uses the quick check."
-          help={
-            <InfoButton title="Quick check or full read-back">
-              <p>
-                An SMB/NFS share can't compute a checksum itself, so a full check means the Pi reads every clip back
-                over the network. When Sentry Manager's checksum record is on the share, the Pi uses that instead and
-                reads nothing back.
-              </p>
-              <p>
-                Otherwise the quick check compares the clip's size, its frame index (the MP4 "moov" box, which holds
-                every frame's size and timing, so frame count and frame rate must match), and four 64 KB samples of the
-                video: about 300 KB per clip instead of the whole file. A cut-off or truncated copy can't pass, but
-                damage confined to video between the samples can. Turn this on to read clips back whole instead.
-              </p>
-            </InfoButton>
-          }
-        />
       )}
       <Toggle
         checked={!!settings?.trust_unconfirmed}

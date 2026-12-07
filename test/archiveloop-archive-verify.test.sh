@@ -397,11 +397,12 @@ q3=$(quick_clip 24)
 truncate -s 2500000 "$workdir/share/$q3"
 verify_archived_clips
 [ "$(status_of "$q3")" = mismatch/0 ] || fail "cut-off copy should be a mismatch, got $(status_of "$q3")"
-# Forced full read-back: plain ok.
+# A leftover ARCHIVE_VERIFY_MODE=full (the removed whole read-back setting)
+# still gets the quick check, not a read-back.
 echo 'export ARCHIVE_VERIFY_MODE=full' > "$workdir/sentryusb.conf"
 q4=$(quick_clip 25)
 verify_archived_clips
-[ "$(status_of "$q4")" = ok/1 ] || fail "full mode should read back and be ok/1, got $(status_of "$q4")"
+[ "$(status_of "$q4")" = ok_quick/1 ] || fail "a leftover full mode should use the quick check, got $(status_of "$q4")"
 
 # --- low-priority runs use the real ionice/nice programs --------------------
 # The stubs above are shell functions, which hid that "ionice ... some_shell_function"
@@ -585,15 +586,16 @@ archive_resolve_batch_sources "$workdir/rb-batch"
 [ "$(sed -n 3p "$workdir/rb-batch")" = "bare-rel-only" ] || fail "a line without a source should stay as it was"
 # Two basic matches release the snapshot (auto-delete is on).
 grep -qx snap-000101 "$workdir/released" || fail "snapshot verified twice by the basic check wasn't released"
-# Switching to full doesn't treat a stored basic fingerprint as a SHA-256:
-# with the Pi copy gone there's nothing to compare, so nothing is renamed.
+# Switching back from basic doesn't treat a stored basic fingerprint as a
+# SHA-256: with the Pi copy gone there's nothing to compare, so nothing is
+# renamed.
 rm -f "$workdir/share/$ARCHIVE_MANAGER_CHECKSUMS"   # (or the clip would wait for Manager)
-echo 'export ARCHIVE_VERIFY_MODE=full' > "$workdir/sentryusb.conf"
+: > "$workdir/sentryusb.conf"
 logs=""
 printf '%s\t%s\t1\tbasic:mp4:1:avc1:1:1:x\t%s\n' "$b1" "$snaps/snap-000101/mnt/TeslaCam/RecentClips/2026-11-06_01-00-00-front.mp4" "$(date +%s)" > "$ARCHIVE_VERIFY_QUEUE"
 verify_archived_clips
-grep -q "1 with no Pi copy left to compare" <<< "$logs" || fail "full mode with only a basic fingerprint should be nosource: $logs"
-ls "$workdir/share/${b1}".mismatch-* >/dev/null 2>&1 && fail "full mode renamed a clip aside over a basic fingerprint"
+grep -q "1 with no Pi copy left to compare" <<< "$logs" || fail "leaving basic with only a basic fingerprint should be nosource: $logs"
+ls "$workdir/share/${b1}".mismatch-* >/dev/null 2>&1 && fail "leaving basic renamed a clip aside over a basic fingerprint"
 echo 'export ARCHIVE_AUTO_DELETE_VERIFIED=true' > "$workdir/sentryusb.conf"
 
 # --- pre-hashing: the Pi's half is done after the snapshot, then reused ---
@@ -623,7 +625,11 @@ rm -f "$ARCHIVE_CONTROL_DIR/archive-cycle"
 # guard catches any sha256sum of that file.
 cp -L "$lower/$pre_rel" "$workdir/share/$pre_rel"
 echo "$pre_rel" >> "$workdir/mutable/sentry_files_archived"
-echo 'export ARCHIVE_VERIFY_MODE=full' > "$workdir/sentryusb.conf"
+# The SHA-256 path is what a clip falls back to when the quick check can't
+# run; force it here so the stored checksum is what decides.
+: > "$workdir/sentryusb.conf"
+saved_quick_mode=$(declare -f archive_verify_quick_mode)
+archive_verify_quick_mode() { return 1; }
 sed -i "s|^\($pre_src\t[0-9]*\t\)[0-9a-f]*|\1$(printf 'a%.0s' {1..64})|" "$ARCHIVE_LOCAL_SUMS"
 rm -f "$workdir/read-pi-copy"
 ionice() {
@@ -634,6 +640,7 @@ ionice() {
 }
 verify_archived_clips
 ionice() { while [ "${1:-}" != "${1#-}" ]; do shift; done; "$@"; }
+eval "$saved_quick_mode"
 [ ! -e "$workdir/read-pi-copy" ] || fail "re-read the Pi's copy although it was pre-hashed"
 [ "$(status_of $pre_rel | cut -d/ -f1)" = mismatch ] || fail "stored checksum wasn't used (got $(status_of $pre_rel))"
 # A released snapshot's lines are dropped on the next run.

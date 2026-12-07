@@ -63,9 +63,6 @@ pub struct ArchiveSettings {
     pub auto_delete: bool,
     /// Count `converted_unconfirmed` clips as verified (opt-in).
     pub trust_unconfirmed: bool,
-    /// ARCHIVE_VERIFY_MODE=full: read SMB/NFS copies back whole instead of
-    /// the quick check.
-    pub full_readback: bool,
     /// ARCHIVE_VERIFY_MODE=basic: compare size and frames only (SMB/NFS).
     pub basic: bool,
     /// ARCHIVE_VERIFY_PARALLEL: clips checked at once (1-32, default 32),
@@ -97,9 +94,6 @@ impl ArchiveSettings {
             verify: flag(active, "ARCHIVE_VERIFY", true),
             auto_delete: flag(active, "ARCHIVE_AUTO_DELETE_VERIFIED", false),
             trust_unconfirmed: flag(active, "ARCHIVE_TRUST_UNCONFIRMED_CONVERSIONS", false),
-            full_readback: active
-                .get("ARCHIVE_VERIFY_MODE")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("full")),
             basic: active
                 .get("ARCHIVE_VERIFY_MODE")
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("basic")),
@@ -402,8 +396,8 @@ struct SettingsBody {
     verify: bool,
     auto_delete: bool,
     trust_unconfirmed: bool,
-    full_readback: bool,
-    /// "basic" (size and frames) or "full" (SHA-256).
+    /// "basic" (size and frames) or "full" (SHA-256 where the server or
+    /// Sentry Manager's record has it, else the SMB/NFS quick check).
     mode: &'static str,
     /// Clips checked at once (1-32).
     parallel: u32,
@@ -418,7 +412,6 @@ fn settings_body(s: &ArchiveSettings) -> SettingsBody {
         verify: s.verify,
         auto_delete: s.auto_delete,
         trust_unconfirmed: s.trust_unconfirmed,
-        full_readback: s.full_readback,
         mode: if s.basic { "basic" } else { "full" },
         parallel: s.parallel,
         archive_system: s.archive_system.clone(),
@@ -442,8 +435,6 @@ pub struct SettingsUpdate {
     auto_delete: Option<bool>,
     #[serde(default)]
     trust_unconfirmed: Option<bool>,
-    #[serde(default)]
-    full_readback: Option<bool>,
     /// "basic" or "full".
     #[serde(default)]
     mode: Option<String>,
@@ -453,7 +444,7 @@ pub struct SettingsUpdate {
 }
 
 /// POST /api/archive-verify/settings —
-/// `{"verify"?: bool, "auto_delete"?: bool, "trust_unconfirmed"?: bool, "full_readback"?: bool, "mode"?: "basic" | "full", "parallel"?: 1-32}`.
+/// `{"verify"?: bool, "auto_delete"?: bool, "trust_unconfirmed"?: bool, "mode"?: "basic" | "full", "parallel"?: 1-32}`.
 ///
 /// Writes `ARCHIVE_VERIFY` / `ARCHIVE_AUTO_DELETE_VERIFIED` to sentryusb.conf.
 /// archiveloop reads both fresh each cycle, so no restart is needed.
@@ -472,27 +463,20 @@ pub async fn set_settings(
                 active.insert("ARCHIVE_AUTO_DELETE_VERIFIED".into(), "false".into());
             }
         }
-        // ARCHIVE_VERIFY_MODE: "basic", "full" (whole read-back), or unset
-        // (full checking with the SMB/NFS quick check as its fallback).
-        let current = active.get("ARCHIVE_VERIFY_MODE").map(|v| v.trim().to_ascii_lowercase());
+        // ARCHIVE_VERIFY_MODE: "basic", or unset (SHA-256 where the server
+        // or Sentry Manager's record gives one, else the SMB/NFS quick
+        // check). The old "full" value (read every clip back whole) is gone:
+        // Sentry Manager checks the clips it receives itself. archiveloop
+        // treats a leftover "full" as unset, and choosing a mode clears it.
         if let Some(mode) = body.mode.as_deref() {
             match mode {
                 "basic" => {
                     active.insert("ARCHIVE_VERIFY_MODE".into(), "basic".into());
                 }
                 "full" => {
-                    if current.as_deref() == Some("basic") {
-                        active.remove("ARCHIVE_VERIFY_MODE");
-                    }
+                    active.remove("ARCHIVE_VERIFY_MODE");
                 }
                 other => anyhow::bail!("Unknown verification mode {other:?}"),
-            }
-        }
-        if let Some(v) = body.full_readback {
-            if v {
-                active.insert("ARCHIVE_VERIFY_MODE".into(), "full".into());
-            } else if active.get("ARCHIVE_VERIFY_MODE").is_some_and(|m| m.trim().eq_ignore_ascii_case("full")) {
-                active.remove("ARCHIVE_VERIFY_MODE");
             }
         }
         if let Some(n) = body.parallel {
@@ -529,7 +513,6 @@ mod tests {
             verify: true,
             auto_delete,
             trust_unconfirmed: false,
-            full_readback: false,
             basic: false,
             parallel: 32,
             saved: true,
@@ -694,10 +677,13 @@ mod tests {
         let mut cfg = sentryusb_config::SetupConfig::new();
         cfg.insert("ARCHIVE_VERIFY_MODE".into(), "Basic".into());
         let s = ArchiveSettings::from_config(&cfg);
-        assert!(s.basic && !s.full_readback);
+        assert!(s.basic);
+        assert_eq!(settings_body(&s).mode, "basic");
+        // A leftover "full" (the removed whole read-back) reads as the
+        // default mode.
         cfg.insert("ARCHIVE_VERIFY_MODE".into(), "full".into());
         let s = ArchiveSettings::from_config(&cfg);
-        assert!(!s.basic && s.full_readback);
+        assert!(!s.basic);
         assert_eq!(settings_body(&s).mode, "full");
     }
 
