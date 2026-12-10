@@ -43,6 +43,7 @@ import {
   validateCharge,
   validatePrecondition,
   validateWinter,
+  WINTER_METHODS,
   winterChanges,
   winterStateText,
   winterWindowText,
@@ -591,6 +592,54 @@ const METHOD_NAMES: Record<WinterMethod, string> = {
 
 const POLL_MS = 15_000
 
+/** Sends one start or stop now, ignoring the window and temperatures, so a
+ *  heat method can be tried by hand. */
+function WinterTest({ savedMethod }: { savedMethod: WinterMethod }) {
+  const [method, setMethod] = useState<WinterMethod>(savedMethod)
+  const [busy, setBusy] = useState<"start" | "stop" | null>(null)
+  const [result, setResult] = useState<{ ok: boolean, text: string } | null>(null)
+
+  async function send(action: "start" | "stop") {
+    setBusy(action)
+    setResult(null)
+    try {
+      const res = await fetch("/api/winter-precondition/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, method }),
+      })
+      const body = await readBody(res)
+      if (!res.ok) { setResult({ ok: false, text: errorText(body, `Failed (${res.status}).`) }); return }
+      setResult({ ok: true, text: action === "start" ? "Started. The car accepted it." : "Stopped. The car accepted it." })
+    } catch {
+      setResult({ ok: false, text: "Couldn't reach the Pi. Try again." })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="space-y-2 rounded-lg border border-white/5 bg-white/[0.02] p-3">
+      <p className="text-sm font-medium text-slate-200">Test now</p>
+      <p className="text-xs text-slate-500">Starts or stops heating right away, ignoring the time window and temperatures. Wakes the car if needed. Remember to stop it.</p>
+      <SegPicker<WinterMethod>
+        value={method}
+        onChange={setMethod}
+        options={WINTER_METHODS.map(m => ({ value: m, label: METHOD_NAMES[m] }))}
+      />
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className={primaryButton} onClick={() => void send("start")} disabled={busy != null}>
+          {busy === "start" ? "Starting…" : "Start heating"}
+        </button>
+        <button type="button" className={secondaryButton} onClick={() => void send("stop")} disabled={busy != null}>
+          {busy === "stop" ? "Stopping…" : "Stop heating"}
+        </button>
+      </div>
+      {result && <p className={cn("text-sm", result.ok ? "text-emerald-300" : "text-red-300")} role={result.ok ? "status" : "alert"}>{result.text}</p>}
+    </div>
+  )
+}
+
 function WinterCard() {
   const { tempF } = useUnits()
   const [server, setServer] = useState<WinterResponse | null>(null)
@@ -854,6 +903,8 @@ function WinterCard() {
               </>}
             </dl>
           )}
+
+          {saved && <WinterTest savedMethod={saved.method} />}
         </>
       )}
     </section>

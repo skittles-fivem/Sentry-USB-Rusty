@@ -1235,6 +1235,52 @@ pub async fn get() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 /// PUT /api/winter-precondition with some of the settings.
+/// POST /api/winter-precondition/test: send one start or stop right now,
+/// for trying a heat method by hand. Ignores the time window, the
+/// temperatures and the enable switch, and doesn't change what the
+/// automatic loop thinks it started. Body: `{"action":"start"|"stop",
+/// "method":"manual"|"climate"|"max"}` (method defaults to the saved one).
+pub async fn test(
+    axum::extract::State(state): axum::extract::State<crate::router::AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let (start, method) = match parse_test(&body) {
+        Ok(v) => v,
+        Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    if let Err(e) = crate::schedules::ble_ready(&state).await {
+        return e;
+    }
+    let method = match method {
+        Some(m) => m,
+        None => match tokio::task::spawn_blocking(load_settings).await {
+            Ok(s) => s.method,
+            Err(e) => return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("config task failed: {e}")),
+        },
+    };
+    let verb = if start { method.start_verb() } else { method.stop_verb() };
+    match run_command(verb).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "verb": verb, "message": format!("{verb} sent; the car accepted it") }))),
+        Err((outcome, msg)) => {
+            let code = if outcome == Outcome::Refused { StatusCode::CONFLICT } else { StatusCode::BAD_GATEWAY };
+            crate::json_error(code, &msg)
+        }
+    }
+}
+
+fn parse_test(body: &serde_json::Value) -> Result<(bool, Option<Method>), String> {
+    let start = match body.get("action").and_then(|v| v.as_str()) {
+        Some("start") => true,
+        Some("stop") => false,
+        _ => return Err("action must be \"start\" or \"stop\"".into()),
+    };
+    let method = match body.get("method") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_str().and_then(Method::parse).ok_or("method must be manual, climate or max")?),
+    };
+    Ok((start, method))
+}
+
 pub async fn put(Json(body): Json<serde_json::Value>) -> (StatusCode, Json<serde_json::Value>) {
     let update = match parse_update(body) {
         Ok(u) => u,
@@ -1975,5 +2021,15 @@ mod tests {
         assert_eq!(decide(&cold(1000 + RESEND_SECS + 60), &h).1, None);
         let warm = Inputs { min_c: Some(30.0), ..cold(1000 + RESEND_SECS + 60) };
         assert_eq!(decide(&warm, &h).1, Some(Action::Stop { method: Method::Manual, cooldown: false }));
+    }
+
+    #[test]
+    fn test_body_parses() {
+        assert_eq!(parse_test(&json!({"action": "start"})), Ok((true, None)));
+        assert_eq!(parse_test(&json!({"action": "stop", "method": "climate"})), Ok((false, Some(Method::Climate))));
+        assert_eq!(parse_test(&json!({"action": "start", "method": null})), Ok((true, None)));
+        assert!(parse_test(&json!({"action": "go"})).is_err());
+        assert!(parse_test(&json!({})).is_err());
+        assert!(parse_test(&json!({"action": "start", "method": "fan"})).is_err());
     }
 }
