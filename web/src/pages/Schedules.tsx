@@ -34,6 +34,7 @@ import {
   formatUnixClock,
   inputToF,
   inputToMinutes,
+  manualPreconStatusText,
   minutesToInput,
   mqttStateText,
   preconditionTimes,
@@ -834,6 +835,13 @@ function WinterCard() {
               <dd className="text-slate-200">{status.pluggedIn == null ? "Unknown" : status.pluggedIn ? "Yes" : "No"}</dd>
               <dt className="text-slate-500">Sentry Mate</dt>
               <dd className="text-slate-200">{mqttStateText(status)}</dd>
+              {status.manualPreconStatus && <>
+                <dt className="text-slate-500">Battery preconditioning</dt>
+                <dd className="text-slate-200">
+                  {manualPreconStatusText(status.manualPreconStatus)}
+                  {status.manualPreconStatusAt != null && <span className="text-slate-500"> · {formatUnixClock(status.manualPreconStatusAt)}</span>}
+                </dd>
+              </>}
               {status.lastAction && <>
                 <dt className="text-slate-500">Last action</dt>
                 <dd className="text-slate-200">

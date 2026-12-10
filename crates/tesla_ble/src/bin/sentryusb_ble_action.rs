@@ -31,7 +31,8 @@
 //!   sentry-on          - turn Sentry Mode on
 //!   sentry-off         - turn Sentry Mode off
 //!   charge-port-open   - open the charge port
-//!   charge-port-close  - close the charge port
+//!   charge-port-close  - close the charge port (explicit user command;
+//!                        keep-awake never sends it)
 //!   charge-start       - start charging
 //!   charge-stop        - stop charging
 //!   set-charging-amps:N - set charging current (1-80 A)
@@ -59,6 +60,12 @@
 //!   manual-precondition-start / manual-precondition-stop
 //!                      - manual battery preconditioning (car software
 //!                        2026.44+); the car's refusal reason is printed
+//!   wake-if-asleep     - keep-awake without Sentry: confirm the car is
+//!                        awake (wake it and wait if not), then one
+//!                        infotainment read; prints Awake or Woken
+//!   sentry-ensure      - keep-awake Sentry hold: wake if needed, read
+//!                        Sentry Mode, turn it on if off (reply checked);
+//!                        prints On or Enabled
 //!   pair               - pair as Owner (prompts for NFC tap)
 //!   pair-driver        - pair as Driver (experimental; may restrict functions)
 //!   keygen             - generate the BLE P-256 keypair (replaces tesla-keygen)
@@ -80,8 +87,18 @@
 //!   0 success (for session-info: a token was printed)
 //!   1 invalid usage
 //!   2 config error (missing VIN, missing key file)
-//!   3 BLE error (scan/connect/handshake failed)
-//!   4 action rejected by car (returns the fault code as stderr line)
+//!   3 BLE error (scan/connect/handshake failed, timeout, daemon error)
+//!   4 the car refused the command (`car refused the command: <reason>`
+//!     on stderr), or a legacy "fault code" error
+//!
+//! Every command's reply is checked. A command the car refused exits 4
+//! with `car refused the command: <reason>` on stderr, over the daemon or
+//! direct BLE alike (the API and the keep-awake scripts key on that text;
+//! the exit code lets a caller tell a refusal from a BLE failure without
+//! parsing it). Replies meaning "already in that
+//! state" (already_set, is_charging, ...) count as success. A verb with a
+//! result line (sentry-ensure, wake-if-asleep, manual-precondition-start's
+//! `manual_precon_status=<Idle|Heating|KeepHot>`) prints it on stdout.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -90,6 +107,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use sentryusb_tesla_ble::{
     actions::{self, ActionPayload},
+    command,
     keys::KeyPair,
     manager::{PairingStatus, PersistentSession},
     pairing::PairingRole,
@@ -119,7 +137,7 @@ async fn main() -> ExitCode {
         Some(v) => v,
         None => {
             eprintln!(
-                "usage: sentryusb-ble-action <wake|sentry-on|sentry-off|charge-port-open|charge-port-close|keep-accessory-on|keep-accessory-off|charge-start|charge-stop|set-charging-amps:N|set-charge-limit:N|climate-on|climate-off|climate-set-temp:C|precondition-max-on|precondition-max-off|manual-precondition-start|manual-precondition-stop|session-info|drive-state|sentry-state|sleep-state|pair|pair-driver|keygen>"
+                "usage: sentryusb-ble-action <wake|sentry-on|sentry-off|charge-port-open|charge-port-close|keep-accessory-on|keep-accessory-off|charge-start|charge-stop|set-charging-amps:N|set-charge-limit:N|climate-on|climate-off|climate-set-temp:C|precondition-max-on|precondition-max-off|manual-precondition-start|manual-precondition-stop|wake-if-asleep|sentry-ensure|session-info|drive-state|sentry-state|sleep-state|pair|pair-driver|keygen>"
             );
             return ExitCode::from(1);
         }
@@ -148,6 +166,14 @@ async fn main() -> ExitCode {
         return run_keygen();
     }
 
+    // Turning Sentry off through SentryUSB (Home Assistant, the dashboard,
+    // awake_stop) ends the keep-awake Sentry hold, on the daemon and the
+    // direct-BLE path alike, so neither the sampler nor the no-daemon hold
+    // loop turns it straight back on.
+    if verb == "sentry-off" {
+        command::release_sentry_hold_at(Path::new(command::SENTRY_HOLD_FLAG));
+    }
+
     // Try the IPC fast-path first. If the telemetry daemon is up,
     // it'll service the action via its already-warm session and
     // return in <300ms — without competing for the BLE slot. If the
@@ -155,8 +181,11 @@ async fn main() -> ExitCode {
     // (daemon crashed), fall back to direct BLE so users without
     // the telemetry daemon keep working.
     match try_via_ipc(verb.as_str()).await {
-        Ok(()) => {
+        Ok(payload) => {
             info!("action via daemon IPC: {} OK", verb);
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
             return ExitCode::SUCCESS;
         }
         Err(IpcError::Unavailable(reason)) => {
@@ -173,26 +202,41 @@ async fn main() -> ExitCode {
             // else). These would also fail on the direct path, so
             // exit with the error rather than thrashing the radio.
             error!("daemon refused action: {}", msg);
-            return ExitCode::from(3);
+            return if msg.contains(command::REFUSED_PREFIX) {
+                ExitCode::from(4)
+            } else {
+                ExitCode::from(3)
+            };
         }
     }
 
-    let action = match actions::parse_verb(verb.as_str()) {
-        Ok(action) => action,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
+    let action = if command::is_keep_awake_verb(&verb) {
+        None
+    } else {
+        match actions::parse_verb(verb.as_str()) {
+            Ok(action) => Some(action),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
         }
     };
 
     match run(verb.as_str(), action).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(payload) => {
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             error!("{e:#}");
             // Map error categories to distinct exit codes so
             // awake_start can choose to retry vs log-and-skip.
             let msg = format!("{e:#}");
-            if msg.contains("config") || msg.contains("TESLA_BLE_VIN") || msg.contains("key file")
+            if command::refusal_reason(&e).is_some() {
+                ExitCode::from(4)
+            } else if msg.contains("config") || msg.contains("TESLA_BLE_VIN") || msg.contains("key file")
             {
                 ExitCode::from(2)
             } else if msg.contains("fault code") {
@@ -218,7 +262,7 @@ enum IpcError {
 /// Connect to the telemetry daemon's Unix socket, send the verb,
 /// read the response. Tight timeouts on every step so a hung
 /// daemon doesn't make us wait minutes before falling back.
-async fn try_via_ipc(verb: &str) -> Result<(), IpcError> {
+async fn try_via_ipc(verb: &str) -> Result<String, IpcError> {
     // Connect with a 1s timeout. The daemon either accepts
     // immediately (it's already in its accept() loop) or doesn't
     // exist — any failure means "not available, fall back."
@@ -272,7 +316,9 @@ async fn try_via_ipc(verb: &str) -> Result<(), IpcError> {
         Ok(Ok(_)) => {
             let line = line.trim();
             if line == "OK" {
-                Ok(())
+                Ok(String::new())
+            } else if let Some(payload) = line.strip_prefix("OK ") {
+                Ok(payload.trim().to_string())
             } else if let Some(rest) = line.strip_prefix("ERR ") {
                 Err(IpcError::DaemonRejected(rest.to_string()))
             } else {
@@ -428,7 +474,7 @@ async fn run_session_info() -> ExitCode {
 /// Exit codes: 0 request delivered, 2 config/key error, 3 BLE/slot error.
 async fn run_pair(role: PairingRole) -> ExitCode {
     match try_via_ipc(role.pair_verb()).await {
-        Ok(()) => {
+        Ok(_) => {
             println!("OK");
             info!("add-key-request delivered via daemon IPC — tap your card on the console");
             return ExitCode::SUCCESS;
@@ -673,13 +719,12 @@ async fn state_query_via_ipc(verb: &str) -> Result<String, IpcError> {
     }
 }
 
-async fn run(verb: &str, action: ActionPayload) -> Result<()> {
+async fn run(verb: &str, action: Option<ActionPayload>) -> Result<String> {
     let (vin, adapter) = load_config()?;
     info!(
-        "sentryusb-ble-action: verb={} domain={:?} inner={} bytes vin={}…{}",
+        "sentryusb-ble-action: verb={} domain={:?} vin={}…{}",
         verb,
-        action.domain,
-        action.inner.len(),
+        action.as_ref().map(|a| a.domain),
         &vin[..3],
         &vin[vin.len() - 4..]
     );
@@ -689,34 +734,22 @@ async fn run(verb: &str, action: ActionPayload) -> Result<()> {
     let session = PersistentSession::start(keypair, vin, adapter);
 
     // One-shot — wrap in an outer timeout so the script doesn't hang
-    // indefinitely if the car never advertises.
-    let user_command = actions::wakes_car_first(verb);
+    // indefinitely if the car never advertises. The reply is checked for
+    // every verb: a command the car turned down (low battery, not
+    // supported, ...) fails with the car's own words.
     let send = async {
-        if user_command {
-            session.send_action_waking(action).await
-        } else {
-            session.send_action(action).await
+        match action {
+            Some(action) => command::run_action(&session, verb, action).await,
+            None => command::run_keep_awake_verb(&session, verb).await,
         }
     };
     let resp = tokio::time::timeout(Duration::from_secs(60), send)
         .await
-        .context("BLE action timed out after 60s")?;
+        .context("BLE action timed out after 60s");
     session.shutdown().await;
-
-    match resp {
-        Ok(bytes) => {
-            // A user command the car turned down (low battery, not
-            // supported, ...) fails with the car's own words.
-            if user_command {
-                if let Some(reason) = sentryusb_tesla_ble::responses::action_refusal(&bytes) {
-                    anyhow::bail!("car refused the command: {reason}");
-                }
-            }
-            info!("action OK; decrypted response = {} bytes", bytes.len());
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    let payload = resp??;
+    info!("action OK (car confirmed): {verb}");
+    Ok(payload)
 }
 
 /// Read TESLA_BLE_VIN and (optionally) BLE_ADAPTER from sentryusb.conf.

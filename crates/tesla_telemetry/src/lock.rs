@@ -23,11 +23,20 @@ const KEEP_AWAKE_ORPHAN_GRACE_SECS: i64 = 60;
 const ARCHIVE_STATUS_PATH: &str = "/tmp/archive_status.json";
 const ARCHIVE_STATUS_FRESH_SECS: u64 = 120;
 
-/// PID file written by the Case-3 keep-awake nudge loop in awake_start.
+/// PID file of awake_start's background keep-awake loop (the Case-3 loop, or
+/// the Case-1/2 Sentry hold loop when the telemetry daemon isn't running).
 const NUDGE_PID_FILE: &str = "/tmp/keep_awake_nudge_pid";
 
 /// Must match `KEEP_AWAKE_WANTED_FLAG` in `drives_handler.rs`.
 const WEBUI_WANTED_FLAG: &str = "/tmp/keep_awake_webui_wanted";
+
+/// Sentry-hold flag. `run/awake_start` writes it when it turns Sentry Mode
+/// on over BLE for keep-awake (SENTRY_CASE 1/2); `run/awake_stop` removes it
+/// before turning Sentry off, and the daemon removes it when the owner sends
+/// `sentry-off` through SentryUSB. While it exists (and keep-awake is in
+/// effect) the sampler keeps Sentry Mode on. Must match `SENTRY_HOLD_FLAG`
+/// in awake_start/awake_stop.
+pub const SENTRY_HOLD_FLAG: &str = "/tmp/keep_awake_sentry_hold";
 
 /// Attempts ownership. The stale check and write are not one atomic operation.
 pub fn try_acquire(owner: &str) -> Result<bool> {
@@ -206,6 +215,51 @@ fn is_webui_keep_awake_wanted_at(flag_path: &Path) -> bool {
     flag_path.exists()
 }
 
+/// Whether keep-awake asked the sampler to hold Sentry Mode on. A flag nobody
+/// refreshed for the 24 h stale-lock age is ignored (a crashed awake_stop
+/// can't pin Sentry on forever); while the hold is in effect the sampler
+/// ([`refresh_sentry_hold`]) and the no-daemon hold loop in awake_start
+/// refresh it, so a keep-awake longer than a day keeps holding Sentry.
+pub fn sentry_hold_requested() -> bool {
+    sentry_hold_requested_at(Path::new(SENTRY_HOLD_FLAG))
+}
+
+fn sentry_hold_requested_at(flag: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(flag) else {
+        return false;
+    };
+    meta.modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_none_or(|age| age.as_secs() < STALE_AFTER_SECS as u64)
+}
+
+/// Bump the hold flag's mtime, if it still exists (never recreates it: a
+/// flag removed by awake_stop or a sentry-off stays removed).
+pub fn refresh_sentry_hold() {
+    refresh_sentry_hold_at(Path::new(SENTRY_HOLD_FLAG));
+}
+
+fn refresh_sentry_hold_at(flag: &Path) {
+    let file = match std::fs::OpenOptions::new().append(true).open(flag) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            warn!("could not open {} to refresh it: {e}", flag.display());
+            return;
+        }
+    };
+    if let Err(e) = file.set_modified(SystemTime::now()) {
+        warn!("could not refresh {}: {e}", flag.display());
+    }
+}
+
+/// The owner turned Sentry off through SentryUSB: stop holding it on until
+/// keep-awake starts again.
+pub fn release_sentry_hold() {
+    sentryusb_tesla_ble::command::release_sentry_hold_at(Path::new(SENTRY_HOLD_FLAG));
+}
+
 /// Combines archive, nudge-loop, and in-process keep-awake signals.
 pub fn keep_awake_requested() -> bool {
     is_archive_active()
@@ -345,5 +399,34 @@ mod tests {
         assert!(is_webui_keep_awake_wanted_at(&flag));
         std::fs::remove_file(&flag).unwrap();
         assert!(!is_webui_keep_awake_wanted_at(&flag));
+    }
+
+    #[test]
+    fn sentry_hold_flag_presence_and_staleness() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("keep_awake_sentry_hold");
+        assert!(!sentry_hold_requested_at(&flag));
+        std::fs::write(&flag, b"").unwrap();
+        assert!(sentry_hold_requested_at(&flag));
+        let old = SystemTime::now() - std::time::Duration::from_secs(STALE_AFTER_SECS as u64 + 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&flag)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(!sentry_hold_requested_at(&flag), "a day-old flag is stale");
+        // Refreshing it while the hold lasts keeps it in effect.
+        refresh_sentry_hold_at(&flag);
+        assert!(sentry_hold_requested_at(&flag), "a refreshed flag holds");
+        // A removed flag is never recreated by a refresh.
+        std::fs::remove_file(&flag).unwrap();
+        refresh_sentry_hold_at(&flag);
+        assert!(!flag.exists());
+    }
+
+    #[test]
+    fn hold_flag_path_matches_the_ble_helper() {
+        assert_eq!(SENTRY_HOLD_FLAG, sentryusb_tesla_ble::command::SENTRY_HOLD_FLAG);
     }
 }

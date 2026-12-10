@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod auth;
 pub mod body_controller;
+pub mod command;
 pub mod correlate;
 pub mod crypto;
 pub mod gatt;
@@ -16,6 +17,7 @@ pub mod schedules;
 pub mod session;
 pub mod state_query;
 pub mod transport;
+pub mod trust;
 
 // prost-generated code; lint the hand-written crate only.
 #[allow(clippy::all)]

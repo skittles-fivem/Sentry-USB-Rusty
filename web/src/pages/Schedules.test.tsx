@@ -14,6 +14,7 @@ const WINTER = {
   status: {
     state: "waiting", mqtt: "connected", mqttDetail: null, packTempMinC: 11, packTempMaxC: 13, tempAgeSecs: 30, canLive: true,
     inWindow: true, pluggedIn: true, heating: false, heatingMethod: null, heatingSince: null, lastAction: null, lastActionAt: null, lastError: null,
+    manualPreconStatus: null, manualPreconStatusAt: null,
   },
 }
 

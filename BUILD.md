@@ -405,6 +405,67 @@ If an automatic-update recovery record is damaged, automatic installation stays
 blocked. An explicitly requested manual update preserves that record for diagnosis
 and can repair the installation.
 
+### Keep-awake and Tesla BLE commands
+
+Keep-awake never sends `charge-port-close` (it kept a parked car up only as a
+side effect, recorded nothing, and shut the charge port on anyone about to
+plug in), and Tessie keep-awake uses Tessie's wake command instead of its
+close-charge-port command. Keep Accessory Power is used only to keep the Pi
+powered, never as keep-awake. `charge-port-close` remains a normal command for
+Home Assistant and the charging page.
+
+- `SENTRY_CASE` 1/2 with BLE: `run/awake_start` turns Sentry Mode on and writes
+  `/tmp/keep_awake_sentry_hold`. While keep-awake lasts, the telemetry sampler
+  (`crates/tesla_telemetry/src/keep_awake.rs`) reads Sentry every minute and turns
+  it back on whenever it reads Off, including when the car or the Tesla app turned it
+  off. `awake_stop` removes the flag before turning Sentry off; an owner's
+  `sentry-off` through SentryUSB (Home Assistant, dashboard) also removes it. Without
+  the telemetry daemon, a background `sentryusb-ble-action sentry-ensure` loop does
+  the same every 2 minutes (it refreshes the flag; the sampler refreshes it too, so
+  a keep-awake longer than the flag's 24 h crash guard keeps holding). Every
+  `sentry-off` releases the hold before it is sent, on the daemon and the direct-BLE
+  path alike; `sentry-ensure` re-checks the flag before it sends, and `awake_stop`
+  kills the loop with its children before its own `sentry-off`.
+- `SENTRY_CASE` 3 with BLE: no Sentry. The sampler's Active polling keeps the car
+  up; when polls fail it checks the body controller and wakes a sleeping car.
+  Without the daemon, `sentryusb-ble-action wake-if-asleep` runs every 2 minutes.
+  This is best effort only (a polled, parked car stays up for a median of about
+  12 minutes on recent car software, and a car that sleeps cuts USB power before it
+  can be woken): `awake_start` logs a warning each time and pushes it once
+  (`/mutable/sentryusb-ble-case3-warned`), and the wizard and Settings show it next
+  to case 3. Tessie case 3 uses `POST /{vin}/wake` (waits up to 90 s, `result` checked).
+- Recovery: a failed command wakes the car (VCSEC), waits for AWAKE, and retries;
+  the second failure also forces a reconnect; retries back off 30 s → 5 min; the
+  `keep_awake_failure` push goes out only from the third failure, at most every
+  10 minutes. A refusal is logged and pushed as a refusal (with the car's reason,
+  once per distinct reason until Sentry is held on again) and retried after 10, 20,
+  40, then every 60 minutes. The no-daemon hold loop rate-limits the same way.
+- Every command's reply is checked, on every path (CLI, daemon socket, sampler,
+  Keep Accessory Power). A refused command fails with
+  `car refused the command: <reason>` (exit 4; exit 3 is a BLE failure); "already in that state" replies
+  count as success. VCSEC replies are checked as `FromVCSECMessage`.
+- The car's SessionInfo (handshake and mid-session refresh) is checked for an
+  HMAC tag computed as Tesla's `vehicle-command` does (`SessionInfoHMAC`):
+  HMAC-SHA256 keyed with HMAC-SHA256(K, "session info") over the TLV metadata
+  (signature type HMAC, VIN, challenge = the echoed request UUID, omitted when the
+  car doesn't echo one; a value over 255 bytes or an echoed UUID that isn't 16 bytes
+  is refused) and the SessionInfo bytes. The vectors in `crypto.rs` are self-derived
+  from the reference algorithm, not captured from a car, so enforcement is per car
+  (`crates/tesla_ble/src/trust.rs`, `/mutable/sentryusb-ble-trust.json`): until a
+  car's tag has verified once, a mismatch is only logged as a warning; from then on
+  an unauthenticated SessionInfo is discarded. The tag binds the SessionInfo to the
+  VIN and request but does not by itself stop a device in range that answers with
+  its own key (the reference has the same property), so the car's public key per
+  domain is also pinned on disk after the first signed round trip (trust on first
+  use): a SessionInfo naming another key is refused with a "re-pair to reset" error,
+  and re-pairing (the add-key request) clears the pin.
+- `manual-precondition-start` first reads the car's charge state (bounded to 10 s)
+  and refuses locally when `manual_precon_supported` or `manual_precon_allowed` is
+  false (fields 731429/731430, numbers from @teslemetry/tesla-protocol 6.3.2, not yet
+  confirmed on a car). Absent fields or a slow read don't block the start. The
+  `manual_precon_status` it prints is read after the car accepted the start;
+  winter precondition allows that helper run 70 s.
+
 ### Home Assistant API
 
 The Home Assistant integration

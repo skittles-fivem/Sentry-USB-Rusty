@@ -446,10 +446,23 @@ export CAM_SIZE=40G
 #
 #     >>>> IMPORTANT: Verify your in-car Sentry Mode is set to OFF.
 #
+#          With BLE (cases 1 and 2), SentryUSB HOLDS Sentry Mode on while
+#          archiving or keeping the car awake: if the car or the Tesla app
+#          turns Sentry off, SentryUSB turns it back on (the car's reply is
+#          checked, and it wakes the car first if it fell asleep). Turning
+#          Sentry off through SentryUSB (Home Assistant, the dashboard) ends
+#          the hold until the next archive. This is the method for 24-hour
+#          footage: Sentry Mode is what records.
+#
 #  Case 3: [Compatible with Tessie, BLE, or Webhook]
 #
-#          Sentry Mode is not used by SentryUSB. Instead a periodic command is
-#          sent to the car to keep it awake.
+#          Sentry Mode is not used by SentryUSB, and nothing is recorded.
+#          SentryUSB tries to keep the car awake while archiving: over BLE by
+#          polling the car and waking it if it falls asleep (best effort: a
+#          car that sleeps mid-archive cuts USB power before it can be woken;
+#          use case 1/2 for reliable keep-awake); with Tessie by its wake
+#          command; with a webhook by a periodic "nudge". (It no longer sends
+#          "close charge port", which shut the port on anyone plugging in.)
 #
 # Provide your use case here:
 #export SENTRY_CASE=1

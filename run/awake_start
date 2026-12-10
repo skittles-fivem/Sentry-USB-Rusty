@@ -284,26 +284,140 @@ else
   }
 
   # When the sampler is handling keep-awake, the bash loop's own log line
-  # is purely a "not my job this cycle" marker — the actual nudge success
-  # or failure is logged by the sampler in its own journal. Field tester
-  # confusion ("why does it keep delegating every 5 minutes?") motivated
-  # appending the sampler's most-recent result so the bash line tells the
-  # full story in one place. Returns "sent", "failed (1/3)" etc., or
-  # empty if there's no recent sampler keep-awake line (sampler down,
-  # not nudging this window, etc.).
+  # is purely a "not my job this cycle" marker — the actual keep-awake
+  # result is logged by the sampler in its own journal (see
+  # crates/tesla_telemetry/src/keep_awake.rs). Appending the sampler's
+  # most recent result makes the bash line tell the full story in one
+  # place. Prints e.g. "Sentry Mode held on", "car refused Sentry Mode on:
+  # <reason>", or nothing when there's no recent sampler keep-awake line.
   function sampler_last_nudge_status {
     local line
-    line=$(journalctl -u sentryusb-telemetry --since "2 min ago" --no-pager 2>/dev/null \
-             | grep -E "keep-awake: .*nudge (sent|failed)" | tail -1)
-    if [[ "$line" == *"nudge sent"* ]]; then
-      echo "sent"
-    elif [[ "$line" =~ nudge\ failed\ \(attempt\ ([0-9]+/[0-9]+) ]]; then
-      echo "failed (${BASH_REMATCH[1]})"
-    fi
+    line=$(journalctl -u sentryusb-telemetry --since "10 min ago" --no-pager 2>/dev/null \
+             | grep -E "keep-awake: (Sentry Mode held on|Sentry Mode was off|car refused Sentry Mode on|car was asleep|failed after waking)" | tail -1)
+    line="${line##*keep-awake: }"
+    echo "${line%% (*}"
+  }
+
+  # Sentry hold flag: while it exists and keep-awake is in effect, the
+  # telemetry sampler keeps Sentry Mode on (turning it back on whenever it
+  # reads Off). Written below when BLE turns Sentry on for SENTRY_CASE 1/2;
+  # removed by awake_stop before it turns Sentry off, and by the sampler
+  # when the owner turns Sentry off through SentryUSB. Must match
+  # SENTRY_HOLD_FLAG in crates/tesla_telemetry/src/lock.rs and awake_stop.
+  SENTRY_HOLD_FLAG="/tmp/keep_awake_sentry_hold"
+
+  # The car's own reason when a sentryusb-ble-action output says the car
+  # refused the command (`car refused the command: <reason>`); empty
+  # otherwise. Every command's reply is checked by the helper.
+  function ble_refusal_reason {
+    local out="$1"
+    case "$out" in
+      *"car refused the command: "*)
+        out="${out#*car refused the command: }"
+        echo "${out%%$'\n'*}"
+        ;;
+    esac
+  }
+
+  # Stop the background keep-awake task (nudge or Sentry hold loop) named
+  # in the PID file, with its children: a plain `kill` of the loop's
+  # subshell would leave a running sentryusb-ble-action behind, which can
+  # still turn Sentry on after the hold ended. Must match awake_stop.
+  function stop_keep_awake_task {
+    local pid_file="$1" pid pids p kids i st
+    [ -e "$pid_file" ] || return 0
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    rm -f "$pid_file"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    pids="$pid"
+    kids="$pid"
+    while [ -n "${kids// /}" ]; do
+      # shellcheck disable=SC2086 # word splitting of the PID list is intended
+      kids=$(for i in $kids; do pgrep -P "$i" 2>/dev/null || true; done | tr '\n' ' ')
+      pids="$pids $kids"
+    done
+    # The loop and all its descendants at once, then wait for them to go.
+    # shellcheck disable=SC2086 # word splitting of the PID list is intended
+    kill $pids 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      p=""
+      for i in $pids; do
+        st=$(ps -o stat= -p "$i" 2>/dev/null || true)
+        # Gone, or a zombie waiting to be reaped: done.
+        [ -n "$st" ] && [ "${st#Z}" = "$st" ] && p="$p $i"
+      done
+      [ -z "$p" ] && return 0
+      sleep 0.5
+    done
+    # shellcheck disable=SC2086
+    kill -9 $p 2>/dev/null || true
+  }
+
+  # Sentry hold without the telemetry daemon (BLE telemetry off, or the
+  # daemon down): every 2 minutes, `sentry-ensure` reads Sentry Mode and
+  # turns it back on if it's off, waking the car first if it fell asleep
+  # (and sends nothing if the hold flag was removed meanwhile). Defers to
+  # the sampler whenever its socket is up (it holds Sentry in-band). Runs
+  # in the background; awake_stop kills it (and its children).
+  #
+  # Pushes are rate-limited like the sampler's (keep_awake.rs): a refusal
+  # once per distinct reason until Sentry is held on again, a failure at
+  # most once per 10 minutes and only from the third in a row. Waits grow:
+  # refusals 10, 20, 40, then every 60 min; failures 30 s, 60 s, 120 s,
+  # 240 s, then every 300 s.
+  function sentry_hold_loop {
+    local fails=0 refusals=0 out reason wait now
+    local last_fail_push="" last_refusal_reason=""
+    while [ -e "$SENTRY_HOLD_FLAG" ]
+    do
+      # Refresh the flag so a keep-awake longer than a day keeps holding
+      # (the sampler ignores a flag nobody refreshed for 24 h). Never
+      # recreates a removed flag.
+      touch -c "$SENTRY_HOLD_FLAG" 2>/dev/null || true
+      wait=120
+      if [[ -S /tmp/sentryusb-telemetry.sock ]]
+      then
+        fails=0
+      elif out=$(/root/bin/sentryusb-ble-action sentry-ensure 2>&1)
+      then
+        fails=0
+        refusals=0
+        last_refusal_reason=""
+        if [[ "$out" == *Enabled* ]]; then
+          log "Tesla BLE: Sentry Mode was off; turned it back on (car confirmed) [$(nudge_label)]."
+        fi
+      else
+        reason=$(ble_refusal_reason "$out")
+        if [ -n "$reason" ]; then
+          fails=0
+          refusals=$((refusals+1))
+          wait=$(( 600 << (refusals > 3 ? 3 : refusals - 1) ))
+          [ "$wait" -gt 3600 ] && wait=3600
+          log "Tesla BLE: car refused Sentry Mode on: $reason [$(nudge_label)]. Trying again in $((wait/60)) min."
+          if [ "$reason" != "$last_refusal_reason" ]; then
+            /root/bin/send-push-message "${NOTIFICATION_TITLE:-SentryUSB}:" \
+              "Tesla BLE: The car refused to turn Sentry Mode on: $reason. Footage may not be recorded." "" "keep_awake_failure" "Tesla BLE: The car refused Sentry Mode. Footage may not be recorded." || true
+            last_refusal_reason="$reason"
+          fi
+        else
+          fails=$((fails+1))
+          wait=$(( 30 << (fails > 5 ? 4 : fails - 1) ))
+          [ "$wait" -gt 300 ] && wait=300
+          log "Tesla BLE: Sentry hold failed after waking the car ($fails in a row, next try in ${wait}s): $out"
+          now=$(date +%s)
+          if [ "$fails" -ge 3 ] && { [ -z "$last_fail_push" ] || [ $((now - last_fail_push)) -ge 600 ]; }; then
+            /root/bin/send-push-message "${NOTIFICATION_TITLE:-SentryUSB}:" \
+              "Tesla BLE: Keep awake failed after waking the car and retrying. $out" "" "keep_awake_failure" "Tesla BLE: Could not keep the car awake. Archiving may be interrupted." || true
+            last_fail_push=$now
+          fi
+        fi
+      fi
+      sleep "$wait"
+    done
   }
 
   function nudge {
-    local retry=1
+    local retry=1 nudge_interval=300
 
     # Send a notification when the final nudge attempt fails
     function notify_nudge_failure {
@@ -316,16 +430,25 @@ else
     while true
     do
       if [[ -n "${TESSIE_API_TOKEN:+x}" ]]
-      # Use Tessie API to nudge the car
+      # Use Tessie API to nudge the car: its wake command. (It used to close
+      # the charge port, which shut the port on anyone about to plug in.)
       then
-        http_response=$(curl -s --connect-timeout 10 --max-time 30 -w "%{http_code}" \
+        # POST /{vin}/wake (developer.tessie.com/reference/wake) answers
+        # {"result":true} once the car is awake, or false after its own
+        # 90 s timeout: allow for that, and check the result, not just 200.
+        http_response=$(curl -s -X POST --connect-timeout 10 --max-time 100 -w "%{http_code}" \
           -H "Authorization: Bearer $TESSIE_API_TOKEN" \
           -H "Accept: application/json" \
           -H "User-Agent: github.com/Sentry-Six/Sentry-USB-Rusty" \
-          "https://api.tessie.com/$TESSIE_VIN/command/close_charge_port")
+          "https://api.tessie.com/$TESSIE_VIN/wake")
 
-        # Extract HTTP status code
+        # Extract HTTP status code and body
         http_status="${http_response: -3}"
+        response_body="${http_response:0:${#http_response}-3}"
+        if [ "$http_status" = "200" ] && [ "$(jq -r '.result // empty' 2>/dev/null <<<"$response_body")" != "true" ]
+        then
+          http_status="wake-false"
+        fi
 
         # Check if HTTP status code is not 200 (OK)
         if [ "$http_status" != "200" ]
@@ -338,9 +461,11 @@ else
             408) nudge_reason="Command timed out (Tesla Fleet API). Vehicle may be asleep or out of range." ;;
             429) nudge_reason="Too many requests. Rate limited." ;;
             500|502|503) nudge_reason="Tessie server error." ;;
+            wake-false) nudge_reason="Tessie answered but the car did not wake within 90 s. Response: $response_body" ;;
+            000) nudge_reason="No answer from Tessie within 100 s." ;;
             *)   nudge_reason="Check API token and VIN. Car may be offline or asleep." ;;
           esac
-          log "Tessie: Failed to send nudge (HTTP $http_status). $nudge_reason"
+          log "Tessie: Failed to wake the car ($http_status). $nudge_reason"
           if [ "$retry" -lt "3" ]
           then
             log "Tessie: Retrying after 30s (attempt $((retry+1))/3)..."
@@ -353,61 +478,56 @@ else
             break
           fi
         else
-          log "Tessie: Nudge OK [$(nudge_label)] (charge port close command sent)."
+          log "Tessie: Nudge OK [$(nudge_label)] (car confirmed awake)."
         fi
       fi
 
       if [[ -n "${TESLA_BLE_VIN:+x}" ]] && ble_is_enabled
       # use Tesla BLE API to nudge the car
       then
-        # Sampler-delegated path (task #336). When the sampler's IPC
-        # socket is up, the sampler is emitting `charge-port-close` itself
-        # at the end of each active tick on its already-held PersistentSession
-        # — see "Sampler keep-awake CPC dispatch" in tesla_telemetry/src/main.rs.
-        # No flag gate any more (the previous BLE_KEEP_AWAKE_VIA_SAMPLER 4-value
-        # opt-in was removed in #336 after the on-vehicle Phase 4 test showed
-        # the sampler-emit path is structurally better — it reuses a verified-
-        # warm session instead of triggering a fresh scan-and-connect that races
-        # AIC8800 HCI gaps). The legacy spawned-action path below stays as the
-        # fallback for when the sampler is down (boot, crash recovery, manual
-        # stop). Structured as if/elif (NOT if + `continue`) so the delegate
-        # branch falls through to the bottom-of-loop sleep instead of busy-
-        # looping the log line every tick.
+        # Keep-awake without Sentry Mode never sends charge-port-close (it
+        # kept the car up only as a side effect, recorded nothing, and shut
+        # the port on anyone about to plug in).
+        #
+        # Telemetry daemon up: its Active polling keeps the car awake while
+        # keep-awake is in effect, and it wakes the car (then retries) if
+        # the polls start failing — see crates/tesla_telemetry/src/
+        # keep_awake.rs. This loop only logs. Structured as if/elif (NOT
+        # if + `continue`) so the delegate branch falls through to the
+        # bottom-of-loop sleep instead of busy-looping the log line.
         if [[ -S /tmp/sentryusb-telemetry.sock ]]
         then
           local _status _suffix
           _status="$(sampler_last_nudge_status)"
           _suffix=""
-          [[ -n "$_status" ]] && _suffix=" — last nudge: $_status"
+          [[ -n "$_status" ]] && _suffix=" — last: $_status"
           log "Tesla BLE: Keep-awake handled by telemetry sampler [$(nudge_label)]${_suffix}."
           retry=0
-        # In-process bluez-based BLE — see crates/tesla_ble. Reads
-        # VIN + BLE_ADAPTER from /root/sentryusb.conf, signs + sends one
-        # charge-port-close, exits. Sampler-down fallback only.
-        elif ! BLE_response=$(/root/bin/sentryusb-ble-action charge-port-close 2>&1)
+        # No daemon: `wake-if-asleep` confirms the car is awake (waking it
+        # and waiting for AWAKE if it fell asleep), then does one
+        # infotainment read, like a sampler poll. Every reply is checked.
+        elif ! BLE_response=$(/root/bin/sentryusb-ble-action wake-if-asleep 2>&1)
         then
-          # check false-negative BLE responses
-          if [[ ( "$BLE_response" != *"already closed"* ) && ( "$BLE_response" != *"cable connected"* ) ]]
+          log "Tesla BLE: Failed to keep the car awake. Response: $BLE_response"
+          if [ "$retry" -lt "3" ]
           then
-            # log error and retry
-            log "Tesla BLE: Failed to nudge the car. Response: $BLE_response"
-            if [ "$retry" -lt "3" ]
-            then
-              log "Tesla BLE: Retrying after 30s (attempt $((retry+1))/3)..."
-              retry=$((retry+1))
-              sleep 30
-              continue
-            else
-              log "Tesla BLE: Giving up after 3 attempts."
-              notify_nudge_failure "Tesla BLE" "BLE command failed. Response: $BLE_response"
-              break
-            fi
+            log "Tesla BLE: Retrying after 30s (attempt $((retry+1))/3)..."
+            retry=$((retry+1))
+            sleep 30
+            continue
           else
-            log "Tesla BLE: Nudge OK [$(nudge_label)] (charge port already closed/cable connected)."
+            log "Tesla BLE: Giving up after 3 attempts."
+            notify_nudge_failure "Tesla BLE" "Could not wake the car. Response: $BLE_response"
+            break
           fi
+        elif [[ "$BLE_response" == *Woken* ]]
+        then
+          log "Tesla BLE: Nudge OK [$(nudge_label)] (car was asleep; woke it)."
         else
-          log "Tesla BLE: Nudge OK [$(nudge_label)]."
+          log "Tesla BLE: Nudge OK [$(nudge_label)] (car awake)."
         fi
+        # Without the daemon nothing else polls the car: check every 2 min.
+        nudge_interval=120
 
       elif [[ -n "${KEEP_AWAKE_WEBHOOK_URL:+x}" ]]
       # Use webhook to send nudge message
@@ -447,7 +567,7 @@ else
         fi
       fi
 
-      sleep 300
+      sleep "$nudge_interval"
       retry=1
     done
   }
@@ -600,16 +720,40 @@ else
       elif [[ -n "${TESLA_BLE_VIN:+x}" ]] && ble_is_enabled
       # Use Tesla BLE API to enable Sentry Mode
       then
-        # In-process bluez-based BLE — see crates/tesla_ble. Same
-        # rationale as the charge-port-close call above: shared
-        # radio with the iOS GATT daemon instead of monopolizing it.
-        if /root/bin/sentryusb-ble-action sentry-on
+        # In-process bluez-based BLE — see crates/tesla_ble. The helper
+        # wakes a sleeping car first and checks the car's reply, so
+        # "enabled" below means the car confirmed it.
+        #
+        # Hold Sentry Mode on for as long as keep-awake lasts: the flag
+        # tells the telemetry sampler to turn Sentry back on whenever it
+        # reads Off (the car or the Tesla app may turn it off). Written
+        # before the first sentry-on so a refusal (e.g. low battery) is
+        # retried by the hold rather than given up on.
+        touch "$SENTRY_HOLD_FLAG"
+        if BLE_response=$(/root/bin/sentryusb-ble-action sentry-on 2>&1)
         then
-          log "Tesla BLE: Sentry Mode enabled [$(nudge_label)]."
+          log "Tesla BLE: Sentry Mode enabled (car confirmed) [$(nudge_label)]. Holding it on while keep-awake lasts."
         else
-          log "Tesla BLE: Failed to enable Sentry Mode [$(nudge_label)]."
-          /root/bin/send-push-message "${NOTIFICATION_TITLE:-SentryUSB}:" \
-            "Tesla BLE: Failed to enable Sentry Mode via BLE." "" "keep_awake_failure" "Tesla BLE: Could not enable Sentry Mode. Archiving may be interrupted." || true
+          ble_reason=$(ble_refusal_reason "$BLE_response")
+          if [ -n "$ble_reason" ]
+          then
+            log "Tesla BLE: car refused Sentry Mode on: $ble_reason [$(nudge_label)]."
+            /root/bin/send-push-message "${NOTIFICATION_TITLE:-SentryUSB}:" \
+              "Tesla BLE: The car refused to turn Sentry Mode on: $ble_reason. Footage may not be recorded." "" "keep_awake_failure" "Tesla BLE: The car refused Sentry Mode. Footage may not be recorded." || true
+          else
+            log "Tesla BLE: Failed to enable Sentry Mode [$(nudge_label)]. Response: $BLE_response"
+            /root/bin/send-push-message "${NOTIFICATION_TITLE:-SentryUSB}:" \
+              "Tesla BLE: Failed to enable Sentry Mode via BLE. $BLE_response" "" "keep_awake_failure" "Tesla BLE: Could not enable Sentry Mode. Archiving may be interrupted." || true
+          fi
+        fi
+        # Without the telemetry daemon, hold Sentry from a background loop
+        # (one at a time; awake_stop kills it).
+        if [[ ! -S /tmp/sentryusb-telemetry.sock ]]
+        then
+          pid_file="/tmp/keep_awake_nudge_pid"
+          stop_keep_awake_task "$pid_file"
+          sentry_hold_loop &
+          echo $! > "$pid_file"
         fi
       elif [[ -n "${KEEP_AWAKE_WEBHOOK_URL:+x}" ]]
       # Use webhook to send start command
@@ -647,10 +791,7 @@ else
       # Kill any existing loop first to prevent BLE contention when multiple
       # callers (archiveloop, webui) both request keep-awake.
       pid_file="/tmp/keep_awake_nudge_pid"
-      if [ -e "$pid_file" ]; then
-        kill "$(cat "$pid_file")" 2>/dev/null || true
-        rm -f "$pid_file"
-      fi
+      stop_keep_awake_task "$pid_file"
       # Clean up legacy per-caller PID files from older versions
       for pf in /tmp/keep_awake_archive_pid /tmp/keep_awake_webui_pid /tmp/keep_awake_task_pid; do
         if [ -e "$pf" ]; then
@@ -658,6 +799,21 @@ else
           rm -f "$pf"
         fi
       done
+      # Over BLE, case 3 can't hold a parked car awake: nothing but the
+      # telemetry polls (or, without the daemon, a check every 2 minutes)
+      # keeps it up, and a car that dozes off has already cut USB power by
+      # the time a failed poll wakes it. Say so (log every time, push once).
+      if [[ -n "${TESLA_BLE_VIN:+x}" ]] && ble_is_enabled && [[ -z "${TESSIE_API_TOKEN:+x}" ]]
+      then
+        log "Tesla BLE: WARNING: keep-awake without Sentry Mode (SENTRY_CASE=3) is best effort over BLE. The car may sleep mid-archive (USB power drops). Use SENTRY_CASE 1 or 2 (Sentry Mode held on) for reliable keep-awake."
+        case3_marker="/mutable/sentryusb-ble-case3-warned"
+        if [ -d /mutable ] && [ ! -e "$case3_marker" ]
+        then
+          /root/bin/send-push-message "${NOTIFICATION_TITLE:-SentryUSB}:" \
+            "Tesla BLE: Keep-awake without Sentry Mode can't keep a parked car awake through a long archive over Bluetooth; the car may sleep and cut USB power mid-copy. Sentry Mode keep-awake (case 1 or 2) is the reliable method. You'll only see this once." "" "keep_awake_failure" "Tesla BLE: Keep-awake without Sentry Mode is best effort." || true
+          touch "$case3_marker" 2>/dev/null || true
+        fi
+      fi
       log "Starting background task to keep car awake."
       nudge &
       echo $! > "$pid_file"

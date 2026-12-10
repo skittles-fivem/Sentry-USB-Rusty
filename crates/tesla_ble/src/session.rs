@@ -8,9 +8,10 @@ use rand::Rng;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
+use crate::crypto::{SessionKey, derive_session_key};
 use crate::gatt::Connection;
 use crate::keys::KeyPair;
-use crate::proto::signatures::{SessionInfo, SessionInfoStatus};
+use crate::proto::signatures::{SessionInfo, SessionInfoStatus, signature_data};
 use crate::proto::universal_message::{
     Destination, Domain, RoutableMessage, SessionInfoRequest, destination,
     routable_message,
@@ -35,6 +36,27 @@ pub enum SessionError {
          re-pair from the SentryUSB UI and tap your card on the center console"
     )]
     KeyNotPaired,
+    /// The car's SessionInfo carried no authentication tag, or its
+    /// HMAC tag didn't verify, once this car's tags are known to verify
+    /// (see `crate::trust`). Tesla's reference client
+    /// (vehicle-command `dispatcher.checkForSessionUpdate`,
+    /// `NewAuthenticatedSigner`) discards such a SessionInfo; so do we.
+    /// The tag binds the SessionInfo to our VIN and request; it does not
+    /// by itself stop a device in range that answers with its own key
+    /// (that's what the pinned car key, [`SessionError::VehicleKeyChanged`],
+    /// is for).
+    #[error("car's SessionInfo failed authentication: {0}")]
+    Unauthenticated(String),
+    /// The SessionInfo names a car public key other than the one pinned
+    /// for this VIN and domain (`crate::trust`). Either a device in range
+    /// is impersonating the car or the car's key really changed; re-pairing
+    /// resets the pin.
+    #[error(
+        "the car's {0:?} public key differs from the one this Pi pinned for it — \
+         refusing the session; if the car's key really changed (e.g. a module was \
+         replaced), re-pair from the SentryUSB UI to reset"
+    )]
+    VehicleKeyChanged(Domain),
     /// Any other handshake failure (decode error, transport error,
     /// unexpected payload shape). Carries the underlying anyhow chain
     /// so existing call sites that just bail/propagate don't lose
@@ -52,6 +74,131 @@ pub struct SessionInfoResponse {
     /// Raw SessionInfo proto bytes — keep for cache-file compat.
     pub raw: Vec<u8>,
     pub parsed: SessionInfo,
+    /// `uuid` of the request this answers (our SessionInfoRequest).
+    pub our_request_uuid: Vec<u8>,
+    /// `request_uuid` the car echoed in the reply (may be empty).
+    pub echoed_request_uuid: Vec<u8>,
+    /// `signature_data.session_info_tag.tag`, when the car sent one.
+    pub tag: Option<Vec<u8>>,
+}
+
+impl SessionInfoResponse {
+    /// The session key for this SessionInfo (ECDH with the key it names).
+    pub fn session_key(
+        &self,
+        our_secret: &p256::SecretKey,
+    ) -> std::result::Result<SessionKey, SessionError> {
+        Ok(derive_session_key(our_secret, &self.parsed.public_key)
+            .context("deriving session key")?)
+    }
+
+    /// Verify the car's HMAC tag over this SessionInfo under `key` (see
+    /// [`verify_session_info`]).
+    pub fn verify_tag(
+        &self,
+        key: &SessionKey,
+        vin: &[u8],
+    ) -> std::result::Result<(), SessionError> {
+        verify_session_info(
+            key,
+            vin,
+            self.domain,
+            &self.our_request_uuid,
+            &self.echoed_request_uuid,
+            &self.raw,
+            self.tag.as_deref(),
+        )
+    }
+
+    /// Derive the session key and verify the tag, strictly: the key is
+    /// returned only when the SessionInfo is authentic. (The manager applies
+    /// the per-car policy in `crate::trust` instead.)
+    pub fn authenticate(
+        &self,
+        our_secret: &p256::SecretKey,
+        vin: &[u8],
+    ) -> std::result::Result<SessionKey, SessionError> {
+        let key = self.session_key(our_secret)?;
+        self.verify_tag(&key, vin)?;
+        Ok(key)
+    }
+}
+
+/// The SessionInfoTag from a reply's `signature_data`, if present.
+pub fn session_info_tag(rm: &RoutableMessage) -> Option<Vec<u8>> {
+    let Some(routable_message::SubSigData::SignatureData(sd)) = rm.sub_sig_data.as_ref() else {
+        return None;
+    };
+    match sd.sig_type.as_ref()? {
+        signature_data::SigType::SessionInfoTag(t) => Some(t.tag.clone()),
+        _ => None,
+    }
+}
+
+/// Verify the car's SessionInfo tag the way Tesla's reference does
+/// (vehicle-command `NativeSession.SessionInfoHMAC`, checked with
+/// `hmac.Equal` in `NewAuthenticatedSigner` / `UpdateSignedSessionInfo`).
+///
+/// The challenge is the request UUID the car answered. The reference
+/// takes it from the reply's `request_uuid` (dispatcher
+/// `checkForSessionUpdate`), and rejects one that isn't 16 bytes; our
+/// correlation already rejects a reply whose non-empty `request_uuid`
+/// isn't ours, so when it's echoed it IS our UUID. When the car doesn't
+/// echo it (seen on the wire, see `crate::correlate`) the reference's
+/// challenge is nil, so its tag is computed with the challenge TLV
+/// omitted; we try that form first, for every domain, and also accept a
+/// tag over our own request UUID.
+///
+/// Never logs the key or the tag; on a mismatch it logs only the input
+/// lengths so a field report can tell which input differs.
+pub fn verify_session_info(
+    key: &SessionKey,
+    vin: &[u8],
+    domain: Domain,
+    our_request_uuid: &[u8],
+    echoed_request_uuid: &[u8],
+    encoded_info: &[u8],
+    tag: Option<&[u8]>,
+) -> std::result::Result<(), SessionError> {
+    let Some(tag) = tag.filter(|t| !t.is_empty()) else {
+        warn!("session-info from {:?}: no authentication tag — discarding", domain);
+        return Err(SessionError::Unauthenticated(
+            "the car's SessionInfo has no authentication tag".into(),
+        ));
+    };
+    const UUID_LEN: usize = 16;
+    if !echoed_request_uuid.is_empty() && echoed_request_uuid.len() != UUID_LEN {
+        warn!(
+            "session-info from {:?}: echoed request uuid is {} bytes, not {UUID_LEN} — discarding",
+            domain,
+            echoed_request_uuid.len()
+        );
+        return Err(SessionError::Unauthenticated(format!(
+            "the SessionInfo's request uuid is {} bytes, not {UUID_LEN}",
+            echoed_request_uuid.len()
+        )));
+    }
+    let challenges: Vec<Option<&[u8]>> = if !echoed_request_uuid.is_empty() {
+        vec![Some(echoed_request_uuid)]
+    } else {
+        vec![None, Some(our_request_uuid)]
+    };
+    if crate::crypto::verify_session_info_tag(key, vin, &challenges, encoded_info, tag) {
+        return Ok(());
+    }
+    warn!(
+        "session-info from {:?}: HMAC tag invalid (tag {} bytes, info {} bytes, VIN {} bytes, \
+         challenge echoed={} ours={} bytes) — discarding",
+        domain,
+        tag.len(),
+        encoded_info.len(),
+        vin.len(),
+        !echoed_request_uuid.is_empty(),
+        our_request_uuid.len(),
+    );
+    Err(SessionError::Unauthenticated(
+        "the SessionInfo HMAC tag is invalid".into(),
+    ))
 }
 
 /// Send SessionInfoRequest to `domain` and decode the response.
@@ -83,7 +230,7 @@ pub async fn request_session_info(
         .await
         .context("session-info round-trip")?;
     debug!("session-info: RX {} bytes", response.len());
-    parse_response(&response, domain)
+    parse_response(&response, domain, &our_uuid)
 }
 
 fn build_request(keypair: &KeyPair, domain: Domain) -> Vec<u8> {
@@ -113,6 +260,7 @@ fn build_request(keypair: &KeyPair, domain: Domain) -> Vec<u8> {
 fn parse_response(
     bytes: &[u8],
     domain: Domain,
+    our_request_uuid: &[u8],
 ) -> std::result::Result<SessionInfoResponse, SessionError> {
     debug!("session-info RX hex: {}", hex::encode(bytes));
     let routable = RoutableMessage::decode(bytes)
@@ -141,6 +289,8 @@ fn parse_response(
         return Err(SessionError::KeyNotPaired);
     }
 
+    let tag = session_info_tag(&routable);
+    let echoed_request_uuid = routable.request_uuid.clone();
     let raw = match routable.payload {
         Some(routable_message::Payload::SessionInfo(b)) => b,
         Some(other) => {
@@ -189,6 +339,9 @@ fn parse_response(
         domain,
         raw,
         parsed,
+        our_request_uuid: our_request_uuid.to_vec(),
+        echoed_request_uuid,
+        tag,
     })
 }
 
@@ -196,4 +349,182 @@ fn random_uuid_bytes() -> [u8; 16] {
     let mut out = [0u8; 16];
     rand::rng().fill_bytes(&mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::signatures::{HmacSignatureData, SignatureData};
+    use p256::SecretKey;
+    use p256::elliptic_curve::rand_core::OsRng;
+
+    const VIN: &[u8] = b"5YJ3E1EA4JF000001";
+
+    struct Fixture {
+        ours: SecretKey,
+        car_pub: Vec<u8>,
+        key: SessionKey,
+        our_uuid: Vec<u8>,
+    }
+
+    fn fixture() -> Fixture {
+        let ours = SecretKey::random(&mut OsRng);
+        let car = SecretKey::random(&mut OsRng);
+        let car_pub = car.public_key().to_sec1_bytes().to_vec();
+        let key = derive_session_key(&ours, &car_pub).unwrap();
+        Fixture { ours, car_pub, key, our_uuid: vec![0x42; 16] }
+    }
+
+    /// A car-style SessionInfo reply. `tag_with`: Some((vin, challenge))
+    /// signs it the way the car does; None sends no tag.
+    fn reply(
+        f: &Fixture,
+        status: SessionInfoStatus,
+        echo_uuid: bool,
+        tag_with: Option<(&[u8], Option<&[u8]>)>,
+    ) -> Vec<u8> {
+        let info = SessionInfo {
+            counter: 7,
+            public_key: f.car_pub.clone(),
+            epoch: vec![0x55; 16],
+            clock_time: 1000,
+            status: status as i32,
+            handle: 0,
+        }
+        .encode_to_vec();
+        let signature_data = tag_with.map(|(vin, ch)| SignatureData {
+            signer_identity: None,
+            sig_type: Some(signature_data::SigType::SessionInfoTag(HmacSignatureData {
+                tag: crate::crypto::session_info_hmac(&f.key, vin, ch, &info)
+                    .unwrap()
+                    .to_vec(),
+            })),
+        });
+        RoutableMessage {
+            payload: Some(routable_message::Payload::SessionInfo(info)),
+            sub_sig_data: signature_data.map(routable_message::SubSigData::SignatureData),
+            request_uuid: if echo_uuid { f.our_uuid.clone() } else { Vec::new() },
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn check(f: &Fixture, bytes: &[u8], domain: Domain) -> Result<SessionKey, SessionError> {
+        parse_response(bytes, domain, &f.our_uuid)?.authenticate(&f.ours, VIN)
+    }
+
+    #[test]
+    fn valid_tag_is_accepted_and_yields_the_session_key() {
+        let f = fixture();
+        let ch = f.our_uuid.clone();
+        let bytes = reply(&f, SessionInfoStatus::Ok, true, Some((VIN, Some(&ch))));
+        assert_eq!(check(&f, &bytes, Domain::Infotainment).unwrap(), f.key);
+        // Not echoed: our own request uuid is the challenge.
+        let bytes = reply(&f, SessionInfoStatus::Ok, false, Some((VIN, Some(&ch))));
+        assert_eq!(check(&f, &bytes, Domain::Infotainment).unwrap(), f.key);
+    }
+
+    #[test]
+    fn without_echo_the_reference_no_challenge_form_verifies_for_every_domain() {
+        // vehicle-command passes the reply's (missing) request_uuid as the
+        // challenge, so an un-echoed reply's tag has no challenge TLV.
+        let f = fixture();
+        let bytes = reply(&f, SessionInfoStatus::Ok, false, Some((VIN, None)));
+        assert!(check(&f, &bytes, Domain::VehicleSecurity).is_ok());
+        assert_eq!(check(&f, &bytes, Domain::Infotainment).unwrap(), f.key);
+        // When the uuid IS echoed, the challenge must be present.
+        let bytes = reply(&f, SessionInfoStatus::Ok, true, Some((VIN, None)));
+        assert!(matches!(
+            check(&f, &bytes, Domain::Infotainment),
+            Err(SessionError::Unauthenticated(_))
+        ));
+    }
+
+    #[test]
+    fn an_echoed_uuid_that_is_not_16_bytes_is_rejected() {
+        let f = fixture();
+        let info = SessionInfo {
+            counter: 7,
+            public_key: f.car_pub.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let long = vec![0x42; 300];
+        // Whatever the tag, a malformed echoed uuid is refused outright.
+        let tag = [0u8; 32];
+        for echoed in [&long[..], &long[..15]] {
+            assert!(matches!(
+                verify_session_info(
+                    &f.key,
+                    VIN,
+                    Domain::Infotainment,
+                    &f.our_uuid,
+                    echoed,
+                    &info,
+                    Some(&tag)
+                ),
+                Err(SessionError::Unauthenticated(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_tag_is_rejected() {
+        let f = fixture();
+        let bytes = reply(&f, SessionInfoStatus::Ok, true, None);
+        assert!(matches!(
+            check(&f, &bytes, Domain::Infotainment),
+            Err(SessionError::Unauthenticated(_))
+        ));
+    }
+
+    #[test]
+    fn wrong_vin_or_challenge_is_rejected() {
+        let f = fixture();
+        let bytes = reply(
+            &f,
+            SessionInfoStatus::Ok,
+            true,
+            Some((b"5YJ3E1EA4JF000002", Some(&f.our_uuid))),
+        );
+        assert!(matches!(
+            check(&f, &bytes, Domain::Infotainment),
+            Err(SessionError::Unauthenticated(_))
+        ));
+        let other = vec![0x43; 16];
+        for echo in [true, false] {
+            let bytes = reply(&f, SessionInfoStatus::Ok, echo, Some((VIN, Some(&other))));
+            assert!(matches!(
+                check(&f, &bytes, Domain::Infotainment),
+                Err(SessionError::Unauthenticated(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn tampered_session_info_is_rejected() {
+        let f = fixture();
+        let bytes = reply(&f, SessionInfoStatus::Ok, true, Some((VIN, Some(&f.our_uuid))));
+        let mut rm = RoutableMessage::decode(bytes.as_slice()).unwrap();
+        if let Some(routable_message::Payload::SessionInfo(info)) = rm.payload.as_mut() {
+            info[1] ^= 1; // counter 7 -> 6
+        }
+        let bytes = rm.encode_to_vec();
+        assert!(matches!(
+            check(&f, &bytes, Domain::Infotainment),
+            Err(SessionError::Unauthenticated(_))
+        ));
+    }
+
+    #[test]
+    fn key_not_on_whitelist_wins_over_a_missing_tag() {
+        // The unpaired flow has no valid tag; like the reference's
+        // GetError, the whitelist verdict comes first.
+        let f = fixture();
+        let bytes = reply(&f, SessionInfoStatus::KeyNotOnWhitelist, true, None);
+        assert!(matches!(
+            parse_response(&bytes, Domain::Infotainment, &f.our_uuid),
+            Err(SessionError::KeyNotPaired)
+        ));
+    }
 }

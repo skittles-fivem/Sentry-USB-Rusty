@@ -1,12 +1,15 @@
-//! Inner payload bytes for keep-awake actions, used by `awake_start`'s
-//! nudge loop during archive cycles. All are signed messages (same
-//! AES-GCM pipeline as state queries):
+//! Inner payload bytes for car commands (keep-awake, Home Assistant, the
+//! web UI). All are signed messages (same AES-GCM pipeline as state
+//! queries):
 //!
 //! * `wake_vehicle` → VEHICLE_SECURITY, RKE_ACTION_WAKE_VEHICLE (30).
 //!   Works even when the main computer is asleep.
-//! * `set_sentry_mode` → INFOTAINMENT. Used by SENTRY_CASE=1
-//!   (auto-arm away) and =3 (periodic nudge).
+//! * `set_sentry_mode` → INFOTAINMENT. Keep-awake holds Sentry Mode on
+//!   with it for SENTRY_CASE=1/2 (see `tesla_telemetry::keep_awake`).
 //! * `charge_port_open/close` → INFOTAINMENT, ChargePortDoor{Open,Close}.
+//!   Explicit user commands only (Home Assistant, the charging page):
+//!   keep-awake never sends them, since a close shuts the port on someone
+//!   about to plug in.
 //! * `set_climate` / `set_climate_temp` → INFOTAINMENT, HvacAutoAction /
 //!   HvacTemperatureAdjustmentAction.
 
@@ -305,13 +308,17 @@ fn parse_climate_celsius(raw: &str) -> Result<f32> {
     Ok(celsius)
 }
 
-/// User-initiated commands that should reach a sleeping car: the sender
-/// wakes it first (see `PersistentSession::send_action_waking`). Keep-awake
-/// verbs are excluded because their callers already sequence `wake`.
+/// Commands that should reach a sleeping car: the sender wakes it first
+/// (see `PersistentSession::send_action_waking`). `sentry-on` is one: when
+/// keep-awake turns Sentry Mode on (or back on) the car may already have
+/// fallen asleep. `sentry-off` is not (a sleeping car has Sentry off
+/// already), nor are `wake`, the charge port or Keep Accessory Power.
+/// Every verb's reply is checked either way (`command::send_checked`).
 pub fn wakes_car_first(verb: &str) -> bool {
     matches!(
         verb,
-        "charge-start"
+        "sentry-on"
+            | "charge-start"
             | "charge-stop"
             | "climate-on"
             | "climate-off"
@@ -599,7 +606,9 @@ mod tests {
         assert!(wakes_car_first("climate-on"));
         assert!(wakes_car_first("climate-set-temp:21"));
         assert!(!wakes_car_first("wake"));
-        assert!(!wakes_car_first("sentry-on"));
+        assert!(wakes_car_first("sentry-on"));
+        assert!(!wakes_car_first("sentry-off"));
+        assert!(!wakes_car_first("charge-port-close"));
         assert!(!wakes_car_first("keep-accessory-on"));
     }
 }

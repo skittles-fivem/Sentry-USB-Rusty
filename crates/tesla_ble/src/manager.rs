@@ -335,6 +335,15 @@ pub enum ForceReconnectOutcome {
 /// Per-domain authenticated session state cached across commands.
 struct DomainSession {
     key: SessionKey,
+    /// The car's domain public key from the handshake. A refresh naming a
+    /// different key is refused (vehicle-command `Signer.UpdateSessionInfo`),
+    /// and it's pinned per VIN on disk after the first signed round trip
+    /// (see `crate::trust`).
+    vehicle_public_key: Vec<u8>,
+    /// `vehicle_public_key` is known to be the pinned key (pinned before
+    /// this session, or by this session's first signed round trip), so a
+    /// successful query needn't look at the trust file again.
+    key_pinned: bool,
     epoch: Vec<u8>,
     /// Most recent counter the car has seen from us; the next command
     /// uses `counter + 1`.
@@ -366,6 +375,8 @@ struct SessionState {
     adapter_name: Option<String>,
     conn: Option<Connection>,
     domains: HashMap<Domain, DomainSession>,
+    /// Per-VIN trust record: tag enforcement and the pinned car keys.
+    trust: crate::trust::TrustStore,
     /// Current reconnect backoff. Doubles on each failed connect.
     backoff: Duration,
     /// When the manager started or last reconnected — for logging.
@@ -516,6 +527,7 @@ impl PersistentSession {
             adapter_name,
             conn: None,
             domains: HashMap::new(),
+            trust: crate::trust::TrustStore::new(crate::trust::DEFAULT_TRUST_PATH),
             backoff: RECONNECT_BACKOFF_MIN,
             connected_at: None,
             queries_since_connect: 0,
@@ -625,7 +637,7 @@ impl PersistentSession {
         }
 
         info!("PersistentSession: car asleep — waking it before the command");
-        self.send_action(crate::actions::wake_vehicle())
+        self.send_wake()
             .await
             .context("waking the car before the command")?;
         // Proceed after the window either way; the action's own handshake
@@ -826,9 +838,7 @@ impl PersistentSession {
         }
         info!("PersistentSession: car asleep — waking it before the read");
         let started = Instant::now();
-        self.send_action(crate::actions::wake_vehicle())
-            .await
-            .context("waking the car")?;
+        self.send_wake().await.context("waking the car")?;
         while started.elapsed() < Duration::from_secs(10) {
             sleep(Duration::from_secs(1)).await;
             if matches!(
@@ -839,6 +849,56 @@ impl PersistentSession {
             }
         }
         Ok(true)
+    }
+
+    /// VCSEC wake with its reply checked: a refused wake is an error
+    /// carrying the car's reason (see `crate::command::Refused`).
+    pub async fn send_wake(&self) -> Result<()> {
+        let action = crate::actions::wake_vehicle();
+        let domain = action.domain;
+        let bytes = self.send_action(action).await?;
+        match crate::responses::check_action_reply(domain, &bytes) {
+            Some(reason) => Err(crate::command::Refused(reason).into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Make sure the car is awake, waking it if it isn't, and confirm it
+    /// came up. Returns `Ok(false)` when the body controller already said
+    /// AWAKE, `Ok(true)` when a wake was sent and the car reported AWAKE
+    /// within `max_wait`. Errors when the car can't be reached, refuses
+    /// the wake, or doesn't report AWAKE in time. Used by keep-awake to
+    /// recover a car that fell asleep before retrying a command.
+    pub async fn ensure_awake(&self, max_wait: Duration) -> Result<bool> {
+        // VehicleSleepStatus_E (vcsec.proto): 1=AWAKE.
+        const AWAKE: i32 = 1;
+        let status = self
+            .body_controller_state()
+            .await
+            .context("reading the car's sleep state")?;
+        if status.vehicle_sleep_status == AWAKE {
+            return Ok(false);
+        }
+        info!(
+            "PersistentSession: car not awake (sleep status {}) — waking it",
+            status.vehicle_sleep_status
+        );
+        let started = Instant::now();
+        self.send_wake().await.context("waking the car")?;
+        while started.elapsed() < max_wait {
+            sleep(Duration::from_secs(1)).await;
+            if matches!(
+                self.body_controller_state().await,
+                Ok(status) if status.vehicle_sleep_status == AWAKE
+            ) {
+                info!(
+                    "PersistentSession: car awake {}ms after the wake",
+                    started.elapsed().as_millis()
+                );
+                return Ok(true);
+            }
+        }
+        bail!("the car did not report awake within {}s of the wake", max_wait.as_secs())
     }
 
     /// The Tesla app's charge and precondition schedules, plus where the
@@ -1111,8 +1171,11 @@ async fn signed_request_with_refresh_retry(
 
     loop {
         match try_signed_request_once(state, domain, &inner, request_flags).await {
-            Ok(QueryOutcome::Plaintext(bytes)) => return Ok(bytes),
-            Ok(QueryOutcome::SessionRefresh(info)) => {
+            Ok(QueryOutcome::Plaintext(bytes)) => {
+                pin_vehicle_key(state, domain);
+                return Ok(bytes);
+            }
+            Ok(QueryOutcome::SessionRefresh(info, key)) => {
                 if refresh_retries_left == 0 {
                     // The car keeps pushing SessionInfo refreshes that
                     // don't converge — the signature of a stale, long-held
@@ -1137,7 +1200,7 @@ async fn signed_request_with_refresh_retry(
                     )
                 }
                 refresh_retries_left -= 1;
-                apply_session_refresh(state, domain, info)?;
+                apply_session_refresh(state, domain, info, key);
                 info!(
                     "PersistentSession: retrying signed request to {:?} after SessionInfo refresh",
                     domain
@@ -1187,7 +1250,7 @@ enum QueryOutcome {
     /// Decrypted response payload.
     Plaintext(Vec<u8>),
     /// Car returned a fresh SessionInfo; caller applies it and retries.
-    SessionRefresh(SessionInfo),
+    SessionRefresh(SessionInfo, SessionKey),
     /// Status-only reply with operation_status=WAIT (no payload, no
     /// fault). Transient — retry after a short delay.
     OperationWait,
@@ -1200,9 +1263,18 @@ fn apply_session_refresh(
     state: &mut SessionState,
     domain: Domain,
     info: SessionInfo,
-) -> Result<()> {
-    let key = derive_session_key(&state.keypair.secret, &info.public_key)
-        .context("deriving session key from refreshed SessionInfo")?;
+    key: SessionKey,
+) {
+    // Within one epoch the counter only moves forward (vehicle-command
+    // `Signer.UpdateSessionInfo`), so a replayed older SessionInfo can't
+    // roll us back into counters the car already saw.
+    let counter = match state.domains.get(&domain) {
+        Some(d) if d.epoch == info.epoch => d.counter.max(info.counter),
+        _ => info.counter,
+    };
+    // The refresh was checked against the pin (accept_session_info), so a
+    // pinned session stays pinned.
+    let key_pinned = state.domains.get(&domain).is_some_and(|d| d.key_pinned);
     info!(
         "PersistentSession: refreshed {:?} session — counter={} clock_time={}",
         domain, info.counter, info.clock_time
@@ -1211,13 +1283,14 @@ fn apply_session_refresh(
         domain,
         DomainSession {
             key,
+            vehicle_public_key: info.public_key,
+            key_pinned,
             epoch: info.epoch,
-            counter: info.counter,
+            counter,
             clock_time_at_handshake: info.clock_time,
             handshake_local_time: Instant::now(),
         },
     );
-    Ok(())
 }
 
 async fn try_signed_request_once(
@@ -1381,10 +1454,54 @@ async fn try_signed_request_once(
             );
         }
 
-        // (Refresh HMAC verification intentionally omitted — see
-        // ensure_domain_session.)
+        // Authenticate the refresh (vehicle-command
+        // `UpdateSignedSessionInfo`): the HMAC tag must verify under the
+        // session key for this SessionInfo, with our signed request's
+        // uuid as the challenge (enforced once this car's tags are known
+        // to verify, see `crate::trust`), the car's public key must be the
+        // pinned one, and the one the session started with. Anything else
+        // is discarded; we also drop the cached session so the next query
+        // re-handshakes (and authenticates) from scratch instead of
+        // trusting it.
+        let tag = session::session_info_tag(&rm);
+        let verified = derive_session_key(&state.keypair.secret, &parsed.public_key)
+            .map_err(session::SessionError::Other)
+            .and_then(|key| {
+                let tag_check = session::verify_session_info(
+                    &key,
+                    state.vin.as_bytes(),
+                    domain,
+                    &our_uuid,
+                    &rm.request_uuid,
+                    info_bytes,
+                    tag.as_deref(),
+                );
+                accept_session_info(state, domain, &parsed.public_key, tag_check).map(|()| key)
+            });
+        let key = match verified {
+            Ok(key) => key,
+            Err(error) => {
+                state.domains.remove(&domain);
+                record_health_fault(fault_for_session_error(&error));
+                return Err(anyhow::Error::new(error)).with_context(|| {
+                    format!("discarded SessionInfo refresh from {:?}", domain)
+                });
+            }
+        };
+        if state
+            .domains
+            .get(&domain)
+            .is_some_and(|d| d.vehicle_public_key != parsed.public_key)
+        {
+            state.domains.remove(&domain);
+            bail!(
+                "SessionInfo refresh from {:?} names a different car public key than \
+                 the session started with — discarded; the next query re-handshakes",
+                domain
+            );
+        }
 
-        return Ok(QueryOutcome::SessionRefresh(parsed));
+        return Ok(QueryOutcome::SessionRefresh(parsed, key));
     }
 
     if fault != 0 {
@@ -1847,13 +1964,123 @@ async fn handle_add_key(state: &mut SessionState, role: PairingRole) -> Result<(
         .as_mut()
         .context("ensure_connected returned without a connection")?;
     info!("add-key-request: TX {} bytes (enrolling our key)", payload.len());
-    conn.write_frame(&payload).await
+    conn.write_frame(&payload).await?;
+    // Re-pairing is the documented reset for a pinned car key that
+    // changed: forget it, and the sessions built on it.
+    clear_trust(state, "re-pair requested");
+    state.domains.clear();
+    Ok(())
+}
+
+/// Apply the per-car trust policy (`crate::trust`) to a SessionInfo naming
+/// `vehicle_public_key`, whose HMAC tag check gave `tag_check`.
+fn accept_session_info(
+    state: &SessionState,
+    domain: Domain,
+    vehicle_public_key: &[u8],
+    tag_check: std::result::Result<(), session::SessionError>,
+) -> std::result::Result<(), session::SessionError> {
+    use crate::trust::Judgement;
+    let trust = state.trust.get(&state.vin, domain);
+    let tag_error = tag_check.as_ref().err().map(|e| e.to_string());
+    match crate::trust::judge(&trust, tag_error.as_deref(), vehicle_public_key) {
+        Judgement::Accept { newly_verified } => {
+            if newly_verified {
+                info!(
+                    "PersistentSession: {:?} SessionInfo tag verified for the first time on \
+                     this car — enforcing the check from now on",
+                    domain
+                );
+                if let Err(e) = state
+                    .trust
+                    .update(&state.vin, domain, |t| t.tag_verified = true)
+                {
+                    warn!(
+                        "PersistentSession: could not record the verified tag in {}: {e}",
+                        state.trust.path().display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        Judgement::AcceptUnenforced(why) => {
+            warn!(
+                "PersistentSession: {:?} SessionInfo tag mismatch ({why}); using the session \
+                 anyway — this car has never produced a verifying tag, so the check is not \
+                 enforced for it yet",
+                domain
+            );
+            Ok(())
+        }
+        Judgement::RejectTag(why) => Err(tag_check
+            .err()
+            .unwrap_or(session::SessionError::Unauthenticated(why))),
+        Judgement::RejectKeyChanged => {
+            warn!(
+                "PersistentSession: {:?} SessionInfo names a car public key other than the one \
+                 pinned for this VIN — refusing it (re-pair to reset)",
+                domain
+            );
+            Err(session::SessionError::VehicleKeyChanged(domain))
+        }
+    }
+}
+
+/// After a signed round trip succeeded under `domain`'s session, pin the
+/// car's key for this VIN if nothing is pinned yet (trust on first use).
+fn pin_vehicle_key(state: &mut SessionState, domain: Domain) {
+    let Some(d) = state.domains.get_mut(&domain) else {
+        return;
+    };
+    if d.key_pinned {
+        return;
+    }
+    let key_hex = hex::encode(&d.vehicle_public_key);
+    let mut newly = false;
+    let result = state.trust.update(&state.vin, domain, |t| {
+        if t.public_key.is_none() {
+            t.public_key = Some(key_hex.clone());
+            newly = true;
+        }
+    });
+    match result {
+        Ok(()) => {
+            d.key_pinned = true;
+            if newly {
+                info!(
+                    "PersistentSession: pinned the car's {:?} public key for this VIN \
+                     (a different key is refused until re-pair)",
+                    domain
+                );
+            }
+        }
+        Err(e) => warn!(
+            "PersistentSession: could not pin the car's {:?} key in {}: {e}",
+            domain,
+            state.trust.path().display()
+        ),
+    }
+}
+
+/// Forget the VIN's trust record (re-pair or new key).
+fn clear_trust(state: &SessionState, why: &str) {
+    match state.trust.clear_vin(&state.vin) {
+        Ok(()) => info!("PersistentSession: cleared the car's pinned keys ({why})"),
+        Err(e) => warn!(
+            "PersistentSession: could not clear {} ({why}): {e}",
+            state.trust.path().display()
+        ),
+    }
 }
 
 fn fault_for_session_error(error: &session::SessionError) -> FaultKind {
     match error {
-        session::SessionError::KeyNotPaired => FaultKind::RepairRequired,
-        session::SessionError::Other(_) => FaultKind::ProtocolError,
+        session::SessionError::KeyNotPaired | session::SessionError::VehicleKeyChanged(_) => {
+            FaultKind::RepairRequired
+        }
+        session::SessionError::Unauthenticated(_) | session::SessionError::Other(_) => {
+            FaultKind::ProtocolError
+        }
     }
 }
 
@@ -1865,7 +2092,12 @@ fn is_repair_required_fault_code(fault: u32) -> bool {
 fn fault_for_anyhow_error(error: &anyhow::Error) -> FaultKind {
     if error
         .downcast_ref::<session::SessionError>()
-        .is_some_and(|error| matches!(error, session::SessionError::KeyNotPaired))
+        .is_some_and(|error| {
+            matches!(
+                error,
+                session::SessionError::KeyNotPaired | session::SessionError::VehicleKeyChanged(_)
+            )
+        })
     {
         FaultKind::RepairRequired
     } else if is_connect_failure(error)
@@ -1890,11 +2122,25 @@ async fn handle_check_pairing(state: &mut SessionState) -> Result<PairingStatus>
         .conn
         .as_mut()
         .context("ensure_connected returned without a connection")?;
-    match session::request_session_info(conn, &state.keypair, Domain::Infotainment).await {
+    let checked = match session::request_session_info(conn, &state.keypair, Domain::Infotainment)
+        .await
+    {
+        Ok(info) => info.session_key(&state.keypair.secret).and_then(|key| {
+            let tag_check = info.verify_tag(&key, state.vin.as_bytes());
+            accept_session_info(state, Domain::Infotainment, &info.parsed.public_key, tag_check)
+        }),
+        Err(e) => Err(e),
+    };
+    match checked {
         Ok(_) => Ok(PairingStatus::Paired),
         Err(error @ session::SessionError::KeyNotPaired) => {
             record_health_fault(fault_for_session_error(&error));
             Ok(PairingStatus::NotPaired)
+        }
+        Err(error @ (session::SessionError::Unauthenticated(_)
+        | session::SessionError::VehicleKeyChanged(_))) => {
+            record_health_fault(fault_for_session_error(&error));
+            Err(anyhow::Error::new(error)).context("session-info handshake")
         }
         Err(session::SessionError::Other(e)) => Err(e).context("session-info handshake"),
     }
@@ -2199,6 +2445,13 @@ async fn ensure_domain_session(state: &mut SessionState, domain: Domain) -> Resu
                 domain
             );
         }
+        Err(error @ (session::SessionError::Unauthenticated(_)
+        | session::SessionError::VehicleKeyChanged(_))) => {
+            record_health_fault(fault_for_session_error(&error));
+            return Err(anyhow::Error::new(error)).with_context(|| {
+                format!("session-info handshake for {:?}", domain)
+            });
+        }
         Err(session::SessionError::Other(e)) => {
             return Err(e).with_context(|| {
                 format!("session-info handshake for {:?}", domain)
@@ -2206,20 +2459,30 @@ async fn ensure_domain_session(state: &mut SessionState, domain: Domain) -> Resu
         }
     };
 
-    let key = derive_session_key(&state.keypair.secret, &info.parsed.public_key)
-        .context("deriving session key")?;
-
-    // SessionInfo HMAC-tag verification intentionally omitted: our
-    // compute didn't match real Tesla firmware despite matching
-    // tesla-control's reference byte-for-byte, and tesla-control itself
-    // treats an HMAC mismatch as a warning. For a single-user/single-car
-    // threat model the MITM risk is negligible, and the session-key
-    // derivation is proven correct by working round-trips. Revisit if
-    // the wire-format discrepancy is found.
+    // Derive the session key and check the car's HMAC tag over the
+    // SessionInfo (vehicle-command `NewAuthenticatedSigner`) and its key
+    // against the pinned one. A rejected SessionInfo is discarded and no
+    // session is cached, as the reference client does. The tag check is
+    // enforced once this car has produced a verifying tag (`crate::trust`).
+    let pinned = state.trust.get(&state.vin, domain).public_key.is_some();
+    let key = match info.session_key(&state.keypair.secret).and_then(|key| {
+        let tag_check = info.verify_tag(&key, state.vin.as_bytes());
+        accept_session_info(state, domain, &info.parsed.public_key, tag_check).map(|()| key)
+    }) {
+        Ok(key) => key,
+        Err(error) => {
+            record_health_fault(fault_for_session_error(&error));
+            return Err(anyhow::Error::new(error)).with_context(|| {
+                format!("session-info handshake for {:?}", domain)
+            });
+        }
+    };
 
     state.domains.insert(
         domain,
         DomainSession {
+            vehicle_public_key: info.parsed.public_key.clone(),
+            key_pinned: pinned,
             key,
             epoch: info.parsed.epoch.clone(),
             counter: info.parsed.counter,

@@ -173,8 +173,16 @@ pub async fn command(State(state): State<AppState>, body: Result<Json<CommandReq
     }
 }
 
+/// The car's own reason when a `sentryusb-ble-action` error is a refusal
+/// (`car refused the command: <reason>`, see tesla_ble `command::Refused`).
+fn refusal_reason(err: &str) -> Option<&str> {
+    let (_, rest) = err.split_once("car refused the command: ")?;
+    Some(rest.lines().next().unwrap_or("").trim())
+}
+
 /// Sends one BLE verb to the car. These verbs do not wake a sleeping car
-/// by themselves, so a failure is followed by a wake and one more try.
+/// by themselves, so a failure is followed by a wake and one more try. A
+/// command the car refused is not retried: the reply already says no.
 async fn send_verb(state: AppState, verb: &'static str, what: &str) -> Response {
     let now = chrono::Utc::now().timestamp();
     let store = state.drives.store.clone();
@@ -197,7 +205,10 @@ async fn send_verb(state: AppState, verb: &'static str, what: &str) -> Response 
             .await
     };
     let mut sent = run(verb).await;
-    if sent.is_err() {
+    if let Err(e) = &sent {
+        if let Some(reason) = refusal_reason(&format!("{e:#}")) {
+            return error(StatusCode::CONFLICT, &format!("The car refused the {what} command: {reason}"));
+        }
         let _ = run("wake").await;
         sent = run(verb).await;
     }
@@ -208,7 +219,10 @@ async fn send_verb(state: AppState, verb: &'static str, what: &str) -> Response 
             let _ = sentryusb_shell::run("systemctl", &["kill", "-s", "SIGUSR1", "sentryusb-telemetry"]).await;
             Json(json!({ "ok": true })).into_response()
         }
-        Err(e) => error(StatusCode::BAD_GATEWAY, &format!("The {what} command failed: {e}")),
+        Err(e) => match refusal_reason(&format!("{e:#}")) {
+            Some(reason) => error(StatusCode::CONFLICT, &format!("The car refused the {what} command: {reason}")),
+            None => error(StatusCode::BAD_GATEWAY, &format!("The {what} command failed: {e}")),
+        },
     }
 }
 
@@ -218,6 +232,13 @@ mod tests {
 
     fn request(command: &str, value: Option<f64>) -> CommandRequest {
         CommandRequest { command: command.into(), value }
+    }
+
+    #[test]
+    fn a_refusal_is_recognised_in_the_helper_error() {
+        let err = "command failed (exit 4): ERROR car refused the command: user_present\nmore";
+        assert_eq!(refusal_reason(err), Some("user_present"));
+        assert_eq!(refusal_reason("command failed (exit 3): BLE timeout"), None);
     }
 
     #[test]

@@ -70,6 +70,88 @@ pub fn action_refusal(payload: &[u8]) -> Option<String> {
     Some(reason)
 }
 
+/// The car's refusal of a command on any domain, if its reply says so.
+/// Infotainment replies are `car_server.Response` ([`action_refusal`]);
+/// VCSEC replies (wake, RKE) are `FromVCSECMessage`, whose `CommandStatus`
+/// is ERROR with a signed-message or whitelist detail when refused. WAIT,
+/// OK, an empty reply or another VCSEC sub-message is not a refusal (as in
+/// tesla-control). Never decode one domain's reply as the other's: a
+/// protobuf decode of the wrong message can "succeed".
+pub fn check_action_reply(
+    domain: crate::proto::universal_message::Domain,
+    payload: &[u8],
+) -> Option<String> {
+    use crate::proto::universal_message::Domain;
+    match domain {
+        Domain::VehicleSecurity => vcsec_refusal(payload),
+        _ => action_refusal(payload),
+    }
+}
+
+fn vcsec_refusal(payload: &[u8]) -> Option<String> {
+    use crate::proto::vcsec::{
+        FromVcsecMessage, OperationStatusE, command_status, from_vcsec_message,
+    };
+    let msg = FromVcsecMessage::decode(payload).ok()?;
+    let Some(from_vcsec_message::SubMessage::CommandStatus(status)) = msg.sub_message else {
+        return None;
+    };
+    if status.operation_status != OperationStatusE::OperationstatusError as i32 {
+        return None;
+    }
+    let detail = match status.sub_message {
+        Some(command_status::SubMessage::SignedMessageStatus(s)) => {
+            crate::proto::vcsec::SignedMessageInformationE::try_from(s.signed_message_information)
+                .map(|e| e.as_str_name().to_ascii_lowercase())
+                .unwrap_or_else(|_| format!("signed message status {}", s.signed_message_information))
+        }
+        Some(command_status::SubMessage::WhitelistOperationStatus(w)) => {
+            format!("whitelist operation status {}", w.whitelist_operation_information)
+        }
+        None => "no reason given".to_string(),
+    };
+    Some(format!("vehicle security: {detail}"))
+}
+
+/// Why a manual battery preconditioning start can't go ahead, from the
+/// car's own `ChargeState` flags (fields 731429/731430, numbers from
+/// @teslemetry/tesla-protocol 6.3.2, not yet confirmed on a car). Absent
+/// flags (older firmware, or unknown) are not a refusal: the start is sent
+/// and the car's reply decides.
+pub fn manual_precon_gate(charge: &ChargeState) -> std::result::Result<(), String> {
+    use crate::proto::car_server::charge_state::{
+        OptionalManualPreconAllowed, OptionalManualPreconSupported,
+    };
+    if let Some(OptionalManualPreconSupported::ManualPreconSupported(false)) =
+        charge.optional_manual_precon_supported
+    {
+        return Err("car does not support manual battery preconditioning".into());
+    }
+    if let Some(OptionalManualPreconAllowed::ManualPreconAllowed(false)) =
+        charge.optional_manual_precon_allowed
+    {
+        return Err("car does not allow manual battery preconditioning right now".into());
+    }
+    Ok(())
+}
+
+/// The car's manual battery preconditioning status as a token: `Idle`,
+/// `Heating` or `KeepHot`. Absent or Unknown is `None`.
+pub fn manual_precon_status_token(charge: &ChargeState) -> Option<&'static str> {
+    use crate::proto::car_server::charge_state::{ManualPreconStatus, OptionalManualPreconStatus};
+    let Some(OptionalManualPreconStatus::ManualPreconStatus(raw)) =
+        charge.optional_manual_precon_status
+    else {
+        return None;
+    };
+    match ManualPreconStatus::try_from(raw).ok()? {
+        ManualPreconStatus::Idle => Some("Idle"),
+        ManualPreconStatus::Heating => Some("Heating"),
+        ManualPreconStatus::KeepHot => Some("KeepHot"),
+        ManualPreconStatus::Unknown => None,
+    }
+}
+
 /// Reasons that mean the car is already in the state asked for ("already_set",
 /// "is_charging" on a charge start, "not_charging" on a charge stop,
 /// "complete"). These were always reported as success before refusals were
@@ -215,5 +297,74 @@ mod refusal_tests {
         }
         assert_eq!(action_refusal(&[]), None);
         assert_eq!(action_refusal(b"\xff\xff not a proto"), None);
+    }
+
+    #[test]
+    fn vcsec_replies_are_checked_as_vcsec() {
+        use crate::proto::universal_message::Domain;
+        use crate::proto::vcsec::{
+            CommandStatus, FromVcsecMessage, OperationStatusE, SignedMessageStatus,
+            command_status, from_vcsec_message,
+        };
+        let status = |op: OperationStatusE| {
+            FromVcsecMessage {
+                sub_message: Some(from_vcsec_message::SubMessage::CommandStatus(CommandStatus {
+                    operation_status: op as i32,
+                    sub_message: Some(command_status::SubMessage::SignedMessageStatus(
+                        SignedMessageStatus { counter: 1, signed_message_information: 2 },
+                    )),
+                })),
+            }
+            .encode_to_vec()
+        };
+        let refused = check_action_reply(Domain::VehicleSecurity, &status(OperationStatusE::OperationstatusError));
+        assert!(refused.as_deref().unwrap().contains("not_on_whitelist"), "{refused:?}");
+        assert_eq!(check_action_reply(Domain::VehicleSecurity, &status(OperationStatusE::OperationstatusOk)), None);
+        assert_eq!(check_action_reply(Domain::VehicleSecurity, &status(OperationStatusE::OperationstatusWait)), None);
+        assert_eq!(check_action_reply(Domain::VehicleSecurity, &[]), None);
+        // Infotainment replies still go through action_refusal.
+        assert_eq!(
+            check_action_reply(Domain::Infotainment, &reply(1, Some("user_present"))).as_deref(),
+            Some("user_present")
+        );
+    }
+
+    #[test]
+    fn manual_precon_gate_blocks_only_on_an_explicit_false() {
+        use crate::proto::car_server::charge_state::{
+            ManualPreconStatus, OptionalManualPreconAllowed as A,
+            OptionalManualPreconStatus as S, OptionalManualPreconSupported as Sup,
+        };
+        let mut c = ChargeState::default();
+        // Fields absent (older firmware): proceed, the reply decides.
+        assert_eq!(manual_precon_gate(&c), Ok(()));
+        assert_eq!(manual_precon_status_token(&c), None);
+
+        c.optional_manual_precon_supported = Some(Sup::ManualPreconSupported(false));
+        assert_eq!(
+            manual_precon_gate(&c),
+            Err("car does not support manual battery preconditioning".into())
+        );
+        c.optional_manual_precon_supported = Some(Sup::ManualPreconSupported(true));
+        c.optional_manual_precon_allowed = Some(A::ManualPreconAllowed(false));
+        assert_eq!(
+            manual_precon_gate(&c),
+            Err("car does not allow manual battery preconditioning right now".into())
+        );
+        c.optional_manual_precon_allowed = Some(A::ManualPreconAllowed(true));
+        assert_eq!(manual_precon_gate(&c), Ok(()));
+        // Supported but `allowed` absent: proceed.
+        c.optional_manual_precon_allowed = None;
+        assert_eq!(manual_precon_gate(&c), Ok(()));
+
+        for (raw, tok) in [
+            (ManualPreconStatus::Idle, Some("Idle")),
+            (ManualPreconStatus::Heating, Some("Heating")),
+            (ManualPreconStatus::KeepHot, Some("KeepHot")),
+            (ManualPreconStatus::Unknown, None),
+        ] {
+            c.optional_manual_precon_status = Some(S::ManualPreconStatus(raw as i32));
+            assert_eq!(manual_precon_status_token(&c), tok);
+        }
     }
 }

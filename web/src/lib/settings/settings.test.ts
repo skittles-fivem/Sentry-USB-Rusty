@@ -99,7 +99,7 @@ test("values are listed the way people read them, and secrets as dots", () => {
   assert.equal(displayValue("WEB_PASSWORD", undefined), "empty")
   assert.equal(displayValue("ARCHIVE_SYSTEM", "cifs"), "SMB")
   assert.equal(displayValue("USE_EXFAT", "false"), "Off")
-  assert.equal(displayValue("SENTRY_CASE", "3"), "Off (periodic nudge)")
+  assert.equal(displayValue("SENTRY_CASE", "3"), "Off (keep awake without Sentry)")
   assert.equal(displayValue("CAM_SIZE", "128G"), "128 GB")
   assert.equal(displayValue("CAM_SIZE", "128"), "128 GB")
   assert.equal(displayValue("MUSIC_SIZE", "512M"), "512 MB")

@@ -132,7 +132,7 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   TESSIE_API_TOKEN: setup("car", "Tessie token", { secret: true }),
   TESSIE_VIN: setup("car", "Tessie VIN"),
   KEEP_AWAKE_WEBHOOK_URL: setup("car", "Keep-awake webhook", { secret: true }),
-  SENTRY_CASE: setup("car", "Sentry Mode", { values: { 1: "On, except at home", 3: "Off (periodic nudge)" } }),
+  SENTRY_CASE: setup("car", "Sentry Mode", { values: { 1: "On, except at home", 3: "Off (keep awake without Sentry)" } }),
   TESLA_BLE_VIN: setup("car", "Vehicle VIN", { secret: true }),
   keep_awake_webui_mode: pref("car", "While using this web app"),
   // The Pi's own switch (POST /api/system/ble-enabled) writes it.

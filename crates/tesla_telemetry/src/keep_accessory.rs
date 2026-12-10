@@ -381,15 +381,20 @@ pub async fn evaluate(
 
     let label = if desired { "ON" } else { "OFF" };
     info!("keep-accessory: policy → {} ({})", label, why);
-    match session
-        .send_action(actions::set_keep_accessory_power(desired))
-        .await
+    // The car's reply is checked: a refusal counts as a failed send (with
+    // the car's reason logged), never as "sent ok".
+    match sentryusb_tesla_ble::command::send_checked(
+        session,
+        actions::set_keep_accessory_power(desired),
+        false,
+    )
+    .await
     {
-        Ok(_) => {
+        Ok(()) => {
             state.last_sent = Some(desired);
             state.send_fail_streak = 0;
             state.fail_notified = false; // recovered → re-arm the failure push
-            info!("keep-accessory: set {} ok", label);
+            info!("keep-accessory: set {} ok (car confirmed)", label);
             // Persist to the BLE log (survives reboots; shows in
             // Logs → Bluetooth) so parked-power behavior is reviewable
             // after a power cut wipes the volatile journal.
@@ -403,10 +408,12 @@ pub async fn evaluate(
                 "keep-accessory: set {} failed: {:#} (retry next tick)",
                 label, e
             );
-            crate::diag_log::log_event(&format!(
-                "keep-accessory: -> {label} ({why}) [SEND FAILED: {e:#}]"
-            ));
-            log_persistent(&format!("-> {label} ({why}) [SEND FAILED: {e:#}]"));
+            let tag = match sentryusb_tesla_ble::command::refusal_reason(&e) {
+                Some(reason) => format!("REFUSED: {reason}"),
+                None => format!("SEND FAILED: {e:#}"),
+            };
+            crate::diag_log::log_event(&format!("keep-accessory: -> {label} ({why}) [{tag}]"));
+            log_persistent(&format!("-> {label} ({why}) [{tag}]"));
             // Anti-spam: only push after several consecutive failures (a
             // transient blip that recovers on the next retry stays silent),
             // and only once per streak.

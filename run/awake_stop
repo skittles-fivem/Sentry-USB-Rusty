@@ -227,8 +227,52 @@ function nudge_label {
   echo "$label"
 }
 
+# Stop the background keep-awake task named in the PID file, with its
+# children (see the same function in awake_start; keep them in step).
+function stop_keep_awake_task {
+  local pid_file="$1" pid pids p kids i st
+  [ -e "$pid_file" ] || return 0
+  pid=$(cat "$pid_file" 2>/dev/null || true)
+  rm -f "$pid_file"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  pids="$pid"
+  kids="$pid"
+  while [ -n "${kids// /}" ]; do
+    # shellcheck disable=SC2086 # word splitting of the PID list is intended
+    kids=$(for i in $kids; do pgrep -P "$i" 2>/dev/null || true; done | tr '\n' ' ')
+    pids="$pids $kids"
+  done
+  # The loop and all its descendants at once, then wait for them to go.
+  # shellcheck disable=SC2086 # word splitting of the PID list is intended
+  kill $pids 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    p=""
+    for i in $pids; do
+      st=$(ps -o stat= -p "$i" 2>/dev/null || true)
+      # Gone, or a zombie waiting to be reaped: done.
+      [ -n "$st" ] && [ "${st#Z}" = "$st" ] && p="$p $i"
+    done
+    [ -z "$p" ] && return 0
+    sleep 0.5
+  done
+  # shellcheck disable=SC2086
+  kill -9 $p 2>/dev/null || true
+}
+
 case "${SENTRY_CASE}" in
   1 | 2)
+    # End the keep-awake Sentry hold FIRST, so the telemetry sampler (or the
+    # no-daemon hold loop) can't turn Sentry back on right after the
+    # sentry-off below. Must match SENTRY_HOLD_FLAG in awake_start and
+    # crates/tesla_telemetry/src/lock.rs.
+    rm -f /tmp/keep_awake_sentry_hold
+    if [ -e /tmp/keep_awake_nudge_pid ]; then
+      # The loop AND its running sentryusb-ble-action (killing only the
+      # loop's subshell would leave a sentry-ensure running that could turn
+      # Sentry on after the sentry-off below), waited for before it's sent.
+      log "Stopping background task that is holding Sentry Mode on."
+      stop_keep_awake_task /tmp/keep_awake_nudge_pid
+    fi
     if travel_mode_active
     then
       # Travel Mode: never send "Sentry Mode OFF" while the user is on the
@@ -372,11 +416,17 @@ case "${SENTRY_CASE}" in
       # BLE via sentryusb-ble-action (see crates/tesla_ble): prefers the
       # telemetry daemon's warm IPC session, falls back to a direct
       # connection. Mirrors the sentry-on call in awake_start.
-      if /root/bin/sentryusb-ble-action sentry-off
+      # The helper checks the car's reply: "disabled" means the car
+      # confirmed it, and a refusal is logged with the car's reason.
+      if BLE_response=$(/root/bin/sentryusb-ble-action sentry-off 2>&1)
       then
-        log "Tesla BLE: Sentry Mode disabled [$(nudge_label)]."
+        log "Tesla BLE: Sentry Mode disabled (car confirmed) [$(nudge_label)]."
+      elif [[ "$BLE_response" == *"car refused the command: "* ]]
+      then
+        ble_reason="${BLE_response#*car refused the command: }"
+        log "Tesla BLE: car refused Sentry Mode off: ${ble_reason%%$'\n'*} [$(nudge_label)]."
       else
-        log "Tesla BLE: Failed to disable Sentry Mode [$(nudge_label)]."
+        log "Tesla BLE: Failed to disable Sentry Mode [$(nudge_label)]. Response: $BLE_response"
       fi
 
     elif [[ -n "${KEEP_AWAKE_WEBHOOK_URL:+x}" ]]
@@ -415,8 +465,7 @@ case "${SENTRY_CASE}" in
     for pf in /tmp/keep_awake_nudge_pid /tmp/keep_awake_archive_pid /tmp/keep_awake_webui_pid /tmp/keep_awake_task_pid; do
       if [ -e "$pf" ]; then
         log "Stopping background task that is keeping car awake."
-        kill "$(cat "$pf")" 2>/dev/null || true
-        rm -f "$pf"
+        stop_keep_awake_task "$pf"
       fi
     done
     # Restore mobile-app Bluetooth now that keep-awake is done.

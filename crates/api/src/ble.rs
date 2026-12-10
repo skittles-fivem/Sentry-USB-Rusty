@@ -155,26 +155,43 @@ pub fn migrate_legacy_ble_flag() {
     }
 }
 
-/// Add the sampler keep-awake mode default without overwriting an existing key.
-/// Accepted values (parsed in `tesla_telemetry::config`):
-///   * `no` (default) → legacy spawned `ble-action charge-port-close`
-///   * `wake` (or `yes`/`true`/`1`) → sampler-emit + VCSEC wake
-///   * `charge-port-close` → sampler-emit + Infotainment charge-port-close
-///   * `combo` → sampler-emit + wake → 2s pause → charge-port-close
-pub fn ensure_keep_awake_via_sampler_key_present() {
+/// Config keys of the removed charge-port-close keep-awake: the sampler's
+/// nudge cadence and the old sampler/spawned-CPC mode switch. Nothing reads
+/// them any more; keep-awake holds Sentry Mode on or wakes the car instead.
+const RETIRED_KEEP_AWAKE_KEYS: [&str; 2] =
+    ["BLE_KEEP_AWAKE_VIA_SAMPLER", "BLE_KEEP_AWAKE_INTERVAL_SEC"];
+
+/// The retired keep-awake keys still active in `active`.
+fn retired_keep_awake_keys(active: &sentryusb_config::SetupConfig) -> Vec<&'static str> {
+    RETIRED_KEEP_AWAKE_KEYS
+        .into_iter()
+        .filter(|k| active.contains_key(*k))
+        .collect()
+}
+
+/// One-shot startup cleanup: retire the charge-port-close keep-awake keys
+/// from the active config. `write_file` comments a dropped key out, so the
+/// line stays visible (and inert) in the Raw Config editor. Writes only
+/// when one is present.
+pub fn retire_cpc_keep_awake_keys() {
     let config_path = sentryusb_config::find_config_path();
     let Ok((mut active, _commented)) = sentryusb_config::parse_file(config_path) else {
         return;
     };
-    if active.contains_key("BLE_KEEP_AWAKE_VIA_SAMPLER") {
+    let retired = retired_keep_awake_keys(&active);
+    if retired.is_empty() {
         return;
     }
-    active.insert("BLE_KEEP_AWAKE_VIA_SAMPLER".to_string(), "no".to_string());
+    for k in &retired {
+        active.remove(*k);
+    }
     let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     if let Err(e) = sentryusb_config::write_file(config_path, &active) {
-        tracing::warn!("BLE_KEEP_AWAKE_VIA_SAMPLER seed write failed: {e}");
+        tracing::warn!("retiring keep-awake keys {retired:?} failed: {e}");
     } else {
-        tracing::info!("seeded BLE_KEEP_AWAKE_VIA_SAMPLER=no (togglable in Raw Config editor)");
+        tracing::info!(
+            "retired keep-awake keys {retired:?}: keep-awake no longer sends charge-port-close"
+        );
     }
 }
 
@@ -1214,6 +1231,19 @@ pub async fn ble_install(
 mod tests {
     use super::*;
     use sentryusb_ble_health::{FaultKind, HealthRecord};
+
+    #[test]
+    fn retired_cpc_keep_awake_keys_are_found_only_when_active() {
+        let mut active = sentryusb_config::SetupConfig::new();
+        active.insert("BLE_KEEP_AWAKE_ENABLED".into(), "yes".into());
+        assert!(retired_keep_awake_keys(&active).is_empty());
+        active.insert("BLE_KEEP_AWAKE_VIA_SAMPLER".into(), "no".into());
+        active.insert("BLE_KEEP_AWAKE_INTERVAL_SEC".into(), "60".into());
+        assert_eq!(
+            retired_keep_awake_keys(&active),
+            vec!["BLE_KEEP_AWAKE_VIA_SAMPLER", "BLE_KEEP_AWAKE_INTERVAL_SEC"]
+        );
+    }
 
     #[test]
     fn body_controller_ping_does_not_count_as_authenticated_activity() {

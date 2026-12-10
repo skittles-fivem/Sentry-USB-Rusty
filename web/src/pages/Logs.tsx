@@ -70,6 +70,7 @@ function classifyLevel(message: string, tag: string): LogLevel {
   if (
     lower.includes("error") ||
     lower.includes("failed") ||
+    lower.includes("refused") ||
     lower.includes("giving up") ||
     lower.includes("unable to") ||
     lower.includes("killed") ||
@@ -105,6 +106,9 @@ function classifyLevel(message: string, tag: string): LogLevel {
   // Success
   if (
     lower.includes("nudge ok") ||
+    lower.includes("sentry mode held") ||
+    lower.includes("turned it back on") ||
+    lower.includes("woke it") ||
     lower.includes("success") ||
     lower.includes("enabled") ||
     lower.includes("disabled") ||

@@ -255,6 +255,16 @@ export interface WinterStatus {
   lastAction: string | null
   lastActionAt: number | null
   lastError: string | null
+  /** The car's manual battery preconditioning status, read before the last manual start. */
+  manualPreconStatus: ManualPreconStatus | null
+  manualPreconStatusAt: number | null
+}
+
+export type ManualPreconStatus = "Idle" | "Heating" | "KeepHot"
+
+/** The car's manual battery preconditioning status in words. */
+export function manualPreconStatusText(status: ManualPreconStatus): string {
+  return status === "Heating" ? "Heating the battery" : status === "KeepHot" ? "Keeping the battery warm" : "Idle"
 }
 
 export interface WinterResponse {

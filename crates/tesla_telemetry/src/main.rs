@@ -9,7 +9,10 @@
 //!   * Sampling rate adapts to car state — 15 s while awake, 15 min
 //!     while asleep (using the non-waking `body-controller-state`).
 //!   * Holds the `/tmp/ble_radio_owner` lock while sampling so the
-//!     keep-awake nudge and iOS GATT daemon serialize cleanly.
+//!     keep-awake scripts and iOS GATT daemon serialize cleanly.
+//!   * While keep-awake is in effect with BLE as its method, holds Sentry
+//!     Mode on (SENTRY_CASE 1/2) and wakes a car that fell asleep, with
+//!     every reply checked (see `keep_awake`). Never charge-port-close.
 //!   * Stops `sentryusb-ble.service` (iOS GATT) while the lock is
 //!     held, restarts it on release.
 //!   * Re-reads `sentryusb.conf` on every loop iteration — toggling
@@ -22,6 +25,7 @@ mod config;
 mod db;
 mod diag_log;
 mod keep_accessory;
+mod keep_awake;
 mod lock;
 mod sample;
 mod sample_ble;
@@ -447,15 +451,9 @@ async fn main() -> Result<()> {
     let mut last_location_poll: Option<Instant> = None;
     // Keep-Accessory-Power automation policy state (see keep_accessory.rs).
     let mut keep_accessory_state = keep_accessory::KeepAccessoryState::default();
-    // Sampler-emitted keep-awake nudge state (see #329 / nudge_keep_awake).
-    // `next_nudge_due_at`: when the next `wake` action should fire; `None`
-    // = fire on the first eligible tick. `nudge_retry_count`: consecutive
-    // failures in the current 3-attempt cycle. `last_nudge_notification_at`:
-    // dedup window for the "Keep awake failed (attempt 3/3)" push so a
-    // prolonged outage emits at most one notification per 10 min.
-    let mut next_nudge_due_at: Option<Instant> = None;
-    let mut nudge_retry_count: u32 = 0;
-    let mut last_nudge_notification_at: Option<Instant> = None;
+    // Keep-awake (Sentry hold / wake recovery) retry, backoff and
+    // notification state; see keep_awake.rs.
+    let mut keep_awake_state = keep_awake::State::default();
 
     // A stop request must not wait out a tick in flight.
     spawn_stop_guard();
@@ -551,9 +549,7 @@ async fn main() -> Result<()> {
                     &mut last_lon,
                     &mut last_location_name,
                     &mut last_location_poll,
-                    &mut next_nudge_due_at,
-                    &mut nudge_retry_count,
-                    &mut last_nudge_notification_at,
+                    &mut keep_awake_state,
                 ).await;
                 // Keep-Accessory-Power automation runs after each tick
                 // with the freshly-updated signals. Best-effort; gated
@@ -700,9 +696,7 @@ async fn tick(
     last_lon: &mut Option<f64>,
     last_location_name: &mut Option<String>,
     last_location_poll: &mut Option<Instant>,
-    next_nudge_due_at: &mut Option<Instant>,
-    nudge_retry_count: &mut u32,
-    last_nudge_notification_at: &mut Option<Instant>,
+    keep_awake_state: &mut keep_awake::State,
 ) -> (Duration, Option<BleConfig>) {
     let cfg = match BleConfig::load() {
         Ok(c) => c,
@@ -791,22 +785,25 @@ async fn tick(
         keep_awake_active,
     );
 
-    // Keep-awake state cleanup happens here; the nudge itself fires
-    // AFTER the polls below (see "Sampler keep-awake CPC dispatch"
-    // comment further down). The two halves are separated because the
-    // pre-poll location used to fire the nudge against a session that
-    // might still be in mid-reconnect, which on AIC8800 / UART-BT boards
-    // returned `le-connection-abort-by-local` and burned the 3-retry
-    // budget every cycle. Firing after a successful poll guarantees the
-    // session is alive at the moment we send the action — the verb call
-    // reuses the same warm GATT link instead of triggering a fresh
-    // scan/connect that races the chip-firmware HCI gaps.
-    if !keep_awake_active || !cfg.keep_awake_enabled {
-        // Reset cycle state once the keep-awake reason clears OR the master
-        // switch is off, so a live toggle-off drops retry/timer state and the
-        // next enabled archive starts at a clean 0/3, immediate-fire baseline.
-        *next_nudge_due_at = None;
-        *nudge_retry_count = 0;
+    // Which keep-awake runs this tick (Sentry hold for SENTRY_CASE 1/2 with
+    // the hold flag, wake recovery otherwise). It acts AFTER the polls
+    // below, on the session they just used (see "Keep-awake" further
+    // down). Cleared as soon as the keep-awake reason ends or the master
+    // switch goes off, so the next keep-awake starts from a clean slate.
+    let keep_awake_mode = keep_awake::mode(
+        keep_awake_active,
+        cfg.keep_awake_enabled,
+        cfg.sentry_case,
+        lock::sentry_hold_requested(),
+    );
+    if keep_awake_mode.is_none() {
+        *keep_awake_state = keep_awake::State::default();
+    }
+    if keep_awake_mode == Some(keep_awake::Mode::SentryHold) {
+        // The flag's age is a crash guard (a flag nobody refreshes for 24 h
+        // is ignored); refresh it while the hold is in effect so a
+        // keep-awake longer than a day keeps holding Sentry.
+        lock::refresh_sentry_hold();
     }
 
     // Two paths to quiet mode: car_truly_asleep (no recent clip writes)
@@ -1548,111 +1545,35 @@ async fn tick(
             persist(conn, sample);
         }
 
-        // Sampler keep-awake CPC dispatch (task #336 / supervisor pattern).
-        //
-        // We're at the end of an active tick — telemetry polls have run on
-        // the held session, which means the BLE link to the car is verified
-        // warm right now. This is the safe moment to piggy-back a
-        // `charge-port-close` action onto the same session: it reuses the
-        // already-handshook GATT path, no fresh scan-and-connect, no race
-        // with PersistentSession's reconnect logic.
-        //
-        // Single-verb design (CPC only, no `wake`, no `combo`):
-        //   * On-vehicle measurement 2026-06-23 (Phases 1–2 of #336 in-car
-        //     test): CPC every 60s held a parked Tesla 2026.20.3 `online`
-        //     for 1h+ continuous — 5× the post-2026.14.3 median online
-        //     window of 12 min. 25 CPCs in Phase 1, 34 more in Phase 2,
-        //     all returned "action OK; decrypted response = 22 bytes."
-        //   * `wake` alone is unreliable on parked cars (timed out in
-        //     Stage 1 isolation test); `combo` triggers a cross-domain
-        //     race that produces `le-connection-abort-by-local` 13 s
-        //     after the wake step. Neither outperforms CPC alone.
-        //   * 60 s cadence: well inside Tesla's post-2026.14.3 ~18 min
-        //     "falling asleep" window, picked aggressive enough to absorb
-        //     a single failed nudge without the cycle expiring.
-        //
-        // Failure budget: 3 attempts at 30 s spacing, then a 10-min-dedup
-        // push notification + 60 s back-off. Matches the legacy bash
-        // path's user-visible behavior so SC's notification regex still
-        // matches.
-        // Gate the nudge on the master switch: `BLE_KEEP_AWAKE_ENABLED=no`
-        // must stop the CPC dispatch (the bug was the sampler ignoring it).
-        // keep_awake_active already folds in the switch (keep_awake_hold);
-        // the explicit check keeps the nudge gate readable on its own.
-        if keep_awake_active && cfg.keep_awake_enabled {
+        // Keep-awake (keep_awake.rs). At the end of an active tick the
+        // polls have just used the held session, so commands reuse the warm
+        // GATT link instead of racing a fresh scan/connect. Holds Sentry
+        // Mode on for SENTRY_CASE 1/2 (re-enabled whenever it reads Off,
+        // the car's reply checked) and wakes a car that fell asleep (polls
+        // failing), retrying after the wake. Never charge-port-close.
+        {
             let now = Instant::now();
-            let due = next_nudge_due_at.map(|t| now >= t).unwrap_or(true);
-            if due {
-                let interval = Duration::from_secs(cfg.keep_awake_interval_secs);
-                let result = session
-                    .send_action(sentryusb_tesla_ble::actions::charge_port_close())
-                    .await;
-                match result {
-                    Ok(_) => {
-                        info!(
-                            "keep-awake: charge-port-close nudge sent (next in {}s)",
-                            cfg.keep_awake_interval_secs
-                        );
-                        *next_nudge_due_at = Some(now + interval);
-                        *nudge_retry_count = 0;
-                    }
-                    Err(e) => {
-                        *nudge_retry_count += 1;
-                        warn!(
-                            "keep-awake: charge-port-close nudge failed \
-                             (attempt {}/3): {:#}",
-                            *nudge_retry_count, e
-                        );
-                        // v3.11.17 tactical recovery: after two consecutive
-                        // in-band nudge failures, ask PersistentSession to
-                        // force-close its current connection so the next
-                        // command reopens via the normal ensure_connected
-                        // path. Targets the "sampler thinks it has a
-                        // connection but writes fail / next nudge stuck
-                        // behind bad state" case observed on BCM Pi 5 +
-                        // Rock 4C+ even after the v3.11.16 query-timeout
-                        // absorption shipped. NOT expected to fix slot
-                        // contention — if the car is genuinely refusing
-                        // fresh connects, the subsequent reconnect will
-                        // fail too. Cooldown-gated inside the handler
-                        // (FORCE_RECONNECT_COOLDOWN = 90s) so a stuck
-                        // window doesn't thrash the radio.
-                        if *nudge_retry_count == 2 {
-                            match session
-                                .force_reconnect(format!(
-                                    "keep-awake nudge fail 2/3: {:#}",
-                                    e
-                                ))
-                                .await
-                            {
-                                Ok(outcome) => info!(
-                                    "keep-awake: ForceReconnect outcome={:?}",
-                                    outcome
-                                ),
-                                Err(fe) => warn!(
-                                    "keep-awake: ForceReconnect send failed: {:#}",
-                                    fe
-                                ),
-                            }
-                        }
-                        if *nudge_retry_count >= 3 {
-                            let notify_due = last_nudge_notification_at
-                                .map(|t| now.duration_since(t) >= Duration::from_secs(600))
-                                .unwrap_or(true);
-                            if notify_due {
-                                emit_keep_awake_failure_notification(&format!("{:#}", e));
-                                *last_nudge_notification_at = Some(now);
-                            }
-                            // Reset retry count and back off to normal
-                            // cadence — don't spam the link with 30 s
-                            // retries once the budget is exhausted.
-                            *nudge_retry_count = 0;
-                            *next_nudge_due_at = Some(now + interval);
-                        } else {
-                            *next_nudge_due_at = Some(now + Duration::from_secs(30));
-                        }
-                    }
-                }
+            let sentry_now = last_sentry_mode
+                .as_ref()
+                .and_then(|r| r.fresh(GATE_READING_MAX_AGE));
+            let polls_failed = connect_failed || schedule.drive_failures > 0;
+            let step = keep_awake::plan(
+                keep_awake_mode,
+                is_driving(last_shift_state.as_ref()),
+                sentry_now,
+                polls_failed,
+                now,
+                keep_awake_state,
+            );
+            let car = keep_awake::SessionCar { session };
+            let outcome =
+                keep_awake::run(step, keep_awake_mode, &car, keep_awake_state, now).await;
+            if matches!(
+                outcome,
+                keep_awake::Outcome::SentryEnabled | keep_awake::Outcome::Woke
+            ) {
+                // Re-read Sentry on the next tick to confirm it.
+                schedule.next_closures = Instant::now();
             }
         }
 
@@ -1883,6 +1804,8 @@ async fn handle_action_request(
         /// The Tesla app's schedules as JSON; `true` wakes a sleeping car.
         Schedules(bool),
         Pair(sentryusb_tesla_ble::pairing::PairingRole),
+        /// `wake-if-asleep` / `sentry-ensure` (sentryusb_tesla_ble::command).
+        KeepAwake,
         Action(sentryusb_tesla_ble::actions::ActionPayload),
     }
     let dispatch = if let Some(role) = sentryusb_tesla_ble::pairing::PairingRole::from_pair_verb(&verb) {
@@ -1895,6 +1818,7 @@ async fn handle_action_request(
             "sleep-state" => Dispatch::SleepState,
             "schedules" => Dispatch::Schedules(false),
             "schedules-wake" => Dispatch::Schedules(true),
+            v if sentryusb_tesla_ble::command::is_keep_awake_verb(v) => Dispatch::KeepAwake,
             _ => match action_socket::parse_verb(&verb) {
                 Ok(a) => Dispatch::Action(a),
                 Err(e) => {
@@ -2073,33 +1997,38 @@ async fn handle_action_request(
             }
             result.map(|()| String::new())
         }
-        Dispatch::Action(action) => {
-            let user_command = sentryusb_tesla_ble::actions::wakes_car_first(&verb);
-            let result = if user_command {
-                session.send_action_waking(action).await
-            } else {
-                session.send_action(action).await
-            };
-            // A user command the car turned down (low battery, not
-            // supported, ...) fails with the car's own words.
-            let result = result.and_then(|bytes| match sentryusb_tesla_ble::responses::action_refusal(&bytes) {
-                Some(reason) if user_command => Err(anyhow::anyhow!("car refused the command: {reason}")),
-                _ => Ok(bytes),
-            });
+        Dispatch::KeepAwake => {
+            let result = sentryusb_tesla_ble::command::run_keep_awake_verb(session, &verb).await;
             let elapsed_ms = started.elapsed().as_millis();
             match &result {
-                Ok(bytes) => info!(
-                    "action_socket: verb={} ok ({}ms, {} bytes decrypted response)",
-                    verb,
-                    elapsed_ms,
-                    bytes.len()
+                Ok(tok) => info!("action_socket: verb={} -> {} ({}ms)", verb, tok, elapsed_ms),
+                Err(e) => warn!("action_socket: verb={} failed after {}ms: {:#}", verb, elapsed_ms, e),
+            }
+            result
+        }
+        Dispatch::Action(action) => {
+            // The owner turning Sentry off through SentryUSB ends the
+            // keep-awake Sentry hold (until keep-awake starts again), so
+            // the sampler doesn't fight their own command.
+            if verb == "sentry-off" {
+                lock::release_sentry_hold();
+            }
+            // Every verb's reply is checked: a command the car turned down
+            // (low battery, not supported, ...) fails with the car's own
+            // words ("car refused the command: <reason>").
+            let result = sentryusb_tesla_ble::command::run_action(session, &verb, action).await;
+            let elapsed_ms = started.elapsed().as_millis();
+            match &result {
+                Ok(_) => info!(
+                    "action_socket: verb={} ok, car confirmed ({}ms)",
+                    verb, elapsed_ms
                 ),
                 Err(e) => warn!(
                     "action_socket: verb={} failed after {}ms: {:#}",
                     verb, elapsed_ms, e
                 ),
             }
-            result.map(|_| String::new())
+            result
         }
     };
     let _ = req.reply.send(result);
@@ -2115,21 +2044,6 @@ async fn release_radio() {
     if let Err(e) = lock::release(OWNER) {
         warn!("failed to release radio lock: {e}");
     }
-}
-
-/// Send a short keep-awake alert with the full BLE reason retained in history.
-/// The explicit category supports mobile routing. Any failure to spawn is
-/// swallowed (the nudge cycle has already done its retries; a missing
-/// FCM relay can't recover the underlying BLE failure).
-fn emit_keep_awake_failure_notification(reason: &str) {
-    let title = std::env::var("NOTIFICATION_TITLE").unwrap_or_else(|_| "SentryUSB".into());
-    let body = format!(
-        "Tesla BLE: Keep awake failed (attempt 3/3). BLE command failed. Response: {reason}"
-    );
-    let _ = std::process::Command::new("/root/bin/send-push-message")
-        .args([&format!("{title}:"), &body, "", "keep_awake_failure",
-            "Tesla BLE: Could not keep the car awake. Archiving may be interrupted."])
-        .spawn();
 }
 
 #[cfg(test)]

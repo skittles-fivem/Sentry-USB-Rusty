@@ -97,7 +97,7 @@ Tesla's Sentry Mode shuts off after the car sleeps. Keep Awake holds the car awa
 With any method except None, pick a **Sentry Mode Behavior**:
 
 - **Case 1: Sentry ON everywhere except home** — Sentry Mode turns off after archiving at home and back on when you drive.
-- **Case 3: No Sentry Mode (periodic nudge)** — keeps the car awake with a periodic command and leaves Sentry Mode alone. Bluetooth LE, Tessie and Webhook only.
+- **Case 3: No Sentry Mode (keep awake)** — keeps the car awake while archiving and leaves Sentry Mode alone, so nothing is recorded. Over Bluetooth LE SentryUSB polls the car and wakes it if it falls asleep, which is best effort: a parked car can still fall asleep mid-archive and cut USB power before it can be woken (the wizard and Settings show this warning when you pick it with Bluetooth LE). Tessie uses its wake command; a webhook gets a periodic "nudge". Bluetooth LE, Tessie and Webhook only. For 24-hour footage use Case 1: over Bluetooth LE SentryUSB holds Sentry Mode on while archiving and turns it back on if it goes off.
 
 For Bluetooth LE, enter the **Vehicle VIN** here and finish pairing after setup in **Settings → Car → Bluetooth**. **Also enable BLE telemetry for drive tracking** turns on [Tesla BLE Telemetry](Tesla-BLE-Telemetry) with the same pairing.
 

@@ -18,6 +18,8 @@
 //!   `manual-precondition-start`, `manual-precondition-stop`,
 //!   `charge-schedule-add:<json>`, `charge-schedule-remove:<id>`,
 //!   `precondition-schedule-add:<json>`, `precondition-schedule-remove:<id>`,
+//!   `wake-if-asleep`, `sentry-ensure` (keep-awake helpers, see
+//!   `sentryusb_tesla_ble::command`),
 //!   `session-info`, `drive-state`, `sentry-state`, `sleep-state`,
 //!   `schedules`, `schedules-wake` (JSON reply),
 //!   `pair` (Owner), `pair-driver` (experimental Driver).
@@ -26,6 +28,9 @@
 //! or `D`; `sentry-state` returns `Off` or `On`; `sleep-state` returns `Awake`
 //! or `Asleep` (from the body controller, without waking the car). Unknown
 //! state fails.
+//! Every action's reply is checked; a refused command answers
+//! `ERR car refused the command: <reason>`. `manual-precondition-start` may
+//! answer `OK manual_precon_status=<Idle|Heating|KeepHot>`.
 //! The socket is mode 0600.
 
 use std::time::Duration;

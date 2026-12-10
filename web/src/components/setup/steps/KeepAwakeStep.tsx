@@ -3,6 +3,7 @@ import type { StepProps } from "../SetupWizard"
 import { SecretInput } from "../SecretInput"
 import { cn } from "@/lib/utils"
 import { KeepAccessoryConfig } from "@/components/settings/KeepAccessoryConfig"
+import { CASE3_BLE_WARNING } from "@/components/settings/areas/car/keepAwake"
 
 const methods = [
   { id: "ble", label: "Bluetooth LE", icon: BluetoothIcon, desc: "Direct connection, unlimited. Requires initial pairing." },
@@ -13,8 +14,8 @@ const methods = [
 ]
 
 const sentryCases = [
-  { id: "1", label: "Case 1: Sentry ON everywhere except home", desc: "Sentry Mode turns OFF after archiving at home. Turns ON when you drive." },
-  { id: "3", label: "Case 3: No Sentry Mode (periodic nudge)", desc: "Periodic keep-awake command without Sentry Mode. BLE/Tessie/Webhook only." },
+  { id: "1", label: "Case 1: Sentry ON everywhere except home", desc: "Sentry Mode turns OFF after archiving at home. Turns ON when you drive. While archiving, SentryUSB keeps Sentry Mode on and turns it back on if it goes off. Best for 24-hour footage." },
+  { id: "3", label: "Case 3: No Sentry Mode (keep awake)", desc: "Tries to keep the car awake while archiving without Sentry Mode (Bluetooth: polling, and waking the car if it falls asleep; Tessie: wake; Webhook: nudge). Does not record. BLE/Tessie/Webhook only." },
 ]
 
 function Field({ label, field, type = "text", placeholder, data, onChange, hint, error }: {
@@ -123,6 +124,9 @@ export function KeepAwakeStep({ data, onChange, onBatchChange }: StepProps) {
               </label>
             )
           })}
+          {method === "ble" && data.SENTRY_CASE === "3" && (
+            <p role="note" className="text-xs text-amber-400">{CASE3_BLE_WARNING}</p>
+          )}
         </div>
       )}
 

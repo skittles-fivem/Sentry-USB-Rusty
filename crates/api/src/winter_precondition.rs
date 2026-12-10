@@ -40,6 +40,11 @@ use crate::sentry_mate_mqtt::{self as mqtt, MqttConfig, MqttEvent};
 const BLE_ACTION: &str = "/root/bin/sentryusb-ble-action";
 /// Long enough for the helper to wake a sleeping car before sending.
 const BLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// The manual start also reads the car's "supported / allowed" flags first
+/// and its status after: give it more than the helper's own 60 s limit, so
+/// the helper's timeout (or the car's answer) decides, never a kill here
+/// while the daemon goes on to send the start anyway.
+const BLE_TIMEOUT_MANUAL_START: Duration = Duration::from_secs(70);
 /// The control loop's regular pace; new MQTT data also starts a pass.
 const TICK: Duration = Duration::from_secs(30);
 /// The plug reading may be this old. The telemetry daemon only rewrites it
@@ -831,6 +836,12 @@ struct Runtime {
     last_error: Option<String>,
     /// When the last command failed (monotonic), if the last command failed.
     failed_at: Option<u64>,
+    /// The car's manual battery preconditioning status (`Idle`, `Heating`,
+    /// `KeepHot`) as read right AFTER the car accepted the last manual
+    /// start, and when. Cleared when that read didn't come back, so an old
+    /// value is never shown for a newer start.
+    manual_precon_status: Option<String>,
+    manual_precon_status_at: Option<i64>,
 }
 
 struct Shared {
@@ -983,17 +994,39 @@ fn reconfigure(settings: Settings) {
     shared.wake.notify_one();
 }
 
-async fn run_command(verb: &str) -> Result<(), (Outcome, String)> {
-    match sentryusb_shell::run_with_timeout(BLE_TIMEOUT, BLE_ACTION, &[verb]).await {
-        Ok(_) => {
+/// Run one helper verb. `Ok` carries the helper's stdout (the manual start
+/// prints `manual_precon_status=<token>`). The helper checks the car's reply
+/// to every command, and for `manual-precondition-start` first checks the
+/// car's own "supported" / "allowed" flags: either way a "no" comes back as
+/// `car refused the command: <reason>`, which `command_error` maps to
+/// `Outcome::Refused` (so the 10-minute refused-start backoff applies).
+async fn run_command(verb: &str) -> Result<String, (Outcome, String)> {
+    let timeout = if verb == Action::Start(Method::Manual).verb() {
+        BLE_TIMEOUT_MANUAL_START
+    } else {
+        BLE_TIMEOUT
+    };
+    match sentryusb_shell::run_with_timeout(timeout, BLE_ACTION, &[verb]).await {
+        Ok(stdout) => {
             // Ask the telemetry daemon for a fresh reading (and gate file),
             // as the climate controls do.
             crate::ble::invalidate_latest_sample();
             let _ = sentryusb_shell::run("systemctl", &["kill", "-s", "SIGUSR1", "sentryusb-telemetry"]).await;
-            Ok(())
+            Ok(stdout)
         }
         Err(e) => Err(command_error(verb, &format!("{e:#}"))),
     }
+}
+
+/// The `manual_precon_status=<token>` line the manual start prints, when the
+/// car reported one. Only the known tokens are accepted.
+fn manual_precon_status(stdout: &str) -> Option<&'static str> {
+    stdout.lines().find_map(|l| match l.trim().strip_prefix("manual_precon_status=")? {
+        "Idle" => Some("Idle"),
+        "Heating" => Some("Heating"),
+        "KeepHot" => Some("KeepHot"),
+        _ => None,
+    })
 }
 
 /// The error to show for a failed command: the car's own reason when it
@@ -1062,9 +1095,13 @@ async fn tick(shared: &Shared) {
     let mut rt = lock(runtime());
     let was_heating = rt.control.heating.is_some();
     let outcome = match &result {
-        Ok(()) => Outcome::Ok,
+        Ok(_) => Outcome::Ok,
         Err((outcome, _)) => *outcome,
     };
+    if let (Action::Start(Method::Manual), Ok(stdout)) = (action, &result) {
+        rt.manual_precon_status = manual_precon_status(stdout).map(str::to_string);
+        rt.manual_precon_status_at = rt.manual_precon_status.as_ref().map(|_| unix_now());
+    }
     after_action(&mut rt.control, action, outcome, now);
     rt.last_action = Some(action.verb().to_string());
     rt.last_action_at = Some(unix_now());
@@ -1075,7 +1112,7 @@ async fn tick(shared: &Shared) {
     }
     let saved = save_control(&rt.control, now, unix_now());
     match result {
-        Ok(()) => {
+        Ok(_) => {
             rt.failed_at = None;
             rt.state = Some(match action {
                 Action::Start(_) => State::Heating,
@@ -1177,6 +1214,10 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
         "lastAction": rt.last_action,
         "lastActionAt": rt.last_action_at,
         "lastError": rt.last_error,
+        // Car-reported manual battery preconditioning status (Idle /
+        // Heating / KeepHot), read before the last manual start.
+        "manualPreconStatus": rt.manual_precon_status,
+        "manualPreconStatusAt": rt.manual_precon_status_at,
     })
 }
 
@@ -1854,6 +1895,44 @@ mod tests {
             (Outcome::Refused, "The car refused manual-precondition-start: low battery".to_string())
         );
         assert_eq!(command_error("climate-on", "timed out"), (Outcome::Failed, "climate-on failed: timed out".to_string()));
+    }
+
+    #[test]
+    fn an_unsupported_or_not_allowed_manual_start_backs_off_as_a_refusal() {
+        // The helper's capability check refuses before sending; the text is
+        // the same "car refused the command:" the reply check uses.
+        for why in [
+            "car does not support manual battery preconditioning",
+            "car does not allow manual battery preconditioning right now",
+        ] {
+            let helper = format!("command failed (exit 3): ERROR car refused the command: {why}");
+            let (outcome, msg) = command_error("manual-precondition-start", &helper);
+            assert_eq!(outcome, Outcome::Refused);
+            assert!(msg.ends_with(why), "{msg}");
+            let mut c = Control::default();
+            after_action(&mut c, Action::Start(Method::Manual), outcome, 1000);
+            assert_eq!(c.start_refused, Some((Method::Manual, 1000 + REFUSED_RETRY_SECS)));
+            assert_eq!(c.heating, None);
+        }
+    }
+
+    #[test]
+    fn the_manual_precon_status_line_is_parsed_and_shown() {
+        assert_eq!(manual_precon_status("manual_precon_status=Heating\n"), Some("Heating"));
+        assert_eq!(manual_precon_status("noise\nmanual_precon_status=KeepHot"), Some("KeepHot"));
+        assert_eq!(manual_precon_status("manual_precon_status=Idle"), Some("Idle"));
+        assert_eq!(manual_precon_status("manual_precon_status=<b>"), None);
+        assert_eq!(manual_precon_status(""), None);
+        let rt = Runtime {
+            manual_precon_status: Some("Heating".into()),
+            manual_precon_status_at: Some(1234),
+            ..Runtime::default()
+        };
+        let body = status_body(&Settings::default(), &rt, 0, at(1, 6, 0));
+        assert_eq!(body["manualPreconStatus"], "Heating");
+        assert_eq!(body["manualPreconStatusAt"], 1234);
+        let body = status_body(&Settings::default(), &Runtime::default(), 0, at(1, 6, 0));
+        assert_eq!(body["manualPreconStatus"], serde_json::Value::Null);
     }
 
     #[test]

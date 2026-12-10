@@ -30,7 +30,7 @@ BLE also doubles as the [Keep Awake](Setup-Wizard-Guide#7-keep-awake) mechanism 
 **Settings → Car** has the two uses of the Bluetooth link, and they're independent:
 
 - **Read car data over Bluetooth** (under **Bluetooth**) — reads battery, temps, HVAC, TPMS, odometer, and location. Off until you turn it on, here or with **Also enable BLE telemetry for drive tracking** in the wizard's Keep Awake step.
-- **Keep the car awake → While archiving → Bluetooth** — nudges the car over BLE during archive cycles so USB power stays on. Only one keep-awake method is active at a time. This one is marked **Restart**, so it waits for **Review & apply**.
+- **Keep the car awake → While archiving → Bluetooth** — keeps the car awake over BLE during archive cycles so USB power stays on: with Sentry Mode (cases 1/2) it holds Sentry on and turns it back on if it goes off; without it (case 3) it polls the car and wakes it if it falls asleep, which is best effort (a car that sleeps mid-archive cuts USB power first). It never closes the charge port. Only one keep-awake method is active at a time. This one is marked **Restart**, so it waits for **Review & apply**.
 
 You can run either, both, or neither.
 

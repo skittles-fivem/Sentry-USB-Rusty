@@ -13,7 +13,7 @@ export const rows: SearchRow[] = [
   { id: "TESSIE_API_TOKEN", label: "Tessie API token", group: KEEP_AWAKE, keywords: "keep awake" },
   { id: "TESSIE_VIN", label: "Vehicle VIN", group: KEEP_AWAKE, keywords: "tessie keep awake" },
   { id: "KEEP_AWAKE_WEBHOOK_URL", label: "Webhook URL", group: KEEP_AWAKE, keywords: "keep awake home assistant" },
-  { id: "SENTRY_CASE", label: "Sentry Mode", group: KEEP_AWAKE, keywords: "sentry case periodic nudge keep awake" },
+  { id: "SENTRY_CASE", label: "Sentry Mode", group: KEEP_AWAKE, keywords: "sentry case hold keep awake wake nudge" },
   { id: "car-web-keep-awake", label: "While using this web app", group: KEEP_AWAKE, keywords: "keep awake browsing start manually" },
   { id: "car-keep-accessory", label: "My Pi is powered from the 12V / cigarette-lighter outlet", group: PI_POWER, keywords: "keep accessory power 12v outlet" },
   { id: "car-keep-accessory-override", label: "Keep Accessory Power", group: PI_POWER, keywords: "force on off manual override" },

@@ -10,6 +10,7 @@ import {
   cToF,
   fToInput,
   formatAge,
+  manualPreconStatusText,
   formatMinutes,
   formatTempC,
   inputToF,
@@ -149,11 +150,17 @@ test("only changed winter settings are sent", () => {
   assert.deepEqual(winterChanges(WINTER_DEFAULTS, draft), { lowF: 35 })
 })
 
+test("manual preconditioning status reads in words", () => {
+  assert.equal(manualPreconStatusText("Heating"), "Heating the battery")
+  assert.equal(manualPreconStatusText("KeepHot"), "Keeping the battery warm")
+  assert.equal(manualPreconStatusText("Idle"), "Idle")
+})
+
 test("winter states read in words", () => {
   const base: WinterStatus = {
     state: "off", mqtt: "off", mqttDetail: null, packTempMinC: null, packTempMaxC: null, tempAgeSecs: null,
     canLive: false, inWindow: null, pluggedIn: null, heating: false, heatingMethod: null, heatingSince: null,
-    lastAction: null, lastActionAt: null, lastError: null,
+    lastAction: null, lastActionAt: null, lastError: null, manualPreconStatus: null, manualPreconStatusAt: null,
   }
   assert.equal(winterStateText(base, true), "Off")
   assert.equal(winterStateText({ ...base, state: "not-configured" }, true), "Not set up")

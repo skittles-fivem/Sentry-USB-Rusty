@@ -4,7 +4,7 @@ import { RowButton, RowError, SettingRow } from "@/components/settings/rows/Sett
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { useKeepAwake } from "@/hooks/useKeepAwake"
 import { useConfigDraft, useSetting } from "@/lib/settings/configDraft"
-import { METHOD_OPTIONS, keepAwakeFieldError, methodPatch, sentryCaseOptions, type KeepAwakeField } from "./keepAwake"
+import { CASE3_BLE_WARNING, METHOD_OPTIONS, keepAwakeFieldError, methodPatch, sentryCaseOptions, type KeepAwakeField } from "./keepAwake"
 
 function TextRow({ settingKey, label, placeholder, secret, error }: {
   settingKey: string; label: string; placeholder: string; secret?: boolean; error?: string
@@ -62,7 +62,10 @@ export function KeepAwakeRows() {
       )}
       {current !== "none" && (
         <SettingRow settingKey="SENTRY_CASE" label="Sentry Mode"
-          below={errorFor("SENTRY_CASE") && <RowError>{errorFor("SENTRY_CASE")}</RowError>}>
+          below={errorFor("SENTRY_CASE") ? <RowError>{errorFor("SENTRY_CASE")}</RowError>
+            : current === "ble" && sentryCase.value === "3"
+              ? <p role="note" className="text-xs text-amber-400">{CASE3_BLE_WARNING}</p>
+              : undefined}>
           <SelectMenu label="Sentry Mode" value={sentryCase.value} options={sentryCaseOptions(current)} align="end"
             disabled={!sentryCase.ready} onChange={sentryCase.set} />
         </SettingRow>

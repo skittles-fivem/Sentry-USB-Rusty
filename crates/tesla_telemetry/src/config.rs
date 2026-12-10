@@ -38,15 +38,14 @@ pub struct BleConfig {
     pub away_auto_enabled: bool,
     /// Master opt-in for experimental telemetry fields.
     pub experimental: bool,
-    /// Seconds between keep-awake `charge-port-close` nudges.
-    pub keep_awake_interval_secs: u64,
-    /// Master switch (`BLE_KEEP_AWAKE_ENABLED`); when false the sampler skips
-    /// the CPC nudge. Pin/archive behavior is unchanged. Missing key => false.
+    /// Master switch (`BLE_KEEP_AWAKE_ENABLED`): BLE is the keep-awake
+    /// method. When false the sampler neither holds the car awake nor
+    /// touches Sentry Mode for keep-awake. Missing key => false.
     pub keep_awake_enabled: bool,
+    /// `SENTRY_CASE` (1/2 = keep-awake uses Sentry Mode, 3 = keep the car
+    /// awake without it). `None` when unset or not a number.
+    pub sentry_case: Option<u8>,
 }
-
-/// Default keep-awake nudge interval in seconds.
-pub const DEFAULT_KEEP_AWAKE_INTERVAL_SECS: u64 = 60;
 
 impl Default for BleConfig {
     fn default() -> Self {
@@ -57,8 +56,8 @@ impl Default for BleConfig {
             keep_accessory: KeepAccessoryConfig::default(),
             away_auto_enabled: false,
             experimental: false,
-            keep_awake_interval_secs: DEFAULT_KEEP_AWAKE_INTERVAL_SECS,
             keep_awake_enabled: false,
+            sentry_case: None,
         }
     }
 }
@@ -153,18 +152,14 @@ impl BleConfig {
         .map(|v| matches!(v.as_str(), "yes" | "true" | "1"))
         .unwrap_or(false);
 
-        // Clamp the nudge cadence to avoid radio spam or sleep-window overruns.
-        let keep_awake_interval_secs = sentryusb_config::get_config_value(
-            &active,
-            &commented,
-            "BLE_KEEP_AWAKE_INTERVAL_SEC",
-        )
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| (15..=900).contains(s))
-        .unwrap_or(DEFAULT_KEEP_AWAKE_INTERVAL_SECS);
+        // Active value only, like awake_start (which sources the file): a
+        // commented-out SENTRY_CASE means "none defined" there too.
+        let sentry_case = active
+            .get("SENTRY_CASE")
+            .and_then(|v| v.trim().trim_matches(['"', '\'']).parse::<u8>().ok());
 
-        // Sampler must honor the keep-awake master switch; when off it skips
-        // the CPC nudge (the bug was the sampler ignoring this flag). Read it
+        // Sampler must honor the keep-awake master switch; when off it does
+        // no keep-awake work at all. Read it
         // byte-exact via the same path as api/ble.rs so the sampler and web UI
         // agree, including when the key is missing. Startup migration keeps
         // this default off; telemetry enablement is independent.
@@ -184,8 +179,8 @@ impl BleConfig {
             keep_accessory,
             away_auto_enabled,
             experimental,
-            keep_awake_interval_secs,
             keep_awake_enabled,
+            sentry_case,
         })
     }
 }
@@ -265,6 +260,23 @@ mod tests {
             "no", "false", "0", "off", "YES", "True", "On", "", " yes ", "true\n", " 1",
         ] {
             assert!(!parse_keep_awake_enabled(Some(v)), "{v:?} should disable");
+        }
+    }
+
+    #[test]
+    fn sentry_case_is_read_from_the_active_config_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sentryusb.conf");
+        for (body, expected) in [
+            ("export SENTRY_CASE=1\n", Some(1)),
+            ("export SENTRY_CASE=\"3\"\n", Some(3)),
+            ("#export SENTRY_CASE=2\n", None),
+            ("export SENTRY_CASE=nope\n", None),
+            ("", None),
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let cfg = BleConfig::load_from(path.to_str().unwrap()).unwrap();
+            assert_eq!(cfg.sentry_case, expected, "{body:?}");
         }
     }
 }

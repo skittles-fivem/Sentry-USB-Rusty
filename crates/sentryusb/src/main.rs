@@ -424,11 +424,11 @@ async fn main() {
     // BLE_ENABLED while keeping absent BLE_KEEP_AWAKE_ENABLED off.
     // Existing explicit keep-awake choices are preserved.
     sentryusb_api::ble::migrate_legacy_ble_flag();
-    // Note (#336): the BLE_KEEP_AWAKE_VIA_SAMPLER seed call was removed.
-    // The 4-valued flag is no longer read by the sampler — keep-awake
-    // now always dispatches `charge-port-close` inline at the end of an
-    // active tick (see "Sampler keep-awake CPC dispatch" in
-    // tesla_telemetry/src/main.rs). Existing conf lines remain inert.
+    // One-shot: keep-awake no longer sends charge-port-close (it holds
+    // Sentry Mode on or wakes the car, see tesla_telemetry/src/keep_awake.rs),
+    // so retire its BLE_KEEP_AWAKE_VIA_SAMPLER / BLE_KEEP_AWAKE_INTERVAL_SEC
+    // lines from the active config.
+    sentryusb_api::ble::retire_cpc_keep_awake_keys();
     // Boot-time sweep of TeslaCam symlinks orphaned by releases that skipped the
     // link purge. Delayed off the boot path; internally guarded and idempotent,
     // so a skipped run just retries next boot.

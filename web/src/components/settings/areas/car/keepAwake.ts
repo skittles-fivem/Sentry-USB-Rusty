@@ -29,6 +29,10 @@ export function methodPatch(method: string, data: SetupFormData): SetupFormData 
 }
 
 /** Sentry Mode choices; Case 3 is unavailable for TeslaFi, as in the wizard. */
+/** Shown next to case 3 when Bluetooth is the keep-awake method. */
+export const CASE3_BLE_WARNING =
+  "Over Bluetooth, case 3 is best effort: a parked car can still fall asleep mid-archive, which cuts USB power before SentryUSB can wake it. Case 1 (Sentry Mode held on) is the reliable way to keep the car awake."
+
 export function sentryCaseOptions(method: string) {
   return [
     { value: "1", label: SETTINGS_META.SENTRY_CASE.values?.["1"] ?? "1" },
