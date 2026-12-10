@@ -1,0 +1,350 @@
+// Helpers for the Schedules page: the car's charge and precondition
+// schedules (read and written over the Pi's Bluetooth key) and the winter
+// battery warm-up. Kept free of React so they can be tested on their own.
+
+export interface CarLocation {
+  latitude: number
+  longitude: number
+}
+
+export interface ChargeSchedule {
+  id: number
+  name: string
+  daysOfWeek: number
+  startEnabled: boolean
+  startTime: number
+  endEnabled: boolean
+  endTime: number
+  oneTime: boolean
+  enabled: boolean
+  latitude: number
+  longitude: number
+}
+
+export interface PreconditionSchedule {
+  id: number
+  name: string
+  daysOfWeek: number
+  preconditionTime: number
+  oneTime: boolean
+  enabled: boolean
+  latitude: number
+  longitude: number
+}
+
+export interface SchedulesResponse {
+  charge: ChargeSchedule[]
+  precondition: PreconditionSchedule[]
+  maxCharge: number | null
+  maxPrecondition: number | null
+  carLocation: CarLocation | null
+}
+
+export type ScheduleKind = "charge" | "precondition"
+
+// ─── Days ────────────────────────────────────────────────────────────────────
+
+// The car's mask puts Sunday in bit 0, the same order as Date.getDay().
+export const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const
+export const EVERY_DAY = 127
+export const WEEKDAYS = 62
+export const WEEKENDS = 65
+
+export function dayOn(mask: number, day: number): boolean {
+  return (mask & (1 << day)) !== 0
+}
+
+export function toggleDay(mask: number, day: number): number {
+  return (mask ^ (1 << day)) & EVERY_DAY
+}
+
+/** "Every day", "Weekdays", "Weekends", "Mon, Wed, Fri" or "One time". */
+export function daySummary(mask: number, oneTime: boolean): string {
+  if (oneTime) return "One time"
+  const m = mask & EVERY_DAY
+  if (m === EVERY_DAY) return "Every day"
+  if (m === WEEKDAYS) return "Weekdays"
+  if (m === WEEKENDS) return "Weekends"
+  if (m === 0) return "No days"
+  // Monday first, as people read a week; Sunday last.
+  const order = [1, 2, 3, 4, 5, 6, 0]
+  return order.filter(d => dayOn(m, d)).map(d => DAY_LABELS[d]).join(", ")
+}
+
+// ─── Times ───────────────────────────────────────────────────────────────────
+
+/** 1380 -> "23:00", the value a time input takes. */
+export function minutesToInput(minutes: number): string {
+  const m = Math.min(1439, Math.max(0, Math.round(minutes)))
+  return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`
+}
+
+/** "23:00" -> 1380, or null when it isn't a time. */
+export function inputToMinutes(value: string): number | null {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim())
+  if (!match) return null
+  const h = Number(match[1])
+  const m = Number(match[2])
+  if (h > 23 || m > 59) return null
+  return h * 60 + m
+}
+
+const clocks = new Map<string, Intl.DateTimeFormat>()
+
+/**
+ * "11:00 PM", or "23:00" where the browser uses a 24-hour clock. The time is
+ * the car's local time, so it is shown as is, never shifted to the browser's
+ * time zone.
+ */
+export function formatMinutes(minutes: number, locale?: string): string {
+  const key = locale ?? ""
+  let clock = clocks.get(key)
+  if (!clock) {
+    // A 24-hour clock reads "06:00", like the car's own screen; some
+    // languages would otherwise print "6:00".
+    const hour12 = new Intl.DateTimeFormat(locale, { hour: "numeric" }).resolvedOptions().hour12
+    clock = new Intl.DateTimeFormat(locale, { hour: hour12 ? "numeric" : "2-digit", minute: "2-digit", timeZone: "UTC" })
+    clocks.set(key, clock)
+  }
+  return clock.format(Math.round(minutes) * 60_000)
+}
+
+/** "Start 11:00 PM · End 6:00 AM", "Start 11:00 PM" or "End 6:00 AM". */
+export function chargeTimes(s: Pick<ChargeSchedule, "startEnabled" | "startTime" | "endEnabled" | "endTime">, locale?: string): string {
+  const parts: string[] = []
+  if (s.startEnabled) parts.push(`Start ${formatMinutes(s.startTime, locale)}`)
+  if (s.endEnabled) parts.push(`End ${formatMinutes(s.endTime, locale)}`)
+  return parts.join(" · ")
+}
+
+export function preconditionTimes(s: Pick<PreconditionSchedule, "preconditionTime">, locale?: string): string {
+  return `Ready by ${formatMinutes(s.preconditionTime, locale)}`
+}
+
+// ─── Validation (mirrors the Pi's checks, so most mistakes show at once) ─────
+
+export function validateName(name: string): string | null {
+  if ([...name].length > 40) return "Name can be at most 40 characters."
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(name)) return "Name can't contain control characters."
+  return null
+}
+
+export function validateLocation(latitude: number, longitude: number): string | null {
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return "Enter a latitude and longitude."
+  if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return "That location isn't on the map."
+  if (latitude === 0 && longitude === 0) return "Enter a real location."
+  return null
+}
+
+function validateCommon(s: { name: string; daysOfWeek: number; oneTime: boolean; latitude: number; longitude: number }): string | null {
+  const name = validateName(s.name)
+  if (name) return name
+  if (!s.oneTime && (s.daysOfWeek & EVERY_DAY) === 0) return "Pick at least one day."
+  return validateLocation(s.latitude, s.longitude)
+}
+
+function validTime(minutes: number): boolean {
+  return Number.isInteger(minutes) && minutes >= 0 && minutes <= 1439
+}
+
+export function validateCharge(s: ChargeSchedule): string | null {
+  const common = validateCommon(s)
+  if (common) return common
+  if (!s.startEnabled && !s.endEnabled) return "Turn on a start time, an end time or both."
+  if (s.startEnabled && !validTime(s.startTime)) return "Enter a start time."
+  if (s.endEnabled && !validTime(s.endTime)) return "Enter an end time."
+  return null
+}
+
+export function validatePrecondition(s: PreconditionSchedule): string | null {
+  const common = validateCommon(s)
+  if (common) return common
+  if (!validTime(s.preconditionTime)) return "Enter a ready-by time."
+  return null
+}
+
+/** "Charge" or "Precondition" when the schedule has no name. */
+export function scheduleTitle(kind: ScheduleKind, name: string): string {
+  const trimmed = name.trim()
+  if (trimmed) return trimmed
+  return kind === "charge" ? "Charge" : "Precondition"
+}
+
+/** "45.1234, -122.5678" */
+export function formatCoords(latitude: number, longitude: number): string {
+  return `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`
+}
+
+// ─── Temperatures ────────────────────────────────────────────────────────────
+
+export function fToC(f: number): number {
+  return (f - 32) * 5 / 9
+}
+
+export function cToF(c: number): number {
+  return c * 9 / 5 + 32
+}
+
+/** A Fahrenheit value in the unit the user picked: "52°F" or "11°C". */
+export function formatTempF(f: number, useF: boolean): string {
+  return useF ? `${Math.round(f)}°F` : `${Math.round(fToC(f))}°C`
+}
+
+/** A Celsius reading (the car's own unit) in the unit the user picked. */
+export function formatTempC(c: number, useF: boolean): string {
+  return formatTempF(cToF(c), useF)
+}
+
+/**
+ * What a typed temperature means in °F, the unit the Pi stores. Whole
+ * degrees either way, so a value typed in °C round-trips to what was typed.
+ */
+export function inputToF(value: string, useF: boolean): number | null {
+  if (value.trim() === "") return null
+  const n = Number(value)
+  if (!Number.isFinite(n)) return null
+  return Math.round(useF ? n : cToF(n))
+}
+
+export function fToInput(f: number, useF: boolean): string {
+  return String(Math.round(useF ? f : fToC(f)))
+}
+
+// ─── Winter warm-up ──────────────────────────────────────────────────────────
+
+export type WinterMethod = "climate" | "max"
+
+export interface WinterSettings {
+  enabled: boolean
+  lowF: number
+  highF: number
+  method: WinterMethod
+  checkMinutes: number
+  mqttUrl: string
+  mqttUser: string
+  mqttPassSet: boolean
+  mqttPrefix: string
+  mqttPin: string
+  mqttAllowPlain: boolean
+}
+
+export type WinterState = "off" | "not-configured" | "no-data" | "unplugged" | "waiting" | "heating" | "cooldown" | "error"
+
+export interface WinterStatus {
+  state: WinterState
+  mqtt: "off" | "connecting" | "connected" | "error"
+  mqttDetail: string | null
+  packTempMinC: number | null
+  packTempMaxC: number | null
+  tempAgeSecs: number | null
+  canLive: boolean
+  pluggedIn: boolean | null
+  heating: boolean
+  heatingSince: number | null
+  lastAction: string | null
+  lastActionAt: number | null
+  lastError: string | null
+}
+
+export interface WinterResponse {
+  settings: WinterSettings
+  status: WinterStatus
+}
+
+export const WINTER_DEFAULTS: WinterSettings = {
+  enabled: false,
+  lowF: 40,
+  highF: 70,
+  method: "climate",
+  checkMinutes: 30,
+  mqttUrl: "",
+  mqttUser: "",
+  mqttPassSet: false,
+  mqttPrefix: "screenmate",
+  mqttPin: "",
+  mqttAllowPlain: false,
+}
+
+/** "aa:BB…" or "aabb…" -> 64 lowercase hex digits, "" for empty, null when it isn't a SHA-256. */
+export function normalizePin(pin: string): string | null {
+  const hex = pin.trim().replace(/:/g, "").toLowerCase()
+  if (hex === "") return ""
+  return /^[0-9a-f]{64}$/.test(hex) ? hex : null
+}
+
+function validMqttUrl(url: string, allowPlain: boolean): string | null {
+  const match = /^(mqtts?):\/\/([^/:?#\s]+)(?::(\d{1,5}))?\/?$/.exec(url)
+  if (!match) return "Use mqtts://host or mqtts://host:port for the broker."
+  if (match[3] !== undefined) {
+    const port = Number(match[3])
+    if (port < 1 || port > 65535) return "The broker port must be 1 to 65535."
+  }
+  if (match[1] === "mqtt" && !allowPlain) return "mqtt:// is unencrypted. Use mqtts://, or allow unencrypted MQTT."
+  return null
+}
+
+/** The Pi's rules for the warm-up settings; null when they are fine. */
+export function validateWinter(s: WinterSettings): string | null {
+  if (!Number.isFinite(s.lowF) || s.lowF < -20 || s.lowF > 80) return "Heat when below must be between -20°F and 80°F."
+  if (!Number.isFinite(s.highF) || s.highF < s.lowF + 5 || s.highF > 100) return "Stop at must be at least 5°F above the start, and at most 100°F."
+  if (!Number.isInteger(s.checkMinutes) || s.checkMinutes < 10 || s.checkMinutes > 240) return "Check every 10 to 240 minutes."
+  if (s.method !== "climate" && s.method !== "max") return "Pick Climate or Max."
+  const url = s.mqttUrl.trim()
+  if (url) {
+    const bad = validMqttUrl(url, s.mqttAllowPlain)
+    if (bad) return bad
+  }
+  const prefix = s.mqttPrefix
+  if (prefix.length < 1 || prefix.length > 64 || !/^[A-Za-z0-9_/-]+$/.test(prefix) || prefix.startsWith("/") || prefix.endsWith("/"))
+    return "Topic prefix can use letters, numbers, _ - and /, and can't start or end with /."
+  if (normalizePin(s.mqttPin) === null) return "The certificate pin must be a SHA-256 (64 hex digits)."
+  if (s.enabled && !url) return "Set up the Sentry Mate connection before turning this on."
+  return null
+}
+
+/** "just now", "5 min ago", "2 h ago", "3 days ago". */
+export function formatAge(secs: number): string {
+  if (secs < 60) return "just now"
+  if (secs < 3600) return `${Math.floor(secs / 60)} min ago`
+  if (secs < 86400) return `${Math.floor(secs / 3600)} h ago`
+  const days = Math.floor(secs / 86400)
+  return `${days} day${days === 1 ? "" : "s"} ago`
+}
+
+/** A unix-seconds moment as a local wall-clock time: "6:10 AM". */
+export function formatUnixClock(unixSecs: number, locale?: string): string {
+  return new Date(unixSecs * 1000).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" })
+}
+
+/** The warm-up's state in a few words. */
+export function winterStateText(status: WinterStatus, useF: boolean, locale?: string): string {
+  switch (status.state) {
+    case "off": return "Off"
+    case "not-configured": return "Not set up"
+    case "no-data": return "Waiting for Sentry Mate"
+    case "unplugged": return "Not plugged in"
+    case "waiting":
+      return status.packTempMinC == null ? "Waiting" : `Waiting (battery ${formatTempC(status.packTempMinC, useF)})`
+    case "heating":
+      return status.heatingSince == null ? "Heating" : `Heating since ${formatUnixClock(status.heatingSince, locale)}`
+    case "cooldown": return "Cooling down"
+    case "error": return status.lastError ? `Error: ${status.lastError}` : "Error"
+    default: return String(status.state)
+  }
+}
+
+export function mqttStateText(status: Pick<WinterStatus, "mqtt" | "mqttDetail">): string {
+  const base = { off: "Off", connecting: "Connecting", connected: "Connected", error: "Error" }[status.mqtt] ?? status.mqtt
+  return status.mqttDetail ? `${base}: ${status.mqttDetail}` : base
+}
+
+/** Only the settings that differ, for the PUT body. The password is added separately. */
+export function winterChanges(saved: WinterSettings, draft: WinterSettings): Partial<Omit<WinterSettings, "mqttPassSet">> {
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(draft) as (keyof WinterSettings)[]) {
+    if (key === "mqttPassSet") continue
+    if (draft[key] !== saved[key]) out[key] = draft[key]
+  }
+  return out as Partial<Omit<WinterSettings, "mqttPassSet">>
+}

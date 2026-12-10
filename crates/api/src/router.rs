@@ -296,6 +296,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/schedules/charge/{id}", delete(crate::schedules::delete_charge))
         .route("/api/schedules/precondition", post(crate::schedules::save_precondition))
         .route("/api/schedules/precondition/{id}", delete(crate::schedules::delete_precondition))
+        // Keeps a plugged-in car's battery warm, from Sentry Mate's readings.
+        .route(
+            "/api/winter-precondition",
+            get(crate::winter_precondition::get).put(crate::winter_precondition::put),
+        )
         .route("/api/charging/tags", get(crate::charging::list_charge_tags))
         .route(
             "/api/charging/home-sessions",

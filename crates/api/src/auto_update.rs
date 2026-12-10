@@ -66,6 +66,14 @@ const PLUGGED_IN_MAX_AGE_SECS: i64 = 300;
 /// the reading is at most PLUGGED_IN_MAX_AGE_SECS old (the file's age plus
 /// the reading's own), and the same file reports no driving gear.
 fn gate_says_plugged_in(gate: &str, now: i64) -> bool {
+    gate_says_plugged_in_within(gate, now, PLUGGED_IN_MAX_AGE_SECS)
+}
+
+/// `gate_says_plugged_in` with the caller's own limit on the reading's age.
+/// Winter preconditioning accepts an older reading than the update gate:
+/// it only acts while the car is parked and charging-capable, and a car
+/// that was unplugged would have woken and rewritten the file.
+pub(crate) fn gate_says_plugged_in_within(gate: &str, now: i64, max_age_secs: i64) -> bool {
     let value = |key: &str| gate.lines().find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='));
     let number = |key: &str| value(key).and_then(|v| v.parse::<i64>().ok());
     let connected = matches!(value("charging_state"),
@@ -76,14 +84,17 @@ fn gate_says_plugged_in(gate: &str, now: i64) -> bool {
         .and_then(|(file_age, reading_age)| file_age.checked_add(reading_age));
     connected
         && value("charging_state_stale") != Some("true")
-        && age.is_some_and(|seconds| (0..=PLUGGED_IN_MAX_AGE_SECS).contains(&seconds))
+        && age.is_some_and(|seconds| (0..=max_age_secs).contains(&seconds))
         && !gate_says_driving(gate)
 }
+
+/// Where the telemetry daemon writes its latest gate readings.
+pub(crate) const GATE_PATH: &str = "/mutable/sentryusb-ble-gate.txt";
 
 fn plugged_in_now() -> bool {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .ok().and_then(|d| i64::try_from(d.as_secs()).ok());
-    match (std::fs::read_to_string("/mutable/sentryusb-ble-gate.txt"), now) {
+    match (std::fs::read_to_string(GATE_PATH), now) {
         (Ok(gate), Some(now)) => gate_says_plugged_in(&gate, now),
         _ => false,
     }
@@ -696,6 +707,9 @@ mod tests {
         // A current driving gear in the same file wins.
         assert!(!gate_says_plugged_in(
             "charging_state=Complete\ncharging_state_age_s=30\nshift_state=Drive\nshift_state_age_s=5\nupdated=1000\n", 1010));
+        // The caller's own age limit.
+        assert!(gate_says_plugged_in_within(&gate("Charging", 200, ""), 1600, 900));
+        assert!(!gate_says_plugged_in_within(&gate("Charging", 200, ""), 1701, 900));
     }
 
     #[tokio::test]

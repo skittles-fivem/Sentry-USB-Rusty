@@ -30,6 +30,7 @@ export const LOCAL_UI_ACTIONS: Record<string, UiAction> = {
   "open-snapshots": { kind: "navigate", label: "Open Snapshots", path: "/snapshots" },
   "open-drives": { kind: "navigate", label: "Open Drives", path: "/drives" },
   "open-charging": { kind: "navigate", label: "Open Charging", path: "/charging" },
+  "open-schedules": { kind: "navigate", label: "Open Schedules", path: "/schedules" },
   "open-safety-score": { kind: "navigate", label: "Open Safety Score", path: "/safety" },
   "open-fsd-analytics": { kind: "navigate", label: "Open FSD Analytics", path: "/fsd" },
   "open-community": { kind: "navigate", label: "Open Community", path: "/community" },

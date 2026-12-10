@@ -51,6 +51,8 @@ pub mod keep_accessory;
 pub mod charging;
 pub mod climate;
 pub mod schedules;
+pub mod sentry_mate_mqtt;
+pub mod winter_precondition;
 pub mod storage_repair;
 pub mod storage_health;
 pub mod profile;

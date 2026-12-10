@@ -36,6 +36,7 @@ const SafetyScore = lazy(() => import("@/pages/SafetyScore"))
 const Community = lazy(() => import("@/pages/Community"))
 const Notifications = lazy(() => import("@/pages/Notifications"))
 const Snapshots = lazy(() => import("@/pages/Snapshots"))
+const Schedules = lazy(() => import("@/pages/Schedules"))
 const Login = lazy(() => import("@/pages/Login"))
 
 type AppState = "loading" | "setup" | "configuring" | "finalizing" | "ready" | "setup_error"
@@ -302,6 +303,7 @@ function AppContent() {
             <Route path="/drives/:id" element={<DriveDetail />} />
             <Route path="/charging" element={<Charging />} />
             <Route path="/charging/:id" element={<ChargeSessionDetail />} />
+            <Route path="/schedules" element={<Schedules />} />
             <Route path="/fsd" element={<FSDAnalytics />} />
             <Route path="/safety" element={<SafetyScore />} />
             <Route path="/support" element={<Support />} />

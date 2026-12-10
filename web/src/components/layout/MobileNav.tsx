@@ -12,6 +12,7 @@ import {
   NotificationsActiveIcon,
   PhotoCameraIcon,
   ReceiptLongIcon,
+  ScheduleIcon,
   SettingsIcon,
   ShieldIcon,
   ShieldPersonIcon,
@@ -57,6 +58,7 @@ function buildNavItems(
       ? [
           item,
           { to: "/charging", icon: ChargerIcon, label: "Charging" },
+          { to: "/schedules", icon: ScheduleIcon, label: "Schedules" },
           { to: "/safety", icon: ShieldPersonIcon, label: "Safety Score" },
         ]
       : [item],
