@@ -301,6 +301,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/winter-precondition",
             get(crate::winter_precondition::get).put(crate::winter_precondition::put),
         )
+        .route("/api/winter-precondition/test", post(crate::winter_precondition::test))
         .route("/api/charging/tags", get(crate::charging::list_charge_tags))
         .route(
             "/api/charging/home-sessions",
