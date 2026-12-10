@@ -1260,7 +1260,7 @@ pub async fn test(
     };
     let verb = if start { method.start_verb() } else { method.stop_verb() };
     match run_command(verb).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "verb": verb, "message": format!("{verb} sent; the car accepted it") }))),
+        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "verb": verb, "message": format!("{verb} sent; the car accepted it") }))),
         Err((outcome, msg)) => {
             let code = if outcome == Outcome::Refused { StatusCode::CONFLICT } else { StatusCode::BAD_GATEWAY };
             crate::json_error(code, &msg)
