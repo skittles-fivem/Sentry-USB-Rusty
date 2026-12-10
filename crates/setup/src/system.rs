@@ -466,7 +466,10 @@ fn sed_delete_line_matching<F: Fn(&str) -> bool>(path: &str, pred: F) -> Result<
 /// unmounted before the network goes down, and the final sync waits on the
 /// unreachable server until the hardware watchdog resets the Pi two minutes
 /// later. The stop is bounded: the loop's exit trap releases keep-awake
-/// over Bluetooth, which must not hold up a restart.
+/// over Bluetooth, which must not hold up a restart. Once the loop has
+/// stopped, `ExecStopPost` takes the drives back from the car: the USB gadget
+/// keeps the disk images open, which kept /backingfiles from being unmounted
+/// and left the footage partition for the next boot to recover.
 /// apply_archive_service_shutdown in setup/pi/apply-runtime-patches.sh
 /// writes the same text on units that are already set up.
 pub(crate) const ARCHIVE_SERVICE: &str = r#"[Unit]
@@ -479,6 +482,7 @@ Before=shutdown.target
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
+ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh
 Restart=always
 TimeoutStopSec=25
 
@@ -1087,6 +1091,7 @@ mod archive_service_tests {
         assert!(has("Conflicts=shutdown.target") && has("Before=shutdown.target"));
         assert!(has("After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount"));
         assert!(has("TimeoutStopSec=25"));
+        assert!(has("ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh"));
         // The after-update patch and the legacy setup script write the same unit.
         let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
         let legacy = include_str!("../../../setup/pi/configure.sh");
