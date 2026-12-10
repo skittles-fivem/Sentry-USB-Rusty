@@ -1697,7 +1697,12 @@ fn write_gate_status_file(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let _ = std::fs::write(GATE_STATUS_PATH, gate_status_body(sentry, charging, shift, now));
+    // Written whole and renamed into place: readers (the update gate, the
+    // winter warm-up) must never see a truncated or half-written file.
+    let tmp = format!("{GATE_STATUS_PATH}.tmp");
+    if std::fs::write(&tmp, gate_status_body(sentry, charging, shift, now)).is_ok() {
+        let _ = std::fs::rename(&tmp, GATE_STATUS_PATH);
+    }
 }
 
 fn gate_status_body(

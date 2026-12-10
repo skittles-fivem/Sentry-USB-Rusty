@@ -13,10 +13,12 @@ import {
   manualPreconStatusText,
   formatMinutes,
   formatTempC,
+  gearText,
   inputToF,
   inputToMinutes,
   minutesToInput,
   normalizePin,
+  pluggedInText,
   preconditionTimes,
   scheduleTitle,
   toggleDay,
@@ -24,6 +26,7 @@ import {
   validatePrecondition,
   validateWinter,
   winterChanges,
+  winterModeText,
   winterStateText,
   winterWindowText,
   type ChargeSchedule,
@@ -184,4 +187,47 @@ test("ages read as short phrases", () => {
   assert.equal(formatAge(300), "5 min ago")
   assert.equal(formatAge(7200), "2 h ago")
   assert.equal(formatAge(86400), "1 day ago")
+})
+
+test("the default topic prefix is sentrymate", () => {
+  assert.equal(WINTER_DEFAULTS.mqttPrefix, "sentrymate")
+  assert.ok(!JSON.stringify(WINTER_DEFAULTS).includes("screenmate"))
+  assert.equal(validateWinter({ ...WINTER_DEFAULTS, mqttPrefix: "sentrymate/bingbong" }), null)
+})
+
+test("a broker on a custom port is valid", () => {
+  const ok = { ...WINTER_DEFAULTS, mqttUrl: "mqtts://192.168.1.3:10101" }
+  assert.equal(validateWinter(ok), null)
+  assert.equal(validateWinter({ ...ok, enabled: true }), null)
+  assert.equal(validateWinter({ ...ok, mqttUrl: "mqtt://192.168.1.3:10101", mqttAllowPlain: true }), null)
+  assert.match(validateWinter({ ...ok, mqttUrl: "mqtts://192.168.1.3:0" }) ?? "", /port/)
+})
+
+test("warm once mode and target are validated", () => {
+  assert.equal(WINTER_DEFAULTS.mode, "range")
+  assert.equal(WINTER_DEFAULTS.targetF, 60)
+  assert.equal(validateWinter({ ...WINTER_DEFAULTS, mode: "once" }), null)
+  assert.match(validateWinter({ ...WINTER_DEFAULTS, mode: "twice" as never }) ?? "", /Warm once/)
+  for (const targetF of [32, 59.5, 100]) assert.equal(validateWinter({ ...WINTER_DEFAULTS, mode: "once", targetF }), null)
+  for (const targetF of [31, 101, Number.NaN]) assert.match(validateWinter({ ...WINTER_DEFAULTS, mode: "once", targetF }) ?? "", /Warm to/)
+  assert.deepEqual(winterChanges(WINTER_DEFAULTS, { ...WINTER_DEFAULTS, mode: "once", targetF: 65 }), { mode: "once", targetF: 65 })
+  assert.equal(winterModeText("once"), "Warm once")
+  assert.equal(winterModeText("range"), "Keep in range")
+})
+
+test("new states, plug source and gear read in words", () => {
+  const base: WinterStatus = {
+    state: "done", mqtt: "off", mqttDetail: null, packTempMinC: null, packTempMaxC: null, tempAgeSecs: null,
+    canLive: false, inWindow: null, pluggedIn: null, heating: false, heatingMethod: null, heatingSince: null,
+    lastAction: null, lastActionAt: null, lastError: null, manualPreconStatus: null, manualPreconStatusAt: null,
+  }
+  assert.equal(winterStateText(base, true), "Done for today")
+  assert.equal(winterStateText({ ...base, state: "not-in-park" }, true), "Not in Park")
+  assert.equal(pluggedInText(base), "Unknown")
+  assert.equal(pluggedInText({ pluggedIn: true, pluggedInSource: "sentry-mate" }), "Yes (Sentry Mate)")
+  assert.equal(pluggedInText({ pluggedIn: false, pluggedInSource: "bluetooth" }), "No (Bluetooth)")
+  assert.equal(pluggedInText({ pluggedIn: true }), "Yes")
+  assert.equal(gearText(base), null)
+  assert.equal(gearText({ gear: "P", gearSource: "sentry-mate" }), "Park (Sentry Mate)")
+  assert.equal(gearText({ gear: "D", gearSource: null }), "Drive")
 })

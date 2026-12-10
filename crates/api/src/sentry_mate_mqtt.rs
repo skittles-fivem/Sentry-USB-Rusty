@@ -1,8 +1,10 @@
 //! A small MQTT 3.1.1 subscriber for Sentry Mate's broker.
 //!
-//! Sentry Mate (the Android CAN bridge on a Screenmate One) publishes decoded
-//! CAN signals to the owner's MQTT broker. The winter precondition feature
-//! only needs three topics, so this is a hand-written client: CONNECT,
+//! Sentry Mate (the Android CAN bridge app in the car) publishes decoded CAN
+//! signals to the owner's MQTT broker, per car under `sentrymate/<car name>`.
+//! The winter precondition feature only needs a handful of topics (battery
+//! temperatures, charge cable, gear and status), so this is a hand-written
+//! client: CONNECT,
 //! SUBSCRIBE at QoS 0, PINGREQ, and reading PUBLISH. A full MQTT crate would
 //! pull in far more than that.
 //!
@@ -545,6 +547,12 @@ mod tests {
         let u = parse_broker_url("mqtts://broker.example.com", false).unwrap();
         assert_eq!(u, BrokerUrl { tls: true, host: "broker.example.com".into(), port: 8883 });
         assert_eq!(parse_broker_url("mqtts://10.0.0.5:9000", false).unwrap().port, 9000);
+        // A home broker on a high custom port.
+        assert_eq!(
+            parse_broker_url("mqtts://192.168.1.3:10101", false).unwrap(),
+            BrokerUrl { tls: true, host: "192.168.1.3".into(), port: 10101 }
+        );
+        assert_eq!(parse_broker_url(" mqtt://192.168.1.3:10101 ", true).unwrap().port, 10101);
         assert_eq!(parse_broker_url("mqtt://pi.local", true).unwrap(), BrokerUrl { tls: false, host: "pi.local".into(), port: 1883 });
         let v6 = parse_broker_url("mqtts://[fd00::1]:8884", false).unwrap();
         assert_eq!((v6.host.as_str(), v6.port), ("fd00::1", 8884));
@@ -753,7 +761,7 @@ mod tests {
             user: "car".into(),
             pass: "secret".into(),
             pin,
-            topics: vec!["screenmate/json/BMSminPackTemperature".into(), "screenmate/status".into()],
+            topics: vec!["sentrymate/bingbong/json/BMSminPackTemperature".into(), "sentrymate/bingbong/status".into()],
         }
     }
 

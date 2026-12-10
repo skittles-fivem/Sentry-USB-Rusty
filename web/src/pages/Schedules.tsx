@@ -31,12 +31,15 @@ import {
   formatAge,
   formatCoords,
   formatTempC,
+  formatTempF,
   formatUnixClock,
+  gearText,
   inputToF,
   inputToMinutes,
   manualPreconStatusText,
   minutesToInput,
   mqttStateText,
+  pluggedInText,
   preconditionTimes,
   scheduleTitle,
   toggleDay,
@@ -45,6 +48,7 @@ import {
   validateWinter,
   WINTER_METHODS,
   winterChanges,
+  winterModeText,
   winterStateText,
   winterWindowText,
   type CarLocation,
@@ -53,6 +57,7 @@ import {
   type ScheduleKind,
   type SchedulesResponse,
   type WinterMethod,
+  type WinterMode,
   type WinterResponse,
   type WinterSettings,
 } from "@/lib/schedules"
@@ -649,6 +654,7 @@ function WinterCard() {
   // (40°F shows as 4°C, which reads back as 39°F) and follows a unit change.
   const [lowText, setLowText] = useState<string | null>(null)
   const [highText, setHighText] = useState<string | null>(null)
+  const [targetText, setTargetText] = useState<string | null>(null)
   const [pass, setPass] = useState("")
   const [clearPass, setClearPass] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -658,7 +664,8 @@ function WinterCard() {
   const saved = server?.settings ?? null
   const lowF = lowText == null ? draft.lowF : inputToF(lowText, tempF)
   const highF = highText == null ? draft.highF : inputToF(highText, tempF)
-  const merged: WinterSettings = { ...draft, lowF: lowF ?? Number.NaN, highF: highF ?? Number.NaN }
+  const targetF = targetText == null ? draft.targetF : inputToF(targetText, tempF)
+  const merged: WinterSettings = { ...draft, lowF: lowF ?? Number.NaN, highF: highF ?? Number.NaN, targetF: targetF ?? Number.NaN }
   const changes = saved ? winterChanges(saved, merged) : {}
   const dirty = Object.keys(changes).length > 0 || pass !== "" || clearPass
   // Polls must not overwrite what the user is typing.
@@ -671,6 +678,7 @@ function WinterCard() {
       setDraft(body.settings)
       setLowText(null)
       setHighText(null)
+      setTargetText(null)
     }
   }, [])
 
@@ -706,6 +714,7 @@ function WinterCard() {
     setDraft(saved)
     setLowText(null)
     setHighText(null)
+    setTargetText(null)
     setPass("")
     setClearPass(false)
     setSaveError(null)
@@ -713,7 +722,10 @@ function WinterCard() {
 
   async function submit() {
     if (!saved) return
-    const invalid = lowF == null ? "Enter a temperature to heat below." : highF == null ? "Enter a temperature to stop at." : validateWinter(merged)
+    const invalid = lowF == null ? "Enter a temperature to heat below."
+      : highF == null ? "Enter a temperature to stop at."
+      : targetF == null ? "Enter a temperature to warm to."
+      : validateWinter(merged)
     if (invalid) { setSaveError(invalid); return }
     const body: Record<string, unknown> = { ...changes }
     if (pass !== "") body.mqttPass = pass
@@ -749,9 +761,10 @@ function WinterCard() {
           <LocalFireDepartmentIcon className="h-4 w-4 text-orange-400" /> Winter battery warm-up
         </h2>
         <p className="t-xs mt-1">
-          Keeps the battery warm on cold days so the car is ready when you get in. Only runs while the car is plugged in,
-          and only starts inside your time window.
+          Keeps the battery warm on cold days so the car is ready when you get in. Only runs while the car is plugged in
+          and in Park, and only starts inside your time window.
         </p>
+        <p className="t-xs mt-1">Heating always stops if the car is unplugged or shifted out of Park.</p>
         <p className="t-xs mt-1">
           Sentry Mate sends the battery temperature. The Pi never wakes the car to read it; with no fresh reading it waits.
         </p>
@@ -763,16 +776,45 @@ function WinterCard() {
         <>
           <Toggle label="Warm the battery" checked={draft.enabled} onChange={enabled => set({ enabled })} disabled={saving} />
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label={`Heat when below (${unit})`}>
-              <input type="number" inputMode="numeric" className={inputClass} value={lowText ?? fToInput(draft.lowF, tempF)} disabled={saving}
-                aria-label="Heat when below" onChange={e => { setLowText(e.target.value); setSaveError(null) }} />
+          <Field label="Mode">
+            <SegPicker<WinterMode>
+              value={draft.mode}
+              disabled={saving}
+              onChange={mode => {
+                set({ mode })
+                // The other mode's fields go off screen: drop what was typed
+                // there, so Save never fails on a field that isn't shown.
+                if (mode === "once") { setLowText(null); setHighText(null) } else setTargetText(null)
+              }}
+              options={[
+                { value: "range", label: "Keep in range" },
+                { value: "once", label: "Warm once" },
+              ]}
+            />
+            <p className="t-xs mt-1">
+              {draft.mode === "once"
+                ? `Warm once: when the window starts, heats until the battery is at least ${targetF == null ? "the target" : formatTempF(targetF, tempF)}, then stops until the next window.`
+                : "Keep in range: heats when the battery drops below the first temperature and stops at the second, as often as needed in the window."}
+            </p>
+          </Field>
+
+          {draft.mode === "once" ? (
+            <Field label={`Warm to (${unit})`}>
+              <input type="number" inputMode="numeric" className={inputClass} value={targetText ?? fToInput(draft.targetF, tempF)} disabled={saving}
+                aria-label="Warm to" onChange={e => { setTargetText(e.target.value); setSaveError(null) }} />
             </Field>
-            <Field label={`Stop at (${unit})`}>
-              <input type="number" inputMode="numeric" className={inputClass} value={highText ?? fToInput(draft.highF, tempF)} disabled={saving}
-                aria-label="Stop at" onChange={e => { setHighText(e.target.value); setSaveError(null) }} />
-            </Field>
-          </div>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={`Heat when below (${unit})`}>
+                <input type="number" inputMode="numeric" className={inputClass} value={lowText ?? fToInput(draft.lowF, tempF)} disabled={saving}
+                  aria-label="Heat when below" onChange={e => { setLowText(e.target.value); setSaveError(null) }} />
+              </Field>
+              <Field label={`Stop at (${unit})`}>
+                <input type="number" inputMode="numeric" className={inputClass} value={highText ?? fToInput(draft.highF, tempF)} disabled={saving}
+                  aria-label="Stop at" onChange={e => { setHighText(e.target.value); setSaveError(null) }} />
+              </Field>
+            </div>
+          )}
 
           <Field label="How to heat">
             <SegPicker<WinterMethod>
@@ -835,8 +877,11 @@ function WinterCard() {
                 </Field>
               </div>
               <Field label="Topic prefix">
-                <input type="text" className={inputClass} value={draft.mqttPrefix} placeholder="screenmate"
+                <input type="text" className={inputClass} value={draft.mqttPrefix} placeholder="sentrymate/<car name>"
                   aria-label="Topic prefix" spellCheck={false} disabled={saving} onChange={e => set({ mqttPrefix: e.target.value })} />
+                <p className="t-xs mt-1">
+                  Use the topic shown on Sentry Mate's broker page, e.g. sentrymate/&lt;car name&gt; (lowercase; topics are case-sensitive).
+                </p>
               </Field>
               <Field label="Certificate pin (optional)">
                 <input type="text" className={inputClass} value={draft.mqttPin} placeholder="SHA-256 of the broker's certificate"
@@ -861,6 +906,17 @@ function WinterCard() {
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-lg border border-white/5 bg-white/[0.02] p-3 text-sm">
               <dt className="text-slate-500">Status</dt>
               <dd className="text-slate-200">{winterStateText(status, tempF)}</dd>
+              <dt className="text-slate-500">Mode</dt>
+              <dd className="text-slate-200">
+                {winterModeText(status.mode ?? server.settings.mode)}
+                {(status.mode ?? server.settings.mode) === "once" &&
+                  <span className="text-slate-500"> · to {formatTempF(server.settings.targetF, tempF)}</span>}
+              </dd>
+              {/* The server only knows "done" for the occurrence it is in. */}
+              {(status.mode ?? server.settings.mode) === "once" && status.inWindow && <>
+                <dt className="text-slate-500">This window</dt>
+                <dd className="text-slate-200">{status.doneForToday ? "Done for today" : "Not done yet"}</dd>
+              </>}
               <dt className="text-slate-500">Battery</dt>
               <dd className="text-slate-200">
                 {status.packTempMinC == null
@@ -881,7 +937,11 @@ function WinterCard() {
                 <dd className="text-slate-200">{METHOD_NAMES[status.heatingMethod] ?? status.heatingMethod}</dd>
               </>}
               <dt className="text-slate-500">Plugged in</dt>
-              <dd className="text-slate-200">{status.pluggedIn == null ? "Unknown" : status.pluggedIn ? "Yes" : "No"}</dd>
+              <dd className="text-slate-200">{pluggedInText(status)}</dd>
+              {gearText(status) && <>
+                <dt className="text-slate-500">Gear</dt>
+                <dd className="text-slate-200">{gearText(status)}</dd>
+              </>}
               <dt className="text-slate-500">Sentry Mate</dt>
               <dd className="text-slate-200">{mqttStateText(status)}</dd>
               {status.manualPreconStatus && <>

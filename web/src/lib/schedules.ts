@@ -217,10 +217,18 @@ export type WinterMethod = "manual" | "climate" | "max"
 
 export const WINTER_METHODS: readonly WinterMethod[] = ["manual", "climate", "max"]
 
+/** "range": keep between the low and high marks. "once": from the window's start, heat to the target, then not again until the next window. */
+export type WinterMode = "range" | "once"
+
+export const WINTER_MODES: readonly WinterMode[] = ["range", "once"]
+
 export interface WinterSettings {
   enabled: boolean
+  mode: WinterMode
   lowF: number
   highF: number
+  /** Warm once: heat until the coldest cell is at least this. */
+  targetF: number
   method: WinterMethod
   /** The time window heating may start in, minutes after midnight on the Pi's clock. */
   windowStart: number
@@ -236,7 +244,13 @@ export interface WinterSettings {
 }
 
 export type WinterState =
-  "off" | "not-configured" | "no-data" | "unplugged" | "outside-window" | "waiting" | "heating" | "cooldown" | "error"
+  "off" | "not-configured" | "no-data" | "unplugged" | "not-in-park" | "outside-window" | "waiting" | "heating" | "cooldown" |
+  "done" | "error"
+
+/** Where a plug or gear reading came from: Sentry Mate's live CAN data, or the Pi's Bluetooth telemetry. */
+export type WinterSource = "sentry-mate" | "bluetooth"
+
+export type WinterGear = "P" | "R" | "N" | "D"
 
 export interface WinterStatus {
   state: WinterState
@@ -247,7 +261,13 @@ export interface WinterStatus {
   tempAgeSecs: number | null
   canLive: boolean
   inWindow: boolean | null
+  mode?: WinterMode
+  /** Warm once: this window's warm-up is finished. */
+  doneForToday?: boolean
   pluggedIn: boolean | null
+  pluggedInSource?: WinterSource | null
+  gear?: WinterGear | null
+  gearSource?: WinterSource | null
   heating: boolean
   /** The method that started the heating now running; it is also the one that stops it. */
   heatingMethod: WinterMethod | null
@@ -274,8 +294,10 @@ export interface WinterResponse {
 
 export const WINTER_DEFAULTS: WinterSettings = {
   enabled: false,
+  mode: "range",
   lowF: 40,
   highF: 70,
+  targetF: 60,
   method: "manual",
   windowStart: 5 * 60,
   windowEnd: 8 * 60,
@@ -283,7 +305,7 @@ export const WINTER_DEFAULTS: WinterSettings = {
   mqttUrl: "",
   mqttUser: "",
   mqttPassSet: false,
-  mqttPrefix: "screenmate",
+  mqttPrefix: "sentrymate",
   mqttPin: "",
   mqttAllowPlain: false,
 }
@@ -310,6 +332,8 @@ function validMqttUrl(url: string, allowPlain: boolean): string | null {
 export function validateWinter(s: WinterSettings): string | null {
   if (!Number.isFinite(s.lowF) || s.lowF < -20 || s.lowF > 80) return "Heat when below must be between -20°F and 80°F."
   if (!Number.isFinite(s.highF) || s.highF < s.lowF + 5 || s.highF > 100) return "Stop at must be at least 5°F above the start, and at most 100°F."
+  if (!WINTER_MODES.includes(s.mode)) return "Pick Keep in range or Warm once."
+  if (!Number.isFinite(s.targetF) || s.targetF < 32 || s.targetF > 100) return "Warm to must be between 32°F and 100°F."
   if (!WINTER_METHODS.includes(s.method)) return "Pick how to heat."
   const time = (m: number) => Number.isInteger(m) && m >= 0 && m <= 1439
   if (!time(s.windowStart)) return "Enter a start time for the time window."
@@ -350,6 +374,8 @@ export function winterStateText(status: WinterStatus, useF: boolean, locale?: st
     case "not-configured": return "Not set up"
     case "no-data": return "Waiting for Sentry Mate"
     case "unplugged": return "Not plugged in"
+    case "not-in-park": return "Not in Park"
+    case "done": return "Done for today"
     case "outside-window": return "Outside time window"
     case "waiting":
       return status.packTempMinC == null ? "Waiting" : `Waiting (battery ${formatTempC(status.packTempMinC, useF)})`
@@ -366,6 +392,30 @@ export function winterWindowText(s: Pick<WinterSettings, "windowStart" | "window
   const next = s.windowEnd < s.windowStart ? " next day" : ""
   const days = daySummary(s.windowDays, false)
   return `${formatMinutes(s.windowStart, locale)} – ${formatMinutes(s.windowEnd, locale)}${next}, ${["Every day", "Weekdays", "Weekends"].includes(days) ? days.toLowerCase() : days}`
+}
+
+/** "Yes (Sentry Mate)", "No (Bluetooth)", "Unknown". */
+export function pluggedInText(status: Pick<WinterStatus, "pluggedIn" | "pluggedInSource">): string {
+  if (status.pluggedIn == null) return "Unknown"
+  const base = status.pluggedIn ? "Yes" : "No"
+  return status.pluggedInSource ? `${base} (${sourceText(status.pluggedInSource)})` : base
+}
+
+export function sourceText(source: WinterSource): string {
+  return source === "sentry-mate" ? "Sentry Mate" : "Bluetooth"
+}
+
+const GEAR_NAMES: Record<WinterGear, string> = { P: "Park", R: "Reverse", N: "Neutral", D: "Drive" }
+
+/** "Park (Sentry Mate)", or null when the gear isn't known. */
+export function gearText(status: Pick<WinterStatus, "gear" | "gearSource">): string | null {
+  if (!status.gear) return null
+  const name = GEAR_NAMES[status.gear] ?? status.gear
+  return status.gearSource ? `${name} (${sourceText(status.gearSource)})` : name
+}
+
+export function winterModeText(mode: WinterMode): string {
+  return mode === "once" ? "Warm once" : "Keep in range"
 }
 
 export function mqttStateText(status: Pick<WinterStatus, "mqtt" | "mqttDetail">): string {
