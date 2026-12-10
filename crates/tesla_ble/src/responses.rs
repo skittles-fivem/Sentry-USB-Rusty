@@ -45,6 +45,41 @@ pub fn parse_vehicle_data(payload: &[u8]) -> Result<VehicleData> {
     }
 }
 
+/// The car's reason for refusing a command, if its reply says it did.
+/// An infotainment command's reply is a `car_server.Response` whose
+/// `ActionStatus` is ERROR with a plain-text reason (for example "low
+/// battery" or "not supported"). A reply that isn't one, or says OK, is
+/// not a refusal.
+pub fn action_refusal(payload: &[u8]) -> Option<String> {
+    let status = Response::decode(payload).ok()?.action_status?;
+    if status.result == 0 {
+        return None;
+    }
+    let reason = status
+        .result_reason
+        .and_then(|r| r.reason)
+        .map(|r| match r {
+            crate::proto::car_server::result_reason::Reason::PlainText(s) => s,
+        })
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "no reason given".to_string());
+    if is_already_done(&reason) {
+        return None;
+    }
+    Some(reason)
+}
+
+/// Reasons that mean the car is already in the state asked for ("already_set",
+/// "is_charging" on a charge start, "not_charging" on a charge stop,
+/// "complete"). These were always reported as success before refusals were
+/// checked, and treating them as failures would make an idempotent tap show
+/// an error, so they still count as done.
+fn is_already_done(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("already") || r == "is_charging" || r == "not_charging" || r == "complete"
+}
+
 /// Decode a `state climate` response.
 pub fn parse_climate(payload: &[u8]) -> Result<ClimateState> {
     parse_vehicle_data(payload)?
@@ -149,5 +184,36 @@ mod update_state_tests {
             closures.sentry_mode_state = Some(SentryModeState { r#type: Some(state) });
             assert_eq!(sentry_mode_token(&closures), Some(expected));
         }
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use crate::proto::car_server::{ActionStatus, ResultReason, result_reason};
+
+    fn reply(result: i32, reason: Option<&str>) -> Vec<u8> {
+        Response {
+            action_status: Some(ActionStatus {
+                result,
+                result_reason: reason.map(|r| ResultReason {
+                    reason: Some(result_reason::Reason::PlainText(r.to_string())),
+                }),
+            }),
+            response_msg: None,
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn a_refusal_carries_the_cars_reason() {
+        assert_eq!(action_refusal(&reply(1, Some("low battery\n"))).as_deref(), Some("low battery"));
+        assert_eq!(action_refusal(&reply(1, None)).as_deref(), Some("no reason given"));
+        assert_eq!(action_refusal(&reply(0, Some("ignored"))), None);
+        for done in ["already_set", "already_started", "is_charging", "not_charging", "complete"] {
+            assert_eq!(action_refusal(&reply(1, Some(done))), None, "{done}");
+        }
+        assert_eq!(action_refusal(&[]), None);
+        assert_eq!(action_refusal(b"\xff\xff not a proto"), None);
     }
 }

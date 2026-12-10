@@ -15,6 +15,7 @@
 //!   `set-charge-limit:<n>`, `climate-on`, `climate-off`,
 //!   `climate-set-temp:<celsius>`,
 //!   `precondition-max-on`, `precondition-max-off`,
+//!   `manual-precondition-start`, `manual-precondition-stop`,
 //!   `charge-schedule-add:<json>`, `charge-schedule-remove:<id>`,
 //!   `precondition-schedule-add:<json>`, `precondition-schedule-remove:<id>`,
 //!   `session-info`, `drive-state`, `sentry-state`, `sleep-state`,

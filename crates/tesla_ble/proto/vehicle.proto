@@ -402,6 +402,18 @@ message ChargeState {
     oneof optional_home_location { LatLong home_location = 176; }
     oneof optional_work_location { LatLong work_location = 177; }
     oneof optional_outlet_max_timer_minutes { int32 outlet_max_timer_minutes = 178; }
+
+    // Manual battery preconditioning, car software 2026.44 and newer
+    // (from @teslemetry/tesla-protocol 6.3.2).
+    enum ManualPreconStatus {
+        ManualPreconStatusUnknown = 0;
+        ManualPreconStatusIdle = 1;
+        ManualPreconStatusHeating = 2;
+        ManualPreconStatusKeepHot = 3;
+    }
+    oneof optional_manual_precon_supported { bool manual_precon_supported = 731429; }
+    oneof optional_manual_precon_allowed { bool manual_precon_allowed = 731430; }
+    oneof optional_manual_precon_status { ManualPreconStatus manual_precon_status = 731431; }
 }
 
 message ManagedChargingState {

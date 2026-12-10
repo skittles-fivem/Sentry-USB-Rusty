@@ -1,9 +1,10 @@
 //! Winter precondition: keep a plugged-in car's battery warm.
 //!
-//! When the coldest battery cell drops to the low mark, the Pi turns on
-//! cabin climate (or Max preconditioning) over BLE and turns it off again at
-//! the high mark, so the car is ready when the owner gets in. It only ever
-//! acts while the car is plugged in.
+//! When the coldest battery cell drops to the low mark, the Pi starts
+//! Tesla's manual battery preconditioning (or cabin climate, or Max
+//! preconditioning) over BLE and stops it again at the high mark, so the car
+//! is ready when the owner gets in. It only ever acts while the car is
+//! plugged in, and only starts heating inside the owner's time window.
 //!
 //! The battery temperature comes from Sentry Mate, the CAN bridge app on the
 //! car's Screenmate One, through the owner's MQTT broker
@@ -13,6 +14,11 @@
 //! as it came over the current broker connection: a gap in the connection
 //! may have hidden changes, so it drops what was known. The Screenmate's
 //! clock is never used: every time here is the Pi's own.
+//!
+//! The Pi never wakes the car to read the temperature. With no current
+//! reading it waits for Sentry Mate, and an old reading never starts
+//! heating. Only the heating commands themselves wake a sleeping car, so a
+//! start or stop always reaches it.
 //!
 //! It never switches climate off because the car was unplugged or put in
 //! gear: the owner is about to drive, and the climate is theirs from then.
@@ -35,7 +41,7 @@ const BLE_ACTION: &str = "/root/bin/sentryusb-ble-action";
 /// Long enough for the helper to wake a sleeping car before sending.
 const BLE_TIMEOUT: Duration = Duration::from_secs(45);
 /// The control loop's regular pace; new MQTT data also starts a pass.
-const TICK: Duration = Duration::from_secs(60);
+const TICK: Duration = Duration::from_secs(30);
 /// The plug reading may be this old. The telemetry daemon only rewrites it
 /// while the car is awake, and climate keeps the car awake while heating.
 const PLUGGED_IN_MAX_AGE_SECS: i64 = 15 * 60;
@@ -50,6 +56,10 @@ const MAX_HEAT_SECS: u64 = 120 * 60;
 const COOLDOWN_SECS: u64 = 30 * 60;
 /// After a failed command, wait this long before sending another.
 const RETRY_SECS: u64 = 60;
+/// After the car refuses a start (old software, low battery, DC charger,
+/// ...), don't ask again with that method for this long: every start wakes
+/// the car, and the answer is likely the same.
+const REFUSED_RETRY_SECS: u64 = 10 * 60;
 /// °C to °F conversion isn't exact in floating point; a reading that is the
 /// mark to within this counts as at the mark.
 const AT_MARK_F: f64 = 1e-6;
@@ -67,6 +77,9 @@ const SIGNAL_MAX: &str = "BMSmaxPackTemperature";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Method {
+    /// Tesla's manual battery preconditioning (car software 2026.44 and
+    /// newer): the car heats only the battery.
+    Manual,
     /// Cabin climate. While plugged in, the car also warms the pack.
     Climate,
     /// Max preconditioning ("Defrost").
@@ -76,6 +89,7 @@ pub(crate) enum Method {
 impl Method {
     fn as_str(self) -> &'static str {
         match self {
+            Method::Manual => "manual",
             Method::Climate => "climate",
             Method::Max => "max",
         }
@@ -83,6 +97,7 @@ impl Method {
 
     fn parse(s: &str) -> Option<Self> {
         match s {
+            "manual" => Some(Method::Manual),
             "climate" => Some(Method::Climate),
             "max" => Some(Method::Max),
             _ => None,
@@ -91,6 +106,7 @@ impl Method {
 
     fn start_verb(self) -> &'static str {
         match self {
+            Method::Manual => "manual-precondition-start",
             Method::Climate => "climate-on",
             Method::Max => "precondition-max-on",
         }
@@ -98,6 +114,7 @@ impl Method {
 
     fn stop_verb(self) -> &'static str {
         match self {
+            Method::Manual => "manual-precondition-stop",
             Method::Climate => "climate-off",
             Method::Max => "precondition-max-off",
         }
@@ -110,7 +127,13 @@ pub(crate) struct Settings {
     low_f: f64,
     high_f: f64,
     method: Method,
-    check_minutes: u32,
+    /// The time window heating may start in: minutes after local midnight
+    /// on the Pi. A start after the end crosses midnight.
+    window_start: u16,
+    window_end: u16,
+    /// Days the window starts on: Sunday = 1 … Saturday = 64, as in the
+    /// car's schedules.
+    window_days: u8,
     mqtt_url: String,
     mqtt_user: String,
     mqtt_pass: String,
@@ -125,8 +148,10 @@ impl Default for Settings {
             enabled: false,
             low_f: 40.0,
             high_f: 70.0,
-            method: Method::Climate,
-            check_minutes: 30,
+            method: Method::Manual,
+            window_start: 5 * 60,
+            window_end: 8 * 60,
+            window_days: EVERY_DAY,
             mqtt_url: String::new(),
             mqtt_user: String::new(),
             mqtt_pass: String::new(),
@@ -141,13 +166,21 @@ const K_ENABLED: &str = "WINTER_PRECONDITION_ENABLED";
 const K_LOW: &str = "WINTER_PRECONDITION_LOW_F";
 const K_HIGH: &str = "WINTER_PRECONDITION_HIGH_F";
 const K_METHOD: &str = "WINTER_PRECONDITION_METHOD";
-const K_CHECK: &str = "WINTER_PRECONDITION_CHECK_MINUTES";
+const K_WINDOW_START: &str = "WINTER_PRECONDITION_WINDOW_START";
+const K_WINDOW_END: &str = "WINTER_PRECONDITION_WINDOW_END";
+const K_WINDOW_DAYS: &str = "WINTER_PRECONDITION_WINDOW_DAYS";
+/// How often the Pi used to wake the car to read the temperature. No longer
+/// a setting: old config files may still have it, and it is ignored there
+/// and dropped on the next save.
+const K_OLD_CHECK: &str = "WINTER_PRECONDITION_CHECK_MINUTES";
 const K_URL: &str = "SENTRY_MATE_MQTT_URL";
 const K_USER: &str = "SENTRY_MATE_MQTT_USER";
 const K_PASS: &str = "SENTRY_MATE_MQTT_PASS";
 const K_PREFIX: &str = "SENTRY_MATE_MQTT_PREFIX";
 const K_PIN: &str = "SENTRY_MATE_MQTT_PIN";
 const K_PLAIN: &str = "SENTRY_MATE_MQTT_ALLOW_PLAIN";
+
+const EVERY_DAY: u8 = 127;
 
 fn is_true(v: Option<&String>) -> bool {
     v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"))
@@ -167,7 +200,9 @@ impl Settings {
             low_f: number(K_LOW, d.low_f),
             high_f: number(K_HIGH, d.high_f),
             method: c.get(K_METHOD).and_then(|m| Method::parse(m.trim())).unwrap_or(d.method),
-            check_minutes: c.get(K_CHECK).and_then(|v| v.trim().parse().ok()).unwrap_or(d.check_minutes),
+            window_start: c.get(K_WINDOW_START).and_then(|v| v.trim().parse().ok()).unwrap_or(d.window_start),
+            window_end: c.get(K_WINDOW_END).and_then(|v| v.trim().parse().ok()).unwrap_or(d.window_end),
+            window_days: c.get(K_WINDOW_DAYS).and_then(|v| v.trim().parse().ok()).unwrap_or(d.window_days),
             mqtt_url: text(K_URL, ""),
             mqtt_user: c.get(K_USER).cloned().unwrap_or_default(),
             mqtt_pass: c.get(K_PASS).cloned().unwrap_or_default(),
@@ -189,7 +224,9 @@ impl Settings {
         put(K_LOW, format_number(self.low_f));
         put(K_HIGH, format_number(self.high_f));
         put(K_METHOD, self.method.as_str().into());
-        put(K_CHECK, self.check_minutes.to_string());
+        put(K_WINDOW_START, self.window_start.to_string());
+        put(K_WINDOW_END, self.window_end.to_string());
+        put(K_WINDOW_DAYS, self.window_days.to_string());
         put(K_URL, self.mqtt_url.clone());
         put(K_USER, self.mqtt_user.clone());
         // Written even when empty: a removed key would be commented out with
@@ -198,6 +235,7 @@ impl Settings {
         put(K_PREFIX, self.mqtt_prefix.clone());
         put(K_PIN, self.mqtt_pin.clone());
         put(K_PLAIN, self.mqtt_allow_plain.to_string());
+        c.remove(K_OLD_CHECK);
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -207,8 +245,14 @@ impl Settings {
         if !self.high_f.is_finite() || self.high_f < self.low_f + 5.0 || self.high_f > 100.0 {
             return Err("Stop heating at must be at least 5 °F above the start, and at most 100 °F".into());
         }
-        if !(10..=240).contains(&self.check_minutes) {
-            return Err("Check every must be from 10 to 240 minutes".into());
+        if self.window_start > 1439 || self.window_end > 1439 {
+            return Err("The time window's start and end must be times of day (00:00 to 23:59)".into());
+        }
+        if self.window_start == self.window_end {
+            return Err("The time window's start and end must differ".into());
+        }
+        if !(1..=EVERY_DAY).contains(&self.window_days) {
+            return Err("Pick at least one day for the time window".into());
         }
         if !self.mqtt_url.is_empty() {
             mqtt::parse_broker_url(&self.mqtt_url, self.mqtt_allow_plain)?;
@@ -248,6 +292,10 @@ impl Settings {
         })
     }
 
+    fn in_window(&self, t: LocalTime) -> bool {
+        in_window(self.window_start, self.window_end, self.window_days, t)
+    }
+
     fn configured(&self) -> bool {
         self.mqtt_config().is_some()
     }
@@ -259,7 +307,9 @@ impl Settings {
             "lowF": self.low_f,
             "highF": self.high_f,
             "method": self.method.as_str(),
-            "checkMinutes": self.check_minutes,
+            "windowStart": self.window_start,
+            "windowEnd": self.window_end,
+            "windowDays": self.window_days,
             "mqttUrl": self.mqtt_url,
             "mqttUser": self.mqtt_user,
             "mqttPassSet": !self.mqtt_pass.is_empty(),
@@ -267,6 +317,33 @@ impl Settings {
             "mqttPin": self.mqtt_pin,
             "mqttAllowPlain": self.mqtt_allow_plain,
         })
+    }
+}
+
+/// The Pi's local time: day of the week (Sunday = 0) and minutes after
+/// midnight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalTime {
+    weekday: u8,
+    minute: u16,
+}
+
+fn local_now() -> LocalTime {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Local::now();
+    LocalTime { weekday: now.weekday().num_days_from_sunday() as u8, minute: (now.hour() * 60 + now.minute()) as u16 }
+}
+
+/// Whether `t` is inside the window from `start` (included) to `end` (not
+/// included). A window whose start is after its end runs past midnight into
+/// the next day, and `days` names the day it starts on: a Monday-only
+/// 22:00–06:00 window covers Monday night and early Tuesday.
+pub(crate) fn in_window(start: u16, end: u16, days: u8, t: LocalTime) -> bool {
+    let day_on = |d: u8| days & (1 << (d % 7)) != 0;
+    if start < end {
+        day_on(t.weekday) && (start..end).contains(&t.minute)
+    } else {
+        (t.minute >= start && day_on(t.weekday)) || (t.minute < end && day_on((t.weekday + 6) % 7))
     }
 }
 
@@ -282,7 +359,9 @@ pub(crate) struct SettingsUpdate {
     low_f: Option<f64>,
     high_f: Option<f64>,
     method: Option<String>,
-    check_minutes: Option<u32>,
+    window_start: Option<u16>,
+    window_end: Option<u16>,
+    window_days: Option<u8>,
     mqtt_url: Option<String>,
     mqtt_user: Option<String>,
     /// A new password, or "" to clear it. Left out keeps the current one.
@@ -290,6 +369,15 @@ pub(crate) struct SettingsUpdate {
     mqtt_prefix: Option<String>,
     mqtt_pin: Option<String>,
     mqtt_allow_plain: Option<bool>,
+}
+
+/// Parse a PUT body. Unknown fields are refused, as before; the old
+/// check interval gets a plain reason.
+fn parse_update(body: serde_json::Value) -> Result<SettingsUpdate, String> {
+    if body.get("checkMinutes").is_some() {
+        return Err("checkMinutes is no longer a setting: the Pi never wakes the car to read the temperature".into());
+    }
+    serde_json::from_value(body).map_err(|e| format!("Invalid settings: {e}"))
 }
 
 fn apply_update(mut s: Settings, u: SettingsUpdate) -> Result<Settings, String> {
@@ -303,10 +391,16 @@ fn apply_update(mut s: Settings, u: SettingsUpdate) -> Result<Settings, String> 
         s.high_f = v;
     }
     if let Some(v) = u.method {
-        s.method = Method::parse(&v).ok_or("Method must be climate or max")?;
+        s.method = Method::parse(&v).ok_or("Method must be manual, climate or max")?;
     }
-    if let Some(v) = u.check_minutes {
-        s.check_minutes = v;
+    if let Some(v) = u.window_start {
+        s.window_start = v;
+    }
+    if let Some(v) = u.window_end {
+        s.window_end = v;
+    }
+    if let Some(v) = u.window_days {
+        s.window_days = v;
     }
     if let Some(v) = u.mqtt_url {
         s.mqtt_url = v.trim().to_string();
@@ -441,8 +535,8 @@ pub(crate) enum Plug {
     Yes,
     /// The newest reading is older than allowed, but it said plugged in.
     /// The daemon stops reading while the car sleeps, and unplugging wakes
-    /// the car, so this is good enough to wake it and look. Never enough to
-    /// start heating.
+    /// the car, so heating already running is held as it is. Never enough
+    /// to start heating.
     LastKnown,
     /// Unplugged, driving, or no reading.
     No,
@@ -471,6 +565,7 @@ pub(crate) enum State {
     NotConfigured,
     NoData,
     Unplugged,
+    OutsideWindow,
     Waiting,
     Heating,
     Cooldown,
@@ -484,6 +579,7 @@ impl State {
             State::NotConfigured => "not-configured",
             State::NoData => "no-data",
             State::Unplugged => "unplugged",
+            State::OutsideWindow => "outside-window",
             State::Waiting => "waiting",
             State::Heating => "heating",
             State::Cooldown => "cooldown",
@@ -508,17 +604,29 @@ pub(crate) struct Control {
     /// started and when it ended. A run that starts again soon after keeps
     /// counting from the old start, so interruptions can't dodge the cap.
     last_run: Option<(u64, u64)>,
-    last_wake: Option<u64>,
     /// No command before this, after one failed.
     hold_until: Option<u64>,
+    /// The car refused a start with this method: no start with it before
+    /// this time. Stops still go out, and another method may start.
+    start_refused: Option<(Method, u64)>,
+}
+
+/// What happened to a command that was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Ok,
+    /// No answer or a BLE error: worth another try soon.
+    Failed,
+    /// The car answered no. Retrying soon would only wake it again.
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     /// Start, or repeat the start of, heating.
     Start(Method),
+    /// Stop heating with the method that started it.
     Stop { method: Method, cooldown: bool },
-    Wake,
     /// Stop treating the climate as ours, without sending anything. Used
     /// when the car is unplugged or in gear: the owner is about to drive.
     Release,
@@ -529,7 +637,6 @@ impl Action {
         match self {
             Action::Start(m) => m.start_verb(),
             Action::Stop { method, .. } => method.stop_verb(),
-            Action::Wake => "wake",
             // Never sent; tick() handles it without a command.
             Action::Release => "release",
         }
@@ -543,8 +650,8 @@ pub(crate) struct Inputs {
     method: Method,
     low_f: f64,
     high_f: f64,
-    check_secs: u64,
-    mqtt_connected: bool,
+    /// Inside the owner's time window.
+    in_window: bool,
     /// Coldest cell, °C.
     min_c: Option<f64>,
     can_live: bool,
@@ -557,6 +664,11 @@ pub(crate) fn decide(i: &Inputs, c: &Control) -> (State, Option<Action>) {
     let (state, action) = decide_unheld(i, c);
     // A release sends nothing, so a failed command doesn't delay it.
     let held = c.hold_until.is_some_and(|t| i.now < t) && action != Some(Action::Release);
+    let refused = match (action, c.start_refused) {
+        (Some(Action::Start(m)), Some((r, until))) => m == r && i.now < until,
+        _ => false,
+    };
+    let held = held || refused;
     (state, if held { None } else { action })
 }
 
@@ -571,6 +683,13 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
             // it to the car and the owner.
             return (State::Unplugged, Some(Action::Release));
         }
+        let stop = |cooldown| Some(Action::Stop { method: h.method, cooldown });
+        if !i.in_window {
+            // The window is over: heating that is ours ends with it, with
+            // the method that started it. Even on an old plug reading,
+            // since unplugging or driving would have given a new one.
+            return (State::OutsideWindow, stop(false));
+        }
         if i.plug == Plug::LastKnown {
             // The plug reading is only old (the daemon reads it less often
             // at times). Hold: no stop and no resend until a fresh reading
@@ -584,7 +703,6 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
             };
             return (state, None);
         }
-        let stop = |cooldown| Some(Action::Stop { method: h.method, cooldown });
         if !i.enabled {
             return (State::Off, stop(false));
         }
@@ -613,6 +731,9 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
     if !i.configured {
         return (State::NotConfigured, None);
     }
+    if !i.in_window {
+        return (State::OutsideWindow, None);
+    }
     if i.plug == Plug::No {
         return (State::Unplugged, None);
     }
@@ -620,12 +741,9 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
         return (State::Cooldown, None);
     }
     let Some(temp_f) = temp_f else {
-        // Waking only helps when the car is asleep (CAN not live) and the
-        // broker is there to carry the fresh data.
-        let wake_due = !i.can_live
-            && i.mqtt_connected
-            && c.last_wake.is_none_or(|t| i.now.saturating_sub(t) >= i.check_secs);
-        return (State::NoData, wake_due.then_some(Action::Wake));
+        // No current reading: wait for Sentry Mate. The car is never woken
+        // just to read it, and an old reading never starts heating.
+        return (State::NoData, None);
     };
     if i.plug != Plug::Yes {
         // The car is awake but its plug reading is old: wait for a new one.
@@ -638,14 +756,22 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
 }
 
 /// Record what happened to a command. A failure holds further commands for
-/// RETRY_SECS, so nothing is retried in a tight loop.
-pub(crate) fn after_action(c: &mut Control, action: Action, ok: bool, now: u64) {
-    if action == Action::Wake {
-        c.last_wake = Some(now);
-    }
-    if !ok {
-        c.hold_until = Some(now + RETRY_SECS);
-        return;
+/// RETRY_SECS, so nothing is retried in a tight loop. A start the car
+/// refused isn't sent again with that method for REFUSED_RETRY_SECS. A stop
+/// the car refused (it already ended heating, or can't) counts as done: the
+/// heating is no longer ours, and asking again would only wake the car.
+pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, now: u64) {
+    match (outcome, action) {
+        (Outcome::Ok, _) | (Outcome::Refused, Action::Stop { .. } | Action::Release) => {}
+        (Outcome::Failed, _) => {
+            c.hold_until = Some(now + RETRY_SECS);
+            return;
+        }
+        (Outcome::Refused, Action::Start(method)) => {
+            c.hold_until = None;
+            c.start_refused = Some((method, now + REFUSED_RETRY_SECS));
+            return;
+        }
     }
     c.hold_until = None;
     match action {
@@ -662,6 +788,7 @@ pub(crate) fn after_action(c: &mut Control, action: Action, ok: bool, now: u64) 
                 }
             });
             c.last_run = None;
+            c.start_refused = None;
         }
         Action::Stop { cooldown, .. } => {
             if cooldown {
@@ -676,7 +803,6 @@ pub(crate) fn after_action(c: &mut Control, action: Action, ok: bool, now: u64) 
             c.last_run = c.heating.map(|h| (h.since, now)).or(c.last_run);
             c.heating = None;
         }
-        Action::Wake => {}
     }
 }
 
@@ -857,7 +983,7 @@ fn reconfigure(settings: Settings) {
     shared.wake.notify_one();
 }
 
-async fn run_command(verb: &str) -> Result<(), String> {
+async fn run_command(verb: &str) -> Result<(), (Outcome, String)> {
     match sentryusb_shell::run_with_timeout(BLE_TIMEOUT, BLE_ACTION, &[verb]).await {
         Ok(_) => {
             // Ask the telemetry daemon for a fresh reading (and gate file),
@@ -866,7 +992,22 @@ async fn run_command(verb: &str) -> Result<(), String> {
             let _ = sentryusb_shell::run("systemctl", &["kill", "-s", "SIGUSR1", "sentryusb-telemetry"]).await;
             Ok(())
         }
-        Err(e) => Err(format!("{verb} failed: {e}")),
+        Err(e) => Err(command_error(verb, &format!("{e:#}"))),
+    }
+}
+
+/// The error to show for a failed command: the car's own reason when it
+/// refused (low battery, DC charger connected, navigating to a
+/// Supercharger, not supported, ...), else what the helper said. Also
+/// whether it was a refusal or a failure to get an answer.
+fn command_error(verb: &str, helper_error: &str) -> (Outcome, String) {
+    const REFUSED: &str = "car refused the command: ";
+    match helper_error.find(REFUSED) {
+        Some(at) => {
+            let reason = helper_error[at + REFUSED.len()..].lines().next().unwrap_or_default().trim();
+            (Outcome::Refused, format!("The car refused {verb}: {reason}"))
+        }
+        None => (Outcome::Failed, format!("{verb} failed: {helper_error}")),
     }
 }
 
@@ -885,8 +1026,7 @@ async fn tick(shared: &Shared) {
             method: settings.method,
             low_f: settings.low_f,
             high_f: settings.high_f,
-            check_secs: u64::from(settings.check_minutes) * 60,
-            mqtt_connected: rt.mqtt == MqttState::Connected,
+            in_window: settings.in_window(local_now()),
             min_c: rt.readings.min_c,
             can_live: rt.readings.can_live(now),
             plug,
@@ -908,7 +1048,7 @@ async fn tick(shared: &Shared) {
         tracing::info!("[winter-precondition] unplugged or in gear; leaving climate to the car");
         let saved = {
             let mut rt = lock(runtime());
-            after_action(&mut rt.control, action, true, now);
+            after_action(&mut rt.control, action, Outcome::Ok, now);
             rt.heating_since_unix = None;
             save_control(&rt.control, now, unix_now())
         };
@@ -921,7 +1061,11 @@ async fn tick(shared: &Shared) {
     let now = mono_now();
     let mut rt = lock(runtime());
     let was_heating = rt.control.heating.is_some();
-    after_action(&mut rt.control, action, result.is_ok(), now);
+    let outcome = match &result {
+        Ok(()) => Outcome::Ok,
+        Err((outcome, _)) => *outcome,
+    };
+    after_action(&mut rt.control, action, outcome, now);
     rt.last_action = Some(action.verb().to_string());
     rt.last_action_at = Some(unix_now());
     match &rt.control.heating {
@@ -948,10 +1092,17 @@ async fn tick(shared: &Shared) {
                 shared.wake.notify_one();
             }
         }
-        Err(e) => {
+        Err((outcome, e)) => {
             tracing::warn!("[winter-precondition] {e}");
             rt.last_error = Some(e);
             rt.failed_at = Some(now);
+            if outcome == Outcome::Refused && matches!(action, Action::Stop { .. }) {
+                // Counted as stopped: save that, and let the rules go on.
+                rt.state = Some(if matches!(action, Action::Stop { cooldown: true, .. }) { State::Cooldown } else { state });
+                drop(rt);
+                write_saved(&saved);
+                shared.wake.notify_one();
+            }
         }
     }
 }
@@ -984,13 +1135,23 @@ pub fn spawn() {
 
 // ---- API -------------------------------------------------------------------
 
-fn status_body(settings: &Settings, rt: &Runtime, now: u64) -> serde_json::Value {
+/// `local` is the Pi's local time now: the window shown is the one in
+/// `settings`, which a PUT may have just changed before the loop's next pass.
+fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) -> serde_json::Value {
+    let in_window = settings.in_window(local);
     let state = if !settings.enabled {
         State::Off
     } else if !settings.configured() {
         State::NotConfigured
     } else {
-        let base = rt.state.unwrap_or(State::NoData);
+        let base = match rt.state.unwrap_or(State::NoData) {
+            // Outside the window nothing starts; heating still on record
+            // is being stopped, which the last pass already shows.
+            _ if !in_window && rt.control.heating.is_none() => State::OutsideWindow,
+            // The window was just widened: the next pass says what now.
+            State::OutsideWindow if in_window => State::NoData,
+            s => s,
+        };
         let failed_recently = rt.failed_at.is_some_and(|t| now.saturating_sub(t) < ERROR_SHOWN_SECS);
         if base != State::Heating && (failed_recently || rt.mqtt == MqttState::Error) { State::Error } else { base }
     };
@@ -1008,8 +1169,10 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64) -> serde_json::Value
         "packTempMaxC": rt.readings.max_c,
         "tempAgeSecs": rt.readings.temp_at.map(|t| now.saturating_sub(t)),
         "canLive": rt.readings.can_live(now),
+        "inWindow": in_window,
         "pluggedIn": rt.plugged_in,
         "heating": rt.control.heating.is_some(),
+        "heatingMethod": rt.control.heating.map(|h| h.method.as_str()),
         "heatingSince": rt.heating_since_unix,
         "lastAction": rt.last_action,
         "lastActionAt": rt.last_action_at,
@@ -1019,7 +1182,7 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64) -> serde_json::Value
 
 fn full_body(settings: &Settings) -> serde_json::Value {
     let rt = lock(runtime());
-    json!({ "settings": settings.body(), "status": status_body(settings, &rt, mono_now()) })
+    json!({ "settings": settings.body(), "status": status_body(settings, &rt, mono_now(), local_now()) })
 }
 
 /// GET /api/winter-precondition
@@ -1032,9 +1195,9 @@ pub async fn get() -> (StatusCode, Json<serde_json::Value>) {
 
 /// PUT /api/winter-precondition with some of the settings.
 pub async fn put(Json(body): Json<serde_json::Value>) -> (StatusCode, Json<serde_json::Value>) {
-    let update: SettingsUpdate = match serde_json::from_value(body) {
+    let update = match parse_update(body) {
         Ok(u) => u,
-        Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &format!("Invalid settings: {e}")),
+        Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &e),
     };
     let result = tokio::task::spawn_blocking(move || -> Result<Settings, (StatusCode, String)> {
         let path = sentryusb_config::find_config_path();
@@ -1077,7 +1240,8 @@ mod tests {
         let s = Settings::from_config(&conf(&[]));
         assert_eq!(s, Settings::default());
         assert_eq!(s.body(), json!({
-            "enabled": false, "lowF": 40.0, "highF": 70.0, "method": "climate", "checkMinutes": 30,
+            "enabled": false, "lowF": 40.0, "highF": 70.0, "method": "manual",
+            "windowStart": 300, "windowEnd": 480, "windowDays": 127,
             "mqttUrl": "", "mqttUser": "", "mqttPassSet": false, "mqttPrefix": "screenmate",
             "mqttPin": "", "mqttAllowPlain": false,
         }));
@@ -1087,7 +1251,8 @@ mod tests {
     #[test]
     fn settings_round_trip_through_the_config_and_hide_the_password() {
         let s = update(json!({
-            "enabled": true, "lowF": 35, "highF": 65.5, "method": "max", "checkMinutes": 45,
+            "enabled": true, "lowF": 35, "highF": 65.5, "method": "max",
+            "windowStart": 1380, "windowEnd": 360, "windowDays": 62,
             "mqttUrl": " mqtts://broker.lan ", "mqttUser": "pi", "mqttPass": "hunter2",
             "mqttPrefix": "car/sm", "mqttPin": "ab".repeat(32), "mqttAllowPlain": false,
         }))
@@ -1097,6 +1262,7 @@ mod tests {
         assert_eq!(c[K_LOW], "35");
         assert_eq!(c[K_HIGH], "65.5");
         assert_eq!(c[K_PIN], vec!["AB"; 32].join(":"));
+        assert_eq!((c[K_WINDOW_START].as_str(), c[K_WINDOW_END].as_str(), c[K_WINDOW_DAYS].as_str()), ("1380", "360", "62"));
         assert_eq!(Settings::from_config(&c), s);
         let body = s.body();
         assert_eq!(body["mqttPassSet"], true);
@@ -1127,11 +1293,17 @@ mod tests {
         assert!(!ok(json!({"lowF": 40, "highF": 44.9})));
         assert!(ok(json!({"lowF": 40, "highF": 45})));
         assert!(!ok(json!({"highF": 101})));
-        assert!(ok(json!({"checkMinutes": 10})) && ok(json!({"checkMinutes": 240})));
-        assert!(!ok(json!({"checkMinutes": 9})) && !ok(json!({"checkMinutes": 241})));
-        assert!(!ok(json!({"checkMinutes": 30.5})));
+        assert!(ok(json!({"windowStart": 0, "windowEnd": 1439})));
+        assert!(ok(json!({"windowStart": 1320, "windowEnd": 360})));
+        assert!(!ok(json!({"windowStart": 480, "windowEnd": 480})));
+        assert!(!ok(json!({"windowStart": 1440})) && !ok(json!({"windowEnd": 1440})));
+        assert!(!ok(json!({"windowStart": -1})) && !ok(json!({"windowStart": 300.5})));
+        assert!(ok(json!({"windowDays": 1})) && ok(json!({"windowDays": 127})));
+        assert!(!ok(json!({"windowDays": 0})) && !ok(json!({"windowDays": 128})));
         assert!(!ok(json!({"method": "seat"})));
-        assert!(ok(json!({"method": "max"})));
+        for m in ["manual", "climate", "max"] {
+            assert!(ok(json!({"method": m})), "{m}");
+        }
         assert!(!ok(json!({"mqttUrl": "mqtt://broker"})));
         assert!(ok(json!({"mqttUrl": "mqtt://broker", "mqttAllowPlain": true})));
         assert!(!ok(json!({"mqttUrl": "https://broker"})));
@@ -1147,12 +1319,32 @@ mod tests {
     }
 
     #[test]
+    fn the_old_check_interval_is_ignored_in_the_config_and_refused_in_a_put() {
+        // An old config file still has it: read as if it weren't there,
+        // and dropped (commented out) on the next save.
+        let mut c = conf(&[(K_OLD_CHECK, "45"), (K_ENABLED, "true"), (K_URL, "mqtts://b")]);
+        let s = Settings::from_config(&c);
+        assert_eq!(s, Settings { enabled: true, mqtt_url: "mqtts://b".into(), ..Settings::default() });
+        assert!(!s.body().to_string().contains("checkMinutes"));
+        s.write_to(&mut c);
+        assert!(!c.contains_key(K_OLD_CHECK));
+        // A PUT with it is refused, like any field that isn't a setting.
+        let err = parse_update(json!({"checkMinutes": 30, "lowF": 35})).err().unwrap();
+        assert!(err.contains("no longer a setting"), "{err}");
+        assert!(parse_update(json!({"lowF": 35})).is_ok());
+        assert!(parse_update(json!({"bogus": 1})).err().unwrap().starts_with("Invalid settings"));
+    }
+
+    #[test]
     fn a_hand_edited_config_falls_back_safely() {
         let s = Settings::from_config(&conf(&[
-            (K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_LOW, "warm"), (K_METHOD, "seat"), (K_CHECK, "x"),
+            (K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_LOW, "warm"), (K_METHOD, "seat"), (K_WINDOW_DAYS, "x"),
         ]));
         assert!(s.enabled);
-        assert_eq!((s.low_f, s.method, s.check_minutes), (40.0, Method::Climate, 30));
+        assert_eq!((s.low_f, s.method, s.window_days), (40.0, Method::Manual, 127));
+        // A window that can't be (same start and end) turns it off.
+        let s = Settings::from_config(&conf(&[(K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_WINDOW_START, "300"), (K_WINDOW_END, "300")]));
+        assert!(!s.enabled);
         // An impossible combination turns the feature off instead of acting on it.
         let s = Settings::from_config(&conf(&[(K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_LOW, "60"), (K_HIGH, "62")]));
         assert!(!s.enabled);
@@ -1265,8 +1457,7 @@ mod tests {
             method: Method::Climate,
             low_f: 40.0,
             high_f: 70.0,
-            check_secs: 30 * 60,
-            mqtt_connected: true,
+            in_window: true,
             min_c: Some(10.0),
             can_live: true,
             plug: Plug::Yes,
@@ -1308,7 +1499,48 @@ mod tests {
         assert_eq!(a.unwrap().verb(), "precondition-max-off");
         assert_eq!(Action::Start(Method::Climate).verb(), "climate-on");
         assert_eq!(STOP.unwrap().verb(), "climate-off");
-        assert_eq!(Action::Wake.verb(), "wake");
+    }
+
+    #[test]
+    fn manual_method_uses_manual_preconditioning_and_is_the_default() {
+        assert_eq!(Settings::default().method, Method::Manual);
+        let i = Inputs { method: Method::Manual, min_c: Some(0.0), ..inputs(1000) };
+        let (state, a) = decide(&i, &Control::default());
+        assert_eq!((state, a), (State::Heating, Some(Action::Start(Method::Manual))));
+        assert_eq!(a.unwrap().verb(), "manual-precondition-start");
+        let mut c = Control::default();
+        after_action(&mut c, a.unwrap(), Outcome::Ok, 1000);
+        assert_eq!(c.heating.unwrap().method, Method::Manual);
+        let (_, a) = decide(&Inputs { min_c: Some(30.0), ..i }, &c);
+        assert_eq!(a, Some(Action::Stop { method: Method::Manual, cooldown: false }));
+        assert_eq!(a.unwrap().verb(), "manual-precondition-stop");
+        // Both verbs exist in the BLE helper and reach a sleeping car.
+        for verb in ["manual-precondition-start", "manual-precondition-stop"] {
+            assert!(sentryusb_tesla_ble::actions::parse_verb(verb).is_ok(), "{verb}");
+            assert!(sentryusb_tesla_ble::actions::wakes_car_first(verb), "{verb}");
+        }
+    }
+
+    #[test]
+    fn the_method_that_started_heating_is_recorded_and_stopped() {
+        // Started with manual preconditioning, then the owner picks
+        // Climate: the saved state still says manual, so after a restart
+        // the stop is manual-precondition-stop, not climate-off.
+        let mut c = Control::default();
+        after_action(&mut c, Action::Start(Method::Manual), Outcome::Ok, 1000);
+        let saved = save_control(&c, 1000, 1_700_000_000);
+        assert_eq!(saved.heating_method.as_deref(), Some("manual"));
+        let text = serde_json::to_string(&saved).unwrap();
+        assert!(text.contains(r#""heatingMethod":"manual""#), "{text}");
+        let restored = restore_control(&serde_json::from_str(&text).unwrap(), 5000, 1_700_000_100);
+        let now_climate = Inputs { method: Method::Climate, min_c: Some(0.0), ..inputs(5000) };
+        let stop_manual = Some(Action::Stop { method: Method::Manual, cooldown: false });
+        assert_eq!(decide(&now_climate, &restored).1, stop_manual);
+        // Turned off, at the window's end, or at the high mark: the same.
+        assert_eq!(decide(&Inputs { enabled: false, ..now_climate }, &restored).1, stop_manual);
+        assert_eq!(decide(&Inputs { in_window: false, ..now_climate }, &restored).1, stop_manual);
+        let warm = Inputs { method: Method::Manual, min_c: Some(30.0), ..inputs(5000) };
+        assert_eq!(decide(&warm, &restored).1, stop_manual);
     }
 
     #[test]
@@ -1340,7 +1572,7 @@ mod tests {
         // Not even held back by a failed command.
         c.hold_until = Some(2000);
         assert_eq!(decide(&Inputs { plug: Plug::No, ..inputs(1000) }, &c).1, release);
-        after_action(&mut c, Action::Release, true, 1000);
+        after_action(&mut c, Action::Release, Outcome::Ok, 1000);
         assert_eq!(c.heating, None);
         assert_eq!(decide(&Inputs { plug: Plug::No, ..inputs(1001) }, &c), (State::Unplugged, None));
     }
@@ -1364,20 +1596,20 @@ mod tests {
         let cold = |now| Inputs { min_c: Some(0.0), ..inputs(now) };
         let mut c = heating(Method::Climate, 1000, 1000);
         // Unplugged briefly at 100 min, plugged in again 5 min later.
-        after_action(&mut c, Action::Release, true, 1000 + 100 * 60);
+        after_action(&mut c, Action::Release, Outcome::Ok, 1000 + 100 * 60);
         let back = 1000 + 105 * 60;
         assert_eq!(decide(&cold(back), &c), (State::Heating, START));
-        after_action(&mut c, Action::Start(Method::Climate), true, back);
+        after_action(&mut c, Action::Start(Method::Climate), Outcome::Ok, back);
         assert_eq!(c.heating.unwrap().since, 1000);
         let capped = Action::Stop { method: Method::Climate, cooldown: true };
         assert_eq!(decide(&cold(1000 + MAX_HEAT_SECS), &c).1, Some(capped));
-        after_action(&mut c, capped, true, 1000 + MAX_HEAT_SECS);
+        after_action(&mut c, capped, Outcome::Ok, 1000 + MAX_HEAT_SECS);
         assert_eq!((c.last_run, c.cooldown_until), (None, Some(1000 + MAX_HEAT_SECS + COOLDOWN_SECS)));
         // A gap of a full cooldown is a new run.
         let mut c = heating(Method::Climate, 1000, 1000);
-        after_action(&mut c, STOP.unwrap(), true, 2000);
+        after_action(&mut c, STOP.unwrap(), Outcome::Ok, 2000);
         assert_eq!(c.last_run, Some((1000, 2000)));
-        after_action(&mut c, Action::Start(Method::Climate), true, 2000 + COOLDOWN_SECS);
+        after_action(&mut c, Action::Start(Method::Climate), Outcome::Ok, 2000 + COOLDOWN_SECS);
         assert_eq!(c.heating.unwrap().since, 2000 + COOLDOWN_SECS);
     }
 
@@ -1387,8 +1619,8 @@ mod tests {
             heating: Some(Heating { method: Method::Max, since: 1000, last_sent: 1600 }),
             cooldown_until: Some(3000),
             last_run: Some((100, 200)),
-            last_wake: Some(1700),
             hold_until: Some(1800),
+            start_refused: Some((Method::Manual, 1900)),
         };
         let saved = save_control(&c, 2000, 1_700_000_000);
         assert_eq!(saved.heating_since, Some(1_700_000_000 - 1000));
@@ -1403,7 +1635,7 @@ mod tests {
         assert_eq!(r.heating, Some(Heating { method: Method::Max, since: 1000 + shift, last_sent: 1600 + shift }));
         assert_eq!(r.cooldown_until, Some(3000 + shift));
         assert_eq!(r.last_run, Some((100 + shift, 200 + shift)));
-        assert_eq!((r.last_wake, r.hold_until), (None, None));
+        assert_eq!((r.hold_until, r.start_refused), (None, None));
         // A wall clock behind the saved times counts them as now, and a
         // cooldown never runs longer than a cooldown.
         let r = restore_control(&back, 1_000_000, 1_600_000_000);
@@ -1415,29 +1647,96 @@ mod tests {
     }
 
     #[test]
-    fn stale_data_wakes_at_most_once_per_check_interval() {
+    fn stale_data_never_heats_and_never_wakes() {
+        // The car asleep (CAN not live): whatever the last reading said, no
+        // command at all, however long it stays that way.
         let asleep = |now| Inputs { can_live: false, ..inputs(now) };
-        let mut c = Control::default();
-        assert_eq!(decide(&asleep(1000), &c), (State::NoData, Some(Action::Wake)));
-        after_action(&mut c, Action::Wake, true, 1000);
-        assert_eq!(decide(&asleep(1000 + 29 * 60), &c), (State::NoData, None));
-        assert_eq!(decide(&asleep(1000 + 30 * 60), &c), (State::NoData, Some(Action::Wake)));
-        // A failed wake counts too: no retrying it every minute.
-        let mut c = Control::default();
-        after_action(&mut c, Action::Wake, false, 1000);
-        assert_eq!(decide(&asleep(1000 + 120), &c).1, None);
-        // A stale reading is not used, however cold it says it is.
+        let idle = Control::default();
+        for now in [1000, 1000 + 30 * 60, 1000 + 24 * 3600] {
+            assert_eq!(decide(&asleep(now), &idle), (State::NoData, None));
+        }
         let cold_but_stale = Inputs { min_c: Some(-20.0), ..asleep(5000) };
-        assert_eq!(decide(&cold_but_stale, &Control::default()), (State::NoData, Some(Action::Wake)));
-        // The last plug reading from before the car slept is enough to look.
-        let i = Inputs { plug: Plug::LastKnown, ..asleep(5000) };
-        assert_eq!(decide(&i, &Control::default()), (State::NoData, Some(Action::Wake)));
-        // With no broker connection, waking can't bring data.
-        let i = Inputs { mqtt_connected: false, ..asleep(5000) };
-        assert_eq!(decide(&i, &Control::default()), (State::NoData, None));
-        // CAN live but no temperature yet: the car is awake, nothing to wake.
+        assert_eq!(decide(&cold_but_stale, &idle), (State::NoData, None));
+        // An old plug reading doesn't change that either.
+        let i = Inputs { plug: Plug::LastKnown, ..cold_but_stale };
+        assert_eq!(decide(&i, &idle), (State::NoData, None));
+        // No reading yet: wait for Sentry Mate.
         let i = Inputs { min_c: None, ..inputs(5000) };
-        assert_eq!(decide(&i, &Control::default()), (State::NoData, None));
+        assert_eq!(decide(&i, &idle), (State::NoData, None));
+        // A live reading but an old plug reading: still no start.
+        let i = Inputs { plug: Plug::LastKnown, min_c: Some(-20.0), ..inputs(5000) };
+        assert_eq!(decide(&i, &idle), (State::NoData, None));
+    }
+
+    // ---- time window
+
+    fn at(weekday: u8, hh: u16, mm: u16) -> LocalTime {
+        LocalTime { weekday, minute: hh * 60 + mm }
+    }
+
+    #[test]
+    fn window_inside_and_outside() {
+        let w = |t| in_window(5 * 60, 8 * 60, EVERY_DAY, t);
+        assert!(!w(at(1, 4, 59)));
+        assert!(w(at(1, 5, 0)));
+        assert!(w(at(1, 7, 59)));
+        assert!(!w(at(1, 8, 0)));
+        assert!(!w(at(1, 23, 0)));
+    }
+
+    #[test]
+    fn window_crossing_midnight_belongs_to_the_day_it_starts() {
+        // 22:00–06:00, Mondays only (bit 1).
+        let w = |t| in_window(22 * 60, 6 * 60, 0b10, t);
+        assert!(!w(at(0, 23, 0))); // Sunday night
+        assert!(!w(at(1, 5, 0))); // Monday early: Sunday's night
+        assert!(!w(at(1, 21, 59)));
+        assert!(w(at(1, 22, 0))); // Monday night
+        assert!(w(at(1, 23, 59)));
+        assert!(w(at(2, 0, 0))); // Tuesday early: Monday's night
+        assert!(w(at(2, 5, 59)));
+        assert!(!w(at(2, 6, 0)));
+        assert!(!w(at(2, 22, 0))); // Tuesday night
+        // Saturday's night runs into Sunday.
+        let sat = |t| in_window(22 * 60, 6 * 60, 64, t);
+        assert!(sat(at(0, 1, 0)) && !sat(at(6, 1, 0)));
+    }
+
+    #[test]
+    fn window_days_mask() {
+        let weekdays = |t| in_window(5 * 60, 8 * 60, 62, t);
+        assert!(!weekdays(at(0, 6, 0)) && !weekdays(at(6, 6, 0)));
+        for day in 1..=5 {
+            assert!(weekdays(at(day, 6, 0)), "{day}");
+        }
+        let settings = Settings { window_days: 65, ..Settings::default() };
+        assert!(settings.in_window(at(0, 6, 0)) && settings.in_window(at(6, 6, 0)) && !settings.in_window(at(3, 6, 0)));
+    }
+
+    #[test]
+    fn outside_the_window_never_starts_heating() {
+        let i = Inputs { in_window: false, min_c: Some(-20.0), ..inputs(1000) };
+        assert_eq!(decide(&i, &Control::default()), (State::OutsideWindow, None));
+        // Off and not set up still say so.
+        assert_eq!(decide(&Inputs { enabled: false, ..i }, &Control::default()).0, State::Off);
+    }
+
+    #[test]
+    fn the_window_ending_stops_our_heating() {
+        let mut c = heating(Method::Climate, 1000, 1000);
+        let ended = Inputs { in_window: false, min_c: Some(0.0), ..inputs(1100) };
+        assert_eq!(decide(&ended, &c), (State::OutsideWindow, STOP));
+        // Also on an old plug reading.
+        assert_eq!(decide(&Inputs { plug: Plug::LastKnown, ..ended }, &c), (State::OutsideWindow, STOP));
+        // Unplugged or driving is still left to the owner.
+        assert_eq!(decide(&Inputs { plug: Plug::No, ..ended }, &c), (State::Unplugged, Some(Action::Release)));
+        // A failed stop is retried after the hold.
+        after_action(&mut c, STOP.unwrap(), Outcome::Failed, 1100);
+        assert_eq!(decide(&Inputs { now: 1159, ..ended }, &c), (State::OutsideWindow, None));
+        assert_eq!(decide(&Inputs { now: 1160, ..ended }, &c), (State::OutsideWindow, STOP));
+        after_action(&mut c, STOP.unwrap(), Outcome::Ok, 1160);
+        assert_eq!(c.heating, None);
+        assert_eq!(decide(&Inputs { now: 1161, ..ended }, &c), (State::OutsideWindow, None));
     }
 
     #[test]
@@ -1447,7 +1746,7 @@ mod tests {
         assert_eq!(decide(&cold(1000 + 20 * 60 - 1), &h), (State::Heating, None));
         assert_eq!(decide(&cold(1000 + 20 * 60), &h), (State::Heating, START));
         let mut c = h;
-        after_action(&mut c, Action::Start(Method::Climate), true, 2200);
+        after_action(&mut c, Action::Start(Method::Climate), Outcome::Ok, 2200);
         assert_eq!(c.heating, Some(Heating { method: Method::Climate, since: 1000, last_sent: 2200 }));
         // Stale data while heating keeps going (the cap still applies).
         let stale = Inputs { can_live: false, ..cold(2300) };
@@ -1462,7 +1761,7 @@ mod tests {
         let capped = Action::Stop { method: Method::Climate, cooldown: true };
         assert_eq!(decide(&cold(1000 + 120 * 60), &c), (State::Cooldown, Some(capped)));
         let stopped_at = 1000 + 120 * 60;
-        after_action(&mut c, capped, true, stopped_at);
+        after_action(&mut c, capped, Outcome::Ok, stopped_at);
         assert_eq!(c.heating, None);
         assert_eq!(decide(&cold(stopped_at + 29 * 60), &c), (State::Cooldown, None));
         assert_eq!(decide(&cold(stopped_at + 30 * 60), &c), (State::Heating, START));
@@ -1489,9 +1788,9 @@ mod tests {
         let mut c = heating(Method::Climate, 1000, 1000);
         let i = Inputs { method: Method::Max, min_c: Some(0.0), ..inputs(1100) };
         assert_eq!(decide(&i, &c), (State::Heating, STOP));
-        after_action(&mut c, STOP.unwrap(), true, 1100);
+        after_action(&mut c, STOP.unwrap(), Outcome::Ok, 1100);
         assert_eq!(decide(&i, &c), (State::Heating, Some(Action::Start(Method::Max))));
-        after_action(&mut c, Action::Start(Method::Max), true, 1101);
+        after_action(&mut c, Action::Start(Method::Max), Outcome::Ok, 1101);
         // Switching method continues the same run for the cap.
         assert_eq!(c.heating, Some(Heating { method: Method::Max, since: 1000, last_sent: 1101 }));
     }
@@ -1500,14 +1799,14 @@ mod tests {
     fn a_failed_command_holds_for_a_minute_and_then_retries() {
         let cold = |now| Inputs { min_c: Some(0.0), ..inputs(now) };
         let mut c = Control::default();
-        after_action(&mut c, Action::Start(Method::Climate), false, 1000);
+        after_action(&mut c, Action::Start(Method::Climate), Outcome::Failed, 1000);
         assert_eq!(c.heating, None);
         assert_eq!(decide(&cold(1059), &c), (State::Heating, None));
         assert_eq!(decide(&cold(1060), &c), (State::Heating, START));
-        after_action(&mut c, Action::Start(Method::Climate), true, 1060);
+        after_action(&mut c, Action::Start(Method::Climate), Outcome::Ok, 1060);
         assert_eq!(c.hold_until, None);
         // A failed stop keeps heating on record so it is tried again.
-        after_action(&mut c, STOP.unwrap(), false, 1100);
+        after_action(&mut c, STOP.unwrap(), Outcome::Failed, 1100);
         assert!(c.heating.is_some());
         let warm = Inputs { min_c: Some(30.0), ..inputs(1160) };
         assert_eq!(decide(&warm, &c).1, STOP);
@@ -1518,20 +1817,84 @@ mod tests {
         let settings = Settings { enabled: true, mqtt_url: "mqtts://b".into(), ..Settings::default() };
         let mut rt = Runtime { state: Some(State::Waiting), mqtt: MqttState::Connected, ..Runtime::default() };
         rt.readings.on_message(P, "screenmate/json/BMSminPackTemperature", br#"{"value":2.5}"#, 100);
-        let body = status_body(&settings, &rt, 130);
+        let body = status_body(&settings, &rt, 130, at(1, 6, 0));
         assert_eq!(body["state"], "waiting");
         assert_eq!(body["packTempMinC"], 2.5);
         assert_eq!(body["packTempMaxC"], serde_json::Value::Null);
         assert_eq!(body["tempAgeSecs"], 30);
         assert_eq!(body["canLive"], false);
         assert_eq!(body["mqtt"], "connected");
+        assert_eq!(body["heatingMethod"], serde_json::Value::Null);
+        assert_eq!(body["inWindow"], true);
+        // The window shown is the one in the settings, worked out now, not
+        // what the loop's last pass saw (a PUT may have just changed it).
+        let evening = at(1, 21, 0);
+        assert_eq!(status_body(&settings, &rt, 130, evening)["state"], "outside-window");
+        assert_eq!(status_body(&settings, &rt, 130, evening)["inWindow"], false);
+        rt.state = Some(State::OutsideWindow);
+        let late = Settings { window_start: 20 * 60, window_end: 23 * 60, ..settings.clone() };
+        assert_eq!(status_body(&late, &rt, 130, evening)["inWindow"], true);
+        assert_eq!(status_body(&late, &rt, 130, evening)["state"], "no-data");
+        rt.state = Some(State::Waiting);
         rt.failed_at = Some(120);
-        assert_eq!(status_body(&settings, &rt, 130)["state"], "error");
-        assert_eq!(status_body(&settings, &rt, 120 + ERROR_SHOWN_SECS)["state"], "waiting");
+        assert_eq!(status_body(&settings, &rt, 130, at(1, 6, 0))["state"], "error");
+        assert_eq!(status_body(&settings, &rt, 120 + ERROR_SHOWN_SECS, at(1, 6, 0))["state"], "waiting");
         rt.mqtt = MqttState::Error;
-        assert_eq!(status_body(&settings, &rt, 2000)["state"], "error");
-        assert_eq!(status_body(&Settings::default(), &rt, 2000)["state"], "off");
+        assert_eq!(status_body(&settings, &rt, 2000, at(1, 6, 0))["state"], "error");
+        assert_eq!(status_body(&Settings::default(), &rt, 2000, at(1, 6, 0))["state"], "off");
         let no_broker = Settings { enabled: true, ..Settings::default() };
-        assert_eq!(status_body(&no_broker, &rt, 2000)["state"], "not-configured");
+        assert_eq!(status_body(&no_broker, &rt, 2000, at(1, 6, 0))["state"], "not-configured");
+    }
+
+    #[test]
+    fn a_refusal_shows_the_cars_reason() {
+        let helper = "command failed (exit 3): ERROR daemon refused action: car refused the command: low battery\nmore";
+        assert_eq!(
+            command_error("manual-precondition-start", helper),
+            (Outcome::Refused, "The car refused manual-precondition-start: low battery".to_string())
+        );
+        assert_eq!(command_error("climate-on", "timed out"), (Outcome::Failed, "climate-on failed: timed out".to_string()));
+    }
+
+    #[test]
+    fn a_refused_stop_ends_our_heating_without_another_stop() {
+        let mut c = heating(Method::Manual, 1000, 1000);
+        let stop = Action::Stop { method: Method::Manual, cooldown: false };
+        let ended = Inputs { method: Method::Manual, in_window: false, min_c: Some(0.0), ..inputs(1100) };
+        assert_eq!(decide(&ended, &c), (State::OutsideWindow, Some(stop)));
+        after_action(&mut c, stop, Outcome::Refused, 1100);
+        assert_eq!(c.heating, None);
+        for now in [1101, 1160, 1100 + RETRY_SECS * 10] {
+            assert_eq!(decide(&Inputs { now, ..ended }, &c), (State::OutsideWindow, None));
+        }
+        // A refused cap stop still cools down.
+        let mut c = heating(Method::Manual, 1000, 1000);
+        let capped = Action::Stop { method: Method::Manual, cooldown: true };
+        after_action(&mut c, capped, Outcome::Refused, 1000 + MAX_HEAT_SECS);
+        assert_eq!((c.heating, c.cooldown_until), (None, Some(1000 + MAX_HEAT_SECS + COOLDOWN_SECS)));
+    }
+
+    #[test]
+    fn a_refused_start_is_not_resent_soon() {
+        let start = Action::Start(Method::Manual);
+        let cold = |now| Inputs { method: Method::Manual, min_c: Some(0.0), ..inputs(now) };
+        let mut c = Control::default();
+        assert_eq!(decide(&cold(1000), &c), (State::Heating, Some(start)));
+        after_action(&mut c, start, Outcome::Refused, 1000);
+        assert_eq!(c.heating, None);
+        for now in [1000 + RETRY_SECS, 1000 + REFUSED_RETRY_SECS - 1] {
+            assert_eq!(decide(&cold(now), &c).1, None);
+        }
+        assert_eq!(decide(&cold(1000 + REFUSED_RETRY_SECS), &c).1, Some(start));
+        // Switching to another method may start at once.
+        let climate = Inputs { method: Method::Climate, ..cold(1100) };
+        assert_eq!(decide(&climate, &c).1, START);
+        // A refused resend while heating: stops still go out.
+        let mut h = heating(Method::Manual, 1000, 1000);
+        after_action(&mut h, start, Outcome::Refused, 1000 + RESEND_SECS);
+        assert!(h.heating.is_some());
+        assert_eq!(decide(&cold(1000 + RESEND_SECS + 60), &h).1, None);
+        let warm = Inputs { min_c: Some(30.0), ..cold(1000 + RESEND_SECS + 60) };
+        assert_eq!(decide(&warm, &h).1, Some(Action::Stop { method: Method::Manual, cooldown: false }));
     }
 }

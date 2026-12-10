@@ -24,6 +24,7 @@ import {
   validateWinter,
   winterChanges,
   winterStateText,
+  winterWindowText,
   type ChargeSchedule,
   type PreconditionSchedule,
   type WinterStatus,
@@ -123,7 +124,16 @@ test("winter settings validation mirrors the Pi", () => {
   assert.match(validateWinter({ ...ok, lowF: -21 }) ?? "", /Heat when below/)
   assert.match(validateWinter({ ...ok, lowF: 60, highF: 64 }) ?? "", /Stop at/)
   assert.equal(validateWinter({ ...ok, lowF: 60, highF: 65 }), null)
-  assert.match(validateWinter({ ...ok, checkMinutes: 5 }) ?? "", /10 to 240/)
+  assert.equal(WINTER_DEFAULTS.method, "manual")
+  for (const method of ["manual", "climate", "max"] as const) assert.equal(validateWinter({ ...ok, method }), null)
+  assert.match(validateWinter({ ...ok, method: "seat" as never }) ?? "", /how to heat/)
+  assert.equal(validateWinter({ ...ok, windowStart: 1320, windowEnd: 360 }), null)
+  assert.match(validateWinter({ ...ok, windowStart: 480, windowEnd: 480 }) ?? "", /must differ/)
+  assert.match(validateWinter({ ...ok, windowStart: Number.NaN }) ?? "", /start time/)
+  assert.match(validateWinter({ ...ok, windowEnd: 1440 }) ?? "", /end time/)
+  assert.match(validateWinter({ ...ok, windowDays: 0 }) ?? "", /one day/)
+  assert.equal(validateWinter({ ...ok, windowDays: 1 }), null)
+  assert.ok(!("checkMinutes" in WINTER_DEFAULTS))
   assert.match(validateWinter({ ...ok, mqttUrl: "mqtt://broker" }) ?? "", /unencrypted/)
   assert.equal(validateWinter({ ...ok, mqttUrl: "mqtt://broker", mqttAllowPlain: true }), null)
   assert.match(validateWinter({ ...ok, mqttUrl: "https://broker" }) ?? "", /mqtts/)
@@ -142,16 +152,24 @@ test("only changed winter settings are sent", () => {
 test("winter states read in words", () => {
   const base: WinterStatus = {
     state: "off", mqtt: "off", mqttDetail: null, packTempMinC: null, packTempMaxC: null, tempAgeSecs: null,
-    canLive: false, pluggedIn: null, heating: false, heatingSince: null, lastAction: null, lastActionAt: null, lastError: null,
+    canLive: false, inWindow: null, pluggedIn: null, heating: false, heatingMethod: null, heatingSince: null,
+    lastAction: null, lastActionAt: null, lastError: null,
   }
   assert.equal(winterStateText(base, true), "Off")
   assert.equal(winterStateText({ ...base, state: "not-configured" }, true), "Not set up")
   assert.equal(winterStateText({ ...base, state: "no-data" }, true), "Waiting for Sentry Mate")
   assert.equal(winterStateText({ ...base, state: "unplugged" }, true), "Not plugged in")
+  assert.equal(winterStateText({ ...base, state: "outside-window" }, true), "Outside time window")
   assert.equal(winterStateText({ ...base, state: "waiting", packTempMinC: 11 }, true), "Waiting (battery 52°F)")
   assert.equal(winterStateText({ ...base, state: "cooldown" }, true), "Cooling down")
   assert.equal(winterStateText({ ...base, state: "error", lastError: "car asleep" }, true), "Error: car asleep")
   assert.match(winterStateText({ ...base, state: "heating", heatingSince: 1_700_000_000 }, true, "en-US"), /^Heating since \d/)
+})
+
+test("the time window reads in words", () => {
+  assert.match(winterWindowText(WINTER_DEFAULTS, "en-US"), /^5:00\sAM – 8:00\sAM, every day$/)
+  assert.match(winterWindowText({ windowStart: 1320, windowEnd: 360, windowDays: 2 }, "en-US"), /^10:00\sPM – 6:00\sAM next day, Mon$/)
+  assert.match(winterWindowText({ windowStart: 300, windowEnd: 480, windowDays: 62 }, "en-US"), /, weekdays$/)
 })
 
 test("ages read as short phrases", () => {

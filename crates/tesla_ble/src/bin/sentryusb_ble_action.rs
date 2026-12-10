@@ -56,6 +56,9 @@
 //!                        sentryusb_tesla_ble::schedules for the JSON
 //!   precondition-max-on / precondition-max-off
 //!                      - max preconditioning (Defrost) on/off
+//!   manual-precondition-start / manual-precondition-stop
+//!                      - manual battery preconditioning (car software
+//!                        2026.44+); the car's refusal reason is printed
 //!   pair               - pair as Owner (prompts for NFC tap)
 //!   pair-driver        - pair as Driver (experimental; may restrict functions)
 //!   keygen             - generate the BLE P-256 keypair (replaces tesla-keygen)
@@ -116,7 +119,7 @@ async fn main() -> ExitCode {
         Some(v) => v,
         None => {
             eprintln!(
-                "usage: sentryusb-ble-action <wake|sentry-on|sentry-off|charge-port-open|charge-port-close|keep-accessory-on|keep-accessory-off|charge-start|charge-stop|set-charging-amps:N|set-charge-limit:N|climate-on|climate-off|climate-set-temp:C|session-info|drive-state|sentry-state|sleep-state|pair|pair-driver|keygen>"
+                "usage: sentryusb-ble-action <wake|sentry-on|sentry-off|charge-port-open|charge-port-close|keep-accessory-on|keep-accessory-off|charge-start|charge-stop|set-charging-amps:N|set-charge-limit:N|climate-on|climate-off|climate-set-temp:C|precondition-max-on|precondition-max-off|manual-precondition-start|manual-precondition-stop|session-info|drive-state|sentry-state|sleep-state|pair|pair-driver|keygen>"
             );
             return ExitCode::from(1);
         }
@@ -687,8 +690,9 @@ async fn run(verb: &str, action: ActionPayload) -> Result<()> {
 
     // One-shot — wrap in an outer timeout so the script doesn't hang
     // indefinitely if the car never advertises.
+    let user_command = actions::wakes_car_first(verb);
     let send = async {
-        if actions::wakes_car_first(verb) {
+        if user_command {
             session.send_action_waking(action).await
         } else {
             session.send_action(action).await
@@ -701,6 +705,13 @@ async fn run(verb: &str, action: ActionPayload) -> Result<()> {
 
     match resp {
         Ok(bytes) => {
+            // A user command the car turned down (low battery, not
+            // supported, ...) fails with the car's own words.
+            if user_command {
+                if let Some(reason) = sentryusb_tesla_ble::responses::action_refusal(&bytes) {
+                    anyhow::bail!("car refused the command: {reason}");
+                }
+            }
             info!("action OK; decrypted response = {} bytes", bytes.len());
             Ok(())
         }

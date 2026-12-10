@@ -2074,11 +2074,18 @@ async fn handle_action_request(
             result.map(|()| String::new())
         }
         Dispatch::Action(action) => {
-            let result = if sentryusb_tesla_ble::actions::wakes_car_first(&verb) {
+            let user_command = sentryusb_tesla_ble::actions::wakes_car_first(&verb);
+            let result = if user_command {
                 session.send_action_waking(action).await
             } else {
                 session.send_action(action).await
             };
+            // A user command the car turned down (low battery, not
+            // supported, ...) fails with the car's own words.
+            let result = result.and_then(|bytes| match sentryusb_tesla_ble::responses::action_refusal(&bytes) {
+                Some(reason) if user_command => Err(anyhow::anyhow!("car refused the command: {reason}")),
+                _ => Ok(bytes),
+            });
             let elapsed_ms = started.elapsed().as_millis();
             match &result {
                 Ok(bytes) => info!(

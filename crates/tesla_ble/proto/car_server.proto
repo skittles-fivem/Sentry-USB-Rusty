@@ -77,6 +77,16 @@ message VehicleAction {
         BatchRemoveChargeSchedulesAction batchRemoveChargeSchedulesAction = 108;
         SetLowPowerModeAction setLowPowerModeAction = 130;
         SetKeepAccessoryPowerModeAction setKeepAccessoryPowerModeAction = 138;
+        // Manual battery preconditioning, car software 2026.44 and newer
+        // (from @teslemetry/tesla-protocol 6.3.2).
+        ManualPreconditioningAction manualPreconditioningAction = 731429;
+    }
+}
+
+message ManualPreconditioningAction {
+    oneof action {
+        Void start = 1;
+        Void stop = 2;
     }
 }
 

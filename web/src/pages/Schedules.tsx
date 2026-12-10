@@ -44,6 +44,7 @@ import {
   validateWinter,
   winterChanges,
   winterStateText,
+  winterWindowText,
   type CarLocation,
   type ChargeSchedule,
   type PreconditionSchedule,
@@ -465,28 +466,7 @@ function ScheduleEditor({ target, data, onClose, onSave, onSaved }: {
 
         {!draft.oneTime && (
           <Field label="Days">
-            <div className="flex flex-wrap gap-1">
-              {DAY_LABELS.map((label, day) => {
-                const on = dayOn(draft.days, day)
-                return (
-                  <button key={label} type="button" aria-pressed={on}
-                    onClick={() => update({ days: toggleDay(draft.days, day) })}
-                    className={cn(
-                      "min-w-[2.75rem] rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors",
-                      on ? "border-blue-500/40 bg-blue-500/10 text-blue-400" : "border-white/10 bg-white/[0.02] text-slate-400 hover:bg-white/[0.05]",
-                    )}>
-                    {label}
-                  </button>
-                )
-              })}
-            </div>
-            <div className="mt-2 flex flex-wrap gap-3 text-xs">
-              {([["Every day", EVERY_DAY], ["Weekdays", WEEKDAYS], ["Weekends", WEEKENDS]] as const).map(([label, mask]) => (
-                <button key={label} type="button" className="text-blue-400 hover:underline" onClick={() => update({ days: mask })}>
-                  {label}
-                </button>
-              ))}
-            </div>
+            <DayChips value={draft.days} onChange={days => update({ days })} />
           </Field>
         )}
 
@@ -563,7 +543,50 @@ function TimeRow({ label, enabled, value, onEnabled, onValue }: {
   )
 }
 
+/** Day-of-week chips plus Every day / Weekdays / Weekends shortcuts, for a Sunday-in-bit-0 mask. */
+function DayChips({ value, onChange, disabled }: { value: number; onChange: (mask: number) => void; disabled?: boolean }) {
+  return (
+    <>
+      <div className="flex flex-wrap gap-1">
+        {DAY_LABELS.map((label, day) => {
+          const on = dayOn(value, day)
+          return (
+            <button key={label} type="button" aria-pressed={on} disabled={disabled}
+              onClick={() => onChange(toggleDay(value, day))}
+              className={cn(
+                "min-w-[2.75rem] rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors disabled:opacity-50",
+                on ? "border-blue-500/40 bg-blue-500/10 text-blue-400" : "border-white/10 bg-white/[0.02] text-slate-400 hover:bg-white/[0.05]",
+              )}>
+              {label}
+            </button>
+          )
+        })}
+      </div>
+      <div className="mt-2 flex flex-wrap gap-3 text-xs">
+        {([["Every day", EVERY_DAY], ["Weekdays", WEEKDAYS], ["Weekends", WEEKENDS]] as const).map(([label, mask]) => (
+          <button key={label} type="button" className="text-blue-400 hover:underline disabled:opacity-50" disabled={disabled}
+            onClick={() => onChange(mask)}>
+            {label}
+          </button>
+        ))}
+      </div>
+    </>
+  )
+}
+
 // ─── Winter warm-up ──────────────────────────────────────────────────────────
+
+const METHOD_HELP: Record<WinterMethod, string> = {
+  manual: "Heats just the battery, without the cabin. Needs car software 2026.44 or newer.",
+  climate: "Turns on cabin climate; a plugged-in car warms the battery too.",
+  max: "Full heat to cabin and battery. Uses the most energy.",
+}
+
+const METHOD_NAMES: Record<WinterMethod, string> = {
+  manual: "Manual battery preconditioning",
+  climate: "Climate",
+  max: "Max (Defrost)",
+}
 
 const POLL_MS = 15_000
 
@@ -676,7 +699,11 @@ function WinterCard() {
           <LocalFireDepartmentIcon className="h-4 w-4 text-orange-400" /> Winter battery warm-up
         </h2>
         <p className="t-xs mt-1">
-          Keeps the battery warm on cold days so the car is ready when you get in. Only runs while the car is plugged in.
+          Keeps the battery warm on cold days so the car is ready when you get in. Only runs while the car is plugged in,
+          and only starts inside your time window.
+        </p>
+        <p className="t-xs mt-1">
+          Sentry Mate sends the battery temperature. The Pi never wakes the car to read it; with no fresh reading it waits.
         </p>
       </div>
 
@@ -702,21 +729,31 @@ function WinterCard() {
               value={draft.method}
               disabled={saving}
               onChange={method => set({ method })}
-              options={[{ value: "climate", label: "Climate" }, { value: "max", label: "Max (Defrost)" }]}
+              options={[
+                { value: "manual", label: "Manual battery preconditioning (recommended)" },
+                { value: "climate", label: "Climate" },
+                { value: "max", label: "Max (Defrost)" },
+              ]}
             />
-            <p className="t-xs mt-1">
-              Tesla's new manual battery preconditioning can't be started with third-party keys yet.
-            </p>
+            <p className="t-xs mt-1">{METHOD_HELP[draft.method] ?? ""}</p>
           </Field>
 
-          <Field label="Check a sleeping car every">
-            <div className="flex items-center gap-2">
-              <input type="number" inputMode="numeric" min={10} max={240} className={cn(inputClass, "w-24")}
-                value={Number.isFinite(draft.checkMinutes) ? String(draft.checkMinutes) : ""} disabled={saving}
-                aria-label="Check a sleeping car every"
-                onChange={e => set({ checkMinutes: e.target.value === "" ? Number.NaN : Number(e.target.value) })} />
-              <span className="t-sm">minutes</span>
+          <Field label="Time window">
+            <div className="flex flex-wrap items-center gap-2">
+              <input type="time" className={cn(inputClass, "w-32")} aria-label="Window start" disabled={saving}
+                value={Number.isFinite(draft.windowStart) ? minutesToInput(draft.windowStart) : ""}
+                onChange={e => set({ windowStart: inputToMinutes(e.target.value) ?? Number.NaN })} />
+              <span className="t-sm">to</span>
+              <input type="time" className={cn(inputClass, "w-32")} aria-label="Window end" disabled={saving}
+                value={Number.isFinite(draft.windowEnd) ? minutesToInput(draft.windowEnd) : ""}
+                onChange={e => set({ windowEnd: inputToMinutes(e.target.value) ?? Number.NaN })} />
             </div>
+            <div className="mt-2">
+              <DayChips value={draft.windowDays} onChange={windowDays => set({ windowDays })} disabled={saving} />
+            </div>
+            <p className="t-xs mt-1">
+              Heating only starts in this window, and stops when it ends. An end before the start runs past midnight; the days are the days it starts. Uses the Pi's clock.
+            </p>
           </Field>
 
           <details className="rounded-lg border border-white/10 bg-white/[0.02]">
@@ -784,6 +821,15 @@ function WinterCard() {
                       {status.tempAgeSecs != null && <span className="text-slate-500"> · {formatAge(status.tempAgeSecs)}{status.canLive ? "" : " (car asleep)"}</span>}
                     </>}
               </dd>
+              <dt className="text-slate-500">Time window</dt>
+              <dd className="text-slate-200">
+                {winterWindowText(server.settings)}
+                {status.inWindow != null && <span className="text-slate-500"> · {status.inWindow ? "now inside" : "now outside"}</span>}
+              </dd>
+              {status.heating && status.heatingMethod && <>
+                <dt className="text-slate-500">Heating with</dt>
+                <dd className="text-slate-200">{METHOD_NAMES[status.heatingMethod] ?? status.heatingMethod}</dd>
+              </>}
               <dt className="text-slate-500">Plugged in</dt>
               <dd className="text-slate-200">{status.pluggedIn == null ? "Unknown" : status.pluggedIn ? "Yes" : "No"}</dd>
               <dt className="text-slate-500">Sentry Mate</dt>

@@ -16,11 +16,12 @@ use prost::Message;
 use crate::proto::car_server::{
     Action, ChargePortDoorClose, ChargePortDoorOpen, ChargingSetLimitAction,
     ChargingStartStopAction, HvacAutoAction, HvacSetPreconditioningMaxAction,
-    HvacTemperatureAdjustmentAction, RemoveChargeScheduleAction, RemovePreconditionScheduleAction,
+    HvacTemperatureAdjustmentAction, ManualPreconditioningAction, RemoveChargeScheduleAction,
+    RemovePreconditionScheduleAction,
     SetChargingAmpsAction,
     SetKeepAccessoryPowerModeAction,
     VehicleAction, VehicleControlSetSentryModeAction, Void, action, charging_start_stop_action,
-    hvac_temperature_adjustment_action, vehicle_action,
+    hvac_temperature_adjustment_action, manual_preconditioning_action, vehicle_action,
 };
 use crate::proto::vcsec::{UnsignedMessage, unsigned_message};
 use crate::proto::universal_message::Domain;
@@ -269,11 +270,24 @@ pub fn remove_precondition_schedule(id: u64) -> ActionPayload {
 }
 
 /// Max preconditioning ("Defrost" in the app): full heat to cabin and
-/// battery. The strongest battery heating the public command set offers;
-/// Tesla's newer manual battery preconditioning has no BLE command yet.
+/// battery.
 pub fn set_preconditioning_max(on: bool) -> ActionPayload {
     vehicle_action(vehicle_action::VehicleActionMsg::HvacSetPreconditioningMaxAction(
         HvacSetPreconditioningMaxAction { on, manual_override: false, manual_override_mode: Vec::new() },
+    ))
+}
+
+/// Manual battery preconditioning: the car heats the battery itself,
+/// without running the cabin climate (car software 2026.44 and newer;
+/// `VehicleAction` field 731429, from @teslemetry/tesla-protocol 6.3.2).
+/// The car can refuse it (low battery, DC charger connected, navigating to
+/// a Supercharger, not supported); the refusal comes back as the
+/// response's `ActionStatus` reason, see `responses::action_refusal`.
+pub fn manual_preconditioning(start: bool) -> ActionPayload {
+    use manual_preconditioning_action::Action as M;
+    let action = if start { M::Start(Void {}) } else { M::Stop(Void {}) };
+    vehicle_action(vehicle_action::VehicleActionMsg::ManualPreconditioningAction(
+        ManualPreconditioningAction { action: Some(action) },
     ))
 }
 
@@ -297,7 +311,14 @@ fn parse_climate_celsius(raw: &str) -> Result<f32> {
 pub fn wakes_car_first(verb: &str) -> bool {
     matches!(
         verb,
-        "charge-start" | "charge-stop" | "climate-on" | "climate-off" | "precondition-max-on" | "precondition-max-off"
+        "charge-start"
+            | "charge-stop"
+            | "climate-on"
+            | "climate-off"
+            | "precondition-max-on"
+            | "precondition-max-off"
+            | "manual-precondition-start"
+            | "manual-precondition-stop"
     ) || verb.starts_with("charge-schedule-")
         || verb.starts_with("precondition-schedule-")
         || verb.starts_with("set-charging-amps:")
@@ -323,6 +344,8 @@ pub fn parse_verb(verb: &str) -> Result<ActionPayload> {
         "climate-off" => Ok(set_climate(false)),
         "precondition-max-on" => Ok(set_preconditioning_max(true)),
         "precondition-max-off" => Ok(set_preconditioning_max(false)),
+        "manual-precondition-start" => Ok(manual_preconditioning(true)),
+        "manual-precondition-stop" => Ok(manual_preconditioning(false)),
         other => {
             use crate::schedules;
             if let Some(raw) = other.strip_prefix("charge-schedule-add:") {
@@ -543,6 +566,29 @@ mod tests {
         assert!(parse_verb("charge-schedule-remove:0").is_err());
         assert!(parse_verb("precondition-schedule-add:nope").is_err());
         for verb in ["charge-schedule-remove:1", "precondition-schedule-add:{}", "precondition-max-on"] {
+            assert!(wakes_car_first(verb), "{verb}");
+        }
+    }
+
+    #[test]
+    fn manual_preconditioning_encodes_field_731429() {
+        // Action.vehicleAction (field 2, LEN) wraps VehicleAction, whose
+        // manualPreconditioningAction is field 731429, LEN: key
+        // (731429 << 3) | 2 = 5851434 = varint aa 92 e5 02. Inside it,
+        // start is field 1 (0a 00) and stop field 2 (12 00), each an
+        // empty Void.
+        assert_eq!(hex::encode(manual_preconditioning(true).inner), "1207aa92e502020a00");
+        assert_eq!(hex::encode(manual_preconditioning(false).inner), "1207aa92e502021200");
+        use manual_preconditioning_action::Action as M;
+        for (verb, start) in [("manual-precondition-start", true), ("manual-precondition-stop", false)] {
+            match decode_vehicle_action(parse_verb(verb).unwrap()) {
+                vehicle_action::VehicleActionMsg::ManualPreconditioningAction(a) => {
+                    assert_eq!(matches!(a.action, Some(M::Start(_))), start, "{verb}");
+                    assert_eq!(matches!(a.action, Some(M::Stop(_))), !start, "{verb}");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            // Both reach a sleeping car: stopping must work too.
             assert!(wakes_car_first(verb), "{verb}");
         }
     }

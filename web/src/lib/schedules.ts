@@ -213,14 +213,20 @@ export function fToInput(f: number, useF: boolean): string {
 
 // ─── Winter warm-up ──────────────────────────────────────────────────────────
 
-export type WinterMethod = "climate" | "max"
+export type WinterMethod = "manual" | "climate" | "max"
+
+export const WINTER_METHODS: readonly WinterMethod[] = ["manual", "climate", "max"]
 
 export interface WinterSettings {
   enabled: boolean
   lowF: number
   highF: number
   method: WinterMethod
-  checkMinutes: number
+  /** The time window heating may start in, minutes after midnight on the Pi's clock. */
+  windowStart: number
+  windowEnd: number
+  /** Days the window starts on, Sunday in bit 0 like the schedules. */
+  windowDays: number
   mqttUrl: string
   mqttUser: string
   mqttPassSet: boolean
@@ -229,7 +235,8 @@ export interface WinterSettings {
   mqttAllowPlain: boolean
 }
 
-export type WinterState = "off" | "not-configured" | "no-data" | "unplugged" | "waiting" | "heating" | "cooldown" | "error"
+export type WinterState =
+  "off" | "not-configured" | "no-data" | "unplugged" | "outside-window" | "waiting" | "heating" | "cooldown" | "error"
 
 export interface WinterStatus {
   state: WinterState
@@ -239,8 +246,11 @@ export interface WinterStatus {
   packTempMaxC: number | null
   tempAgeSecs: number | null
   canLive: boolean
+  inWindow: boolean | null
   pluggedIn: boolean | null
   heating: boolean
+  /** The method that started the heating now running; it is also the one that stops it. */
+  heatingMethod: WinterMethod | null
   heatingSince: number | null
   lastAction: string | null
   lastActionAt: number | null
@@ -256,8 +266,10 @@ export const WINTER_DEFAULTS: WinterSettings = {
   enabled: false,
   lowF: 40,
   highF: 70,
-  method: "climate",
-  checkMinutes: 30,
+  method: "manual",
+  windowStart: 5 * 60,
+  windowEnd: 8 * 60,
+  windowDays: EVERY_DAY,
   mqttUrl: "",
   mqttUser: "",
   mqttPassSet: false,
@@ -288,8 +300,12 @@ function validMqttUrl(url: string, allowPlain: boolean): string | null {
 export function validateWinter(s: WinterSettings): string | null {
   if (!Number.isFinite(s.lowF) || s.lowF < -20 || s.lowF > 80) return "Heat when below must be between -20°F and 80°F."
   if (!Number.isFinite(s.highF) || s.highF < s.lowF + 5 || s.highF > 100) return "Stop at must be at least 5°F above the start, and at most 100°F."
-  if (!Number.isInteger(s.checkMinutes) || s.checkMinutes < 10 || s.checkMinutes > 240) return "Check every 10 to 240 minutes."
-  if (s.method !== "climate" && s.method !== "max") return "Pick Climate or Max."
+  if (!WINTER_METHODS.includes(s.method)) return "Pick how to heat."
+  const time = (m: number) => Number.isInteger(m) && m >= 0 && m <= 1439
+  if (!time(s.windowStart)) return "Enter a start time for the time window."
+  if (!time(s.windowEnd)) return "Enter an end time for the time window."
+  if (s.windowStart === s.windowEnd) return "The time window's start and end must differ."
+  if (!Number.isInteger(s.windowDays) || s.windowDays < 1 || s.windowDays > EVERY_DAY) return "Pick at least one day for the time window."
   const url = s.mqttUrl.trim()
   if (url) {
     const bad = validMqttUrl(url, s.mqttAllowPlain)
@@ -324,6 +340,7 @@ export function winterStateText(status: WinterStatus, useF: boolean, locale?: st
     case "not-configured": return "Not set up"
     case "no-data": return "Waiting for Sentry Mate"
     case "unplugged": return "Not plugged in"
+    case "outside-window": return "Outside time window"
     case "waiting":
       return status.packTempMinC == null ? "Waiting" : `Waiting (battery ${formatTempC(status.packTempMinC, useF)})`
     case "heating":
@@ -332,6 +349,13 @@ export function winterStateText(status: WinterStatus, useF: boolean, locale?: st
     case "error": return status.lastError ? `Error: ${status.lastError}` : "Error"
     default: return String(status.state)
   }
+}
+
+/** "5:00 AM – 8:00 AM, every day"; a window past midnight says "next day". */
+export function winterWindowText(s: Pick<WinterSettings, "windowStart" | "windowEnd" | "windowDays">, locale?: string): string {
+  const next = s.windowEnd < s.windowStart ? " next day" : ""
+  const days = daySummary(s.windowDays, false)
+  return `${formatMinutes(s.windowStart, locale)} – ${formatMinutes(s.windowEnd, locale)}${next}, ${["Every day", "Weekdays", "Weekends"].includes(days) ? days.toLowerCase() : days}`
 }
 
 export function mqttStateText(status: Pick<WinterStatus, "mqtt" | "mqttDetail">): string {

@@ -7,12 +7,13 @@ import Schedules from "./Schedules.tsx"
 
 const WINTER = {
   settings: {
-    enabled: false, lowF: 40, highF: 70, method: "climate", checkMinutes: 30, mqttUrl: "mqtts://broker.local:8883",
+    enabled: false, lowF: 40, highF: 70, method: "manual", windowStart: 300, windowEnd: 480, windowDays: 127,
+    mqttUrl: "mqtts://broker.local:8883",
     mqttUser: "", mqttPassSet: true, mqttPrefix: "screenmate", mqttPin: "", mqttAllowPlain: false,
   },
   status: {
     state: "waiting", mqtt: "connected", mqttDetail: null, packTempMinC: 11, packTempMaxC: 13, tempAgeSecs: 30, canLive: true,
-    pluggedIn: true, heating: false, heatingSince: null, lastAction: null, lastActionAt: null, lastError: null,
+    inWindow: true, pluggedIn: true, heating: false, heatingMethod: null, heatingSince: null, lastAction: null, lastActionAt: null, lastError: null,
   },
 }
 
@@ -112,6 +113,33 @@ test("winter settings wait for Save and send only what changed", async () => {
     await act(async () => page.button("Save")!.click())
     const put = page.calls.find(c => c.method === "PUT")
     assert.deepEqual(put?.body, { lowF: 35, mqttPass: "" })
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("winter method, time window and days are sent; there is no check interval", async () => {
+  const page = await mount(call => call.method === "PUT" ? Response.json(WINTER) : undefined)
+  try {
+    const text = page.container.textContent ?? ""
+    assert.match(text, /never wakes the car/)
+    assert.match(text, /2026\.44 or newer/)
+    assert.doesNotMatch(text, /Check a sleeping car/)
+    assert.equal(page.container.querySelector('[aria-label="Check a sleeping car every"]'), null)
+    const manual = page.button("Manual battery preconditioning (recommended)")!
+    assert.equal(manual.getAttribute("aria-pressed"), "true")
+    await act(async () => page.button("Climate")!.click())
+    const start = page.container.querySelector<HTMLInputElement>('[aria-label="Window start"]')!
+    assert.equal(start.value, "05:00")
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")!.set!
+      setter.call(start, "22:30")
+      start.dispatchEvent(new page.win.Event("input", { bubbles: true }))
+    })
+    await act(async () => page.button("Weekdays")!.click())
+    await act(async () => page.button("Save")!.click())
+    const put = page.calls.find(c => c.method === "PUT")
+    assert.deepEqual(put?.body, { method: "climate", windowStart: 1350, windowDays: 62 })
   } finally {
     await page.cleanup()
   }
