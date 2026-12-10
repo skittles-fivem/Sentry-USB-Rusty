@@ -30,6 +30,10 @@ pub enum VehicleDataState {
     Location = 7,
     /// `GetClosuresState` — doors, windows, trunk, frunk, lock state.
     Closures = 8,
+    /// `GetChargeScheduleState` — the Tesla app's charge schedules.
+    ChargeSchedule = 10,
+    /// `GetPreconditioningScheduleState` — the app's precondition schedules.
+    PreconditionSchedule = 11,
     /// `GetTirePressureState` — TPMS PSI per tire.
     TirePressure = 14,
 }
@@ -46,6 +50,8 @@ impl VehicleDataState {
             "location" => Self::Location,
             "closures" => Self::Closures,
             "tire-pressure" | "tires" => Self::TirePressure,
+            "charge-schedule" => Self::ChargeSchedule,
+            "precondition-schedule" => Self::PreconditionSchedule,
             _ => return None,
         })
     }
@@ -112,6 +118,8 @@ mod tests {
             VehicleDataState::Location,
             VehicleDataState::Closures,
             VehicleDataState::TirePressure,
+            VehicleDataState::ChargeSchedule,
+            VehicleDataState::PreconditionSchedule,
         ] {
             let b = build_get_state_request(state);
             // Sanity: starts with Action.vehicleAction tag (0x12).

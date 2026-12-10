@@ -808,6 +808,68 @@ impl PersistentSession {
         crate::responses::parse_tire_pressure(&bytes)
     }
 
+    /// Wake the infotainment computer if the body controller says the car
+    /// is asleep, then wait up to 10 s for it to report awake. An awake or
+    /// unknown car costs one body-controller round-trip. Returns whether a
+    /// wake was sent. Used before reads a person asked for (the Schedules
+    /// page), which a sleeping infotainment computer can't answer.
+    pub async fn wake_if_asleep(&self) -> Result<bool> {
+        // VehicleSleepStatus_E (vcsec.proto): 1=AWAKE, 2=ASLEEP.
+        const AWAKE: i32 = 1;
+        const ASLEEP: i32 = 2;
+        let asleep = matches!(
+            self.body_controller_state().await,
+            Ok(status) if status.vehicle_sleep_status == ASLEEP
+        );
+        if !asleep {
+            return Ok(false);
+        }
+        info!("PersistentSession: car asleep — waking it before the read");
+        let started = Instant::now();
+        self.send_action(crate::actions::wake_vehicle())
+            .await
+            .context("waking the car")?;
+        while started.elapsed() < Duration::from_secs(10) {
+            sleep(Duration::from_secs(1)).await;
+            if matches!(
+                self.body_controller_state().await,
+                Ok(status) if status.vehicle_sleep_status == AWAKE
+            ) {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The Tesla app's charge and precondition schedules, plus where the
+    /// car is (offered as the place for a new schedule). With `wake`, a
+    /// sleeping car is woken first. The location is best-effort.
+    pub async fn read_schedules(&self, wake: bool) -> Result<crate::schedules::ScheduleSnapshot> {
+        if wake {
+            self.wake_if_asleep().await?;
+        }
+        let charge = self
+            .query(Domain::Infotainment, VehicleDataState::ChargeSchedule)
+            .await
+            .and_then(|b| crate::responses::parse_vehicle_data(&b))
+            .context("reading charge schedules")?
+            .charge_schedule_state;
+        let precondition = self
+            .query(Domain::Infotainment, VehicleDataState::PreconditionSchedule)
+            .await
+            .and_then(|b| crate::responses::parse_vehicle_data(&b))
+            .context("reading precondition schedules")?
+            .preconditioning_schedule_state;
+        let location = match self.get_location().await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                warn!("PersistentSession: schedules read without the car's location: {e:#}");
+                None
+            }
+        };
+        Ok(crate::schedules::snapshot(charge.as_ref(), precondition.as_ref(), location.as_ref()))
+    }
+
     /// `state closures`. Door/window/trunk/charge-port states.
     pub async fn get_closures(&self) -> Result<crate::proto::car_server::ClosuresState> {
         let bytes = self

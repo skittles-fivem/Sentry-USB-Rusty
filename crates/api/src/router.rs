@@ -290,6 +290,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/charging/rates", get(crate::preferences::rates_editor::get_rates).put(crate::preferences::rates_editor::save_rates))
         .route("/api/charging/action", post(crate::charging::charging_action))
         .route("/api/climate/action", post(crate::climate::climate_action))
+        // The Tesla app's charge and precondition schedules, over BLE.
+        .route("/api/schedules", get(crate::schedules::list))
+        .route("/api/schedules/charge", post(crate::schedules::save_charge))
+        .route("/api/schedules/charge/{id}", delete(crate::schedules::delete_charge))
+        .route("/api/schedules/precondition", post(crate::schedules::save_precondition))
+        .route("/api/schedules/precondition/{id}", delete(crate::schedules::delete_precondition))
         .route("/api/charging/tags", get(crate::charging::list_charge_tags))
         .route(
             "/api/charging/home-sessions",

@@ -14,7 +14,11 @@
 //!   `charge-start`, `charge-stop`, `set-charging-amps:<n>`,
 //!   `set-charge-limit:<n>`, `climate-on`, `climate-off`,
 //!   `climate-set-temp:<celsius>`,
+//!   `precondition-max-on`, `precondition-max-off`,
+//!   `charge-schedule-add:<json>`, `charge-schedule-remove:<id>`,
+//!   `precondition-schedule-add:<json>`, `precondition-schedule-remove:<id>`,
 //!   `session-info`, `drive-state`, `sentry-state`, `sleep-state`,
+//!   `schedules`, `schedules-wake` (JSON reply),
 //!   `pair` (Owner), `pair-driver` (experimental Driver).
 //!
 //! `session-info` returns pairing status; `drive-state` returns `P`, `R`, `N`,

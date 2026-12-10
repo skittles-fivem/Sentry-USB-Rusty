@@ -1880,6 +1880,8 @@ async fn handle_action_request(
         DriveState,
         SentryState,
         SleepState,
+        /// The Tesla app's schedules as JSON; `true` wakes a sleeping car.
+        Schedules(bool),
         Pair(sentryusb_tesla_ble::pairing::PairingRole),
         Action(sentryusb_tesla_ble::actions::ActionPayload),
     }
@@ -1891,6 +1893,8 @@ async fn handle_action_request(
             "drive-state" => Dispatch::DriveState,
             "sentry-state" => Dispatch::SentryState,
             "sleep-state" => Dispatch::SleepState,
+            "schedules" => Dispatch::Schedules(false),
+            "schedules-wake" => Dispatch::Schedules(true),
             _ => match action_socket::parse_verb(&verb) {
                 Ok(a) => Dispatch::Action(a),
                 Err(e) => {
@@ -2016,6 +2020,23 @@ async fn handle_action_request(
                 },
                 Err(e) => {
                     warn!("action_socket: verb=sleep-state failed after {}ms: {:#}", elapsed_ms, e);
+                    Err(anyhow::anyhow!("UNREACHABLE: {e:#}"))
+                }
+            }
+        }
+        Dispatch::Schedules(wake) => {
+            let result = session.read_schedules(wake).await;
+            let elapsed_ms = started.elapsed().as_millis();
+            match result {
+                Ok(snapshot) => {
+                    info!(
+                        "action_socket: verb={} -> {} charge, {} precondition schedules ({}ms)",
+                        verb, snapshot.charge.len(), snapshot.precondition.len(), elapsed_ms
+                    );
+                    serde_json::to_string(&snapshot).map_err(anyhow::Error::from)
+                }
+                Err(e) => {
+                    warn!("action_socket: verb={} failed after {}ms: {:#}", verb, elapsed_ms, e);
                     Err(anyhow::anyhow!("UNREACHABLE: {e:#}"))
                 }
             }

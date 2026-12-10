@@ -46,6 +46,16 @@
 //!   sentry-state       - current Sentry Mode query (Off/On; missing state fails)
 //!   sleep-state        - is the car asleep? (Awake/Asleep, from the body
 //!                        controller, without waking the car)
+//!   schedules          - the Tesla app's charge and precondition schedules
+//!                        and the car's location, as one line of JSON
+//!                        (fails if the car is asleep)
+//!   schedules-wake     - the same, waking a sleeping car first
+//!   charge-schedule-add:JSON / charge-schedule-remove:ID
+//!   precondition-schedule-add:JSON / precondition-schedule-remove:ID
+//!                      - add (or replace by id) / remove a schedule; see
+//!                        sentryusb_tesla_ble::schedules for the JSON
+//!   precondition-max-on / precondition-max-off
+//!                      - max preconditioning (Defrost) on/off
 //!   pair               - pair as Owner (prompts for NFC tap)
 //!   pair-driver        - pair as Driver (experimental; may restrict functions)
 //!   keygen             - generate the BLE P-256 keypair (replaces tesla-keygen)
@@ -119,7 +129,7 @@ async fn main() -> ExitCode {
     }
     // `drive-state` is a query too — prints the gear token and uses
     // distinct exit codes, so handle it before the action dispatch.
-    if matches!(verb.as_str(), "drive-state" | "sentry-state" | "sleep-state") {
+    if matches!(verb.as_str(), "drive-state" | "sentry-state" | "sleep-state" | "schedules" | "schedules-wake") {
         return run_state_query(&verb).await;
     }
     // `pair` is a fire-and-forget add-key-to-whitelist request — it has
@@ -571,7 +581,10 @@ async fn run_state_query(verb: &str) -> ExitCode {
     };
     let session = PersistentSession::start(keypair, vin, adapter);
     let result = tokio::time::timeout(Duration::from_secs(60), async {
-        if verb == "sleep-state" {
+        if verb == "schedules" || verb == "schedules-wake" {
+            let snapshot = session.read_schedules(verb == "schedules-wake").await?;
+            Ok(serde_json::to_string(&snapshot)?)
+        } else if verb == "sleep-state" {
             let status = session.body_controller_state().await?;
             sleep_state_token(status.vehicle_sleep_status).map(str::to_owned).context("car reported no sleep state")
         } else if verb == "sentry-state" {

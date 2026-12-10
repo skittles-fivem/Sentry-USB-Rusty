@@ -12,6 +12,7 @@ pub mod manager;
 pub mod pairing;
 pub mod responses;
 pub mod scan;
+pub mod schedules;
 pub mod session;
 pub mod state_query;
 pub mod transport;

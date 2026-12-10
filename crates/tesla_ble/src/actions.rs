@@ -15,7 +15,9 @@ use prost::Message;
 
 use crate::proto::car_server::{
     Action, ChargePortDoorClose, ChargePortDoorOpen, ChargingSetLimitAction,
-    ChargingStartStopAction, HvacAutoAction, HvacTemperatureAdjustmentAction, SetChargingAmpsAction,
+    ChargingStartStopAction, HvacAutoAction, HvacSetPreconditioningMaxAction,
+    HvacTemperatureAdjustmentAction, RemoveChargeScheduleAction, RemovePreconditionScheduleAction,
+    SetChargingAmpsAction,
     SetKeepAccessoryPowerModeAction,
     VehicleAction, VehicleControlSetSentryModeAction, Void, action, charging_start_stop_action,
     hvac_temperature_adjustment_action, vehicle_action,
@@ -230,6 +232,51 @@ pub fn set_climate_temp(celsius: f32) -> ActionPayload {
     }
 }
 
+fn vehicle_action(msg: vehicle_action::VehicleActionMsg) -> ActionPayload {
+    let action = Action {
+        action_msg: Some(action::ActionMsg::VehicleAction(VehicleAction {
+            vehicle_action_msg: Some(msg),
+        })),
+    };
+    ActionPayload {
+        domain: Domain::Infotainment,
+        inner: action.encode_to_vec(),
+    }
+}
+
+/// Add a charge schedule, or replace the one with the same id (an edit).
+pub fn add_charge_schedule(schedule: &crate::schedules::ChargeScheduleJson) -> ActionPayload {
+    vehicle_action(vehicle_action::VehicleActionMsg::AddChargeScheduleAction(schedule.to_proto()))
+}
+
+/// Remove the charge schedule with this id.
+pub fn remove_charge_schedule(id: u64) -> ActionPayload {
+    vehicle_action(vehicle_action::VehicleActionMsg::RemoveChargeScheduleAction(
+        RemoveChargeScheduleAction { id },
+    ))
+}
+
+/// Add a precondition schedule, or replace the one with the same id.
+pub fn add_precondition_schedule(schedule: &crate::schedules::PreconditionScheduleJson) -> ActionPayload {
+    vehicle_action(vehicle_action::VehicleActionMsg::AddPreconditionScheduleAction(schedule.to_proto()))
+}
+
+/// Remove the precondition schedule with this id.
+pub fn remove_precondition_schedule(id: u64) -> ActionPayload {
+    vehicle_action(vehicle_action::VehicleActionMsg::RemovePreconditionScheduleAction(
+        RemovePreconditionScheduleAction { id },
+    ))
+}
+
+/// Max preconditioning ("Defrost" in the app): full heat to cabin and
+/// battery. The strongest battery heating the public command set offers;
+/// Tesla's newer manual battery preconditioning has no BLE command yet.
+pub fn set_preconditioning_max(on: bool) -> ActionPayload {
+    vehicle_action(vehicle_action::VehicleActionMsg::HvacSetPreconditioningMaxAction(
+        HvacSetPreconditioningMaxAction { on, manual_override: false, manual_override_mode: Vec::new() },
+    ))
+}
+
 /// Parse a climate setpoint: 15.0–28.0 °C with at most one decimal place.
 fn parse_climate_celsius(raw: &str) -> Result<f32> {
     let decimals = raw.split_once('.').map_or(0, |(_, frac)| frac.len());
@@ -248,7 +295,11 @@ fn parse_climate_celsius(raw: &str) -> Result<f32> {
 /// wakes it first (see `PersistentSession::send_action_waking`). Keep-awake
 /// verbs are excluded because their callers already sequence `wake`.
 pub fn wakes_car_first(verb: &str) -> bool {
-    matches!(verb, "charge-start" | "charge-stop" | "climate-on" | "climate-off")
+    matches!(
+        verb,
+        "charge-start" | "charge-stop" | "climate-on" | "climate-off" | "precondition-max-on" | "precondition-max-off"
+    ) || verb.starts_with("charge-schedule-")
+        || verb.starts_with("precondition-schedule-")
         || verb.starts_with("set-charging-amps:")
         || verb.starts_with("set-charge-limit:")
         || verb.starts_with("climate-set-temp:")
@@ -270,7 +321,22 @@ pub fn parse_verb(verb: &str) -> Result<ActionPayload> {
         "charge-stop" => Ok(stop_charging()),
         "climate-on" => Ok(set_climate(true)),
         "climate-off" => Ok(set_climate(false)),
+        "precondition-max-on" => Ok(set_preconditioning_max(true)),
+        "precondition-max-off" => Ok(set_preconditioning_max(false)),
         other => {
+            use crate::schedules;
+            if let Some(raw) = other.strip_prefix("charge-schedule-add:") {
+                return Ok(add_charge_schedule(&schedules::parse_charge_schedule(raw)?));
+            }
+            if let Some(raw) = other.strip_prefix("charge-schedule-remove:") {
+                return Ok(remove_charge_schedule(schedules::parse_schedule_id(raw)?));
+            }
+            if let Some(raw) = other.strip_prefix("precondition-schedule-add:") {
+                return Ok(add_precondition_schedule(&schedules::parse_precondition_schedule(raw)?));
+            }
+            if let Some(raw) = other.strip_prefix("precondition-schedule-remove:") {
+                return Ok(remove_precondition_schedule(schedules::parse_schedule_id(raw)?));
+            }
             if let Some(raw) = other.strip_prefix("set-charging-amps:") {
                 let amps: i32 = raw
                     .parse()
@@ -440,6 +506,45 @@ mod tests {
         assert!(parse_verb("climate-set-temp:2.15e1").is_err());
         assert!(parse_verb("climate-set-temp:NaN").is_err());
         assert!(parse_verb("climate-set-temp:").is_err());
+    }
+
+    #[test]
+    fn schedule_and_preconditioning_verbs_encode_their_actions() {
+        use crate::proto::car_server::vehicle_action::VehicleActionMsg as M;
+        let json = r#"{"id":1765000000,"name":"Home","daysOfWeek":127,"startEnabled":true,"startTime":1380,"enabled":true,"latitude":40.5,"longitude":-105.1}"#;
+        match decode_vehicle_action(parse_verb(&format!("charge-schedule-add:{json}")).unwrap()) {
+            M::AddChargeScheduleAction(s) => {
+                assert_eq!((s.id, s.days_of_week, s.start_time, s.enabled), (1_765_000_000, 127, 1380, true));
+                assert!(!s.end_enabled);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match decode_vehicle_action(parse_verb("charge-schedule-remove:42").unwrap()) {
+            M::RemoveChargeScheduleAction(r) => assert_eq!(r.id, 42),
+            other => panic!("unexpected {other:?}"),
+        }
+        let json = r#"{"id":7,"daysOfWeek":62,"preconditionTime":450,"enabled":true,"latitude":40.5,"longitude":-105.1}"#;
+        match decode_vehicle_action(parse_verb(&format!("precondition-schedule-add:{json}")).unwrap()) {
+            M::AddPreconditionScheduleAction(s) => assert_eq!((s.id, s.precondition_time), (7, 450)),
+            other => panic!("unexpected {other:?}"),
+        }
+        match decode_vehicle_action(parse_verb("precondition-schedule-remove:7").unwrap()) {
+            M::RemovePreconditionScheduleAction(r) => assert_eq!(r.id, 7),
+            other => panic!("unexpected {other:?}"),
+        }
+        for (verb, on) in [("precondition-max-on", true), ("precondition-max-off", false)] {
+            match decode_vehicle_action(parse_verb(verb).unwrap()) {
+                M::HvacSetPreconditioningMaxAction(a) => assert_eq!((a.on, a.manual_override), (on, false)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // Bad schedules never reach the car.
+        assert!(parse_verb("charge-schedule-add:{}").is_err());
+        assert!(parse_verb("charge-schedule-remove:0").is_err());
+        assert!(parse_verb("precondition-schedule-add:nope").is_err());
+        for verb in ["charge-schedule-remove:1", "precondition-schedule-add:{}", "precondition-max-on"] {
+            assert!(wakes_car_first(verb), "{verb}");
+        }
     }
 
     #[test]
