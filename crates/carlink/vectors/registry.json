@@ -1,0 +1,2868 @@
+{
+ "source": "pi-provisional",
+ "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
+ "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
+ "wake_names": {
+  "is_wake": "E.3 (is wake)",
+  "none": "none",
+  "none_refuse_asleep": "none (refused precondition if asleep)",
+  "if_asleep": "if-asleep",
+  "no_car": "E.3 — (system) and none (Pi-only)"
+ },
+ "verbs": [
+  {
+   "verb": "wake",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "lock",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "unlock",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "auto-secure",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "remote-start",
+   "window_s": 25,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "frunk-open",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "trunk-open",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "trunk-close",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "trunk-stop",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "door-open",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "door-close",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "tonneau",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "charge-port-open",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "charge-port-close",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "charge-cable-unlatch",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "charge-start",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "charge-stop",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "set-charge-limit",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "set-charging-amps",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "nearby-chargers",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "climate-on",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "climate-off",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "defrost-max",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "battery-precondition",
+   "window_s": 75,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "seat-heater",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "seat-cooler",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "auto-seat-climate",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "steering-heater",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "climate-keeper",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "bioweapon-mode",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "cabin-overheat",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "cop-temp",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "windows-vent",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "windows-close",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "sunroof",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "sentry-on",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "sentry-off",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "honk",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "flash",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "homelink",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "media-toggle",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "media-next",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "media-prev",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "media-fav-next",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "media-fav-prev",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "volume",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "guest-mode",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "keep-accessory",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "low-power-mode",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "speed-limit-set",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "speed-limit-activate",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "speed-limit-deactivate",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "speed-limit-clear-pin",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "valet-mode",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "valet-reset-pin",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "pin-to-drive",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "pin-to-drive-reset",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "sw-update-schedule",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "sw-update-cancel",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "key-add",
+   "window_s": 90,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "key-remove",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "key-temporary",
+   "window_s": 40,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "sched-add",
+   "window_s": 75,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "sched-edit",
+   "window_s": 75,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "sched-delete",
+   "window_s": 75,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "warmup-set",
+   "window_s": 25,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "warmup-test-start",
+   "window_s": 75,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "warmup-test-stop",
+   "window_s": 40,
+   "admin_only": false,
+   "internal": false
+  },
+  {
+   "verb": "ping",
+   "window_s": 25,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "cancel",
+   "window_s": 25,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "log-sync",
+   "window_s": 25,
+   "admin_only": true,
+   "internal": false
+  },
+  {
+   "verb": "rotate-key",
+   "window_s": 60,
+   "admin_only": true,
+   "internal": false
+  }
+ ],
+ "cases": [
+  {
+   "verb": "wake",
+   "args": "{}",
+   "ok": true,
+   "group": "basic",
+   "tier": 0,
+   "wake": "is_wake",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "wake",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "ok": true,
+   "group": "security",
+   "tier": 0,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "lock",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "unlock",
+   "args": "{}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "unlock",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "auto-secure",
+   "args": "{}",
+   "ok": true,
+   "group": "security",
+   "tier": 1,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "auto-secure",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "remote-start",
+   "args": "{}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "remote-start",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "frunk-open",
+   "args": "{}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "frunk-open",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "trunk-open",
+   "args": "{}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "trunk-open",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "trunk-close",
+   "args": "{}",
+   "ok": true,
+   "group": "access",
+   "tier": 1,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "trunk-close",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "trunk-stop",
+   "args": "{}",
+   "ok": true,
+   "group": "access",
+   "tier": 0,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "trunk-stop",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "charge-port-open",
+   "args": "{}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "charge-port-open",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "charge-port-close",
+   "args": "{}",
+   "ok": true,
+   "group": "charging",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "charge-port-close",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "charge-cable-unlatch",
+   "args": "{}",
+   "ok": true,
+   "group": "charging",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "charge-cable-unlatch",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "charge-start",
+   "args": "{}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "charge-start",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "charge-stop",
+   "args": "{}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "charge-stop",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-on",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "climate-off",
+   "args": "{}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-off",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "windows-vent",
+   "args": "{}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "windows-vent",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "windows-close",
+   "args": "{}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "windows-close",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "sentry-on",
+   "args": "{}",
+   "ok": true,
+   "group": "security",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sentry-on",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "sentry-off",
+   "args": "{}",
+   "ok": true,
+   "group": "security",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sentry-off",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "honk",
+   "args": "{}",
+   "ok": true,
+   "group": "alerts",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "honk",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "flash",
+   "args": "{}",
+   "ok": true,
+   "group": "alerts",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "flash",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "homelink",
+   "args": "{}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "homelink",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "media-toggle",
+   "args": "{}",
+   "ok": true,
+   "group": "media",
+   "tier": 0,
+   "wake": "none_refuse_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "media-toggle",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "ok": true,
+   "group": "media",
+   "tier": 0,
+   "wake": "none_refuse_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "media-next",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "media-prev",
+   "args": "{}",
+   "ok": true,
+   "group": "media",
+   "tier": 0,
+   "wake": "none_refuse_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "media-prev",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "media-fav-next",
+   "args": "{}",
+   "ok": true,
+   "group": "media",
+   "tier": 0,
+   "wake": "none_refuse_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "media-fav-next",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "media-fav-prev",
+   "args": "{}",
+   "ok": true,
+   "group": "media",
+   "tier": 0,
+   "wake": "none_refuse_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "media-fav-prev",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "valet-reset-pin",
+   "args": "{}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "valet-reset-pin",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "pin-to-drive-reset",
+   "args": "{}",
+   "ok": true,
+   "group": "security",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "pin-to-drive-reset",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "sw-update-cancel",
+   "args": "{}",
+   "ok": true,
+   "group": "software",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sw-update-cancel",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "warmup-test-stop",
+   "args": "{}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "warmup-test-stop",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "ok": true,
+   "group": "system",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "ping",
+   "args": "{\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "door-open",
+   "args": "{\"door\":\"fl\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "door-open",
+   "args": "{\"door\":\"fr\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "door-open",
+   "args": "{\"door\":\"rl\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "door-open",
+   "args": "{\"door\":\"rr\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "door-open",
+   "args": "{\"door\":\"FL\"}",
+   "ok": false
+  },
+  {
+   "verb": "door-open",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "door-open",
+   "args": "{\"door\":\"fl\",\"x\":true}",
+   "ok": false
+  },
+  {
+   "verb": "door-close",
+   "args": "{\"door\":\"fl\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 1,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "door-close",
+   "args": "{\"door\":\"fr\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 1,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "door-close",
+   "args": "{\"door\":\"rl\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 1,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "door-close",
+   "args": "{\"door\":\"rr\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 1,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "door-close",
+   "args": "{\"door\":\"FL\"}",
+   "ok": false
+  },
+  {
+   "verb": "door-close",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "door-close",
+   "args": "{\"door\":\"fl\",\"x\":true}",
+   "ok": false
+  },
+  {
+   "verb": "tonneau",
+   "args": "{\"action\":\"open\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "tonneau",
+   "args": "{\"action\":\"close\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 1,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "tonneau",
+   "args": "{\"action\":\"stop\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 0,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "tonneau",
+   "args": "{\"action\":\"move\"}",
+   "ok": false
+  },
+  {
+   "verb": "sunroof",
+   "args": "{\"action\":\"vent\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "sunroof",
+   "args": "{\"action\":\"open\"}",
+   "ok": true,
+   "group": "access",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": true
+  },
+  {
+   "verb": "sunroof",
+   "args": "{\"action\":\"close\"}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sunroof",
+   "args": "{\"action\":\"stop\"}",
+   "ok": false
+  },
+  {
+   "verb": "set-charge-limit",
+   "args": "{\"pct\":49}",
+   "ok": false
+  },
+  {
+   "verb": "set-charge-limit",
+   "args": "{\"pct\":50}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "set-charge-limit",
+   "args": "{\"pct\":100}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "set-charge-limit",
+   "args": "{\"pct\":101}",
+   "ok": false
+  },
+  {
+   "verb": "set-charge-limit",
+   "args": "{\"pct\":\"80\"}",
+   "ok": false
+  },
+  {
+   "verb": "set-charge-limit",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "set-charging-amps",
+   "args": "{\"amps\":0}",
+   "ok": false
+  },
+  {
+   "verb": "set-charging-amps",
+   "args": "{\"amps\":1}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "set-charging-amps",
+   "args": "{\"amps\":80}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "set-charging-amps",
+   "args": "{\"amps\":81}",
+   "ok": false
+  },
+  {
+   "verb": "nearby-chargers",
+   "args": "{\"count\":0,\"radius_km\":50}",
+   "ok": false
+  },
+  {
+   "verb": "nearby-chargers",
+   "args": "{\"count\":1,\"radius_km\":50}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "nearby-chargers",
+   "args": "{\"count\":10,\"radius_km\":50}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "nearby-chargers",
+   "args": "{\"count\":11,\"radius_km\":50}",
+   "ok": false
+  },
+  {
+   "verb": "nearby-chargers",
+   "args": "{\"count\":5,\"radius_km\":0}",
+   "ok": false
+  },
+  {
+   "verb": "nearby-chargers",
+   "args": "{\"count\":5,\"radius_km\":1}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "nearby-chargers",
+   "args": "{\"count\":5,\"radius_km\":200}",
+   "ok": true,
+   "group": "charging",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "nearby-chargers",
+   "args": "{\"count\":5,\"radius_km\":201}",
+   "ok": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "args": "{\"driver_dc\":149}",
+   "ok": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "args": "{\"driver_dc\":150}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "args": "{\"driver_dc\":280}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "args": "{\"driver_dc\":281}",
+   "ok": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "args": "{\"driver_dc\":200,\"passenger_dc\":149}",
+   "ok": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "args": "{\"driver_dc\":200,\"passenger_dc\":150}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "args": "{\"driver_dc\":200,\"passenger_dc\":280}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "args": "{\"driver_dc\":200,\"passenger_dc\":281}",
+   "ok": false
+  },
+  {
+   "verb": "climate-set-temp",
+   "args": "{\"passenger_dc\":200}",
+   "ok": false
+  },
+  {
+   "verb": "defrost-max",
+   "args": "{\"on\":true}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "defrost-max",
+   "args": "{\"on\":false}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "defrost-max",
+   "args": "{\"on\":1}",
+   "ok": false
+  },
+  {
+   "verb": "defrost-max",
+   "args": "{\"on\":\"true\"}",
+   "ok": false
+  },
+  {
+   "verb": "defrost-max",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "battery-precondition",
+   "args": "{\"on\":true}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "battery-precondition",
+   "args": "{\"on\":false}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "battery-precondition",
+   "args": "{\"on\":1}",
+   "ok": false
+  },
+  {
+   "verb": "battery-precondition",
+   "args": "{\"on\":\"true\"}",
+   "ok": false
+  },
+  {
+   "verb": "battery-precondition",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "steering-heater",
+   "args": "{\"on\":true}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "steering-heater",
+   "args": "{\"on\":false}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "steering-heater",
+   "args": "{\"on\":1}",
+   "ok": false
+  },
+  {
+   "verb": "steering-heater",
+   "args": "{\"on\":\"true\"}",
+   "ok": false
+  },
+  {
+   "verb": "steering-heater",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "bioweapon-mode",
+   "args": "{\"on\":true}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "bioweapon-mode",
+   "args": "{\"on\":false}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "bioweapon-mode",
+   "args": "{\"on\":1}",
+   "ok": false
+  },
+  {
+   "verb": "bioweapon-mode",
+   "args": "{\"on\":\"true\"}",
+   "ok": false
+  },
+  {
+   "verb": "bioweapon-mode",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "guest-mode",
+   "args": "{\"on\":true}",
+   "ok": true,
+   "group": "security",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "guest-mode",
+   "args": "{\"on\":false}",
+   "ok": true,
+   "group": "security",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "guest-mode",
+   "args": "{\"on\":1}",
+   "ok": false
+  },
+  {
+   "verb": "guest-mode",
+   "args": "{\"on\":\"true\"}",
+   "ok": false
+  },
+  {
+   "verb": "guest-mode",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "keep-accessory",
+   "args": "{\"on\":true}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "keep-accessory",
+   "args": "{\"on\":false}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "keep-accessory",
+   "args": "{\"on\":1}",
+   "ok": false
+  },
+  {
+   "verb": "keep-accessory",
+   "args": "{\"on\":\"true\"}",
+   "ok": false
+  },
+  {
+   "verb": "keep-accessory",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "low-power-mode",
+   "args": "{\"on\":true}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "low-power-mode",
+   "args": "{\"on\":false}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "low-power-mode",
+   "args": "{\"on\":1}",
+   "ok": false
+  },
+  {
+   "verb": "low-power-mode",
+   "args": "{\"on\":\"true\"}",
+   "ok": false
+  },
+  {
+   "verb": "low-power-mode",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"fl\",\"level\":0}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"fr\",\"level\":0}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"rl\",\"level\":0}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"rc\",\"level\":0}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"rr\",\"level\":0}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"3l\",\"level\":0}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"3r\",\"level\":0}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"fl\",\"level\":3}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"fl\",\"level\":4}",
+   "ok": false
+  },
+  {
+   "verb": "seat-heater",
+   "args": "{\"seat\":\"x\",\"level\":1}",
+   "ok": false
+  },
+  {
+   "verb": "seat-cooler",
+   "args": "{\"seat\":\"fl\",\"level\":2}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-cooler",
+   "args": "{\"seat\":\"fr\",\"level\":2}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-cooler",
+   "args": "{\"seat\":\"rl\",\"level\":2}",
+   "ok": false
+  },
+  {
+   "verb": "seat-cooler",
+   "args": "{\"seat\":\"fl\",\"level\":3}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "seat-cooler",
+   "args": "{\"seat\":\"fl\",\"level\":4}",
+   "ok": false
+  },
+  {
+   "verb": "auto-seat-climate",
+   "args": "{\"seat\":\"fl\",\"on\":true}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "auto-seat-climate",
+   "args": "{\"seat\":\"fr\",\"on\":true}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "auto-seat-climate",
+   "args": "{\"seat\":\"rl\",\"on\":true}",
+   "ok": false
+  },
+  {
+   "verb": "auto-seat-climate",
+   "args": "{\"seat\":\"fl\"}",
+   "ok": false
+  },
+  {
+   "verb": "climate-keeper",
+   "args": "{\"mode\":\"off\"}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-keeper",
+   "args": "{\"mode\":\"keep\"}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-keeper",
+   "args": "{\"mode\":\"dog\"}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-keeper",
+   "args": "{\"mode\":\"camp\"}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "climate-keeper",
+   "args": "{\"mode\":\"pet\"}",
+   "ok": false
+  },
+  {
+   "verb": "cabin-overheat",
+   "args": "{\"on\":true,\"fan_only\":false}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "cabin-overheat",
+   "args": "{\"on\":true}",
+   "ok": false
+  },
+  {
+   "verb": "cop-temp",
+   "args": "{\"level\":\"low\"}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "cop-temp",
+   "args": "{\"level\":\"medium\"}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "cop-temp",
+   "args": "{\"level\":\"high\"}",
+   "ok": true,
+   "group": "comfort",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "cop-temp",
+   "args": "{\"level\":\"max\"}",
+   "ok": false
+  },
+  {
+   "verb": "volume",
+   "args": "{\"abs_x10\":0}",
+   "ok": true,
+   "group": "media",
+   "tier": 0,
+   "wake": "none_refuse_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "volume",
+   "args": "{\"abs_x10\":110}",
+   "ok": true,
+   "group": "media",
+   "tier": 0,
+   "wake": "none_refuse_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "volume",
+   "args": "{\"abs_x10\":111}",
+   "ok": false
+  },
+  {
+   "verb": "volume",
+   "args": "{\"delta\":-1}",
+   "ok": true,
+   "group": "media",
+   "tier": 0,
+   "wake": "none_refuse_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "volume",
+   "args": "{\"delta\":1}",
+   "ok": true,
+   "group": "media",
+   "tier": 0,
+   "wake": "none_refuse_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "volume",
+   "args": "{\"delta\":0}",
+   "ok": false
+  },
+  {
+   "verb": "volume",
+   "args": "{\"delta\":2}",
+   "ok": false
+  },
+  {
+   "verb": "volume",
+   "args": "{\"abs_x10\":5,\"delta\":1}",
+   "ok": false
+  },
+  {
+   "verb": "volume",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-set",
+   "args": "{\"mph\":49}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-set",
+   "args": "{\"mph\":50}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "speed-limit-set",
+   "args": "{\"mph\":120}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "speed-limit-set",
+   "args": "{\"mph\":121}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-activate",
+   "args": "{\"pin\":\"0123\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "speed-limit-activate",
+   "args": "{\"pin\":\"123\"}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-activate",
+   "args": "{\"pin\":1234}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-activate",
+   "args": "{\"pin\":\"12a4\"}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-activate",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-deactivate",
+   "args": "{\"pin\":\"0123\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "speed-limit-deactivate",
+   "args": "{\"pin\":\"123\"}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-deactivate",
+   "args": "{\"pin\":1234}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-deactivate",
+   "args": "{\"pin\":\"12a4\"}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-deactivate",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-clear-pin",
+   "args": "{\"pin\":\"0123\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "speed-limit-clear-pin",
+   "args": "{\"pin\":\"123\"}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-clear-pin",
+   "args": "{\"pin\":1234}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-clear-pin",
+   "args": "{\"pin\":\"12a4\"}",
+   "ok": false
+  },
+  {
+   "verb": "speed-limit-clear-pin",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "valet-mode",
+   "args": "{\"on\":true,\"pin\":\"1234\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "valet-mode",
+   "args": "{\"on\":true}",
+   "ok": false
+  },
+  {
+   "verb": "valet-mode",
+   "args": "{\"on\":false}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "valet-mode",
+   "args": "{\"on\":false,\"pin\":\"1234\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "valet-mode",
+   "args": "{\"on\":false,\"pin\":\"12\"}",
+   "ok": false
+  },
+  {
+   "verb": "pin-to-drive",
+   "args": "{\"on\":true,\"pin\":\"1234\"}",
+   "ok": true,
+   "group": "security",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "pin-to-drive",
+   "args": "{\"on\":true}",
+   "ok": false
+  },
+  {
+   "verb": "sw-update-schedule",
+   "args": "{\"offset_s\":0}",
+   "ok": true,
+   "group": "software",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sw-update-schedule",
+   "args": "{\"offset_s\":86400}",
+   "ok": true,
+   "group": "software",
+   "tier": 2,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sw-update-schedule",
+   "args": "{\"offset_s\":86401}",
+   "ok": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"aaaaaaaaaaaaaaaaaaaa\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"aaaaaaaaaaaaaaaaaaaaa\"}",
+   "ok": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"\"}",
+   "ok": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"   \"}",
+   "ok": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"Car‮\"}",
+   "ok": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"éééééééééééééééééééé\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"éééééééééééééééééééé\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"tab\\tcar\"}",
+   "ok": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"line x\"}",
+   "ok": false
+  },
+  {
+   "verb": "set-vehicle-name",
+   "args": "{\"name\":\"Mÿ Tesla 🚗\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "key-add",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"driver\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "key-add",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"charging_manager\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "key-add",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"vehicle_monitor\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "key-add",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"owner\"}",
+   "ok": false
+  },
+  {
+   "verb": "key-add",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"fm\"}",
+   "ok": false
+  },
+  {
+   "verb": "key-add",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEc\",\"role\":\"driver\"}",
+   "ok": false
+  },
+  {
+   "verb": "key-add",
+   "args": "{\"pub\":\"CIu5_yKrKRp0yG_Gd7qJe6re43DMYSm4LRcLo_wmQVxELamnFgZ5VtkeqgK5OtQJSQ6HzV51jqajMaHet1uoRg\",\"role\":\"driver\"}",
+   "ok": false
+  },
+  {
+   "verb": "key-add",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY=\",\"role\":\"driver\"}",
+   "ok": false
+  },
+  {
+   "verb": "key-remove",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\"}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "key-remove",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEc\"}",
+   "ok": false
+  },
+  {
+   "verb": "key-temporary",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"seconds\":59}",
+   "ok": false
+  },
+  {
+   "verb": "key-temporary",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"seconds\":60}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "key-temporary",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"seconds\":604800}",
+   "ok": true,
+   "group": "admin",
+   "tier": 2,
+   "wake": "none",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "key-temporary",
+   "args": "{\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"seconds\":604801}",
+   "ok": false
+  },
+  {
+   "verb": "cancel",
+   "args": "{\"ids\":[\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\"]}",
+   "ok": true,
+   "group": "system",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "cancel",
+   "args": "{\"ids\":[\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\"]}",
+   "ok": true,
+   "group": "system",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "cancel",
+   "args": "{\"ids\":[\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\"]}",
+   "ok": false
+  },
+  {
+   "verb": "cancel",
+   "args": "{\"ids\":[]}",
+   "ok": false
+  },
+  {
+   "verb": "cancel",
+   "args": "{\"all\":true}",
+   "ok": true,
+   "group": "system",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "cancel",
+   "args": "{\"all\":false}",
+   "ok": false
+  },
+  {
+   "verb": "cancel",
+   "args": "{\"ids\":[\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\"],\"all\":true}",
+   "ok": false
+  },
+  {
+   "verb": "cancel",
+   "args": "{\"ids\":[\"01jf3q8v7y5k2m9n4p6r8t0w2x\"]}",
+   "ok": false
+  },
+  {
+   "verb": "cancel",
+   "args": "{}",
+   "ok": false
+  },
+  {
+   "verb": "log-sync",
+   "args": "{\"from_n\":0}",
+   "ok": false
+  },
+  {
+   "verb": "log-sync",
+   "args": "{\"from_n\":1}",
+   "ok": true,
+   "group": "system",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "rotate-key",
+   "args": "{\"new_pub\":\"smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\",\"new_kid\":\"c5b940ed3f65c391\"}",
+   "ok": true,
+   "group": "system",
+   "tier": 2,
+   "wake": "no_car",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "rotate-key",
+   "args": "{\"new_pub\":\"smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\",\"new_kid\":\"34750f98bd59fcfc\"}",
+   "ok": false
+  },
+  {
+   "verb": "rotate-key",
+   "args": "{\"new_pub\":\"spk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\",\"new_kid\":\"c5b940ed3f65c391\"}",
+   "ok": false
+  },
+  {
+   "verb": "rotate-key",
+   "args": "{\"new_pub\":\" smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\",\"new_kid\":\"c5b940ed3f65c391\"}",
+   "ok": false
+  },
+  {
+   "verb": "rotate-key",
+   "args": "{\"new_pub\":\"smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\\n\",\"new_kid\":\"c5b940ed3f65c391\"}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"precond\",\"days\":1,\"precondition_time\":1439,\"one_time\":true,\"enabled\":true,\"lat\":-90000000,\"lon\":180000000}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"legacy_charge\",\"enabled\":true,\"minutes\":1}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":120,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":90000001,\"lon\":-4895168}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"charge\",\"name\":\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"charge\",\"name\":\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true,\"x\":1}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":300,\"how\":\"battery\",\"enabled\":true}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":360,\"how\":\"seat\",\"enabled\":true}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"battery_heat\",\"days\":0,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true}",
+   "ok": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"battery_heat\",\"days\":1,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "sched-add",
+   "args": "{\"base_version\":0,\"type\":\"battery_heat\",\"days\":128,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true}",
+   "ok": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"ch-1765300000\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"ch-1765300000\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":false,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"bh-1a2b3c4d\",\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"bh-1a2b3c4d\",\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":false}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 1,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"lc\",\"type\":\"legacy_charge\",\"enabled\":true,\"minutes\":1439}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"lc\",\"type\":\"legacy_charge\",\"enabled\":true,\"minutes\":1440}",
+   "ok": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"ld\",\"type\":\"legacy_departure\",\"enabled\":false,\"minutes\":420,\"precond\":\"weekdays\",\"off_peak\":\"all\",\"off_peak_end\":0}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"wu\",\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true}",
+   "ok": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"ch-5\",\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true}",
+   "ok": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"ch-0\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"ch-01\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"bh-1A2B3C4D\",\"type\":\"battery_heat\",\"days\":127,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true}",
+   "ok": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"ch-18446744073709551615\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-edit",
+   "args": "{\"base_version\":3,\"item\":\"ch-18446744073709551616\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "ok": false
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-1765300000\"}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"pc-7\"}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 1,
+   "wake": "if_asleep",
+   "pi_only": false,
+   "opening": false
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000000\"}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 1,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"lc\"}",
+   "ok": false
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ld\"}",
+   "ok": false
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"wu\"}",
+   "ok": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 1,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-301,\"stop_dc\":0,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-300,\"stop_dc\":0,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-300,\"stop_dc\":-201,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-300,\"stop_dc\":-200,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-300,\"stop_dc\":250,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-300,\"stop_dc\":251,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":100,\"stop_dc\":110,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":90,\"stop_dc\":100,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":101,\"stop_dc\":250,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":0,\"stop_dc\":9,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":0,\"stop_dc\":10,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":240,\"days\":127}",
+   "ok": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":1320,\"end\":120,\"days\":127}",
+   "ok": true,
+   "group": "schedules",
+   "tier": 0,
+   "wake": "no_car",
+   "pi_only": true,
+   "opening": false
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":true,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420}",
+   "ok": false
+  }
+ ],
+ "blocked": [
+  {
+   "verb": "erase-user-data",
+   "code": "blocked_verb"
+  },
+  {
+   "verb": "speed-limit-clear-pin-admin",
+   "code": "blocked_verb"
+  },
+  {
+   "verb": "pin-to-drive-reset-admin",
+   "code": "blocked_verb"
+  },
+  {
+   "verb": "key-remove-all",
+   "code": "blocked_verb"
+  },
+  {
+   "verb": "summon",
+   "code": "blocked_verb"
+  },
+  {
+   "verb": "smart-summon",
+   "code": "blocked_verb"
+  },
+  {
+   "verb": "come-to-me",
+   "code": "blocked_verb"
+  }
+ ],
+ "unknown": [
+  {
+   "verb": "navigation-share",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "boombox",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "calendar-sync",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "scheduled-charging",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "scheduled-departure",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "charge-schedule-add",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "charge-schedule-remove",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "charge-schedule-remove-batch",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "precondition-schedule-add",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "precondition-schedule-remove",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "precondition-schedule-remove-batch",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "frobnicate",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "Lock",
+   "code": "unknown_verb"
+  },
+  {
+   "verb": "lock ",
+   "code": "unknown_verb"
+  }
+ ]
+}

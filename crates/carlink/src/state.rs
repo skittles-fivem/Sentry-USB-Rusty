@@ -1,0 +1,952 @@
+//! The Pi's persisted control state, in its own folder (0700, files 0600, every
+//! write atomic: temp file, fsync, rename, fsync the folder).
+//!
+//! - `pairing.json`: the paired car and SM key.
+//! - `settings.json`: the master switch, the group allow list and the
+//!   opening-verb cap. Everything defaults off.
+//! - `carcodes.json`: the car-code switch and slots (B.5; secrets, so 0600).
+//! - `state.json`: `last_seq` per `sm_kid` (D.3), the id cache index (D.5),
+//!   the `idem` map (10 min), the I.4 caps and the per-slot car-code use.
+//! - `results/<ULID>.a` / `.f`: the cached signed `accepted` / final bytes;
+//!   `.c`: the final's `cmd` log entry (D.8), written before `.f`, so a crash
+//!   between caching a final and appending its entry can be repaired.
+//! - `unpair.pending`: present only while an unpair is wiping the folder; a
+//!   start that finds it finishes the wipe.
+//!
+//! A hook runs before every write (the Pi remounts its storage read-write).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::caps::{Caps, OPENING_MAX};
+use crate::carcode::{CarCodeError, CarCodes, Pending, SlotUse};
+use crate::encoding::{self, Ulid};
+use crate::fsutil::write_atomic;
+use crate::json::{self, Obj, ParseOptions, Value};
+use crate::keys::{KeyRole, PublicKey};
+use crate::log::{CmdLog, LogError, ZERO_HASH};
+use crate::payload::{LogEntry, LogKind};
+use crate::registry::Group;
+
+pub const STATE: &str = "state.json";
+pub const PAIRING: &str = "pairing.json";
+pub const SETTINGS: &str = "settings.json";
+pub const CARCODES: &str = "carcodes.json";
+pub const RESULTS: &str = "results";
+pub const UNPAIR_MARK: &str = "unpair.pending";
+
+/// D.5: the id cache keeps the newest 512 ids or 24 h.
+pub const ID_CACHE_MIN: usize = 512;
+pub const ID_CACHE_MS: u64 = 24 * 3_600_000;
+/// SPEC-Q35: a hard cap so a flood cannot grow the cache without bound.
+pub const ID_CACHE_HARD: usize = 4096;
+/// D.5: the `idem` map lives 10 min (by the Pi's receive time).
+pub const IDEM_MS: u64 = 10 * 60_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    #[error("state I/O: {0}")]
+    Io(#[from] io::Error),
+    #[error("state file {0} is damaged")]
+    Corrupt(&'static str),
+    #[error("state folder must be a real folder, not a symlink")]
+    Folder,
+    #[error("id {0} is not in the cache")]
+    UnknownId(Ulid),
+    #[error(transparent)]
+    CarCode(#[from] CarCodeError),
+    #[error(transparent)]
+    Log(#[from] LogError),
+    #[error("cached final for log entry {want} cannot be logged: the log's next entry is {next}")]
+    LogGap { want: u64, next: u64 },
+}
+
+/// Runs before every write (for `remountfs_rw`).
+pub type PreWrite = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+
+/// The state folder.
+#[derive(Clone)]
+pub struct StateDir {
+    root: PathBuf,
+    pre_write: Option<PreWrite>,
+}
+
+impl std::fmt::Debug for StateDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StateDir({})", self.root.display())
+    }
+}
+
+fn ensure_dir(p: &Path) -> Result<(), StateError> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(StateError::Folder),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new().mode(0o700).create(p)?;
+            crate::fsutil::fsync_parent(p)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let m = fs::symlink_metadata(p)?;
+    if m.mode() & 0o777 != 0o700 {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+impl StateDir {
+    /// Open (creating it 0700 if needed) the state folder. `pre_write` runs
+    /// before every write.
+    pub fn new(root: impl Into<PathBuf>, pre_write: Option<PreWrite>) -> Result<Self, StateError> {
+        let root = root.into();
+        ensure_dir(&root)?;
+        ensure_dir(&root.join(RESULTS))?;
+        Ok(StateDir { root, pre_write })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Run the pre-write hook (also for writers outside this module, such as the log).
+    pub fn before_write(&self) -> io::Result<()> {
+        match &self.pre_write {
+            Some(h) => h(),
+            None => Ok(()),
+        }
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.before_write()?;
+        write_atomic(&self.root, name, bytes, 0o600)
+    }
+
+    fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        read_regular(&self.root.join(name))
+    }
+
+    fn results(&self) -> PathBuf {
+        self.root.join(RESULTS)
+    }
+}
+
+fn read_regular(p: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if !m.is_file() => Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file")),
+        Ok(_) => fs::read(p).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse(bytes: &[u8], what: &'static str) -> Result<Obj, StateError> {
+    json::parse_object(bytes, &ParseOptions::PAYLOAD).map_err(|_| StateError::Corrupt(what))
+}
+
+// ---------------------------------------------------------------- pairing
+
+/// The paired car and SM key (B.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pairing {
+    pub car: String,
+    pub vin_h: String,
+    pub sm_pub: PublicKey,
+}
+
+impl Pairing {
+    pub fn sm_kid(&self) -> String {
+        self.sm_pub.kid()
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Obj::new();
+        o.push_int("v", 1);
+        o.push_str("car", &self.car);
+        o.push_str("vin_h", &self.vin_h);
+        o.push_str("sm_pub", &self.sm_pub.to_text(KeyRole::SentryMate));
+        o.to_bytes()
+    }
+
+    fn from_obj(o: &Obj) -> Option<Pairing> {
+        o.only_keys(&["v", "car", "vin_h", "sm_pub"]).ok()?;
+        (o.get("v")? == &Value::Int(1)).then_some(())?;
+        let car = o.get("car")?.as_str().filter(|c| encoding::is_car_slug(c))?;
+        let vin_h = o.get("vin_h")?.as_str().filter(|v| encoding::is_hex_lower(v, 16))?;
+        let sm_pub = PublicKey::parse_text(o.get("sm_pub")?.as_str()?, KeyRole::SentryMate).ok()?;
+        Some(Pairing { car: car.into(), vin_h: vin_h.into(), sm_pub })
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+/// The Pi's local switches (I.7). All default off; the opening cap defaults to 3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// "Accept commands from Sentry Mate".
+    pub master_on: bool,
+    /// The allowed groups (only [`Group::SWITCHABLE`] members are kept).
+    pub groups: BTreeSet<Group>,
+    /// I.4 opening verbs per hour, 0..=3.
+    pub opening_per_h: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { master_on: false, groups: BTreeSet::new(), opening_per_h: OPENING_MAX }
+    }
+}
+
+impl Settings {
+    /// I.3: `basic` counts as allowed when any group other than `schedules` is
+    /// allowed; `system` is always allowed.
+    pub fn allows(&self, g: Group) -> bool {
+        match g {
+            Group::System => true,
+            Group::Basic => self.groups.iter().any(|x| *x != Group::Schedules),
+            Group::Internal => false,
+            g => self.groups.contains(&g),
+        }
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Obj::new();
+        o.push_int("v", 1);
+        o.push_bool("master_on", self.master_on);
+        o.push("groups", Value::Arr(self.groups.iter().map(|g| Value::Str(g.as_str().into())).collect()));
+        o.push_u64("opening_per_h", u64::from(self.opening_per_h));
+        o.to_bytes()
+    }
+
+    fn from_obj(o: &Obj) -> Option<Settings> {
+        o.only_keys(&["v", "master_on", "groups", "opening_per_h"]).ok()?;
+        (o.get("v")? == &Value::Int(1)).then_some(())?;
+        let mut groups = BTreeSet::new();
+        for g in o.get("groups")?.as_arr()? {
+            let g = Group::parse(g.as_str()?).filter(|g| Group::SWITCHABLE.contains(g))?;
+            groups.insert(g);
+        }
+        let opening = o.get("opening_per_h")?.as_u64().filter(|n| *n <= u64::from(OPENING_MAX))?;
+        Some(Settings { master_on: o.get("master_on")?.as_bool()?, groups, opening_per_h: opening as u32 })
+    }
+}
+
+// ---------------------------------------------------------------- the id cache
+
+/// One cached id (D.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdEntry {
+    pub id: Ulid,
+    pub seq: u64,
+    pub recv_ms: u64,
+    /// Received in an earlier run of the Pi with no final (SPEC-Q30).
+    pub orphaned: bool,
+    /// `results/<id>.a` exists.
+    pub has_accepted: bool,
+    /// `results/<id>.f` exists.
+    pub has_final: bool,
+    /// `results/<id>.c` exists (the final's `cmd` log entry).
+    pub has_cmd: bool,
+    /// The signed `verb` and `actor`, when well-formed (for the `cmd` entry of
+    /// a D.3 restart answer, SPEC-Q28).
+    pub verb: Option<String>,
+    pub actor: Option<String>,
+}
+
+/// What the cache knows about an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdState {
+    /// A final is cached.
+    Final,
+    /// `accepted` is cached, the command is running or queued in this process.
+    Accepted,
+    /// Received before the Pi restarted, no final: the D.3 restart answer.
+    Orphaned,
+    /// Received in this process, no result stored yet.
+    Received,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct State {
+    last_seq: BTreeMap<String, u64>,
+    ids: Vec<IdEntry>,
+    /// idem → (id, receive time), receive order.
+    idem: Vec<(String, Ulid, u64)>,
+    caps: Caps,
+    cc_use: BTreeMap<String, SlotUse>,
+}
+
+impl State {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Obj::new();
+        o.push_int("v", 1);
+        let mut ls = Obj::new();
+        for (k, v) in &self.last_seq {
+            ls.push_u64(k, *v);
+        }
+        o.push("last_seq", Value::Obj(ls));
+        let ids = self
+            .ids
+            .iter()
+            .map(|e| {
+                let mut x = Obj::new();
+                x.push_str("id", e.id.as_str());
+                x.push_u64("seq", e.seq);
+                x.push_u64("recv_ms", e.recv_ms);
+                if e.orphaned {
+                    x.push_bool("orphaned", true);
+                }
+                if let Some(v) = &e.verb {
+                    x.push_str("verb", v);
+                }
+                if let Some(a) = &e.actor {
+                    x.push_str("actor", a);
+                }
+                Value::Obj(x)
+            })
+            .collect();
+        o.push("ids", Value::Arr(ids));
+        let idem = self
+            .idem
+            .iter()
+            .map(|(k, id, t)| {
+                Value::Obj(Obj::new().with("idem", Value::Str(k.clone())).with("id", Value::Str(id.as_str().into())).with("recv_ms", Value::Int(*t as i64)))
+            })
+            .collect();
+        o.push("idem", Value::Arr(idem));
+        o.push("caps", Value::Obj(self.caps.to_obj()));
+        let mut cc = Obj::new();
+        for (k, u) in &self.cc_use {
+            cc.push(k, Value::Obj(u.to_obj()));
+        }
+        o.push("cc_use", Value::Obj(cc));
+        o.to_bytes()
+    }
+
+    fn from_obj(o: &Obj) -> Option<State> {
+        o.only_keys(&["v", "last_seq", "ids", "idem", "caps", "cc_use"]).ok()?;
+        (o.get("v")? == &Value::Int(1)).then_some(())?;
+        let mut st = State::default();
+        for (k, v) in o.get("last_seq")?.as_obj()?.iter() {
+            st.last_seq.insert(k.to_string(), v.as_u64()?);
+        }
+        let mut seen = BTreeSet::new();
+        for e in o.get("ids")?.as_arr()? {
+            let e = e.as_obj()?;
+            e.only_keys(&["id", "seq", "recv_ms", "orphaned", "verb", "actor"]).ok()?;
+            let opt_str = |k| match e.get_opt(k) {
+                None => Some(None),
+                Some(v) => v.as_str().map(|s| Some(s.to_string())),
+            };
+            let id = Ulid::parse(e.get("id")?.as_str()?).ok()?;
+            if !seen.insert(id) {
+                return None;
+            }
+            st.ids.push(IdEntry {
+                id,
+                seq: e.get("seq")?.as_u64()?,
+                recv_ms: e.get("recv_ms")?.as_u64()?,
+                orphaned: match e.get_opt("orphaned") {
+                    None => false,
+                    Some(v) => v.as_bool()?,
+                },
+                has_accepted: false,
+                has_final: false,
+                has_cmd: false,
+                verb: opt_str("verb")?,
+                actor: opt_str("actor")?,
+            });
+        }
+        for e in o.get("idem")?.as_arr()? {
+            let e = e.as_obj()?;
+            e.only_keys(&["idem", "id", "recv_ms"]).ok()?;
+            let k = e.get("idem")?.as_str().filter(|s| encoding::is_idem(s))?;
+            st.idem.push((k.into(), Ulid::parse(e.get("id")?.as_str()?).ok()?, e.get("recv_ms")?.as_u64()?));
+        }
+        st.caps = Caps::from_obj(o.get("caps")?.as_obj()?)?;
+        for (k, v) in o.get("cc_use")?.as_obj()?.iter() {
+            st.cc_use.insert(k.to_string(), SlotUse::from_obj(v.as_obj()?)?);
+        }
+        Some(st)
+    }
+
+    /// SPEC-Q35: keep an entry while it is among the newest 512 or younger than
+    /// 24 h; never evict one still in process (no final, not orphaned); above the
+    /// hard cap, drop the oldest evictable ones. Returns the evicted ids.
+    fn evict(&mut self, now_ms: u64) -> Vec<Ulid> {
+        // SPEC-Q41: a time more than one window ahead (the clock stepped back)
+        // counts as now, so it ages out one window later instead of never.
+        for e in &mut self.ids {
+            if e.recv_ms > now_ms.saturating_add(ID_CACHE_MS) {
+                e.recv_ms = now_ms;
+            }
+        }
+        for (_, _, t) in &mut self.idem {
+            if *t > now_ms.saturating_add(IDEM_MS) {
+                *t = now_ms;
+            }
+        }
+        let n = self.ids.len();
+        let young = |e: &IdEntry| e.recv_ms > now_ms || now_ms - e.recv_ms < ID_CACHE_MS;
+        let in_process = |e: &IdEntry| !e.has_final && !e.orphaned;
+        let mut keep: Vec<bool> =
+            self.ids.iter().enumerate().map(|(i, e)| i + ID_CACHE_MIN >= n || young(e) || in_process(e)).collect();
+        let mut kept = keep.iter().filter(|k| **k).count();
+        for (i, e) in self.ids.iter().enumerate() {
+            if kept <= ID_CACHE_HARD {
+                break;
+            }
+            if keep[i] && !in_process(e) {
+                keep[i] = false;
+                kept -= 1;
+            }
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        self.ids.retain(|e| {
+            let k = keep[i];
+            i += 1;
+            if !k {
+                out.push(e.id);
+            }
+            k
+        });
+        self.idem.retain(|(_, _, t)| *t > now_ms || now_ms - *t < IDEM_MS);
+        self.caps.prune(now_ms);
+        out
+    }
+}
+
+// ---------------------------------------------------------------- the store
+
+/// The persisted control state.
+#[derive(Debug)]
+pub struct Store {
+    dir: StateDir,
+    st: State,
+    index: HashMap<Ulid, usize>,
+    pairing: Option<Pairing>,
+    settings: Settings,
+    carcodes: CarCodes,
+}
+
+/// A final's `cmd` log entry (D.8), kept with the cached final (`.c`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCmd {
+    /// The entry's `n` (the final's signed `log_n`).
+    pub log_n: u64,
+    pub at_ms: u64,
+    pub kind: LogKind,
+}
+
+impl PendingCmd {
+    fn to_bytes(&self) -> Result<Vec<u8>, StateError> {
+        let e = LogEntry { n: self.log_n, prev: ZERO_HASH.to_string(), at_ms: self.at_ms, kind: self.kind.clone() };
+        e.to_line().map_err(|e| StateError::Log(LogError::Entry(e)))
+    }
+
+    fn from_bytes(b: &[u8]) -> Option<PendingCmd> {
+        let e = LogEntry::from_line(b).ok()?;
+        matches!(e.kind, LogKind::Cmd { .. }).then_some(PendingCmd { log_n: e.n, at_ms: e.at_ms, kind: e.kind })
+    }
+}
+
+fn remove_if_present(p: &Path) -> io::Result<bool> {
+    match fs::remove_file(p) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+impl Store {
+    /// Load the state. Finishes an interrupted unpair; every id that was
+    /// received without a final in an earlier run is marked orphaned
+    /// (SPEC-Q30); stray result files are removed.
+    pub fn open(dir: StateDir, now_ms: u64) -> Result<Store, StateError> {
+        let st = match dir.read(STATE)? {
+            None => State::default(),
+            Some(b) => State::from_obj(&parse(&b, STATE)?).ok_or(StateError::Corrupt(STATE))?,
+        };
+        let pairing = match dir.read(PAIRING)? {
+            None => None,
+            Some(b) => Some(Pairing::from_obj(&parse(&b, PAIRING)?).ok_or(StateError::Corrupt(PAIRING))?),
+        };
+        let settings = match dir.read(SETTINGS)? {
+            None => Settings::default(),
+            Some(b) => Settings::from_obj(&parse(&b, SETTINGS)?).ok_or(StateError::Corrupt(SETTINGS))?,
+        };
+        let carcodes = match dir.read(CARCODES)? {
+            None => CarCodes::default(),
+            Some(b) => CarCodes::from_obj(&parse(&zeroize::Zeroizing::new(b), CARCODES)?)
+                .map_err(|_| StateError::Corrupt(CARCODES))?,
+        };
+        let mut s = Store { dir, st, index: HashMap::new(), pairing, settings, carcodes };
+        if fs::symlink_metadata(s.dir.root.join(UNPAIR_MARK)).is_ok() {
+            s.wipe()?;
+        }
+        s.reindex();
+        // Result files: adopt the ones for known ids, remove the rest.
+        let mut stray = Vec::new();
+        for ent in fs::read_dir(s.dir.results())? {
+            let ent = ent?;
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let parsed = name.split_once('.').and_then(|(id, ext)| Some((Ulid::parse(id).ok()?, ext.to_string())));
+            match parsed.and_then(|(id, ext)| Some((*s.index.get(&id)?, ext))) {
+                Some((i, ext)) if ext == "a" => s.st.ids[i].has_accepted = true,
+                Some((i, ext)) if ext == "f" => s.st.ids[i].has_final = true,
+                Some((i, ext)) if ext == "c" => s.st.ids[i].has_cmd = true,
+                _ => stray.push(ent.path()),
+            }
+        }
+        if !stray.is_empty() {
+            s.dir.before_write()?;
+            for p in stray {
+                fs::remove_file(p)?;
+            }
+        }
+        let mut changed = false;
+        for e in &mut s.st.ids {
+            if !e.has_final && !e.orphaned {
+                e.orphaned = true;
+                changed = true;
+            }
+        }
+        let mut next = s.st.clone();
+        let evicted = next.evict(now_ms);
+        if changed || !evicted.is_empty() || next != s.st {
+            s.commit_state(next, evicted)?;
+        }
+        Ok(s)
+    }
+
+    fn reindex(&mut self) {
+        self.index = self.st.ids.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
+    }
+
+    pub fn dir(&self) -> &StateDir {
+        &self.dir
+    }
+
+    // ------------------------------------------------ pairing / settings
+
+    pub fn pairing(&self) -> Option<&Pairing> {
+        self.pairing.as_ref()
+    }
+
+    /// Pair (B.2), or unpair with `None` (the same as [`Store::unpair`]).
+    /// A new pairing restarts `seq` for that SM key (D.2 "Starts at 1 after
+    /// pairing") and leaves the master switch **off** (B.2 step 2), whatever it
+    /// was before.
+    // SPEC-Q42: a pairing turns the master switch off but keeps the groups, the
+    // opening cap, the car-code slots and the id cache of an earlier pairing.
+    pub fn set_pairing(&mut self, p: Option<Pairing>) -> Result<(), StateError> {
+        let Some(p) = p else { return self.unpair() };
+        if self.settings.master_on {
+            self.set_settings(Settings { master_on: false, ..self.settings.clone() })?;
+        }
+        self.dir.write(PAIRING, &p.to_bytes())?;
+        let mut next = self.st.clone();
+        next.last_seq.insert(p.sm_kid(), 0);
+        next.idem.clear();
+        self.pairing = Some(p);
+        self.commit_state(next, Vec::new())
+    }
+
+    /// I.1 unpair: wipe `sm_pub`, `sm_kid`, `car`, `vin_h`, `last_seq`, the id
+    /// cache (and every cached result), the `idem` map, the car-code slots
+    /// (and so the car-code switch, which needs a slot) and their use, and
+    /// turn the master switch off. The log is not touched (it lives elsewhere).
+    // SPEC-Q42: the I.4 cap counters, the groups, the opening cap and the Pi key
+    // are kept.
+    pub fn unpair(&mut self) -> Result<(), StateError> {
+        self.dir.write(UNPAIR_MARK, b"{}")?;
+        self.wipe()
+    }
+
+    /// The unpair wipe; idempotent, finished by [`Store::open`] after a crash.
+    fn wipe(&mut self) -> Result<(), StateError> {
+        let root = self.dir.root.clone();
+        self.dir.before_write()?;
+        // Pairing first: from here nothing is accepted, whatever else remains.
+        remove_if_present(&root.join(PAIRING))?;
+        crate::fsutil::fsync_dir(&root)?;
+        self.pairing = None;
+        if self.settings.master_on {
+            self.set_settings(Settings { master_on: false, ..self.settings.clone() })?;
+        }
+        self.dir.before_write()?;
+        remove_if_present(&root.join(CARCODES))?;
+        crate::fsutil::fsync_dir(&root)?;
+        self.carcodes = CarCodes::default();
+        let next = State { caps: self.st.caps.clone(), ..State::default() };
+        self.dir.write(STATE, &next.to_bytes())?;
+        self.st = next;
+        self.reindex();
+        self.dir.before_write()?;
+        let results = self.dir.results();
+        for ent in fs::read_dir(&results)? {
+            fs::remove_file(ent?.path())?;
+        }
+        crate::fsutil::fsync_dir(&results)?;
+        remove_if_present(&root.join(UNPAIR_MARK))?;
+        crate::fsutil::fsync_dir(&root)?;
+        Ok(())
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn set_settings(&mut self, mut s: Settings) -> Result<(), StateError> {
+        s.groups.retain(|g| Group::SWITCHABLE.contains(g));
+        s.opening_per_h = s.opening_per_h.min(OPENING_MAX);
+        self.dir.write(SETTINGS, &s.to_bytes())?;
+        self.settings = s;
+        Ok(())
+    }
+
+    // ------------------------------------------------ car codes
+
+    pub fn carcodes(&self) -> &CarCodes {
+        &self.carcodes
+    }
+
+    fn save_carcodes(&self, cc: &CarCodes) -> Result<(), StateError> {
+        Ok(self.dir.write(CARCODES, &cc.to_bytes())?)
+    }
+
+    /// Finish enrolling a slot (B.5): the slot is saved and its step marked used.
+    pub fn enrol_finish(&mut self, p: Pending, code: &str, now_ms: u64) -> Result<String, StateError> {
+        let mut cc = self.carcodes.clone();
+        let id = p.slot().id.clone();
+        let usage = cc.finish_enrol(p, code, now_ms)?;
+        let mut next = self.st.clone();
+        next.cc_use.insert(id.clone(), usage);
+        self.commit_state(next, Vec::new())?;
+        self.save_carcodes(&cc)?;
+        self.carcodes = cc;
+        Ok(id)
+    }
+
+    pub fn remove_slot(&mut self, id: &str) -> Result<(), StateError> {
+        let mut cc = self.carcodes.clone();
+        cc.remove(id)?;
+        self.save_carcodes(&cc)?;
+        self.carcodes = cc;
+        if self.st.cc_use.contains_key(id) {
+            let mut next = self.st.clone();
+            next.cc_use.remove(id);
+            self.commit_state(next, Vec::new())?;
+        }
+        Ok(())
+    }
+
+    pub fn set_car_code_required(&mut self, on: bool) -> Result<(), StateError> {
+        let mut cc = self.carcodes.clone();
+        cc.set_required(on)?;
+        self.save_carcodes(&cc)?;
+        self.carcodes = cc;
+        Ok(())
+    }
+
+    pub fn slot_use(&self, slot: &str) -> SlotUse {
+        self.st.cc_use.get(slot).cloned().unwrap_or_default()
+    }
+
+    /// Persist one slot's use (fsynced); memory changes only once it is written.
+    pub(crate) fn save_slot_use(&mut self, slot: &str, u: SlotUse) -> Result<(), StateError> {
+        let mut next = self.st.clone();
+        next.cc_use.insert(slot.to_string(), u);
+        self.commit_state(next, Vec::new())
+    }
+
+    // ------------------------------------------------ seq, ids, idem, caps
+
+    pub fn last_seq(&self, sm_kid: &str) -> u64 {
+        self.st.last_seq.get(sm_kid).copied().unwrap_or(0)
+    }
+
+    pub fn id_entry(&self, id: &Ulid) -> Option<&IdEntry> {
+        self.index.get(id).and_then(|&i| self.st.ids.get(i))
+    }
+
+    pub fn id_state(&self, id: &Ulid) -> Option<IdState> {
+        self.id_entry(id).map(|e| {
+            if e.has_final {
+                IdState::Final
+            } else if e.orphaned {
+                IdState::Orphaned
+            } else if e.has_accepted {
+                IdState::Accepted
+            } else {
+                IdState::Received
+            }
+        })
+    }
+
+    pub fn id_count(&self) -> usize {
+        self.st.ids.len()
+    }
+
+    /// The latest cached signed result for `id` (the final, else `accepted`).
+    pub fn cached_latest(&self, id: &Ulid) -> Result<Option<Vec<u8>>, StateError> {
+        let Some(e) = self.id_entry(id) else { return Ok(None) };
+        let ext = if e.has_final {
+            "f"
+        } else if e.has_accepted {
+            "a"
+        } else {
+            return Ok(None);
+        };
+        Ok(read_regular(&self.dir.results().join(format!("{id}.{ext}")))?)
+    }
+
+    /// D.3: in **one** fsynced write, set `last_seq = seq` and add `id` as
+    /// received. Nothing changes in memory unless the write succeeded.
+    pub(crate) fn record_received(
+        &mut self,
+        sm_kid: &str,
+        id: Ulid,
+        seq: u64,
+        now_ms: u64,
+        verb: Option<String>,
+        actor: Option<String>,
+    ) -> Result<(), StateError> {
+        let mut next = self.st.clone();
+        next.last_seq.insert(sm_kid.to_string(), seq);
+        next.ids.push(IdEntry {
+            id,
+            seq,
+            recv_ms: now_ms,
+            orphaned: false,
+            has_accepted: false,
+            has_final: false,
+            has_cmd: false,
+            verb,
+            actor,
+        });
+        let evicted = next.evict(now_ms);
+        self.commit_state(next, evicted)
+    }
+
+    /// Count an accepted envelope against its caps and record its `idem`
+    /// (fsynced); memory changes only once it is written.
+    pub(crate) fn record_accept(
+        &mut self,
+        bs: &[crate::caps::Bucket],
+        idem: Option<&str>,
+        id: Ulid,
+        now_ms: u64,
+    ) -> Result<(), StateError> {
+        let mut next = self.st.clone();
+        next.caps.record(bs, now_ms);
+        if let Some(i) = idem {
+            next.idem.push((i.to_string(), id, now_ms));
+        }
+        self.commit_state(next, Vec::new())
+    }
+
+    /// Cache the signed `accepted` bytes for `id`.
+    pub fn put_accepted(&mut self, id: &Ulid, envelope: &[u8]) -> Result<(), StateError> {
+        let i = *self.index.get(id).ok_or(StateError::UnknownId(*id))?;
+        self.dir.before_write()?;
+        write_atomic(&self.dir.results(), &format!("{id}.a"), envelope, 0o600)?;
+        self.st.ids[i].has_accepted = true;
+        Ok(())
+    }
+
+    /// Cache the signed final bytes for `id` (before its log entry is appended
+    /// and before it is published), together with that `cmd` entry, whose
+    /// `log_n` is the one signed in the final.
+    pub fn put_final(&mut self, id: &Ulid, envelope: &[u8], cmd: &PendingCmd) -> Result<(), StateError> {
+        let i = *self.index.get(id).ok_or(StateError::UnknownId(*id))?;
+        let c = cmd.to_bytes()?;
+        self.dir.before_write()?;
+        write_atomic(&self.dir.results(), &format!("{id}.c"), &c, 0o600)?;
+        self.st.ids[i].has_cmd = true;
+        write_atomic(&self.dir.results(), &format!("{id}.f"), envelope, 0o600)?;
+        self.st.ids[i].has_final = true;
+        Ok(())
+    }
+
+    /// The `cmd` entries of cached finals that the log does not hold yet (the
+    /// Pi stopped between [`Store::put_final`] and the append), oldest first.
+    pub fn finals_missing_log(&self, head_n: u64) -> Result<Vec<PendingCmd>, StateError> {
+        let mut out = Vec::new();
+        for e in self.st.ids.iter().filter(|e| e.has_final && e.has_cmd) {
+            let b = read_regular(&self.dir.results().join(format!("{}.c", e.id)))?;
+            let c = b.as_deref().and_then(PendingCmd::from_bytes).ok_or(StateError::Corrupt("results/*.c"))?;
+            if c.log_n > head_n {
+                out.push(c);
+            }
+        }
+        out.sort_by_key(|c| c.log_n);
+        Ok(out)
+    }
+
+    /// Run at start, before anything else is appended to the log: append the
+    /// `cmd` entry of every cached final the log is missing, under the very
+    /// `n` its final carries. Returns the entries' numbers.
+    pub fn repair_log(&self, log: &mut CmdLog) -> Result<Vec<u64>, StateError> {
+        let mut done = Vec::new();
+        for c in self.finals_missing_log(log.head().n)? {
+            if c.log_n != log.next_n() {
+                return Err(StateError::LogGap { want: c.log_n, next: log.next_n() });
+            }
+            log.append(c.at_ms, c.kind)?;
+            done.push(c.log_n);
+        }
+        Ok(done)
+    }
+
+    /// D.5: the earlier id that used `idem` within 10 min of `now_ms`.
+    pub fn idem_dup(&self, idem: &str, id: &Ulid, now_ms: u64) -> Option<Ulid> {
+        self.st
+            .idem
+            .iter()
+            .rev()
+            .find(|(k, other, t)| k == idem && other != id && (*t > now_ms || now_ms - *t < IDEM_MS))
+            .map(|(_, other, _)| *other)
+    }
+
+    pub fn caps(&self) -> &Caps {
+        &self.st.caps
+    }
+
+    /// Write `state.json` (atomic, fsynced).
+    pub fn commit(&mut self) -> Result<(), StateError> {
+        self.dir.write(STATE, &self.st.to_bytes())?;
+        Ok(())
+    }
+
+    /// Write `next` as `state.json` and only then make it the state in memory
+    /// (so a failed write leaves memory and disk as they were); then remove the
+    /// result files of the evicted ids.
+    fn commit_state(&mut self, next: State, evicted: Vec<Ulid>) -> Result<(), StateError> {
+        self.dir.write(STATE, &next.to_bytes())?;
+        self.st = next;
+        self.reindex();
+        for id in evicted {
+            for ext in ["a", "f", "c"] {
+                remove_if_present(&self.dir.results().join(format!("{id}.{ext}")))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn ulid(n: u64) -> Ulid {
+        Ulid::new(n, [0; 10])
+    }
+
+    fn pc(n: u64) -> PendingCmd {
+        PendingCmd {
+            log_n: n,
+            at_ms: 1,
+            kind: LogKind::Cmd {
+                id: ulid(n),
+                verb: None,
+                actor: None,
+                seq: n,
+                status: crate::payload::ResStatus::Done,
+                code: "ok".into(),
+                cc_slot: None,
+            },
+        }
+    }
+
+    #[test]
+    fn received_survives_restart_as_orphaned() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("ctl");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let hook: PreWrite = Arc::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let mut s = Store::open(StateDir::new(&root, Some(hook.clone())).unwrap(), 1000).unwrap();
+        assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+        s.record_received("kid", ulid(1), 5, 1000, None, None).unwrap();
+        s.record_received("kid", ulid(2), 6, 1000, None, None).unwrap();
+        s.record_received("kid", ulid(3), 7, 1000, None, None).unwrap();
+        s.put_accepted(&ulid(1), b"A1").unwrap();
+        s.put_final(&ulid(1), b"F1", &pc(1)).unwrap();
+        s.put_accepted(&ulid(2), b"A2").unwrap();
+        assert!(hits.load(Ordering::SeqCst) >= 6);
+        assert_eq!(fs::metadata(root.join(STATE)).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(s.id_state(&ulid(2)), Some(IdState::Accepted));
+        assert_eq!(s.id_state(&ulid(3)), Some(IdState::Received));
+        fs::write(root.join(RESULTS).join("junk"), b"x").unwrap();
+        drop(s);
+        let s = Store::open(StateDir::new(&root, None).unwrap(), 2000).unwrap();
+        assert_eq!(s.last_seq("kid"), 7);
+        assert_eq!(s.id_state(&ulid(1)), Some(IdState::Final));
+        assert_eq!(s.cached_latest(&ulid(1)).unwrap().unwrap(), b"F1");
+        assert_eq!(s.id_state(&ulid(2)), Some(IdState::Orphaned));
+        assert_eq!(s.id_state(&ulid(3)), Some(IdState::Orphaned));
+        assert!(!root.join(RESULTS).join("junk").exists());
+    }
+
+    #[test]
+    fn eviction_union_and_hard_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(StateDir::new(d.path().join("c"), None).unwrap(), 0).unwrap();
+        // 600 old ids with finals; at 25 h only the newest 512 stay.
+        for i in 0..600u64 {
+            s.st.ids.push(IdEntry { id: ulid(i), seq: i + 1, recv_ms: i, orphaned: false, has_accepted: true, has_final: true, has_cmd: false, verb: None, actor: None });
+        }
+        s.reindex();
+        let ev = s.st.evict(ID_CACHE_MS + 1000);
+        assert_eq!(ev.len(), 88);
+        assert_eq!(s.st.ids.len(), 512);
+        // Young ids beyond 512 stay, up to the hard cap.
+        let mut st = State::default();
+        for i in 0..5000u64 {
+            st.ids.push(IdEntry { id: ulid(i), seq: i + 1, recv_ms: 1, orphaned: false, has_accepted: true, has_final: i != 0, has_cmd: false, verb: None, actor: None });
+        }
+        st.evict(2);
+        assert_eq!(st.ids.len(), ID_CACHE_HARD);
+        // The in-process one (no final, not orphaned) is never evicted.
+        assert_eq!(st.ids[0].id, ulid(0));
+    }
+
+    #[test]
+    fn settings_pairing_carcodes_persist() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        let mut s = Store::open(StateDir::new(&root, None).unwrap(), 0).unwrap();
+        assert_eq!(s.settings(), &Settings::default());
+        assert!(!s.settings().master_on);
+        assert!(!s.settings().allows(Group::Basic));
+        assert!(s.settings().allows(Group::System));
+        let pk = crate::keys::PiKey::from_seed(&[1; 32]).public();
+        s.set_pairing(Some(Pairing { car: "c1".into(), vin_h: "0123456789abcdef".into(), sm_pub: pk })).unwrap();
+        let mut st = Settings { master_on: true, ..Settings::default() };
+        st.groups.insert(Group::Schedules);
+        s.set_settings(st.clone()).unwrap();
+        assert!(!s.settings().allows(Group::Basic));
+        st.groups.insert(Group::Media);
+        s.set_settings(st.clone()).unwrap();
+        assert!(s.settings().allows(Group::Basic));
+        let p = s.carcodes().begin_enrol("A", [1, 2, 3, 4], *b"12345678901234567890").unwrap();
+        assert_eq!(s.enrol_finish(p, "287082", 59_000).unwrap(), "cc-01020304");
+        s.set_car_code_required(true).unwrap();
+        drop(s);
+        let s = Store::open(StateDir::new(&root, None).unwrap(), 0).unwrap();
+        assert_eq!(s.settings(), &st);
+        assert_eq!(s.pairing().unwrap().car, "c1");
+        assert!(s.carcodes().required);
+        assert_eq!(s.slot_use("cc-01020304").last_step, Some(1));
+        assert_eq!(fs::metadata(root.join(CARCODES)).unwrap().mode() & 0o777, 0o600);
+    }
+}

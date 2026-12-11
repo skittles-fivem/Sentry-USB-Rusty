@@ -1,0 +1,3087 @@
+{
+ "source": "pi-provisional",
+ "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
+ "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
+ "outcomes": [
+  "exempt",
+  "pass_asleep",
+  "pass",
+  "not_in_park",
+  "gear_unknown",
+  "need_bcs",
+  "need_drive"
+ ],
+ "cases": [
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "asleep",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": null,
+   "outcome": "pass_asleep"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "asleep, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass_asleep"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "P",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P",
+    "speed": 12
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "R",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "R",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "N",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "N"
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "D",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "D",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "SNA still empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 0
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "SNA moving",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 5
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "SNA occupied",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "Invalid no speed empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "Invalid"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "absent shift empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "absent shift, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "BCS read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": "failed",
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "GVD read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": "failed",
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "no BCS read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": null,
+   "drive": null,
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "no GVD read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": null,
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "BCS too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390000999,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "BCS exactly 2 s",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390001000,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "GVD started before accepted",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000000,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "lock",
+   "args": "{}",
+   "name": "GVD too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390000999,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "asleep",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": null,
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "asleep, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "P",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P",
+    "speed": 12
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "R",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "R",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "N",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "N"
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "D",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "D",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "SNA still empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 0
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "SNA moving",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 5
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "SNA occupied",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "Invalid no speed empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "Invalid"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "absent shift empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "absent shift, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "BCS read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": "failed",
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "GVD read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": "failed",
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "no BCS read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": null,
+   "drive": null,
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "no GVD read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": null,
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "BCS too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390000999,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "BCS exactly 2 s",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390001000,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "GVD started before accepted",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000000,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "climate-on",
+   "args": "{}",
+   "name": "GVD too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390000999,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "asleep",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": null,
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "asleep, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "P",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P",
+    "speed": 12
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "R",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "R",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "N",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "N"
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "D",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "D",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "SNA still empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 0
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "SNA moving",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 5
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "SNA occupied",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "Invalid no speed empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "Invalid"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "absent shift empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "absent shift, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "BCS read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": "failed",
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "GVD read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": "failed",
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "no BCS read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": null,
+   "drive": null,
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "no GVD read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": null,
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "BCS too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390000999,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "BCS exactly 2 s",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390001000,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "GVD started before accepted",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000000,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "media-next",
+   "args": "{}",
+   "name": "GVD too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390000999,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "asleep",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "asleep, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "P",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P",
+    "speed": 12
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "R",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "R",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "N",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "N"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "D",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "D",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "SNA still empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "SNA moving",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 5
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "SNA occupied",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "Invalid no speed empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "Invalid"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "absent shift empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "absent shift, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "BCS read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": "failed",
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "GVD read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": "failed",
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "no BCS read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": null,
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "no GVD read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "BCS too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390000999,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "BCS exactly 2 s",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390001000,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "GVD started before accepted",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000000,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "wake",
+   "args": "{}",
+   "name": "GVD too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390000999,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "asleep",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "asleep, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "P",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P",
+    "speed": 12
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "R",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "R",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "N",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "N"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "D",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "D",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "SNA still empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "SNA moving",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 5
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "SNA occupied",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "Invalid no speed empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "Invalid"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "absent shift empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "absent shift, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "BCS read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": "failed",
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "GVD read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": "failed",
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "no BCS read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": null,
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "no GVD read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "BCS too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390000999,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "BCS exactly 2 s",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390001000,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "GVD started before accepted",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000000,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "ping",
+   "args": "{}",
+   "name": "GVD too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390000999,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "asleep",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "asleep, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "P",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P",
+    "speed": 12
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "R",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "R",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "N",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "N"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "D",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "D",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "SNA still empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "SNA moving",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 5
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "SNA occupied",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "Invalid no speed empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "Invalid"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "absent shift empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "absent shift, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "BCS read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": "failed",
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "GVD read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": "failed",
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "no BCS read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": null,
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "no GVD read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "BCS too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390000999,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "BCS exactly 2 s",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390001000,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "GVD started before accepted",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000000,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "warmup-set",
+   "args": "{\"base_version\":0,\"on\":false,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}",
+   "name": "GVD too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390000999,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "asleep",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "asleep, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "P",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P",
+    "speed": 12
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "R",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "R",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "N",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "N"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "D",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "D",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "SNA still empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 0
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "SNA moving",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 5
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "SNA occupied",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "Invalid no speed empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "Invalid"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "absent shift empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "absent shift, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "BCS read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": "failed",
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "GVD read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": "failed",
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "no BCS read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": null,
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "no GVD read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": null,
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "BCS too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390000999,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "BCS exactly 2 s",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390001000,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "GVD started before accepted",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000000,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"bh-00000001\"}",
+   "name": "GVD too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390000999,
+    "shift": "P"
+   },
+   "outcome": "exempt"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "asleep",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": null,
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "asleep, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "P",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P",
+    "speed": 12
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "R",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "R",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "N",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "N"
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "D",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "D",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "SNA still empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 0
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "SNA moving",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 5
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "SNA occupied",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "Invalid no speed empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "Invalid"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "absent shift empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "absent shift, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "BCS read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": "failed",
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "GVD read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": "failed",
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "no BCS read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": null,
+   "drive": null,
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "no GVD read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": null,
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "BCS too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390000999,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "BCS exactly 2 s",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390001000,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "GVD started before accepted",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000000,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "sched-delete",
+   "args": "{\"base_version\":0,\"item\":\"ch-5\"}",
+   "name": "GVD too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390000999,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "asleep",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": null,
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "asleep, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "P",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P",
+    "speed": 12
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "R",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "R",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "N",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "N"
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "D",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "D",
+    "speed": 0
+   },
+   "outcome": "not_in_park"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "SNA still empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 0
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "SNA moving",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA",
+    "speed": 5
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "SNA occupied",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": true
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "SNA"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "Invalid no speed empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "Invalid"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "absent shift empty",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "absent shift, user unknown",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "BCS read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": "failed",
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "GVD read failed",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": "failed",
+   "outcome": "gear_unknown"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "no BCS read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": null,
+   "drive": null,
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "no GVD read",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": null,
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "BCS too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390000999,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_bcs"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "BCS exactly 2 s",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390001000,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "pass"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "GVD started before accepted",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000000,
+    "finished_ms": 1765390002700,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  },
+  {
+   "verb": "warmup-test-start",
+   "args": "{}",
+   "name": "GVD too old",
+   "accepted_ms": 1765390000000,
+   "send_ms": 1765390003000,
+   "bcs": {
+    "finished_ms": 1765390002500,
+    "asleep": false,
+    "user_present": false
+   },
+   "drive": {
+    "started_ms": 1765390000100,
+    "finished_ms": 1765390000999,
+    "shift": "P"
+   },
+   "outcome": "need_drive"
+  }
+ ],
+ "remote_start": [
+  {
+   "locked": true,
+   "user_present": false,
+   "ok": true
+  },
+  {
+   "locked": true,
+   "user_present": true,
+   "ok": false
+  },
+  {
+   "locked": true,
+   "user_present": null,
+   "ok": false
+  },
+  {
+   "locked": false,
+   "user_present": false,
+   "ok": false
+  },
+  {
+   "locked": false,
+   "user_present": true,
+   "ok": false
+  },
+  {
+   "locked": false,
+   "user_present": null,
+   "ok": false
+  },
+  {
+   "locked": null,
+   "user_present": false,
+   "ok": false
+  },
+  {
+   "locked": null,
+   "user_present": true,
+   "ok": false
+  },
+  {
+   "locked": null,
+   "user_present": null,
+   "ok": false
+  }
+ ]
+}

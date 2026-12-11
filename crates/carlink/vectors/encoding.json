@@ -1,0 +1,665 @@
+{
+ "source": "pi-provisional",
+ "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
+ "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
+ "base64url": [
+  {
+   "hex": "",
+   "text": ""
+  },
+  {
+   "hex": "fb",
+   "text": "-w"
+  },
+  {
+   "hex": "fbff",
+   "text": "-_8"
+  },
+  {
+   "hex": "000102",
+   "text": "AAEC"
+  },
+  {
+   "hex": "ffffffffffffffffffffffff",
+   "text": "________________"
+  }
+ ],
+ "base64url_refusals": [
+  "-w==",
+  "-_8=",
+  "-x",
+  "-_9",
+  "+/8",
+  "-_ 8",
+  " AAEC",
+  "AAEC\n",
+  "A",
+  "AA*C"
+ ],
+ "hex": [
+  {
+   "text": "00abff",
+   "len": 3,
+   "ok": true
+  },
+  {
+   "text": "00ABff",
+   "len": 3,
+   "ok": false
+  },
+  {
+   "text": "00abf",
+   "len": 3,
+   "ok": false
+  },
+  {
+   "text": "00abfg",
+   "len": 3,
+   "ok": false
+  }
+ ],
+ "ulid": [
+  {
+   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2X",
+   "ok": true
+  },
+  {
+   "text": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ",
+   "ok": true
+  },
+  {
+   "text": "01jf3q8v7y5k2m9n4p6r8t0w2x",
+   "ok": false
+  },
+  {
+   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2I",
+   "ok": false
+  },
+  {
+   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2L",
+   "ok": false
+  },
+  {
+   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2O",
+   "ok": false
+  },
+  {
+   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2U",
+   "ok": false
+  },
+  {
+   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2",
+   "ok": false
+  },
+  {
+   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2XX",
+   "ok": false
+  }
+ ],
+ "ulid_new": [
+  {
+   "now_ms": 0,
+   "rand_hex": "00000000000000000000",
+   "text": "00000000000000000000000000"
+  },
+  {
+   "now_ms": 1765390000000,
+   "rand_hex": "00010203040506070809",
+   "text": "01KC4Q37W0000G40R40M30E209"
+  },
+  {
+   "now_ms": 281474976710655,
+   "rand_hex": "ffffffffffffffffffff",
+   "text": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+  }
+ ],
+ "car_slug": [
+  {
+   "text": "c1",
+   "ok": true
+  },
+  {
+   "text": "c9",
+   "ok": true
+  },
+  {
+   "text": "c1234567890",
+   "ok": true
+  },
+  {
+   "text": "c12345678901",
+   "ok": false
+  },
+  {
+   "text": "c0",
+   "ok": false
+  },
+  {
+   "text": "c01",
+   "ok": false
+  },
+  {
+   "text": "C1",
+   "ok": false
+  },
+  {
+   "text": "c",
+   "ok": false
+  },
+  {
+   "text": "c1/",
+   "ok": false
+  },
+  {
+   "text": "c+",
+   "ok": false
+  },
+  {
+   "text": "c#",
+   "ok": false
+  },
+  {
+   "text": "d1",
+   "ok": false
+  }
+ ],
+ "item_id": [
+  {
+   "text": "ch-1765300000",
+   "ok": true
+  },
+  {
+   "text": "pc-1765300500",
+   "ok": true
+  },
+  {
+   "text": "ch-18446744073709551615",
+   "ok": true
+  },
+  {
+   "text": "ch-18446744073709551616",
+   "ok": false
+  },
+  {
+   "text": "ch-0",
+   "ok": false
+  },
+  {
+   "text": "ch-01",
+   "ok": false
+  },
+  {
+   "text": "ch-",
+   "ok": false
+  },
+  {
+   "text": "lc",
+   "ok": true
+  },
+  {
+   "text": "ld",
+   "ok": true
+  },
+  {
+   "text": "wu",
+   "ok": true
+  },
+  {
+   "text": "bh-1a2b3c4d",
+   "ok": true
+  },
+  {
+   "text": "bh-1A2B3C4D",
+   "ok": false
+  },
+  {
+   "text": "bh-1a2b3c4",
+   "ok": false
+  },
+  {
+   "text": "bh-1a2b3c4d5",
+   "ok": false
+  },
+  {
+   "text": "LC",
+   "ok": false
+  },
+  {
+   "text": "xx-1",
+   "ok": false
+  },
+  {
+   "text": "pc-9007199254740993",
+   "ok": true
+  }
+ ],
+ "sched_id": [
+  {
+   "text": "0",
+   "value": "0"
+  },
+  {
+   "text": "1",
+   "value": "1"
+  },
+  {
+   "text": "9007199254740993",
+   "value": "9007199254740993"
+  },
+  {
+   "text": "18446744073709551615",
+   "value": "18446744073709551615"
+  },
+  {
+   "text": "18446744073709551616",
+   "value": null
+  },
+  {
+   "text": "01",
+   "value": null
+  },
+  {
+   "text": "-1",
+   "value": null
+  },
+  {
+   "text": "",
+   "value": null
+  },
+  {
+   "text": "1e3",
+   "value": null
+  }
+ ],
+ "actor": [
+  {
+   "text": "u-3f9a0c1d2e4b",
+   "ok": true
+  },
+  {
+   "text": "sched-1",
+   "ok": true
+  },
+  {
+   "text": "sched-12345678901234567890",
+   "ok": true
+  },
+  {
+   "text": "sys",
+   "ok": true
+  },
+  {
+   "text": "u-3F9A0C1D2E4B",
+   "ok": false
+  },
+  {
+   "text": "u-3f9a0c1d2e4",
+   "ok": false
+  },
+  {
+   "text": "sched-0",
+   "ok": false
+  },
+  {
+   "text": "sched-01",
+   "ok": false
+  },
+  {
+   "text": "sched-123456789012345678901",
+   "ok": false
+  },
+  {
+   "text": "system",
+   "ok": false
+  },
+  {
+   "text": "",
+   "ok": false
+  }
+ ],
+ "idem": [
+  {
+   "text": "5c0e5c0e5c0e5c0e5c0e5c0e5c0e5c0e",
+   "ok": true
+  },
+  {
+   "text": "5C0E5C0E5C0E5C0E5C0E5C0E5C0E5C0E",
+   "ok": false
+  },
+  {
+   "text": "5c0e5c0e5c0e5c0e5c0e5c0e5c0e",
+   "ok": false
+  },
+  {
+   "text": "gggggggggggggggggggggggggggggggg",
+   "ok": false
+  }
+ ],
+ "f_to_dc": [
+  {
+   "f": -40,
+   "dc": -400
+  },
+  {
+   "f": -22,
+   "dc": -300
+  },
+  {
+   "f": 0,
+   "dc": -178
+  },
+  {
+   "f": 14,
+   "dc": -100
+  },
+  {
+   "f": 32,
+   "dc": 0
+  },
+  {
+   "f": 50,
+   "dc": 100
+  },
+  {
+   "f": 77,
+   "dc": 250
+  },
+  {
+   "f": 212,
+   "dc": 1000
+  }
+ ],
+ "dc_to_f": [
+  {
+   "dc": -400,
+   "f": -40
+  },
+  {
+   "dc": -300,
+   "f": -22
+  },
+  {
+   "dc": -200,
+   "f": -4
+  },
+  {
+   "dc": -178,
+   "f": 0
+  },
+  {
+   "dc": -25,
+   "f": 28
+  },
+  {
+   "dc": 0,
+   "f": 32
+  },
+  {
+   "dc": 25,
+   "f": 37
+  },
+  {
+   "dc": 100,
+   "f": 50
+  },
+  {
+   "dc": 250,
+   "f": 77
+  },
+  {
+   "dc": -475,
+   "f": -54
+  },
+  {
+   "dc": 475,
+   "f": 118
+  }
+ ],
+ "name": [
+  {
+   "text": "Home",
+   "max": 32,
+   "ok": true,
+   "nfc": "Home"
+  },
+  {
+   "text": "é",
+   "max": 1,
+   "ok": true,
+   "nfc": "é"
+  },
+  {
+   "text": "   ",
+   "max": 32,
+   "ok": false
+  },
+  {
+   "text": "",
+   "max": 32,
+   "ok": false
+  },
+  {
+   "text": "a‮b",
+   "max": 32,
+   "ok": false
+  },
+  {
+   "text": "a\nb",
+   "max": 32,
+   "ok": false
+  },
+  {
+   "text": "a b",
+   "max": 32,
+   "ok": false
+  },
+  {
+   "text": "a b",
+   "max": 32,
+   "ok": false
+  },
+  {
+   "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "max": 32,
+   "ok": true,
+   "nfc": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "max": 32,
+   "ok": false
+  },
+  {
+   "text": "Café 😀",
+   "max": 32,
+   "ok": true,
+   "nfc": "Café 😀"
+  },
+  {
+   "text": "­",
+   "max": 32,
+   "ok": false
+  },
+  {
+   "text": "a​b",
+   "max": 32,
+   "ok": false
+  }
+ ],
+ "json_numbers": [
+  {
+   "json": "{\"v\":1,\"x\":80.0}",
+   "error": "not_integer"
+  },
+  {
+   "json": "{\"v\":1,\"x\":8e1}",
+   "error": "not_integer"
+  },
+  {
+   "json": "{\"v\":1,\"x\":8E1}",
+   "error": "not_integer"
+  },
+  {
+   "json": "{\"v\":1,\"x\":080}",
+   "error": "leading_zero"
+  },
+  {
+   "json": "{\"v\":1,\"x\":00}",
+   "error": "leading_zero"
+  },
+  {
+   "json": "{\"v\":1,\"rssi\":-0}",
+   "error": "negative_zero"
+  },
+  {
+   "json": "{\"v\":1,\"x\":+1}",
+   "error": "unexpected"
+  },
+  {
+   "json": "{\"v\":1,\"x\":9007199254740991}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"x\":9007199254740992}",
+   "error": "out_of_range"
+  },
+  {
+   "json": "{\"v\":1,\"lat\":-9007199254740991}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"lat\":-9007199254740992}",
+   "error": "out_of_range"
+  },
+  {
+   "json": "{\"v\":1,\"x\":0}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"rssi\":-1}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"lat\":-1}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"lon\":-1}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"delta\":-1}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"below_dc\":-1}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"stop_dc\":-1}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"pack_min_dc\":-1}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"pack_max_dc\":-1}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"a\":{\"b\":{\"below_dc\":-300}}}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"seq\":-1}",
+   "error": "negative"
+  },
+  {
+   "json": "{\"v\":1,\"pct\":-1}",
+   "error": "negative"
+  },
+  {
+   "json": "{\"v\":1,\"unknown_key\":-1}",
+   "error": "negative"
+  },
+  {
+   "json": "{\"v\":1,\"lat\":[-1]}",
+   "error": "negative"
+  },
+  {
+   "json": "{\"v\":1,\"x\":[{\"lat\":-1}]}",
+   "ok": true
+  }
+ ],
+ "json_structure": [
+  {
+   "json": "{\"v\":1,\"x\":1,\"x\":1}",
+   "error": "duplicate_key"
+  },
+  {
+   "json": "{\"v\":1,\"x\":1,\"\\u0078\":2}",
+   "error": "duplicate_key"
+  },
+  {
+   "json": "{\"v\":1,\"o\":{\"a\":1,\"a\":2}}",
+   "error": "duplicate_key"
+  },
+  {
+   "json": "{\"v\":1,\"o\":[{\"a\":1,\"a\":2}]}",
+   "error": "duplicate_key"
+  },
+  {
+   "json_hex": "efbbbf7b2276223a317d",
+   "error": "bom"
+  },
+  {
+   "json_hex": "7b2276223a312c2273223a22ff227d",
+   "error": "utf8"
+  },
+  {
+   "json": "{\"v\":1,\"s\":\"\\ud800\"}",
+   "error": "surrogate"
+  },
+  {
+   "json": "{\"v\":1,\"s\":\"\\udc00\"}",
+   "error": "surrogate"
+  },
+  {
+   "json": "{\"v\":1,\"s\":\"\\ud800\\u0041\"}",
+   "error": "surrogate"
+  },
+  {
+   "json": "{\"v\":1,\"s\":\"\\ud83d\\ude00\"}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"s\":\"\n\"}",
+   "error": "control_in_string"
+  },
+  {
+   "json": "{\"v\":1} x",
+   "error": "trailing"
+  },
+  {
+   "json": "{\"v\":1,}",
+   "error": "unexpected"
+  },
+  {
+   "json": "{\"v\":1",
+   "error": "eof"
+  },
+  {
+   "json": " \t\r\n{\"v\":1} \n",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"a\":[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]}",
+   "ok": true
+  },
+  {
+   "json": "{\"v\":1,\"a\":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]}",
+   "error": "too_deep"
+  }
+ ]
+}

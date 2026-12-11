@@ -1,0 +1,383 @@
+{
+ "source": "pi-provisional",
+ "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
+ "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
+ "totp": [
+  {
+   "secret": "3132333435363738393031323334353637383930",
+   "now_ms": 59000,
+   "step": 1,
+   "code": "287082"
+  },
+  {
+   "secret": "3132333435363738393031323334353637383930",
+   "now_ms": 1111111109000,
+   "step": 37037036,
+   "code": "081804"
+  },
+  {
+   "secret": "3132333435363738393031323334353637383930",
+   "now_ms": 1111111111000,
+   "step": 37037037,
+   "code": "050471"
+  },
+  {
+   "secret": "3132333435363738393031323334353637383930",
+   "now_ms": 1234567890000,
+   "step": 41152263,
+   "code": "005924"
+  },
+  {
+   "secret": "3132333435363738393031323334353637383930",
+   "now_ms": 2000000000000,
+   "step": 66666666,
+   "code": "279037"
+  },
+  {
+   "secret": "3132333435363738393031323334353637383930",
+   "now_ms": 20000000000000,
+   "step": 666666666,
+   "code": "353130"
+  }
+ ],
+ "slot": {
+  "id": "cc-0a0b0c0d",
+  "secret": "0102030405060708090a0b0c0d0e0f1011121314"
+ },
+ "scenarios": [
+  {
+   "name": "current, previous and next step",
+   "steps": [
+    {
+     "now_ms": 1765390000000,
+     "code": "034851",
+     "expect": "ok",
+     "step": 58846332
+    },
+    {
+     "now_ms": 1765390030000,
+     "code": "289563",
+     "expect": "ok",
+     "step": 58846335
+    }
+   ]
+  },
+  {
+   "name": "reused step",
+   "steps": [
+    {
+     "now_ms": 1765390000000,
+     "code": "977330",
+     "expect": "ok",
+     "step": 58846333
+    },
+    {
+     "now_ms": 1765390005000,
+     "code": "977330",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    }
+   ]
+  },
+  {
+   "name": "older step after a newer one",
+   "steps": [
+    {
+     "now_ms": 1765390000000,
+     "code": "447928",
+     "expect": "ok",
+     "step": 58846334
+    },
+    {
+     "now_ms": 1765390001000,
+     "code": "977330",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    }
+   ]
+  },
+  {
+   "name": "two steps away",
+   "steps": [
+    {
+     "now_ms": 1765390000000,
+     "code": "289563",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390000000,
+     "code": "817657",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    }
+   ]
+  },
+  {
+   "name": "lockout and release",
+   "steps": [
+    {
+     "now_ms": 1765390000000,
+     "code": "000000",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390001000,
+     "code": "000000",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390002000,
+     "code": "000000",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390003000,
+     "code": "000000",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390004000,
+     "code": "000000",
+     "expect": "car_code_wrong",
+     "newly_locked": true
+    },
+    {
+     "now_ms": 1765390060000,
+     "code": "289563",
+     "expect": "car_code_locked"
+    },
+    {
+     "now_ms": 1765390904000,
+     "code": "708910",
+     "expect": "ok",
+     "step": 58846363
+    }
+   ]
+  },
+  {
+   "name": "failures slide out of 15 min",
+   "steps": [
+    {
+     "now_ms": 1765390000000,
+     "code": "999999",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390000001,
+     "code": "999999",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390000002,
+     "code": "999999",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390000003,
+     "code": "999999",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390900000,
+     "code": "999999",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390901000,
+     "code": "708910",
+     "expect": "ok",
+     "step": 58846363
+    }
+   ]
+  },
+  {
+   "name": "malformed code counts",
+   "steps": [
+    {
+     "now_ms": 1765390000000,
+     "code": "12345",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    },
+    {
+     "now_ms": 1765390000000,
+     "code": "12345a",
+     "expect": "car_code_wrong",
+     "newly_locked": false
+    }
+   ]
+  },
+  {
+   "name": "unknown slot",
+   "slot_known": false,
+   "steps": [
+    {
+     "now_ms": 1765390000000,
+     "code": "977330",
+     "expect": "car_code_wrong"
+    }
+   ]
+  }
+ ],
+ "presence": [
+  {
+   "tier": 0,
+   "cc": "absent",
+   "switch": false,
+   "outcome": "accept"
+  },
+  {
+   "tier": 0,
+   "cc": "absent",
+   "switch": true,
+   "outcome": "accept"
+  },
+  {
+   "tier": 0,
+   "cc": "good",
+   "switch": false,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 0,
+   "cc": "good",
+   "switch": true,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 0,
+   "cc": "wrong",
+   "switch": false,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 0,
+   "cc": "wrong",
+   "switch": true,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 0,
+   "cc": "unknown_slot",
+   "switch": false,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 0,
+   "cc": "unknown_slot",
+   "switch": true,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 1,
+   "cc": "absent",
+   "switch": false,
+   "outcome": "accept"
+  },
+  {
+   "tier": 1,
+   "cc": "absent",
+   "switch": true,
+   "outcome": "accept"
+  },
+  {
+   "tier": 1,
+   "cc": "good",
+   "switch": false,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 1,
+   "cc": "good",
+   "switch": true,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 1,
+   "cc": "wrong",
+   "switch": false,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 1,
+   "cc": "wrong",
+   "switch": true,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 1,
+   "cc": "unknown_slot",
+   "switch": false,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 1,
+   "cc": "unknown_slot",
+   "switch": true,
+   "outcome": "bad_args"
+  },
+  {
+   "tier": 2,
+   "cc": "absent",
+   "switch": false,
+   "outcome": "accept"
+  },
+  {
+   "tier": 2,
+   "cc": "absent",
+   "switch": true,
+   "outcome": "car_code_needed"
+  },
+  {
+   "tier": 2,
+   "cc": "good",
+   "switch": false,
+   "outcome": "accept"
+  },
+  {
+   "tier": 2,
+   "cc": "good",
+   "switch": true,
+   "outcome": "accept"
+  },
+  {
+   "tier": 2,
+   "cc": "wrong",
+   "switch": false,
+   "outcome": "car_code_wrong"
+  },
+  {
+   "tier": 2,
+   "cc": "wrong",
+   "switch": true,
+   "outcome": "car_code_wrong"
+  },
+  {
+   "tier": 2,
+   "cc": "unknown_slot",
+   "switch": false,
+   "outcome": "car_code_wrong"
+  },
+  {
+   "tier": 2,
+   "cc": "unknown_slot",
+   "switch": true,
+   "outcome": "car_code_wrong"
+  }
+ ],
+ "presence_verbs": {
+  "0": "lock",
+  "1": "honk",
+  "2": "unlock"
+ }
+}

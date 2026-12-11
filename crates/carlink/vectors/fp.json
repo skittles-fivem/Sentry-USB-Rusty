@@ -1,0 +1,96 @@
+{
+ "source": "pi-provisional",
+ "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
+ "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
+ "cases": [
+  {
+   "name": "sm",
+   "seed_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+   "pub_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+   "smk1": "smk1:iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+   "spk1": "spk1:iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+   "kid": "34750f98bd59fcfc",
+   "fingerprint": "7AHE-H3CB-JED3-VZZ7-7VZL-YETQ-3ZD3-7WWB"
+  },
+  {
+   "name": "pi",
+   "seed_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+   "pub_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+   "smk1": "smk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+   "spk1": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+   "kid": "6a3803d5f059902a",
+   "fingerprint": "3L5G-TEX5-GBLK-U4LY-CCPM-SVNX-L7UY-V63S"
+  },
+  {
+   "name": "other",
+   "seed_hex": "0303030303030303030303030303030303030303030303030303030303030303",
+   "pub_hex": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+   "smk1": "smk1:7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E",
+   "spk1": "spk1:7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E",
+   "kid": "b62e867fa2f33afe",
+   "fingerprint": "NKPX-KPAN-ZORZ-E2YR-3I4I-QG23-HZ3N-BKGN"
+  }
+ ],
+ "refusals": [
+  {
+   "text": "smk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+   "want": "spk1",
+   "error": "is_sentry_mate_key"
+  },
+  {
+   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+   "want": "smk1",
+   "error": "is_pi_key"
+  },
+  {
+   "text": "xpk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+   "want": "spk1",
+   "error": "prefix"
+  },
+  {
+   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q=",
+   "want": "spk1",
+   "error": "encoding"
+  },
+  {
+   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5R",
+   "want": "spk1",
+   "error": "encoding"
+  },
+  {
+   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js",
+   "want": "spk1",
+   "error": "encoding"
+  },
+  {
+   "text": "spk1:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+   "want": "spk1",
+   "error": "bad_point"
+  },
+  {
+   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q\n",
+   "want": "spk1",
+   "error": "encoding"
+  },
+  {
+   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q ",
+   "want": "spk1",
+   "error": "encoding"
+  },
+  {
+   "text": " spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+   "want": "spk1",
+   "error": "prefix"
+  },
+  {
+   "text": " spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+   "want": "spk1",
+   "error": "prefix"
+  },
+  {
+   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q　",
+   "want": "spk1",
+   "error": "encoding"
+  }
+ ]
+}

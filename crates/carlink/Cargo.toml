@@ -1,0 +1,34 @@
+[package]
+name = "sentryusb-carlink"
+version = "0.1.0"
+edition = "2024"
+description = "Sentry Mate car-control contract on the Pi: encodings, keys, signed envelopes, payloads, hash-chained log"
+license-file.workspace = true
+
+[lib]
+name = "sentryusb_carlink"
+
+[dependencies]
+thiserror = { workspace = true }
+# ed25519-dalek 3 shares curve25519-dalek 5 with x25519-dalek 3 (cloud_crypto), so
+# the binary carries one copy of the curve code. Only `verify_strict` is used.
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+sha2 = "0.11"
+sha1 = "0.11"
+base64 = "0.23"
+data-encoding = "2"
+getrandom = "0.3"
+# O_NOFOLLOW and geteuid for the Pi key file checks (B.1 "0600, root-owned").
+libc = "0.2"
+zeroize = "1"
+unicode-normalization = "0.1"
+unicode-general-category = "1"
+# key-add / key-remove / key-temporary `pub`: an uncompressed SEC1 point on P-256.
+p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true
