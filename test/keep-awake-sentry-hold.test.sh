@@ -34,6 +34,30 @@ rm_at=$(line_of "$stop" "rm -f $rust")
 off_at=$(line_of "$stop" 'sentryusb-ble-action sentry-off')
 if [ -z "$rm_at" ] || [ -z "$off_at" ] || [ "$rm_at" -ge "$off_at" ]; then bad "awake_stop: hold flag not removed before sentry-off"; fi
 
+# 3b. Sentry Mate's hold (a remote sentry-off): keep-awake runs as case 3 and
+#     never touches the flag or sends sentry-on while the hold file exists.
+hold=$(sed -n 's/^ *CARLINK_SENTRY_HOLD="\(.*\)"$/\1/p' "$start")
+[ "$hold" = "/mutable/sentry-mate-control/sentry-hold" ] || bad "CARLINK_SENTRY_HOLD is '$hold'"
+sed -n '/^  function effective_sentry_case {/,/^  }/p' "$start" > "$tmp/case.sh"
+[ -s "$tmp/case.sh" ] || bad "effective_sentry_case not found"
+# shellcheck disable=SC1091
+source "$tmp/case.sh"
+touch "$tmp/hold"
+[ "$(effective_sentry_case 1 "$tmp/hold")" = 3 ] || bad "case 1 with the hold is not 3"
+[ "$(effective_sentry_case 2 "$tmp/hold")" = 3 ] || bad "case 2 with the hold is not 3"
+[ "$(effective_sentry_case 3 "$tmp/hold")" = 3 ] || bad "case 3 changed"
+[ "$(effective_sentry_case 2 "$tmp/no-hold")" = 2 ] || bad "case 2 without the hold changed"
+# shellcheck disable=SC2016 # the literal script text is matched
+grep -q 'case "${sentry_case}" in' "$start" || bad "awake_start does not switch on the held case"
+grep -q 'Sentry Mode stays off: Sentry Mate hold' "$start" || bad "awake_start does not log the hold"
+# 3c. A case 3 forced by the hold sends no "SENTRY_CASE=3 is best effort" warning
+#     and writes no marker (the owner did not choose case 3).
+# shellcheck disable=SC2016 # the literal script text is matched
+grep -q 'if \[ "$sentry_held" = 0 \] && \[\[ -n "${TESLA_BLE_VIN:+x}" \]\]' "$start" || bad "the case-3 warning is not skipped under the hold"
+held_at=$(line_of "$start" 'sentry_held=1')
+warn_at=$(line_of "$start" 'case3_marker="/mutable/sentryusb-ble-case3-warned"')
+if [ -z "$held_at" ] || [ -z "$warn_at" ] || [ "$held_at" -ge "$warn_at" ]; then bad "sentry_held is not set before the case-3 warning"; fi
+
 # 4. The car's refusal reason is read from the helper's output.
 sed -n '/^  function ble_refusal_reason {/,/^  }/p' "$start" > "$tmp/fn.sh"
 [ -s "$tmp/fn.sh" ] || bad "ble_refusal_reason not found"
@@ -142,7 +166,9 @@ helper="$repo/crates/tesla_ble/src/bin/sentryusb_ble_action.rs"
 rel_at=$(line_of "$helper" 'command::release_sentry_hold_at(')
 ipc_at=$(line_of "$helper" 'match try_via_ipc(verb.as_str())')
 if [ -z "$rel_at" ] || [ -z "$ipc_at" ] || [ "$rel_at" -ge "$ipc_at" ]; then bad "sentry-off doesn't release the hold before dispatch"; fi
-grep -q 'if !Path::new(SENTRY_HOLD_FLAG).exists()' "$repo/crates/tesla_ble/src/command.rs" || bad "sentry-ensure doesn't re-check the hold flag"
+# (Piece 3: the re-check also covers Sentry Mate's hold, sentry_ensure_stop.)
+grep -q 'Path::new(SENTRY_HOLD_FLAG).exists(),' "$repo/crates/tesla_ble/src/command.rs" || bad "sentry-ensure doesn't re-check the hold flag"
+grep -q 'if let Some(stop) = sentry_ensure_stop(' "$repo/crates/tesla_ble/src/command.rs" || bad "sentry-ensure doesn't stop on a hold"
 
 [ "$fail" -eq 0 ] && echo "keep-awake sentry hold: ok"
 exit "$fail"

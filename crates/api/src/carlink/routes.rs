@@ -70,6 +70,7 @@ where
         .route("/api/carlink/pi-key", post(new_pi_key))
         .route("/api/carlink/reset", post(reset))
         .route("/api/carlink/settings", put(set_settings))
+        .route("/api/carlink/sentry-hold/release", post(release_hold))
         .route("/api/carlink/car-codes", post(cc_begin))
         .route("/api/carlink/car-codes/finish", post(cc_finish))
         .route("/api/carlink/car-codes/required", put(cc_required))
@@ -293,6 +294,15 @@ async fn set_settings(State(auth): State<AuthState>, Extension(src): Extension<S
     let (svc, bytes) = gate!(auth, src, req, true);
     let b = body!(SettingsUpdate, bytes);
     answer(call!(move || svc.set_settings(b)))
+}
+
+/// P3.5: the owner releases the Sentry hold (keep-awake may turn Sentry on again).
+async fn release_hold(State(auth): State<AuthState>, Extension(src): Extension<Source>, req: Request) -> Response {
+    let (svc, bytes) = gate!(auth, src, req, true);
+    if !body!(ConfirmBody, bytes).confirm {
+        return error(400, "bad_request", "Confirm the release first");
+    }
+    answer(call!(move || svc.release_hold()))
 }
 
 async fn cc_begin(State(auth): State<AuthState>, Extension(src): Extension<Source>, req: Request) -> Response {

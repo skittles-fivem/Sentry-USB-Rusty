@@ -56,6 +56,24 @@ pub(crate) struct View {
     pub drops: DropsView,
     pub log: LogHeadView,
     pub vin_configured: bool,
+    /// I.6 auto-relock window, seconds (30..=300).
+    pub relock_s: u32,
+    /// The I.6 Sentry hold, while it is in effect.
+    pub sentry_hold: Option<SentryHoldView>,
+    /// The car command running now.
+    pub busy: Option<BusyView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SentryHoldView {
+    /// When the hold was set (epoch ms); None when the file does not say.
+    pub since_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct BusyView {
+    pub id: String,
+    pub verb: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -212,6 +230,8 @@ pub(crate) struct SettingsUpdate {
     pub groups: Option<BTreeMap<String, bool>>,
     #[serde(default)]
     pub opening_per_h: Option<u32>,
+    #[serde(default)]
+    pub relock_s: Option<u32>,
 }
 
 /// A car-code enrolment, shown once.

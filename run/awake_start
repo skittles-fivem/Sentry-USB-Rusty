@@ -572,7 +572,29 @@ else
     done
   }
 
-  case "${SENTRY_CASE}" in
+  # Sentry Mate car control (I.6): a remote sentry-off holds Sentry Mode off
+  # until Sentry Mate turns it on, the car leaves Park, or the owner releases
+  # it on the Pi page. While the hold file exists keep-awake neither writes its
+  # own hold flag nor sends sentry-on: it keeps the car awake as SENTRY_CASE 3
+  # (SPEC-Q83). The path is tesla_ble::carlink::sentry_hold_path().
+  CARLINK_SENTRY_HOLD="/mutable/sentry-mate-control/sentry-hold"
+  function effective_sentry_case {
+    if { [ "$1" = 1 ] || [ "$1" = 2 ]; } && [ -e "$2" ]
+    then
+      echo 3
+    else
+      echo "$1"
+    fi
+  }
+  sentry_case=$(effective_sentry_case "${SENTRY_CASE:-}" "$CARLINK_SENTRY_HOLD")
+  sentry_held=0
+  if [ "$sentry_case" != "${SENTRY_CASE:-}" ]
+  then
+    sentry_held=1
+    log "Sentry Mode stays off: Sentry Mate hold (keep-awake runs without Sentry Mode until the hold is released)"
+  fi
+
+  case "${sentry_case}" in
     1 | 2)
       if [[ ( -n "${TESLAFI_API_TOKEN:+x}" ) ]]
       # Use TeslaFi API to enable Sentry Mode
@@ -803,7 +825,9 @@ else
       # telemetry polls (or, without the daemon, a check every 2 minutes)
       # keeps it up, and a car that dozes off has already cut USB power by
       # the time a failed poll wakes it. Say so (log every time, push once).
-      if [[ -n "${TESLA_BLE_VIN:+x}" ]] && ble_is_enabled && [[ -z "${TESSIE_API_TOKEN:+x}" ]]
+      # Not when Sentry Mate's hold forced case 3: the owner chose 1 or 2, and
+      # the one-time push would be about a setting they did not make.
+      if [ "$sentry_held" = 0 ] && [[ -n "${TESLA_BLE_VIN:+x}" ]] && ble_is_enabled && [[ -z "${TESSIE_API_TOKEN:+x}" ]]
       then
         log "Tesla BLE: WARNING: keep-awake without Sentry Mode (SENTRY_CASE=3) is best effort over BLE. The car may sleep mid-archive (USB power drops). Use SENTRY_CASE 1 or 2 (Sentry Mode held on) for reliable keep-awake."
         case3_marker="/mutable/sentryusb-ble-case3-warned"

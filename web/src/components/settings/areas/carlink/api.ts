@@ -65,7 +65,16 @@ export interface View {
   drops: { count: number; reasons: Record<string, number> }
   log: { head_n: number }
   vin_configured: boolean
+  /** I.6 auto-relock window, 30 to 300 seconds. */
+  relock_s: number
+  /** A remote sentry-off holds Sentry Mode off (keep-awake respects it). */
+  sentry_hold: { since_ms: number | null } | null
+  /** The car command running now. */
+  busy: { id: string; verb: string } | null
 }
+
+export const RELOCK_MIN_S = 30
+export const RELOCK_MAX_S = 300
 
 export interface KeyPreview {
   fingerprint: string
@@ -174,6 +183,13 @@ export function parseView(value: unknown): View {
   })
   const opening = num(v.opening_per_h)
   if (!Number.isInteger(opening) || opening > 3) fail()
+  const relock = num(v.relock_s)
+  if (!Number.isInteger(relock) || relock < RELOCK_MIN_S || relock > RELOCK_MAX_S) fail()
+  const hold = v.sentry_hold === null || v.sentry_hold === undefined ? null : { since_ms: numOrNull(obj(v.sentry_hold).since_ms) }
+  const busy = v.busy === null || v.busy === undefined ? null : (() => {
+    const b = obj(v.busy)
+    return { id: str(b.id), verb: str(b.verb) }
+  })()
   const cc = obj(v.car_codes)
   const drops = obj(v.drops)
   const reasons: Record<string, number> = {}
@@ -210,6 +226,9 @@ export function parseView(value: unknown): View {
     drops: { count: num(drops.count), reasons },
     log: { head_n: num(obj(v.log).head_n) },
     vin_configured: bool(v.vin_configured),
+    relock_s: relock,
+    sentry_hold: hold,
+    busy,
   }
 }
 

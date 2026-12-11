@@ -11,6 +11,8 @@ export const rows: SearchRow[] = [
   },
   { id: "carlink-groups", label: "Command groups", group: "Control", keywords: "charging comfort security access alerts media software admin schedules allow list" },
   { id: "carlink-opening", label: "Opening commands per hour", group: "Control", keywords: "unlock frunk trunk cap limit" },
+  { id: "carlink-relock", label: "Lock again after unlock", group: "Control", keywords: "auto relock lock seconds unlock" },
+  { id: "carlink-sentry-hold", label: "Sentry hold", group: "Control", keywords: "sentry mode off keep awake release hold" },
   { id: "carlink-car-code-required", label: "Require a car code for risky commands", group: "Car codes", keywords: "car code totp authenticator second factor" },
   { id: "carlink-car-codes", label: "People with a car code", group: "Car codes", keywords: "add person slot authenticator remove" },
   { id: "carlink-log", label: "Pi log", group: "Pi log", keywords: "command log chain history audit" },

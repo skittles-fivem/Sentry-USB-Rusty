@@ -27,6 +27,9 @@ function baseView(): Record<string, unknown> {
     drops: { count: 0, reasons: {} },
     log: { head_n: 0 },
     vin_configured: true,
+    relock_s: 60,
+    sentry_hold: null,
+    busy: null,
   }
 }
 
@@ -152,6 +155,10 @@ test("helpers: the car slug from a carlink login, fingerprints in 8 groups of 4,
   assert.throws(() => parseView({ ...baseView(), control_on: "no" }))
   assert.throws(() => parseView({ ...baseView(), groups: [{ name: "basic", on: true }] }))
   assert.throws(() => parseView({ ...baseView(), opening_per_h: 4 }))
+  assert.throws(() => parseView({ ...baseView(), relock_s: 29 }))
+  assert.throws(() => parseView({ ...baseView(), relock_s: 301 }))
+  assert.throws(() => parseView({ ...baseView(), sentry_hold: { since_ms: "x" } }))
+  assert.equal(parseView({ ...baseView(), sentry_hold: { since_ms: 5 } }).sentry_hold?.since_ms, 5)
   const ids = new Set(rows.map((row) => row.id))
   assert.equal(ids.size, rows.length, "row ids are unique")
 })
@@ -423,5 +430,38 @@ test("an unsynced clock says why commands are refused", async () => {
   }, async (dom) => {
     assert.match(dom.text(), /Every command is refused until NTP has synced the Pi's clock/)
     assert.match(dom.text(), /after the clock was set/)
+  })
+})
+
+test("relock seconds are saved in range, and the Sentry hold can be released", async () => {
+  let view = pairedView({ control_on: true, sentry_hold: { since_ms: 1_765_390_000_000 } })
+  await render((method, url, body) => {
+    if (url === "/api/carlink" && method === "GET") return { body: view }
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    if (url === "/api/carlink/settings") {
+      const b = body as { relock_s?: number }
+      if (b.relock_s !== undefined) view = { ...view, relock_s: b.relock_s }
+      return { body: view }
+    }
+    if (url === "/api/carlink/sentry-hold/release" && method === "POST") {
+      view = { ...view, sentry_hold: null }
+      return { body: view }
+    }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    assert.equal(dom.input("Relock seconds").value, "60")
+    await dom.type("Relock seconds", "20")
+    await act(async () => { dom.input("Relock seconds").dispatchEvent(new dom.win.Event("focusout", { bubbles: true }) as unknown as Event) })
+    await dom.settle()
+    assert.equal(dom.sent.filter((call) => call.url === "/api/carlink/settings").length, 0, "20 s is not sent")
+    await dom.type("Relock seconds", "90")
+    await act(async () => { dom.input("Relock seconds").dispatchEvent(new dom.win.Event("focusout", { bubbles: true }) as unknown as Event) })
+    await dom.settle()
+    assert.deepEqual(dom.sent.find((call) => call.url === "/api/carlink/settings")?.body, { relock_s: 90 })
+    assert.match(dom.text(), /Sentry Mate turned Sentry Mode off/)
+    assert.match(dom.text(), /comes back on at the next keep-awake start, not during one already running/)
+    await dom.click(dom.button("Release the Sentry hold"))
+    assert.deepEqual(dom.sent.find((call) => call.url === "/api/carlink/sentry-hold/release")?.body, { confirm: true })
+    assert.match(dom.text(), /None\. A Sentry Mode off from Sentry Mate/)
   })
 })

@@ -23,10 +23,10 @@ use super::ui::*;
 use super::{HostRef, Service};
 use crate::mqtt_wire::BrokerUrl;
 
-const T0: u64 = 1_765_390_000_000;
+pub(super) const T0: u64 = 1_765_390_000_000;
 const VIN: &str = "5YJ3E1EA4JF000001";
 
-fn sm_key() -> PiKey {
+pub(super) fn sm_key() -> PiKey {
     PiKey::from_seed(&[9; 32])
 }
 
@@ -34,11 +34,11 @@ fn sm_key2() -> PiKey {
     PiKey::from_seed(&[10; 32])
 }
 
-fn vin_h() -> String {
+pub(super) fn vin_h() -> String {
     sentryusb_carlink::keys::vin_h(VIN).unwrap()
 }
 
-fn pair_req(sm: &PiKey) -> PairRequest {
+pub(super) fn pair_req(sm: &PiKey) -> PairRequest {
     let pk = sm.public();
     PairRequest {
         broker_url: "mqtts://sm.example.com:443".into(),
@@ -54,21 +54,21 @@ fn pair_req(sm: &PiKey) -> PairRequest {
     }
 }
 
-struct Req1 {
-    id: Ulid,
-    seq: u64,
-    verb: &'static str,
-    args: Obj,
-    tier: u64,
-    car: String,
-    cc: Option<CarCodeProof>,
+pub(super) struct Req1 {
+    pub(super) id: Ulid,
+    pub(super) seq: u64,
+    pub(super) verb: &'static str,
+    pub(super) args: Obj,
+    pub(super) tier: u64,
+    pub(super) car: String,
+    pub(super) cc: Option<CarCodeProof>,
 }
 
-fn req(n: u64, seq: u64, verb: &'static str, args: Obj, tier: u64) -> Req1 {
+pub(super) fn req(n: u64, seq: u64, verb: &'static str, args: Obj, tier: u64) -> Req1 {
     Req1 { id: Ulid::new(T0 + n, [n as u8; 10]), seq, verb, args, tier, car: "c1".into(), cc: None }
 }
 
-fn seal_req(r: &Req1, key: &PiKey, now: u64) -> Vec<u8> {
+pub(super) fn seal_req(r: &Req1, key: &PiKey, now: u64) -> Vec<u8> {
     let body = Req {
         car: r.car.clone(),
         vin_h: vin_h(),
@@ -88,38 +88,38 @@ fn seal_req(r: &Req1, key: &PiKey, now: u64) -> Vec<u8> {
     envelope::seal(key, Topic::Req, &body.to_bytes()).unwrap()
 }
 
-fn open_res(bytes: &[u8], pi: &PublicKey) -> Res {
+pub(super) fn open_res(bytes: &[u8], pi: &PublicKey) -> Res {
     let o = envelope::open(bytes, Topic::Res, &pi.kid(), pi).expect("a Pi-signed res");
     Res::from_obj(&o.body).unwrap()
 }
 
-fn open_log(bytes: &[u8], pi: &PublicKey) -> LogBatch {
+pub(super) fn open_log(bytes: &[u8], pi: &PublicKey) -> LogBatch {
     let o = envelope::open(bytes, Topic::Log, &pi.kid(), pi).expect("a Pi-signed log");
     LogBatch::from_bytes(&o.payload).unwrap()
 }
 
-fn open_status(bytes: &[u8], pi: &PublicKey) -> Status {
+pub(super) fn open_status(bytes: &[u8], pi: &PublicKey) -> Status {
     let o = envelope::open(bytes, Topic::Status, &pi.kid(), pi).expect("a Pi-signed status");
     Status::from_obj(&o.body).unwrap()
 }
 
-fn entry(b: &LogBatch, i: usize) -> LogEntry {
+pub(super) fn entry(b: &LogBatch, i: usize) -> LogEntry {
     LogEntry::from_line(&b.entries[i]).unwrap()
 }
 
-fn obj(json: &str) -> Obj {
+pub(super) fn obj(json: &str) -> Obj {
     sentryusb_carlink::json::parse_object(json.as_bytes(), &sentryusb_carlink::json::ParseOptions::PAYLOAD).unwrap()
 }
 
-struct Pi {
-    _dir: tempfile::TempDir,
-    root: std::path::PathBuf,
-    env: Arc<FakeEnv>,
-    core: Core,
+pub(super) struct Pi {
+    pub(super) _dir: tempfile::TempDir,
+    pub(super) root: std::path::PathBuf,
+    pub(super) env: Arc<FakeEnv>,
+    pub(super) core: Core,
 }
 
 impl Pi {
-    fn new() -> Pi {
+    pub(super) fn new() -> Pi {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("ctl");
         let env = Arc::new(FakeEnv::new(T0));
@@ -128,43 +128,43 @@ impl Pi {
         Pi { _dir: dir, root, env, core }
     }
 
-    fn paired() -> Pi {
+    pub(super) fn paired() -> Pi {
         let mut pi = Pi::new();
         pi.core.pair(&pair_req(&sm_key()), &*pi.env).unwrap();
         pi
     }
 
-    fn pi_pub(&self) -> PublicKey {
+    pub(super) fn pi_pub(&self) -> PublicKey {
         self.core.pi_public().unwrap()
     }
 
-    fn handle(&mut self, bytes: &[u8]) -> Vec<Out> {
+    pub(super) fn handle(&mut self, bytes: &[u8]) -> Vec<Out> {
         self.core.handle_req(bytes, &*self.env).unwrap()
     }
 
     /// A connection whose first status the broker acknowledged.
-    fn up(&mut self) -> Status {
+    pub(super) fn up(&mut self) -> Status {
         let plan = self.core.begin_connection().unwrap();
         let s = self.core.subscribed(plan.epoch, &*self.env).unwrap().unwrap();
         self.core.first_status_acked(plan.epoch).unwrap();
         open_status(&s, &self.pi_pub())
     }
 
-    fn reopen(self) -> Pi {
+    pub(super) fn reopen(self) -> Pi {
         let Pi { _dir, root, env, core } = self;
         drop(core);
         let (core, _) = Core::open(&root, &*env).unwrap();
         Pi { _dir, root, env, core }
     }
 
-    fn master(&mut self, on: bool) {
+    pub(super) fn master(&mut self, on: bool) {
         let u = SettingsUpdate { master_on: Some(on), ..SettingsUpdate::default() };
         self.core.set_settings(&u, &*self.env).unwrap();
     }
 }
 
 /// The `res` messages in `outs`, opened.
-fn results(outs: &[Out], pi: &PublicKey) -> Vec<Res> {
+pub(super) fn results(outs: &[Out], pi: &PublicKey) -> Vec<Res> {
     outs.iter()
         .filter_map(|o| match o {
             Out::Res(b) | Out::Final { bytes: b, .. } => Some(open_res(b, pi)),
@@ -173,13 +173,25 @@ fn results(outs: &[Out], pi: &PublicKey) -> Vec<Res> {
         .collect()
 }
 
-fn logs(outs: &[Out], pi: &PublicKey) -> Vec<LogEntry> {
+pub(super) fn logs(outs: &[Out], pi: &PublicKey) -> Vec<LogEntry> {
     outs.iter()
         .filter_map(|o| match o {
             Out::Log(b) => Some(entry(&open_log(b, pi), 0)),
             _ => None,
         })
         .collect()
+}
+
+/// The status/page `verbs` list of this build (piece 3) for a car that is
+/// not a Model X.
+pub(super) fn check_verbs(verbs: &[String]) {
+    assert_eq!(verbs, super::core::supported_verbs(&super::verbs::CarFacts::default()).as_slice());
+    for v in ["ping", "cancel", "log-sync", "rotate-key", "wake", "lock", "unlock", "climate-on", "key-remove"] {
+        assert!(verbs.iter().any(|x| x == v), "{v}");
+    }
+    for v in ["door-open", "door-close", "nearby-chargers", "key-add", "key-temporary", "auto-secure", "sched-add", "warmup-set"] {
+        assert!(!verbs.iter().any(|x| x == v), "{v}");
+    }
 }
 
 // ------------------------------------------------------------------ core
@@ -191,7 +203,7 @@ fn unpaired_is_off_and_pairing_starts_everything_off() {
     let v = pi.core.view(&*pi.env);
     assert!(v.paired.is_none() && !v.control_on);
     assert!(v.groups.iter().all(|g| !g.on));
-    assert_eq!(v.verbs, vec!["ping", "cancel", "log-sync", "rotate-key"]);
+    check_verbs(&v.verbs);
 
     let (outs, cfg) = pi.core.pair(&pair_req(&sm_key()), &*pi.env).unwrap();
     assert_eq!(cfg.car, "c1");
@@ -208,7 +220,7 @@ fn unpaired_is_off_and_pairing_starts_everything_off() {
     assert!(s.prev_conn.is_none(), "no prev_conn on the first connection after pairing");
     assert!(!s.control_on);
     assert!(s.allow.is_empty());
-    assert_eq!(s.verbs, vec!["ping", "cancel", "log-sync", "rotate-key"]);
+    check_verbs(&s.verbs);
     assert!(!s.session_vcsec && !s.session_infotainment);
     assert!(s.busy.is_none() && s.warmup.is_none() && s.sched_ver.is_none());
     assert_eq!(s.version, "test-1.0");
@@ -310,13 +322,14 @@ fn drops_are_silent_counted_and_summarised_once() {
 }
 
 #[test]
-fn car_verbs_are_refused_unknown_verb_without_counting_caps() {
+fn unsupported_car_verbs_are_refused_unknown_verb_without_counting_caps() {
     let mut pi = Pi::paired();
     pi.master(true);
     let u = SettingsUpdate { groups: Some([("security".to_string(), true), ("access".to_string(), true)].into()), ..Default::default() };
     pi.core.set_settings(&u, &*pi.env).unwrap();
     let pk = pi.pi_pub();
-    for (i, (verb, args, tier)) in [("lock", "{}", 0), ("unlock", "{}", 2), ("frunk-open", "{}", 2)].into_iter().enumerate() {
+    let cases = [("door-open", r#"{"door":"fl"}"#, 2), ("nearby-chargers", r#"{"count":1,"radius_km":5}"#, 0), ("key-add", "{}", 2), ("auto-secure", "{}", 1)];
+    for (i, (verb, args, tier)) in cases.into_iter().enumerate() {
         let r = req(10 + i as u64, 10 + i as u64, verb, obj(args), tier);
         let outs = pi.handle(&seal_req(&r, &sm_key(), T0));
         let res = results(&outs, &pk);
@@ -437,7 +450,7 @@ fn a_command_received_before_a_restart_gets_the_restart_answer() {
     {
         let dir = sentryusb_carlink::state::StateDir::new(&root, None).unwrap();
         let mut store = sentryusb_carlink::state::Store::open(dir, T0).unwrap();
-        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, supported: super::core::supported_this_build };
+        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()) };
         let out = sentryusb_carlink::check::check(&bytes, &mut store, sentryusb_carlink::check::Clock { now_ms: T0, synced: true }, &local).unwrap();
         assert!(matches!(out, sentryusb_carlink::check::Outcome::Accept(_)));
     }
@@ -1146,7 +1159,7 @@ async fn end_to_end_ping_refusal_and_a_silent_drop() {
     assert_eq!(open_res(&got[0].payload, &pk).status, ResStatus::Accepted);
     assert_eq!(open_res(&got[1].payload, &pk).status, ResStatus::Done);
 
-    c.publish_in("sentrymate-cmd/c1/req", &seal_req(&req(2, 2, "honk", Obj::new(), 0), &sm_key(), T0), 2).await;
+    c.publish_in("sentrymate-cmd/c1/req", &seal_req(&req(2, 2, "door-open", Obj::new(), 0), &sm_key(), T0), 2).await;
     let got = collect(&mut c, 2).await;
     let r = open_res(&got[0].payload, &pk);
     assert_eq!((r.status, r.code.as_str()), (ResStatus::Refused, "unknown_verb"));
@@ -1249,7 +1262,7 @@ fn a_command_orphaned_by_a_restart_is_answered_and_logged_at_start() {
     {
         let dir = sentryusb_carlink::state::StateDir::new(&root, None).unwrap();
         let mut store = sentryusb_carlink::state::Store::open(dir, T0).unwrap();
-        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, supported: super::core::supported_this_build };
+        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()) };
         sentryusb_carlink::check::check(&bytes, &mut store, sentryusb_carlink::check::Clock { now_ms: T0, synced: true }, &local).unwrap();
     }
     let (core, boot) = Core::open(&root, &*env).unwrap();

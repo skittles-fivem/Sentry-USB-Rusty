@@ -36,6 +36,10 @@ pub enum VehicleDataState {
     PreconditionSchedule = 11,
     /// `GetTirePressureState` — TPMS PSI per tire.
     TirePressure = 14,
+    /// `GetMediaState` — volume, now playing (car control `volume`).
+    Media = 15,
+    /// `GetSoftwareUpdateState` — update status (car control `sw-update-*`).
+    SoftwareUpdate = 17,
 }
 
 impl VehicleDataState {
@@ -52,6 +56,8 @@ impl VehicleDataState {
             "tire-pressure" | "tires" => Self::TirePressure,
             "charge-schedule" => Self::ChargeSchedule,
             "precondition-schedule" => Self::PreconditionSchedule,
+            "media" => Self::Media,
+            "software-update" => Self::SoftwareUpdate,
             _ => return None,
         })
     }
@@ -120,6 +126,8 @@ mod tests {
             VehicleDataState::TirePressure,
             VehicleDataState::ChargeSchedule,
             VehicleDataState::PreconditionSchedule,
+            VehicleDataState::Media,
+            VehicleDataState::SoftwareUpdate,
         ] {
             let b = build_get_state_request(state);
             // Sanity: starts with Action.vehicleAction tag (0x12).
@@ -127,6 +135,14 @@ mod tests {
             // Sanity: parseable round-trip length matches.
             assert_eq!(b.len(), b[1] as usize + 2);
         }
+    }
+
+    #[test]
+    fn media_and_software_update_selectors() {
+        // GetVehicleData field 15 / 17, empty leaf: tag (15<<3)|2 = 0x7a,
+        // (17<<3)|2 = 138 = 0x8a 0x01 (two-byte varint).
+        assert_eq!(hex::encode(build_get_state_request(VehicleDataState::Media)), "12040a027a00");
+        assert_eq!(hex::encode(build_get_state_request(VehicleDataState::SoftwareUpdate)), "12050a038a0100");
     }
 
     #[test]

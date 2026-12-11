@@ -43,7 +43,10 @@ pub fn refusal_reason(err: &anyhow::Error) -> Option<String> {
 ///   if it's off turn it on with the reply checked. Prints `On` (already on)
 ///   or `Enabled`, or `Released` when the hold flag ([`SENTRY_HOLD_FLAG`])
 ///   was removed meanwhile (keep-awake ended, or the owner turned Sentry
-///   off): then nothing is sent.
+///   off): then nothing is sent. While Sentry Mate's car-control hold is in
+///   effect (`carlink::carlink_sentry_hold_active`, set by a remote
+///   `sentry-off`) it sends nothing at all, not even a wake, and prints
+///   `HeldOff`.
 pub const WAKE_IF_ASLEEP: &str = "wake-if-asleep";
 pub const SENTRY_ENSURE: &str = "sentry-ensure";
 
@@ -174,8 +177,26 @@ const STATUS_READ_DEADLINE: Duration = Duration::from_secs(35);
 /// …and given at most this long.
 const STATUS_READ_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// `sentry-ensure`'s decision at one check point, before anything is sent:
+/// `Some(token)` stops with that token printed, `None` goes on. Sentry Mate's
+/// hold (a remote `sentry-off`, P3.5) wins over everything: `HeldOff`. Then a
+/// removed keep-awake flag: `Released`.
+pub fn sentry_ensure_stop(carlink_hold: bool, keep_awake_flag: bool) -> Option<&'static str> {
+    if carlink_hold {
+        Some("HeldOff")
+    } else if !keep_awake_flag {
+        Some("Released")
+    } else {
+        None
+    }
+}
+
 /// Run a keep-awake helper verb ([`WAKE_IF_ASLEEP`] / [`SENTRY_ENSURE`]).
 pub async fn run_keep_awake_verb(session: &PersistentSession, verb: &str) -> Result<String> {
+    if verb == SENTRY_ENSURE && crate::carlink::carlink_sentry_hold_active() {
+        info!("sentry-ensure: Sentry Mate's Sentry hold is in effect; sending nothing");
+        return Ok("HeldOff".to_string());
+    }
     let woke = session.ensure_awake(KEEP_AWAKE_WAKE_WAIT).await?;
     match verb {
         WAKE_IF_ASLEEP => {
@@ -198,11 +219,14 @@ pub async fn run_keep_awake_verb(session: &PersistentSession, verb: &str) -> Res
                 return Ok("On".to_string());
             }
             // The wake and read above can take a while: if keep-awake ended
-            // (awake_stop) or the owner turned Sentry off meanwhile, the
-            // hold is over, so don't turn it back on.
-            if !Path::new(SENTRY_HOLD_FLAG).exists() {
-                info!("sentry-ensure: the Sentry hold was released meanwhile; not sending");
-                return Ok("Released".to_string());
+            // (awake_stop), the owner turned Sentry off, or Sentry Mate set
+            // its hold meanwhile, don't turn it back on.
+            if let Some(stop) = sentry_ensure_stop(
+                crate::carlink::carlink_sentry_hold_active(),
+                Path::new(SENTRY_HOLD_FLAG).exists(),
+            ) {
+                info!("sentry-ensure: {stop} meanwhile; not sending");
+                return Ok(stop.to_string());
             }
             send_checked(session, actions::set_sentry_mode(true), true).await?;
             Ok("Enabled".to_string())
@@ -234,6 +258,14 @@ mod tests {
         assert!(release_sentry_hold_at(&flag));
         assert!(!flag.exists());
         assert!(!release_sentry_hold_at(&flag));
+    }
+
+    #[test]
+    fn sentry_ensure_respects_the_carlink_hold_first() {
+        assert_eq!(sentry_ensure_stop(true, true), Some("HeldOff"));
+        assert_eq!(sentry_ensure_stop(true, false), Some("HeldOff"));
+        assert_eq!(sentry_ensure_stop(false, false), Some("Released"));
+        assert_eq!(sentry_ensure_stop(false, true), None);
     }
 
     #[test]

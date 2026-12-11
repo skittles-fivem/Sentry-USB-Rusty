@@ -73,18 +73,22 @@ pub enum Mode {
     AwakeOnly,
 }
 
-/// Which keep-awake the sampler runs this tick, if any.
+/// Which keep-awake the sampler runs this tick, if any. `carlink_hold`: Sentry
+/// Mate's car-control Sentry hold (a remote `sentry-off`,
+/// `sentryusb_tesla_ble::carlink::carlink_sentry_hold_active`) is in effect, so
+/// Sentry is never held on: the car is kept awake without it.
 pub fn mode(
     keep_awake_active: bool,
     ble_keep_awake_enabled: bool,
     sentry_case: Option<u8>,
     hold_flag: bool,
+    carlink_hold: bool,
 ) -> Option<Mode> {
     if !keep_awake_active || !ble_keep_awake_enabled {
         return None;
     }
     match sentry_case {
-        Some(1 | 2) if hold_flag => Some(Mode::SentryHold),
+        Some(1 | 2) if hold_flag && !carlink_hold => Some(Mode::SentryHold),
         _ => Some(Mode::AwakeOnly),
     }
 }
@@ -472,15 +476,33 @@ mod tests {
 
     #[test]
     fn mode_follows_sentry_case_hold_flag_and_switches() {
-        assert_eq!(mode(false, true, Some(1), true), None);
-        assert_eq!(mode(true, false, Some(1), true), None);
-        assert_eq!(mode(true, true, Some(1), true), HOLD);
-        assert_eq!(mode(true, true, Some(2), true), HOLD);
+        assert_eq!(mode(false, true, Some(1), true, false), None);
+        assert_eq!(mode(true, false, Some(1), true, false), None);
+        assert_eq!(mode(true, true, Some(1), true, false), HOLD);
+        assert_eq!(mode(true, true, Some(2), true, false), HOLD);
         // No hold flag (another provider, or the owner released it): no Sentry.
-        assert_eq!(mode(true, true, Some(1), false), Some(Mode::AwakeOnly));
+        assert_eq!(mode(true, true, Some(1), false, false), Some(Mode::AwakeOnly));
         // Case 3 never touches Sentry, flag or not.
-        assert_eq!(mode(true, true, Some(3), true), Some(Mode::AwakeOnly));
-        assert_eq!(mode(true, true, None, true), Some(Mode::AwakeOnly));
+        assert_eq!(mode(true, true, Some(3), true, false), Some(Mode::AwakeOnly));
+        assert_eq!(mode(true, true, None, true, false), Some(Mode::AwakeOnly));
+    }
+
+    #[test]
+    fn sentry_mates_hold_is_never_overridden_by_keep_awake() {
+        // A remote sentry-off holds Sentry off: keep-awake still keeps the car
+        // awake, but never plans EnableSentry.
+        for case in [Some(1), Some(2), Some(3), None] {
+            for flag in [false, true] {
+                assert_eq!(mode(true, true, case, flag, true), Some(Mode::AwakeOnly), "{case:?} {flag}");
+            }
+        }
+        assert_eq!(mode(false, true, Some(1), true, true), None);
+        let st = State::default();
+        let now = Instant::now();
+        assert_ne!(
+            plan(Some(Mode::AwakeOnly), false, Some(SentryMode::Off), false, now, &st),
+            Step::EnableSentry
+        );
     }
 
     #[test]

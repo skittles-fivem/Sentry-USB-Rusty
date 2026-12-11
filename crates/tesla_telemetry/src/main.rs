@@ -397,7 +397,9 @@ async fn main() -> Result<()> {
     // run/awake_start), letting keep-awake nudges reuse our warm
     // PersistentSession instead of stopping us to grab the radio.
     let (action_tx, mut action_rx) = mpsc::channel::<action_socket::ActionRequest>(8);
-    action_socket::spawn(action_tx);
+    // Car-control leases (Sentry Mate, docs/car-control-pi-design.md P3.1).
+    let (lease_tx, mut lease_rx) = mpsc::channel::<action_socket::LeaseRequest>(2);
+    action_socket::spawn(action_tx, lease_tx);
 
     let mut held_radio = false;
     // Consecutive Park polls; crossing PARK_CONFIRMATIONS_BEFORE_QUIET
@@ -529,6 +531,13 @@ async fn main() -> Result<()> {
                     &mut held_radio,
                     &mut ble_session,
                 ).await;
+            }
+            Some(lease) = lease_rx.recv() => {
+                // A car-control lease: serve only its ops until it ends; no
+                // tick runs meanwhile, so the API's Park-gate read and its
+                // send are never more than its own 2 s apart. A tick that
+                // came due waits until the lease ends.
+                handle_lease(lease, &mut held_radio, &mut ble_session, &mut action_rx).await;
             }
             _ = tokio::time::sleep_until(next_tick_at) => {
                 let (sleep, cfg) = tick(
@@ -795,6 +804,8 @@ async fn tick(
         cfg.keep_awake_enabled,
         cfg.sentry_case,
         lock::sentry_hold_requested(),
+        // Sentry Mate's remote sentry-off: never turn Sentry back on.
+        sentryusb_tesla_ble::carlink::carlink_sentry_hold_active(),
     );
     if keep_awake_mode.is_none() {
         *keep_awake_state = keep_awake::State::default();
@@ -2062,6 +2073,95 @@ async fn handle_action_request(
     let _ = req.reply.send(result);
 }
 
+/// Serve one car-control lease (`sentryusb-ble-action carlink-lease`): the
+/// same gates as [`handle_action_request`] (BLE enabled, VIN set, session
+/// started, radio lock), answered on the lease's first line, then
+/// `carlink::lease::serve_lines` until the lease ends.
+async fn handle_lease(
+    req: action_socket::LeaseRequest,
+    held_radio: &mut bool,
+    ble_session: &mut Option<sample_ble::SessionHandle>,
+    action_rx: &mut mpsc::Receiver<action_socket::ActionRequest>,
+) {
+    use sentryusb_tesla_ble::carlink::lease::{self, LeaseStart};
+    use tokio::io::AsyncWriteExt;
+    let action_socket::LeaseRequest { reader, mut writer } = req;
+    let refuse = |kind: &str, msg: String| LeaseStart::Err { kind: kind.into(), msg };
+    let start = 'gate: {
+        let cfg = match crate::config::BleConfig::load() {
+            Ok(c) => c,
+            Err(e) => break 'gate refuse("other", format!("load BLE config: {e}")),
+        };
+        if !cfg.enabled {
+            break 'gate refuse("ble_off", "BLE is disabled in settings".into());
+        }
+        if cfg.vin.is_empty() {
+            break 'gate refuse("no_vin", "TESLA_BLE_VIN not configured".into());
+        }
+        if let Err(e) = sample_ble::ensure_session_for(ble_session, &cfg.vin, Some(&cfg.adapter)) {
+            break 'gate refuse("no_key", format!("PersistentSession start failed: {e:#}"));
+        }
+        if !*held_radio {
+            match lock::try_acquire(OWNER) {
+                Ok(true) => {
+                    *held_radio = true;
+                    stop_ios_gatt().await;
+                }
+                Ok(false) => {
+                    break 'gate refuse("radio_busy", format!("radio held by {:?}", lock::current_owner()));
+                }
+                Err(e) => break 'gate refuse("radio_busy", format!("could not acquire radio lock: {e}")),
+            }
+        }
+        LeaseStart::Ok { via: "daemon".into() }
+    };
+    let ok = matches!(start, LeaseStart::Ok { .. });
+    let line = match serde_json::to_string(&start) {
+        Ok(l) => l + "\n",
+        Err(e) => {
+            warn!("carlink lease: could not encode the first line: {e}");
+            return;
+        }
+    };
+    if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() || !ok {
+        if !ok {
+            info!("carlink lease refused: {line}");
+        }
+        return;
+    }
+    let Some(handle) = ble_session.as_ref() else { return };
+    info!("carlink lease: started (no sampler tick until it ends)");
+    let started = Instant::now();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let serve = lease::serve_lines(reader, &mut writer, &handle.session, "daemon", lease::LIMITS, cancel);
+    let end = serve_answering_busy(serve, action_rx).await;
+    info!("carlink lease: ended after {}ms: {end:?}", started.elapsed().as_millis());
+}
+
+/// The daemon's answer to a one-line action request while a car-control
+/// lease holds the session.
+const LEASE_BUSY_MSG: &str = "busy: Sentry Mate car control is using the car, try again shortly";
+
+/// Run a lease to its end while answering every one-line action request that
+/// arrives meanwhile with an error at once. A lease can last minutes; a
+/// request queued behind it would wait past its client's timeout and then
+/// run anyway, after the client had given up (or gone to direct BLE).
+async fn serve_answering_busy<F: std::future::Future>(
+    serve: F,
+    action_rx: &mut mpsc::Receiver<action_socket::ActionRequest>,
+) -> F::Output {
+    tokio::pin!(serve);
+    loop {
+        tokio::select! {
+            end = &mut serve => return end,
+            Some(req) = action_rx.recv() => {
+                info!("action_socket: {} refused, a car-control lease is running", req.verb);
+                let _ = req.reply.send(Err(anyhow::anyhow!(LEASE_BUSY_MSG)));
+            }
+        }
+    }
+}
+
 /// Release our radio-lock entry. Called on radio-release transitions
 /// and SIGTERM.
 async fn release_radio() {
@@ -2077,6 +2177,21 @@ async fn release_radio() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn action_requests_during_a_lease_are_answered_busy_at_once() {
+        let (tx, mut rx) = mpsc::channel::<action_socket::ActionRequest>(8);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(action_socket::ActionRequest { verb: "sentry-ensure".into(), reply: reply_tx }).await.unwrap();
+        let lease = async {
+            // The reply must come while the lease is still running.
+            let r = tokio::time::timeout(Duration::from_secs(5), reply_rx).await.expect("answered during the lease");
+            r.expect("a reply")
+        };
+        let got = serve_answering_busy(lease, &mut rx).await;
+        let e = got.expect_err("refused");
+        assert!(e.to_string().starts_with("busy:"), "{e}");
+    }
 
     // `should_enter_quiet` is the gate's sleep decision. Quiet = "let the
     // car sleep"; permitted only when the car is parked or asleep AND

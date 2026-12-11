@@ -64,6 +64,8 @@ qrcodegen = "1.8"
 
 [dev-dependencies]
 tempfile = "3"
+# Paused time for the car-control executor tests (a simulated car).
+tokio = { workspace = true, features = ["test-util"] }
 # A self-signed broker certificate for the pinned-TLS MQTT test.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # Test-only ZIP reader for streaming-writer validation.

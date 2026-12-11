@@ -113,6 +113,96 @@ fn vcsec_refusal(payload: &[u8]) -> Option<String> {
     Some(format!("vehicle security: {detail}"))
 }
 
+/// How car control reads a decrypted command reply (P3.3). Unlike
+/// [`check_action_reply`], "already" reasons are kept apart, and a reply that
+/// cannot be decoded is not taken as OK.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyClass {
+    /// The car's answer.
+    Car(crate::carlink::lease::CarReply),
+    /// VCSEC `CommandStatus` OPERATIONSTATUS_WAIT: in progress, no final answer
+    /// (SPEC-Q86).
+    VcsecWait,
+    /// The bytes do not decode as this domain's reply.
+    Unreadable,
+}
+
+/// Classify one command reply of `domain` (never decoding one domain's reply as
+/// the other's).
+pub fn classify_reply(domain: crate::proto::universal_message::Domain, payload: &[u8]) -> ReplyClass {
+    use crate::carlink::lease::CarReply;
+    use crate::proto::universal_message::Domain;
+    use crate::proto::vcsec::{FromVcsecMessage, OperationStatusE, command_status, from_vcsec_message};
+    if domain != Domain::VehicleSecurity {
+        let Ok(resp) = Response::decode(payload) else {
+            return ReplyClass::Unreadable;
+        };
+        let Some(status) = resp.action_status else {
+            return ReplyClass::Car(CarReply::Ok);
+        };
+        if status.result == 0 {
+            return ReplyClass::Car(CarReply::Ok);
+        }
+        let reason = status
+            .result_reason
+            .and_then(|r| r.reason)
+            .map(|crate::proto::car_server::result_reason::Reason::PlainText(s)| s)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "no reason given".to_string());
+        return ReplyClass::Car(if is_already_done(&reason) {
+            CarReply::Already(reason)
+        } else {
+            CarReply::Refused(reason)
+        });
+    }
+    let Ok(msg) = FromVcsecMessage::decode(payload) else {
+        return ReplyClass::Unreadable;
+    };
+    let Some(from_vcsec_message::SubMessage::CommandStatus(status)) = msg.sub_message else {
+        return match msg.sub_message {
+            // An empty FromVCSECMessage is OK (vehicle-command reads a missing
+            // CommandStatus as OPERATIONSTATUS_OK).
+            None => ReplyClass::Car(CarReply::Ok),
+            // VCSEC's refusal (vehicle-command's NominalVCSECError, e.g.
+            // GENERICERROR_CLOSURES_OPEN): the car's answer, with its reason.
+            Some(from_vcsec_message::SubMessage::NominalError(e)) => {
+                let name = crate::proto::errors::GenericErrorE::try_from(e.generic_error)
+                    .map(|g| g.as_str_name().to_string())
+                    .unwrap_or_else(|_| format!("generic error {}", e.generic_error));
+                ReplyClass::Car(CarReply::Refused(format!("vehicle security: {name}")))
+            }
+            Some(_) => ReplyClass::Unreadable,
+        };
+    };
+    let error = OperationStatusE::OperationstatusError as i32;
+    let wait = OperationStatusE::OperationstatusWait as i32;
+    let whitelist_error = matches!(
+        &status.sub_message,
+        Some(command_status::SubMessage::WhitelistOperationStatus(w)) if w.operation_status == error
+    );
+    if status.operation_status == error || whitelist_error {
+        let detail = match status.sub_message {
+            Some(command_status::SubMessage::SignedMessageStatus(s)) => {
+                crate::proto::vcsec::SignedMessageInformationE::try_from(s.signed_message_information)
+                    .map(|e| e.as_str_name().to_ascii_lowercase())
+                    .unwrap_or_else(|_| format!("signed message status {}", s.signed_message_information))
+            }
+            Some(command_status::SubMessage::WhitelistOperationStatus(w)) => {
+                crate::proto::vcsec::WhitelistOperationInformationE::try_from(w.whitelist_operation_information)
+                    .map(|e| e.as_str_name().to_string())
+                    .unwrap_or_else(|_| format!("whitelist operation status {}", w.whitelist_operation_information))
+            }
+            None => "no reason given".to_string(),
+        };
+        return ReplyClass::Car(CarReply::Refused(format!("vehicle security: {detail}")));
+    }
+    if status.operation_status == wait {
+        return ReplyClass::VcsecWait;
+    }
+    ReplyClass::Car(CarReply::Ok)
+}
+
 /// Why a manual battery preconditioning start can't go ahead, from the
 /// car's own `ChargeState` flags (fields 731429/731430, numbers from
 /// @teslemetry/tesla-protocol 6.3.2, not yet confirmed on a car). Absent
@@ -220,6 +310,20 @@ pub fn parse_closures(payload: &[u8]) -> Result<ClosuresState> {
     parse_vehicle_data(payload)?
         .closures_state
         .context("response missing closures_state")
+}
+
+/// Decode a `state media` response.
+pub fn parse_media(payload: &[u8]) -> Result<crate::proto::car_server::MediaState> {
+    parse_vehicle_data(payload)?
+        .media_state
+        .context("response missing media_state")
+}
+
+/// Decode a `state software-update` response.
+pub fn parse_sw_update(payload: &[u8]) -> Result<crate::proto::car_server::SoftwareUpdateState> {
+    parse_vehicle_data(payload)?
+        .software_update_state
+        .context("response missing software_update_state")
 }
 
 /// Only an explicit Off reading means Sentry is disabled. Missing/unknown
@@ -366,5 +470,107 @@ mod refusal_tests {
             c.optional_manual_precon_status = Some(S::ManualPreconStatus(raw as i32));
             assert_eq!(manual_precon_status_token(&c), tok);
         }
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+    use crate::carlink::lease::CarReply;
+    use crate::proto::car_server::{ActionStatus, ResultReason, VehicleData, result_reason};
+    use crate::proto::universal_message::Domain;
+    use crate::proto::vcsec::{
+        CommandStatus, FromVcsecMessage, OperationStatusE, SignedMessageStatus, WhitelistOperationStatus,
+        command_status, from_vcsec_message,
+    };
+
+    fn reply(result: i32, reason: Option<&str>) -> Vec<u8> {
+        Response {
+            action_status: Some(ActionStatus {
+                result,
+                result_reason: reason.map(|r| ResultReason { reason: Some(result_reason::Reason::PlainText(r.into())) }),
+            }),
+            response_msg: None,
+        }
+        .encode_to_vec()
+    }
+
+    fn vcsec(op: OperationStatusE, sub: Option<command_status::SubMessage>) -> Vec<u8> {
+        FromVcsecMessage {
+            sub_message: Some(from_vcsec_message::SubMessage::CommandStatus(CommandStatus {
+                operation_status: op as i32,
+                sub_message: sub,
+            })),
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn infotainment_replies() {
+        let c = |b: &[u8]| classify_reply(Domain::Infotainment, b);
+        assert_eq!(c(&reply(0, None)), ReplyClass::Car(CarReply::Ok));
+        assert_eq!(c(&reply(0, Some("ignored"))), ReplyClass::Car(CarReply::Ok));
+        assert_eq!(c(&reply(1, Some(" low\nbattery "))), ReplyClass::Car(CarReply::Refused("low battery".into())));
+        assert_eq!(c(&reply(1, None)), ReplyClass::Car(CarReply::Refused("no reason given".into())));
+        for done in ["already_set", "already_started", "is_charging", "not_charging", "complete"] {
+            assert_eq!(c(&reply(1, Some(done))), ReplyClass::Car(CarReply::Already(done.into())), "{done}");
+        }
+        // No ActionStatus: OK (as vehicle-command reads it).
+        let no_status = Response { action_status: None, response_msg: Some(response::ResponseMsg::VehicleData(VehicleData::default())) };
+        assert_eq!(c(&no_status.encode_to_vec()), ReplyClass::Car(CarReply::Ok));
+        assert_eq!(c(b"\xff\xff not a proto"), ReplyClass::Unreadable);
+        // The old path keeps hiding "already" as success.
+        assert_eq!(check_action_reply(Domain::Infotainment, &reply(1, Some("already_set"))), None);
+    }
+
+    #[test]
+    fn vcsec_replies() {
+        let c = |b: &[u8]| classify_reply(Domain::VehicleSecurity, b);
+        assert_eq!(c(&vcsec(OperationStatusE::OperationstatusOk, None)), ReplyClass::Car(CarReply::Ok));
+        assert_eq!(c(&[]), ReplyClass::Car(CarReply::Ok));
+        assert_eq!(c(&vcsec(OperationStatusE::OperationstatusWait, None)), ReplyClass::VcsecWait);
+        assert_eq!(
+            c(&vcsec(
+                OperationStatusE::OperationstatusError,
+                Some(command_status::SubMessage::SignedMessageStatus(SignedMessageStatus { counter: 1, signed_message_information: 2 }))
+            )),
+            ReplyClass::Car(CarReply::Refused("vehicle security: signedmessage_information_fault_not_on_whitelist".into()))
+        );
+        let wl = |outer: OperationStatusE, inner: OperationStatusE| {
+            vcsec(
+                outer,
+                Some(command_status::SubMessage::WhitelistOperationStatus(WhitelistOperationStatus {
+                    whitelist_operation_information: 7,
+                    signer_of_operation: None,
+                    operation_status: inner as i32,
+                })),
+            )
+        };
+        let refused = ReplyClass::Car(CarReply::Refused(
+            "vehicle security: WHITELISTOPERATION_INFORMATION_NO_PERMISSION_TO_REMOVE".into(),
+        ));
+        assert_eq!(c(&wl(OperationStatusE::OperationstatusError, OperationStatusE::OperationstatusOk)), refused);
+        assert_eq!(c(&wl(OperationStatusE::OperationstatusOk, OperationStatusE::OperationstatusError)), refused);
+        assert_eq!(c(&wl(OperationStatusE::OperationstatusOk, OperationStatusE::OperationstatusOk)), ReplyClass::Car(CarReply::Ok));
+        // A VehicleStatus where a CommandStatus was expected is not an answer.
+        let status = FromVcsecMessage {
+            sub_message: Some(from_vcsec_message::SubMessage::VehicleStatus(Default::default())),
+        };
+        assert_eq!(c(&status.encode_to_vec()), ReplyClass::Unreadable);
+        assert_eq!(c(b"\xff\xff"), ReplyClass::Unreadable);
+        // A nominal error is VCSEC's refusal, with its reason.
+        let nominal = |g: i32| {
+            FromVcsecMessage {
+                sub_message: Some(from_vcsec_message::SubMessage::NominalError(crate::proto::errors::NominalError {
+                    generic_error: g,
+                })),
+            }
+            .encode_to_vec()
+        };
+        assert_eq!(
+            c(&nominal(crate::proto::errors::GenericErrorE::GenericerrorClosuresOpen as i32)),
+            ReplyClass::Car(CarReply::Refused("vehicle security: GENERICERROR_CLOSURES_OPEN".into()))
+        );
+        assert_eq!(c(&nominal(99)), ReplyClass::Car(CarReply::Refused("vehicle security: generic error 99".into())));
     }
 }

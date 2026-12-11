@@ -208,7 +208,9 @@ async fn a_session_is_needed_even_from_loopback() {
     assert_eq!(v["state"], "ok");
     assert!(v["paired"].is_null());
     assert_eq!(v["control_on"], false);
-    assert_eq!(v["verbs"], json!(["ping", "cancel", "log-sync", "rotate-key"]));
+    assert_eq!(v["verbs"], json!(crate::carlink::core::supported_verbs(&crate::carlink::verbs::CarFacts::default())));
+    assert_eq!(v["relock_s"], 60);
+    assert!(v["sentry_hold"].is_null());
     assert!(v["groups"].as_array().unwrap().iter().all(|g| g["on"] == false));
 }
 
@@ -338,6 +340,30 @@ async fn settings_round_trip_and_need_a_pairing_for_the_master_switch() {
     assert_eq!(v["control_on"], false);
     let (_, v) = pi.send(call("GET", "/api/carlink")).await;
     assert_eq!(v["opening_per_h"], 2);
+}
+
+#[tokio::test]
+async fn relock_seconds_and_the_sentry_hold_release() {
+    let pi = Pi::new();
+    let (_, v) = pi.send(call("GET", "/api/carlink")).await;
+    assert_eq!(v["relock_s"], 60);
+    for (n, ok) in [(30, true), (300, true), (29, false), (301, false)] {
+        let (s, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"relock_s": n}))).await;
+        assert_eq!(s == StatusCode::OK, ok, "{n}: {v}");
+        if ok {
+            assert_eq!(v["relock_s"], n);
+        }
+    }
+    let root = pi._dir.path().join("ctl");
+    crate::carlink::sidefx::write_hold(&root, "01ARZ3NDEKTSV4RRFFQ69G5FAV", T0).unwrap();
+    let (_, v) = pi.send(call("GET", "/api/carlink")).await;
+    assert_eq!(v["sentry_hold"]["since_ms"], T0);
+    let (s, _) = pi.send(call("POST", "/api/carlink/sentry-hold/release").json(json!({"confirm": false}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = pi.send(call("POST", "/api/carlink/sentry-hold/release").json(json!({"confirm": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["sentry_hold"].is_null());
+    assert!(!root.join("sentry-hold").exists());
 }
 
 #[tokio::test]

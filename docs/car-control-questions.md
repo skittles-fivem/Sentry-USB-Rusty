@@ -818,3 +818,393 @@ precondition schedules), `crates/tesla_ble/src/actions.rs` (wake rules).
 - **Proposal:** I.1: "A local reset is available when the state cannot be read; it is an unpair plus a reset of the
   switches."
 
+
+---
+
+Entries Q65 to Q85 come from piece 3 (the BLE executor and the car verbs, `docs/car-control-pi-design.md` P3).
+
+## Q65. What `attempts` counts
+
+- **Section:** D.6 ("`attempts` = BLE action sends made, 0 when none"), D.3, E.2.
+- **Issue:** not said whether the automatic wake before an `if-asleep` verb is an "action send", nor whether a send
+  the car answered with "session stale, retry" (a SessionInfo refresh) or WAIT counts.
+- **What the Pi does:** counts every frame of the verb's own action that was written to the car (answered OK,
+  refused, answered "not executed", or unanswered). The automatic wake is not counted (`woke:true` reports it); for
+  the `wake` verb its wake sends are the action and are counted. A send stopped before the write (deadline, stale
+  gate read, cancel, no connection) is not counted.
+- **Proposal:** D.6: "`attempts` counts the verb's own action frames written to the car; the automatic wake is
+  reported by `woke`, not counted."
+
+## Q66. Which failures are retried, and how often
+
+- **Section:** I.5 ("retries only while the deadline allows"), D.3, E.2 ("re-run before every retry").
+- **Issue:** the spec bounds retries by the deadline only. Resending after an unanswered send can run a command
+  twice (two honks, two HomeLink presses, a media toggle undone, a PIN attempt burned, a software update moved). It
+  also does not say which car answers mean "not run".
+- **What the Pi does (conservative):** at most 3 action sends per command. A send the car answered as not run
+  (SessionInfo refresh, OPERATIONSTATUS_WAIT, MessageFault BUSY, TIMEOUT, INVALID_SIGNATURE,
+  INVALID_TOKEN_OR_COUNTER, INTERNAL, INCORRECT_EPOCH, TIME_EXPIRED, REPEATED_COUNTER) or that never reached the car is
+  retried for every verb. A send with no usable answer is retried only for verbs where a second identical command
+  cannot do more than the first (lock, unlock, explicit open/close/stop, set-to-value verbs, on/off verbs); `honk`,
+  `flash`, `homelink`, `media-*`, `volume` with `delta`, the PIN verbs, `valet-*`, `pin-to-drive*`,
+  `sw-update-schedule`, `remote-start` and `auto-secure` end `failed` (`timeout` or `ble_error`, "it may have
+  happened"). Any other MessageFault is the car's refusal (`car_refused`, "fault <n>: <name>"). Every retry waits 1 s
+  (400 ms after a WAIT) and re-runs the gate.
+- **Proposal:** I.5: state the cap, the "not run" answers and the verbs that are never resent after an unanswered
+  send.
+
+## Q67. `already`: is the command still sent?
+
+- **Section:** D.6 (`done`/`already`: "`before` was the target"), I.5 order.
+- **Issue:** not said whether the Pi skips the send when `before` already shows the target, or sends anyway.
+- **What the Pi does:** always sends (the I.5 order has no skip step, and the car's own answer decides `done`); the
+  code is `already` when `before` equals the verb's target on every target key, or when the car answered with an
+  "already" reason that fits the verb (any reason containing "already", `is_charging` on a `charge-start`,
+  `not_charging` on a `charge-stop`; see Q95: `complete` is not one). The one exception
+  is `wake`: a car BCS reports awake gets `done`/`already` with nothing sent, because waking an awake car does nothing.
+- **Proposal:** D.6: "`already` reports the state; it never skips the send (except `wake`)."
+
+## Q68. `cancel` after a send the car accepted
+
+- **Section:** I.5 ("Return `cancelled` for the in-flight command"), G.5 ("A late `done` from the Pi is still
+  stored").
+- **Issue:** a cancel can arrive while the action's only send is on the air or already answered OK. Reporting
+  `cancelled` then would say a command that ran did not.
+- **What the Pi does:** the cancel flag stops every later send (a retry, the action after a wake) and the command
+  then ends `cancelled`. A command whose send the car already answered OK ends `done`; one whose send is unanswered
+  ends with that send's outcome.
+- **Proposal:** I.5: "`cancelled` means no further send was made; a command the car already ran reports `done`."
+
+## Q69. A failed drive read right after a wake
+
+- **Section:** E.2 step 3 ("A failed read refuses with `gear_unknown`").
+- **Issue:** the infotainment computer often misses its first reply for a few seconds after reporting AWAKE, so the
+  gate's first GVD.Drive read after a wake can time out, and every woken command would be refused `gear_unknown`.
+- **What the Pi does:** within 5 s after a wake, a drive read that failed for lack of a reply (connect or timeout)
+  is made once more after 1 s if the deadline allows; a second failure refuses `gear_unknown`. The gate never passes
+  on a missing read.
+- **Proposal:** E.2 step 3: allow one re-read of a failed read before refusing.
+
+## Q70. Which `speed` the gate reads
+
+- **Section:** E.2 step 2 (`SNA`/`Invalid`/absent pass "only if `speed` is absent or 0").
+- **Issue:** `DriveState` has `speed` (uint32, field 102) and `speed_float` (field 106). A car may send only the
+  float, and a slow car can round to 0.
+- **What the Pi does:** uses field 102 when present, otherwise field 106 rounded away from zero (any non-zero float is
+  at least 1), so a moving car never reads as 0.
+- **Proposal:** E.2: name the field and the rounding.
+
+## Q71. `charge-cable-unlatch`: the message and "plugged in"
+
+- **Section:** E.3 (`charge-cable-unlatch`, P1, "the Pi requires plugged in (GVD.Charge) else `precondition`").
+- **Issue:** the row says the Pi already has the verb (P1); it does not. The BLE protocol has no unlatch message: Tesla
+  documents the charge-port-open command as also releasing a plugged-in cable. "Plugged in" is not defined.
+- **What the Pi does:** sends `ChargePortDoorOpen` (VA#62) only after a GVD.Charge read for this command shows
+  `charging_state` NoPower, Starting, Charging, Complete, Stopped or Calibrating; Disconnected, Unknown or an
+  unreadable state refuses `precondition`. The `after` value `cable_latched` (from `charge_port_latch`) shows whether it
+  worked.
+- **Proposal:** E.3: name the message and the plugged-in rule, and change the phase to P2.
+
+## Q72. `door-open` / `door-close`: which door is `fl`
+
+- **Section:** E.3 (`door` ∈ fl,fr,rl,rr), D.7 (`doors_open` bit 0 fl … bit 3 rr).
+- **Issue:** VCSEC names the doors `frontDriverDoor`, `frontPassengerDoor`, `rearDriverDoor`, `rearPassengerDoor`. On
+  a right-hand-drive car the driver's door is front right, so a fixed fl = driver mapping opens the wrong door there,
+  and BLE gives the Pi no reliable way to know the drive side.
+- **What the Pi does (conservative):** `door-open` and `door-close` are not supported by this build (absent from
+  `verbs`, refused `unknown_verb`). For `doors_open` (status and `auto-secure`) it uses driver = left (bit 0
+  `frontDriverDoor`, 1 `frontPassengerDoor`, 2 `rearDriverDoor`, 3 `rearPassengerDoor`); the relock watch counts any
+  open door, so the mapping does not matter there.
+- **Proposal:** E.3/D.7: use `driver_front`, `passenger_front`, `driver_rear`, `passenger_rear` (the car's own names)
+  for the arg and the bitmask.
+
+## Q73. `key-add`: form factor and the card tap
+
+- **Section:** E.3 (`key-add`: `pub`, `role`; "needs a key-card tap in the car"), I.5.
+- **Issue:** the whitelist message needs a key form factor (`KeyMetadata.keyFormFactor`), which the args do not carry.
+  Two flows exist: a signed `addKeyToWhitelistAndAddPermissions` from the Pi's owner key, and the unsigned add-key
+  request that waits for a card tap; the row says a tap is needed but not which flow, nor how long the Pi waits (the
+  tap can take longer than the 90 s window, and the car answers WAIT meanwhile).
+- **What the Pi does:** not supported by this build (refused `unknown_verb`, absent from `verbs`).
+- **Proposal:** E.3: add `form` ∈ ios_device, android_device, cloud_key (the Pi's own pairing uses cloud_key), name the
+  flow, and say whether `done` means "request delivered" or "key enrolled".
+
+## Q74. `key-temporary`: which role
+
+- **Section:** E.3 (`key-temporary`: `pub`, `seconds`).
+- **Issue:** `addImpermanentKey` carries a `PermissionChange` with `keyRole`; the args have no role, and the same
+  form-factor question as Q73 applies.
+- **What the Pi does:** not supported by this build.
+- **Proposal:** E.3: add `role` (driver, charging_manager, vehicle_monitor) and `form` to the args.
+
+## Q75. `key-remove`: "SM's listed owner keys"
+
+- **Section:** E.3 (`key-remove`: "The Pi refuses its own key and SM's listed owner keys (`precondition`)").
+- **Issue:** the Pi has no list of SM's owner keys.
+- **What the Pi does (conservative):** reads the car's whitelist over VCSEC (GET_WHITELIST_INFO, then
+  GET_WHITELIST_ENTRY_INFO per slot) for this command and refuses `precondition` when the key is the Pi's own BLE
+  key, its role on the car is not one known not to be an owner key (see Q93), it is not on the whitelist, or the
+  whitelist cannot be read.
+- **Proposal:** E.3: "refuses its own key and any key whose role on the car is owner or fleet manager".
+
+## Q76. `nearby-chargers`: where the answer goes
+
+- **Section:** E.3 (`nearby-chargers`: `count`, `radius_km`; state keys "—"; confirm "reply only"), D.6.
+- **Issue:** D.6 has no field that can carry a list of chargers (`msg` is 200 characters of text, `after` only bool,
+  integer and short enum values), and the car's `GetNearbyChargingSites.radius` does not say its unit.
+- **What the Pi does:** not supported by this build.
+- **Proposal:** add a D.6 field for the reply (or drop the verb from v1) and name the radius unit.
+
+## Q77. `auto-secure`: how the Pi knows the car is a Model X
+
+- **Section:** E.3 (`auto-secure`: "Model X only; Pi refuses `unknown_verb` on others").
+- **Issue:** the Pi learns nothing about the model over BLE.
+- **What the Pi does:** treats the car as a Model X when the 4th character of its configured VIN (`TESLA_BLE_VIN`) is
+  `X`; otherwise `auto-secure` is unsupported (absent from `verbs`, `unknown_verb`).
+- **Proposal:** E.3: state the VIN rule.
+
+## Q78. `battery-precondition`: which message
+
+- **Section:** E.3 (`battery-precondition`, `on`, P1, confirm `UI_batteryPreconditioningRequest`).
+- **Issue:** the Pi has two candidates: manual battery preconditioning (`ManualPreconditioningAction`, VA#731429, the
+  Pi's `manual-precondition-start/stop`) and max preconditioning (`HvacSetPreconditioningMaxAction`, VA#12), which is
+  already `defrost-max`.
+- **What the Pi does:** `ManualPreconditioningAction` start/stop; `precond_on` from `ChargeState.manual_precon_status`
+  (Heating, KeepHot → true; Idle → false). The car refuses it on software before 2026.44 (`car_refused`).
+- **Proposal:** E.3: name the message.
+
+## Q79. State keys with no BLE source, and the value encodings
+
+- **Section:** D.6 (`before`/`after` values), E.3 state keys.
+- **Issue:** `guest_on`, `keep_acc`, `low_power` and `p2d_on` are not in any vehicle-data reply the BLE protocol
+  offers (`VehicleData` has no `VehicleState`, and there is no pin-to-drive, low-power or keep-accessory field).
+  Several other keys need a mapping the spec does not give.
+- **What the Pi does:** those four are always `null`. Mappings: closures (`frunk_open`, `trunk_open`, `tonneau_open`,
+  `charge_port_open`, `doors_open`) are open for OPEN, AJAR, OPENING, CLOSING and `null` for UNKNOWN or FAILED_UNLATCH
+  (a field the car leaves out decodes as CLOSED, proto3's default); `defrost_on` is `defrost_mode == Max`; `keeper`
+  maps Off/On/Dog/Party to off/keep/dog/camp; `cop` is off/on/fan_only; `set_dc` is the driver setpoint ×10;
+  `limit_mph` and `volume` (×10) are rounded; `windows_open` is true when any window is open; `update_state` is
+  installing/scheduled/available/wifi_wait/downloading; `charging` is true for Starting and Charging;
+  `charge_port_open` comes from BCS, not GVD.Charge.
+- **Proposal:** E.3: list the value of each state key, and drop the four keys or mark them "not readable over BLE".
+
+## Q80. `manual_override` in the climate messages
+
+- **Section:** E.3 (`climate-*`, `defrost-max`, `climate-keeper`, `bioweapon-mode`).
+- **Issue:** these messages carry a `manual_override` flag the args do not set.
+- **What the Pi does:** always `false`, as the Pi's existing climate and defrost commands do (the Tesla app's
+  behaviour).
+- **Proposal:** E.3: "`manual_override` is always false".
+
+## Q81. Auto-relock details
+
+- **Section:** I.6 (auto-relock), I.7 (local settings).
+- **Issue:** not said: what "respects the local master switch and cancel" does to a running watch; whether a failed
+  relock is retried; what happens when BCS cannot be read when the window ends; where "the car leaves P" is read; where
+  the 30..300 s setting lives; whether a watch survives a Pi restart.
+- **What the Pi does:** master off, unpair, or a `cancel` naming the unlock's id (or `all`) end the watch with no lock
+  sent (the `kill` entry records it). At the end of the window an unreadable BCS does not stop the lock. A lock that
+  gets no answer or a "not run" answer is resent every 2 s for at most 30 s; one `relock` entry records the outcome.
+  "Leaves P" is a GVD.Drive reading (made only while BCS says awake) or the telemetry gate file (≤ 10 s old) showing
+  R, N or D. BCS reading locked also ends the watch. The seconds are a Pi setting (`relock_s`, default 60), not in
+  SM's status. A restart no longer ends the watch (Q98).
+- **Proposal:** I.6: state each of these, especially whether master off and cancel should leave an unlocked car
+  unlocked.
+
+## Q82. Remote-start re-lock details
+
+- **Section:** I.6 ("if CAN or GVD does not show D within 120 s, send `lock` again and log it").
+- **Issue:** the Pi has no CAN; not said whether this lock passes the Park gate, how it is logged, or what ends it.
+- **What the Pi does:** GVD.Drive every 5 s (and the gate file); D ends the watch. At 120 s it sends RKE LOCK without
+  the Park gate (I.6: side effects that send only `lock` skip it), with the relock retry rule (Q81), and writes a
+  `relock` entry with the remote-start's id. Master off, unpair or a cancel naming it end the watch.
+- **Proposal:** I.6: say the entry kind and that the gate is skipped.
+
+## Q83. The Sentry hold
+
+- **Section:** I.6 (Sentry hold), E.3 (`sentry-off`: "sets the persistent Pi hold").
+- **Issue:** not said: when the hold is written (before or after the car's answer); what happens to it when the
+  command fails; whether only Sentry Mate's `sentry-on` clears it; whether keep-awake's own start (which turns Sentry
+  on for SENTRY_CASE 1/2) must respect it; how a clear is logged (D.8 has no kind for it).
+- **What the Pi does:** writes the hold after the gate passed and before the first send (so keep-awake cannot turn
+  Sentry back on in between), and removes the existing keep-awake flag as every SentryUSB `sentry-off` does. It removes
+  the hold again when nothing was sent or the car refused, but only a hold this command wrote (Q91); any other outcome
+  keeps it. Only Sentry Mate's `sentry-on`
+  (`done`), the Pi page and a reading of R/N/D clear it. While it exists, keep-awake's start sends no `sentry-on` and
+  keeps the car awake as SENTRY_CASE 3 does, the daemon's in-band hold and `sentry-ensure` send nothing. A clear is
+  logged locally only.
+- **Proposal:** I.6: state each rule; add a D.8 kind (`hold`) if SM wants the clears in the chain.
+
+## Q84. Where `before` and `after` come from
+
+- **Section:** I.5 ("`before` read, then `send_checked` …, then `after` read (BCS or GVD per verb)").
+- **Issue:** the order of the `before` read against the wake and the gate, which reply each key comes from, and
+  whether `after` is read when the command did not end `done` are not said.
+- **What the Pi does:** wake → `before` → gate → send(s) → `after`. Lock and closure keys (and `charge_port_open`) come
+  from BCS, everything else from the GVD sub-state of P3.2. `after` is read whenever at least one action frame was
+  sent, whatever the final, so SM sees the state after a timeout too.
+- **Proposal:** I.5: state the order and the source per key.
+
+## Q85. The Pi's own BLE health before a command
+
+- **Section:** D.6 failure codes, I.5.
+- **Issue:** the Pi's other controls (Home Assistant, the dashboard) refuse at once when the BLE health check fails or
+  no BLE key is paired; the spec does not say what car control does.
+- **What the Pi does:** checks the health gate of the Pi's wake-capable controls (climate, charge limit) before
+  opening a BLE lease: no key → `failed`/`no_session`; a failing health check or no BLE service → `failed`/`ble_down`.
+  Nothing is sent to the car. That gate passes the quiet "delayed" and "idle" states (a parked car polled every few
+  minutes, a sleeping car) and still blocks faults, a needed re-pair and keep-awake/archive radio pauses; the strict
+  gate of the other controls (an authenticated reply within 60 s) would refuse `wake` and every command to a sleeping
+  car (the E.2 asleep-VCSEC path could never run). The status `ble: connected` follows the same gate.
+- **Proposal:** D.6: map these two cases to `no_session` and `ble_down`.
+
+## Q86. A VCSEC `CommandStatus` of OPERATIONSTATUS_WAIT
+
+- **Section:** D.6 ("the car's answer decides"), I.5 (retries), E.2.
+- **Issue:** a VCSEC command (lock, unlock, closures, `remote-start`, `auto-secure`, `key-remove`) can be answered
+  with `CommandStatus.operationStatus = WAIT`. The spec does not say whether that means "done", "not run, resend" or
+  "still running". The Pi's other controls count it as success; Tesla's vehicle-command resends after it.
+- **What the Pi does (conservative):** a WAIT is not an OK reply, so it is never `done`. It is classed as "sent, no
+  usable answer" (`Unknown`): resent only for verbs where a second identical command cannot do more than the first
+  (P3.2 Rep `S`), never for `remote-start` or `auto-secure`, which end `failed`/`ble_error` ("it may have happened").
+  The routable-level OPERATIONSTATUS_WAIT (a status-only reply) stays "not run" (Q66).
+- **Proposal:** I.5: say how a VCSEC WAIT is read.
+
+## Q87. A damaged Sentry hold file
+
+- **Section:** I.6 (Sentry hold).
+- **Issue:** the hold file is JSON (`{"v":1,"set_ms":…,"id":…}`); not said what keep-awake does when it exists but
+  does not parse (a power cut mid-write, a manual edit).
+- **What the Pi does (conservative):** the hold is in effect while the file exists at all (or cannot be checked);
+  only a missing file releases it, so a damaged file never lets keep-awake turn Sentry back on. The Pi page's release
+  button removes it.
+- **Proposal:** I.6: "the hold is the file's presence".
+
+## Q88. The `wake` verb when BCS cannot tell whether the car sleeps
+
+- **Section:** E.3 `wake`, D.6 `already`.
+- **Issue:** BCS `vehicleSleepStatus` can be UNKNOWN. The `wake` row only says an awake car is `already`.
+- **What the Pi does:** only a BCS reading of AWAKE gives `done`/`already` with nothing sent; ASLEEP or UNKNOWN sends
+  the wake (it is what was asked, and a wake cannot do more than wake), then polls until AWAKE. `before.asleep` is
+  `null` for UNKNOWN.
+- **Proposal:** E.3: "`already` only when BCS reports AWAKE".
+
+## Q89. What the three-send cap counts
+
+- **Section:** I.5 (retries), D.6 `attempts`.
+- **Issue:** Q66 caps an action at three sends. A send can also end with nothing written: the connect or handshake
+  failed (`NotSent::Connect`/`Handshake`), or the session refused to write because the gate read went stale or the
+  deadline came near (`NotSent::Guard`). Not said whether these use the cap.
+- **What the Pi does:** connect and handshake failures count towards the three tries (so a car out of range ends
+  `failed`/`ble_down` or `no_session`, not `expired`), but not towards `attempts` (nothing was written). A guard
+  refusal is not a try: the executor reads afresh and asks the gate again, at most three times, then ends
+  `failed`/`ble_error`. When the cap ends a command after "not run" answers, the code is `ble_error` with the car's
+  words.
+- **Proposal:** I.5: name the outcomes the cap counts.
+
+## Q90. The relock entry when the lock could not be sent, and a cancelled command's watch
+
+- **Section:** I.6 (auto-relock, remote-start re-lock), D.8 `relock`.
+- **Issue:** I.6 logs `relock` for a lock the Pi sent. Not said: (a) a relock that could not reach the car for its
+  whole 30 s retry window; (b) a car answer "already locked" to the relock; (c) whether an `unlock` that ended `done`
+  after its `cancel` arrived (Q68) starts the watch.
+- **What the Pi does:** (a) logs `relock {status: failed, code: ble_down}` (or `timeout`/`ble_error`/`no_session`), so
+  the owner sees the car was not locked again; (b) logs `done`/`ok`; (c) starts no watch: the cancel named the
+  unlock's id, and I.6 says a cancel naming it ends the watch. A watch stopped by master off, unpair or cancel after
+  a lock was written but not confirmed logs `failed` with the last code.
+- **Proposal:** I.6: list the `relock` outcomes.
+
+Entries Q91 to Q98 come from the review of piece 3.
+
+## Q91. Which Sentry hold a `sentry-off` that was not run removes
+
+- **Section:** I.6 (Sentry hold: "only `sentry-on`, the Pi UI or leaving P clear it"), Q83.
+- **Issue:** Q83 removes the hold again when the `sentry-off` sent nothing or the car refused it. A hold from an
+  earlier `sentry-off` that worked can already be there; I.6 gives no rule that lets a later, failed `sentry-off`
+  remove it, and doing so lets keep-awake turn Sentry back on although Sentry Mate turned it off.
+- **What the Pi does (conservative):** a `sentry-off` writes the hold only when there is none (an existing hold keeps
+  its id and `set_ms`), and removes it after "not run" only when the file's id is its own. A hold that cannot be
+  written ends the command `failed`/`internal` with nothing sent, and keep-awake's own flag is left alone.
+- **Proposal:** I.6: "a failed `sentry-off` never removes a hold an earlier one set".
+
+## Q92. Which readings count as "the car left P", and the relock's last check
+
+- **Section:** I.6 (auto-relock ends when "the car leaves P"; the hold clears when the car leaves P), owner rule
+  "never from cached data".
+- **Issue:** the telemetry gate file is accepted by age alone (≤ 10 s for a watch, ≤ 30 s for the hold), so a
+  reading made before the unlock or the `sentry-off` (the car was just parked) ended the watch or cleared the hold.
+  I.6 also does not say whether the relock's retries (Q81) re-check the end conditions.
+- **What the Pi does:** a gate-file reading counts only when it was made after the watch started (for the hold: after
+  its `set_ms`); any such reading of R/N/D ends the watch (or clears the hold), even if a later poll reads P again. The
+  relock reads BCS (and the drive state when awake) on the same lease right before every lock try, and stops with no
+  send when a door, the trunk or the frunk is open, someone is in the car, or the car left P; a reading of locked
+  then ends it (`done`/`ok` if a lock was written before, nothing logged otherwise). An unreadable BCS still does not
+  stop the lock (Q81).
+- **Proposal:** I.6: "only readings made after the unlock count; every relock send is preceded by a fresh check".
+
+## Q93. `key-remove`: which roles are removable
+
+- **Section:** E.3 (`key-remove`), Q75.
+- **Issue:** the whitelist entry's `keyRole` is a proto3 enum: a car that leaves it out reports ROLE_NONE (0), so
+  "refuse OWNER and FM" lets an owner key whose role the car does not report be removed. SERVICE (1) and role numbers
+  this build does not know are not owner-free either.
+- **What the Pi does (conservative):** removes only keys whose role on the car is DRIVER (3), VEHICLE_MONITOR (5),
+  CHARGING_MANAGER (6) or GUEST (8); every other value (NONE, SERVICE, OWNER, FM, unknown) is refused `precondition`
+  ("the car does not report this key as a non-owner key", or "an owner key cannot be removed").
+- **Proposal:** E.3: list the removable roles.
+
+## Q94. Waking the car for an action that cannot be sent in time
+
+- **Section:** D.3 (before every BLE send, the wake included, `now + est_ms ≤ exec_deadline_ms`), E.2 step 1.
+- **Issue:** D.3 checks the wake against its own estimate (3000 ms). With less time left than the action's estimate
+  (5000 ms for an infotainment verb), the Pi already knows the action cannot be sent, but the wake check passes and the
+  car is woken for nothing.
+- **What the Pi does (conservative):** the automatic wake is sent only when `now + max(3000, est_ms(verb)) ≤
+  exec_deadline_ms`; otherwise the command ends `expired` with `woke:false` and nothing sent.
+- **Proposal:** D.3: "an automatic wake is sent only when the action itself still fits the deadline".
+
+## Q95. Which car reasons mean "already"
+
+- **Section:** D.6 (`done`/`already`: "`before` was the target"), Q67.
+- **Issue:** the infotainment refusal reasons `is_charging`, `not_charging` and `complete` were taken as "already" for
+  every verb. `charge-start` on a car whose charge is complete is answered `complete`: reporting `done`/`already` says
+  the car is charging when it is not, and `is_charging` or `not_charging` given for another verb is not that verb's
+  target at all.
+- **What the Pi does (conservative):** a reason containing "already" is `already` for any verb; `is_charging` only for
+  `charge-start`; `not_charging` only for `charge-stop`; anything else (`complete` included) is `refused`/`car_refused`
+  with the car's words. The car's words are kept in `msg` for `already` too. A VCSEC `NominalError` (for example
+  GENERICERROR_CLOSURES_OPEN) is the car's refusal (`car_refused`, "vehicle security: GENERICERROR_…"), not an
+  unreadable reply.
+- **Proposal:** D.6/E.3: list the "already" reasons per verb.
+
+## Q96. A late `cancel` of a `remote-start` the car ran
+
+- **Section:** I.6 (remote-start re-lock), Q68, Q90 (c).
+- **Issue:** Q90 (c) starts no relock watch for an `unlock` whose `cancel` arrived after the car ran it. Not said
+  whether the same holds for `remote-start`, where the watch is the re-lock after a drive-enabled start.
+- **What the Pi does (conservative):** a `remote-start` that ends `done` always starts its 120 s re-lock watch, also
+  after a late `cancel` naming it (the start cannot be undone, the re-lock keeps the car secured). Master off and
+  unpair still keep any watch from starting (G.5: no BLE send then).
+- **Proposal:** I.6: say whether a late cancel drops the re-lock.
+
+## Q97. "A lock arrives" and the auto-relock
+
+- **Section:** I.6 (auto-relock: the watch ends when "a lock arrives").
+- **Issue:** read as "a `lock` was accepted", the watch ends before that lock runs; a lock that then fails (gate,
+  deadline, the car's refusal, Bluetooth) leaves the car unlocked with no relock.
+- **What the Pi does (conservative):** the unlock watch ends when a `lock` from Sentry Mate ends `done` (or when a poll
+  reads the car locked); an accepted lock that fails leaves the watch running.
+- **Proposal:** I.6: "a lock that succeeds".
+
+## Q98. Auto-relock across a restart of the Pi's service
+
+- **Section:** I.6 (auto-relock, remote-start re-lock), Q81 ("a restart ends the watch").
+- **Issue:** Q81 let a restart (self-update, crash) end the watch, which leaves the car unlocked against the owner's
+  rule "lock again if no door opens within 60 s".
+- **What the Pi does:** before the `unlock` (or `remote-start`) is sent it saves a record (id, kind) in the control
+  folder; when the watch starts the record gets the window's end; it is removed when the watch ends, or when the
+  command ends without starting one. At service start a record resumes its watch for what is left of the window (a
+  whole window when the command was cut off mid-way), with the usual end conditions and the usual `relock` entry, and
+  only while the master switch is on and the Pi is paired (otherwise the record is dropped and a warning logged). A
+  record that cannot be saved ends the command `failed`/`internal` with nothing sent.
+- **Proposal:** I.6: "watches survive a restart of the Pi's service".

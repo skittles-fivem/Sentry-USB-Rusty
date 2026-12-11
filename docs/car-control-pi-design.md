@@ -924,3 +924,720 @@ pub(crate) fn has_session(auth: &AuthState, req: &Request) -> bool;         // a
    like `HomeAssistantConnections` does. Vitest: the login-required state; Save disabled until the fingerprint box
    is ticked; the replace box on a re-pair; the B.6 text present verbatim; group switches disabled while the master
    is off; the area list (now ten) and `uiActions` tests updated.
+
+---
+
+# Car control on the Pi: piece 3, the BLE executor and the car verbs
+
+Piece 3 makes the Pi run Sentry Mate's car verbs: every E.3 row except the S rows (`sched-*`, `warmup-*`, piece 4)
+and the four system rows (piece 2). It adds typed command builders and reads to `crates/tesla_ble` (build step
+**B1**) and the serial executor, the Park gate, the result fields and the I.6 side effects to
+`crates/api/src/carlink` (build step **B2**).
+
+Spec sections used: D.3 (deadline, `est_ms`), D.6 (`before`, `after`, `attempts`, `woke`, `took_ms`, codes), E (all),
+G.5 (local switch off), I.4 to I.6, K.1 (Park gate). New questions: Q65 to Q85 in `docs/car-control-questions.md`;
+code that implements them carries `// SPEC-Q<n>`.
+
+Owner rules that shape everything below (none may be weakened by an implementation choice):
+
+- **Park, fresh.** Every verb except `wake` runs only when the E.2 gate passes on reads made for this command:
+  the BCS read (and the GVD.Drive read when the car is awake) finished at most 2 s before **each** BLE action send,
+  the GVD read started after `accepted`, and the gate runs again before every retry. Never cached data: not the
+  telemetry gate file, not the status cache, not a read from an earlier attempt that has gone stale.
+- **Deadline.** No BLE send (the wake, the action, any retry) starts unless `now + est_ms ≤ exec_deadline_ms`
+  (3000 VCSEC, 5000 infotainment). The check is repeated inside the BLE session task right before the frame is
+  written, so a slow reconnect or handshake cannot carry a send past it.
+- **The car's answer decides.** Every send's reply is decoded and classified; a refusal is `refused`/`car_refused`
+  with the car's own reason. Nothing is reported `done` without an OK reply.
+- **Closures** are explicit OPEN(3), CLOSE(4) or STOP(2). There is no way to build MOVE(1).
+- **BLOCK verbs are unreachable**: not in the registry (piece 1), and no builder exists for their messages
+  (`EraseUserDataAction` VA#72, VA#79, VA#89, `removeAllImpermanentKeys` WL.16, ROLE_OWNER/ROLE_FM key adds, MOVE).
+  The IPC protocol carries a typed command, never raw protobuf bytes, so the daemon cannot be asked for them either.
+- **Auto-relock** 60 s after `unlock` (owner setting 30..=300 s); **remote-start re-lock** after 120 s without D.
+- **Sentry hold**: a remote `sentry-off` writes a persistent hold that keep-awake's `sentry-ensure`, the daemon's
+  in-band hold and `run/awake_start` respect.
+- **Off by default.** Nothing changes for an owner who has not paired, turned the master switch on and turned a
+  group on. The relock and the hold only ever follow a command the owner allowed.
+
+## P3.1 Where it runs
+
+The BLE adapter, the radio lock and the warm `PersistentSession` belong to the telemetry daemon. Every existing
+command reaches the car the same way: the API runs `/root/bin/sentryusb-ble-action <verb>`, which sends one line to
+the daemon's socket `/tmp/sentryusb-telemetry.sock` (fast path) or, when no daemon listens, opens its own
+`PersistentSession` (direct fallback). Piece 3 keeps that route and that ownership:
+
+```
+SM ──MQTT──▶ api: carlink Service ─▶ Core (check, sign, log)        state, signing, log, timers: api process
+                     │ Out::Run(job)
+                     ▼
+              exec::run (tokio task, serial, depth 1)  ── Park gate (sentryusb_carlink::park), deadline,
+                     │ CarPort (JSON lines)                retries, before/after, side effects
+                     ▼
+   /root/bin/sentryusb-ble-action carlink-lease   (child process, stdin/stdout)
+          │ socket up?  yes ─▶ "carlink-lease\n" on /tmp/sentryusb-telemetry.sock ─▶ daemon main loop
+          │             no  ─▶ own PersistentSession (direct, same code)
+          ▼
+   tesla_ble::carlink::lease::serve_op(session, op)   ◀── the only code that touches BLE for carlink
+```
+
+**Why a lease.** The gate read and the send must be at most 2 s apart. The daemon serves the socket from its main
+`select!`, between sampler ticks that can last many seconds, so a gate read and a send made as two separate IPC
+requests could have a whole tick between them. A **lease** is one IPC connection during which the daemon's main loop
+serves only that connection's operations, one after another, and runs no tick; it ends on `bye`, on EOF, after 10 s
+without an operation, or after 150 s in all. The executor holds one lease for a whole command (before read, wake,
+gate reads, sends, after read). The gate decision itself stays in the API (`sentryusb_carlink::park::gate`, the code
+the piece 1 vectors test); the daemon never decides whether a command may run, it only reads and sends.
+
+The session task makes the last check: the `send` and `wake` operations carry `not_after` (absolute
+`CLOCK_MONOTONIC` ms) and the lease's cancel flag, and `PersistentSession` refuses to write the frame when either says
+no (P3.3). The executor sets `not_after = min(gate_finished + 2000, deadline_mono − est_ms)`, so neither the
+freshness rule nor the deadline can be broken by a reconnect, a handshake or a queued keepalive.
+
+A lease holds the telemetry loop for at most a command's window plus its after-read (≤ 105 s for the 90 s rows, in
+practice a few seconds). The relock watcher uses short leases (one BCS read, or one read plus one send) so telemetry
+runs between its polls.
+
+## P3.2 The verb map
+
+Legend. **Dom**: V = VCSEC (`Domain::VehicleSecurity`, `est_ms` 3000, works asleep), I = infotainment
+(`Domain::Infotainment`, `est_ms` 5000). **Message**: VA#n = `CarServer.VehicleAction` oneof field n in
+`proto/car_server.proto`; RKE n = `VCSEC.RKEAction_E` value in `UnsignedMessage.RKEAction` (field 2); CMR.f=m =
+`VCSEC.ClosureMoveRequest` field f set to `ClosureMoveType_E` m in `UnsignedMessage.closureMoveRequest` (field 4); WL.f =
+`VCSEC.WhitelistOperation` oneof field f in `UnsignedMessage.WhitelistOperation` (field 16). VCSEC actions are sent
+signed (as `wake_vehicle` is today). **Src**: where `before`/`after` come from (BCS = VCSEC `VehicleStatus`,
+unauthenticated, no wake; C/Cl/Clo/Loc/M/SW = GVD `charge_state`/`climate_state`/`closures_state`/`location_state`/
+`media_state`/`software_update_state`, from `GetVehicleData` fields 2/3/8/7/15/17). **Target**: the state that makes
+the result `already` (P3.4 step 9). **Rep**: S = safe to resend after an ambiguous outcome, 1 = never resent after
+one (P3.4). **Proto**: whether every message and field is in this repo's protos (all from `vehicle-command`, already
+vendored in `crates/tesla_ble/proto/`).
+
+| verb | Dom | message and fields | Src → state keys | target | Rep | Proto |
+|---|---|---|---|---|---|---|
+| `wake` | V | RKE 30 (existing `wake_vehicle`) | BCS → `asleep` | asleep=false | S | yes |
+| `lock` | V | RKE 1 (`RKE_ACTION_LOCK`) | BCS → `locked` | true | S | yes |
+| `unlock` | V | RKE 0 (`RKE_ACTION_UNLOCK`) | BCS → `locked` | false | S | yes |
+| `auto-secure` | V | RKE 29 (`RKE_ACTION_AUTO_SECURE_VEHICLE`); Model X only (Q77) | BCS → `locked`, `doors_open` | locked=true, doors_open=0 | 1 | yes |
+| `remote-start` | V | RKE 20 (`RKE_ACTION_REMOTE_DRIVE`) | Clo → `drive_enabled` (`remote_start` 116) | — | 1 | yes |
+| `frunk-open` | V | CMR.6 (`frontTrunk`)=OPEN | BCS → `frunk_open` | true | S | yes |
+| `trunk-open` | V | CMR.5 (`rearTrunk`)=OPEN | BCS → `trunk_open` | true | S | yes |
+| `trunk-close` | V | CMR.5=CLOSE | BCS → `trunk_open` | false | S | yes |
+| `trunk-stop` | V | CMR.5=STOP | BCS → `trunk_open` | — | S | yes |
+| `door-open` / `door-close` | V | CMR.1..4 =OPEN/CLOSE | BCS → `doors_open` | — | S | yes, but **unsupported in this build** (Q72) |
+| `tonneau` | V | CMR.8 (`tonneau`)=OPEN/CLOSE/STOP by `action` | BCS → `tonneau_open` | open→true, close→false | S | yes |
+| `charge-port-open` | I | VA#62 `ChargePortDoorOpen{}` (existing) | BCS `chargePort` → `charge_port_open` | true | S | yes |
+| `charge-port-close` | I | VA#61 `ChargePortDoorClose{}` (existing) | BCS → `charge_port_open` | false | S | yes |
+| `charge-cable-unlatch` | I | VA#62 `ChargePortDoorOpen{}`; precondition plugged in (Q71) | C `charge_port_latch` → `cable_latched` | false | S | yes (no dedicated message, Q71) |
+| `charge-start` / `-stop` | I | VA#6 `ChargingStartStopAction{start}` / `{stop}` (existing) | C `charging_state` → `charging` | true / false | S | yes |
+| `set-charge-limit` | I | VA#5 `ChargingSetLimitAction{percent=pct}` (existing) | C `charge_limit_soc` → `limit_pct` | pct | S | yes |
+| `set-charging-amps` | I | VA#43 `SetChargingAmpsAction{charging_amps=amps}` (existing) | C `charge_current_request` → `amps` | amps | S | yes |
+| `nearby-chargers` | I | VA#23 `GetNearbyChargingSites{radius,count}` | — | — | S | yes, but **unsupported in this build** (Q76) |
+| `climate-on` / `-off` | I | VA#10 `HvacAutoAction{power_on, manual_override=false}` (existing) | Cl `is_climate_on` → `hvac_on` | on | S | yes |
+| `climate-set-temp` | I | VA#14 `HvacTemperatureAdjustmentAction{driver_temp_celsius=driver_dc/10, passenger_temp_celsius=(passenger_dc or driver_dc)/10, level=TEMP_MAX}` (existing builder, two values) | Cl `driver_temp_setting` → `set_dc` | driver_dc | S | yes |
+| `defrost-max` | I | VA#12 `HvacSetPreconditioningMaxAction{on, manual_override=false}` (existing) | Cl `defrost_mode` → `defrost_on` | on | S | yes |
+| `battery-precondition` | I | VA#731429 `ManualPreconditioningAction{start}` / `{stop}` (existing, Q78) | C `manual_precon_status` → `precond_on` | on | S | yes |
+| `seat-heater` | I | VA#36 `HvacSeatHeaterActions{[ {level, position} ]}`: level 0..3 → `SEAT_HEATER_OFF/LOW/MED/HIGH`; seat fl,fr,rl,rc,rr,3l,3r → `CAR_SEAT_FRONT_LEFT/FRONT_RIGHT/REAR_LEFT/REAR_CENTER/REAR_RIGHT/THIRD_ROW_LEFT/THIRD_ROW_RIGHT` | Cl `seat_heater_<seat>` → `seat_level` | level | S | yes |
+| `seat-cooler` | I | VA#49 `HvacSeatCoolerActions{[ {seat_cooler_level, seat_position} ]}`: level 0..3 → `Off(1)/Low(2)/Med(3)/High(4)`; fl→`FrontLeft(1)`, fr→`FrontRight(2)` | Cl `seat_fan_front_left/right` → `seat_cool` | level | S | yes |
+| `auto-seat-climate` | I | VA#48 `AutoSeatClimateAction{carseat:[{on, seat_position FrontLeft(1)/FrontRight(2)}]}` | Cl `auto_seat_climate_left/right` → `auto_seat` | on | S | yes |
+| `steering-heater` | I | VA#13 `HvacSteeringWheelHeaterAction{power_on=on}` | Cl `steering_wheel_heater` → `wheel_heat` | on | S | yes |
+| `climate-keeper` | I | VA#44 `HvacClimateKeeperAction{ClimateKeeperAction off→Off(0), keep→On(1), dog→Dog(2), camp→Camp(3); manual_override=false}` (Q80) | Cl `climate_keeper_mode` → `keeper` | mode | S | yes |
+| `bioweapon-mode` | I | VA#35 `HvacBioweaponModeAction{on, manual_override=false}` | Cl `bioweapon_mode_on` → `bioweapon` | on | S | yes |
+| `cabin-overheat` | I | VA#50 `SetCabinOverheatProtectionAction{on, fan_only}` | Cl `cabin_overheat_protection` → `cop` | off / on / fan_only | S | yes |
+| `cop-temp` | I | VA#66 `SetCopTempAction{copActivationTemp low→Low(1), medium→Medium(2), high→High(3)}` | Cl `cop_activation_temperature` → `cop_level` | level | S | yes |
+| `windows-vent` | I | VA#34 `VehicleControlWindowAction{vent}` | Clo `window_open_*` → `windows_open` | — | S | yes |
+| `windows-close` | I | VA#34 `VehicleControlWindowAction{close}` | Clo → `windows_open` | false | S | yes |
+| `sunroof` | I | VA#32 `VehicleControlSunroofOpenCloseAction{vent / open / close}` (no level field set) | Clo `sun_roof_percent_open` → `sunroof_pct` | close→0 | S | yes |
+| `sentry-on` / `-off` | I | VA#30 `VehicleControlSetSentryModeAction{on}` (existing) | Clo `sentry_mode_state` → `sentry_on` | on | S | yes |
+| `honk` | I | VA#27 `VehicleControlHonkHornAction{}` | — | — | 1 | yes |
+| `flash` | I | VA#26 `VehicleControlFlashLightsAction{}` | — | — | 1 | yes |
+| `homelink` | I | VA#33 `VehicleControlTriggerHomelinkAction{location: LatLong{latitude, longitude} from a GVD.Location read made for this command; token unset}` | — | — | 1 | yes |
+| `media-toggle` | I | VA#15 `MediaPlayAction{}` | — | — | 1 | yes |
+| `media-next` / `-prev` | I | VA#19 `MediaNextTrack{}` / VA#20 `MediaPreviousTrack{}` | — | — | 1 | yes |
+| `media-fav-next` / `-prev` | I | VA#17 `MediaNextFavorite{}` / VA#18 `MediaPreviousFavorite{}` | — | — | 1 | yes |
+| `volume` | I | VA#16 `MediaUpdateVolume{volume_absolute_float = abs_x10/10}` or `{volume_delta = delta}` | M `audio_volume` → `volume` | abs_x10 (absolute only) | abs S, delta 1 | yes |
+| `guest-mode` | I | VA#65 `VehicleState.GuestMode{GuestModeActive=on}` | none readable → `guest_on: null` (Q79) | — | S | yes (no state read: `VehicleData` has no `VehicleState`) |
+| `keep-accessory` | I | VA#138 `SetKeepAccessoryPowerModeAction{keep_accessory_power_mode=on}` (existing) | none → `keep_acc: null` | — | S | yes (no state field) |
+| `low-power-mode` | I | VA#130 `SetLowPowerModeAction{low_power_mode=on}` | none → `low_power: null` | — | S | yes (no state field) |
+| `speed-limit-set` | I | VA#8 `DrivingSetSpeedLimitAction{limit_mph=mph}` | Clo `speed_limit_mode.current_limit_mph` → `limit_mph` | mph | S | yes |
+| `speed-limit-activate` / `-deactivate` | I | VA#9 `DrivingSpeedLimitAction{activate=true/false, pin}` | Clo `speed_limit_mode.active` → `limit_on` | true / false | 1 | yes |
+| `speed-limit-clear-pin` | I | VA#7 `DrivingClearSpeedLimitPinAction{pin}` (never VA#79) | — | — | 1 | yes |
+| `valet-mode` | I | VA#31 `VehicleControlSetValetModeAction{on, password=pin or ""}` | Clo `valet_mode` → `valet_on` | on | 1 | yes |
+| `valet-reset-pin` | I | VA#28 `VehicleControlResetValetPinAction{}` | — | — | 1 | yes |
+| `pin-to-drive` | I | VA#77 `VehicleControlSetPinToDriveAction{on, password=pin}` | none → `p2d_on: null` | — | 1 | yes (no state field) |
+| `pin-to-drive-reset` | I | VA#78 `VehicleControlResetPinToDriveAction{}` (never VA#89) | none → `p2d_on: null` | — | 1 | yes |
+| `sw-update-schedule` | I | VA#29 `VehicleControlScheduleSoftwareUpdateAction{offset_sec=offset_s}` | SW `status` → `update_state` | — | 1 | yes |
+| `sw-update-cancel` | I | VA#25 `VehicleControlCancelSoftwareUpdateAction{}` | SW → `update_state` | — | S | yes |
+| `set-vehicle-name` | I | VA#54 `SetVehicleNameAction{vehicleName=name (NFC)}` | — | — | S | yes |
+| `key-add` | V | WL.5 `addKeyToWhitelistAndAddPermissions{PermissionChange{key, keyRole}}` + `metadataForKey` | — | — | — | messages yes; **unsupported in this build** (Q73) |
+| `key-remove` | V | WL.2 `removePublicKeyFromWhitelist{PublicKeyRaw=pub}`; precondition from the car's whitelist (Q75) | — | — | S | yes |
+| `key-temporary` | V | WL.8 `addImpermanentKey{PermissionChange{key, secondsToBeActive, keyRole}}` | — | — | — | messages yes; **unsupported in this build** (Q74) |
+
+Not a single field number above is new: every message is in `crates/tesla_ble/proto/` today (the infotainment ones
+in `car_server.proto` / `vehicle.proto` / `common.proto`, the VCSEC ones in `vcsec.proto`, roles in `keys.proto`).
+B1 only adds the `GetVehicleData` selectors 15 (`getMediaState`) and 17 (`getSoftwareUpdateState`) to
+`state_query::VehicleDataState`; both fields exist in `car_server.proto`.
+
+**Unsupported in this build** (absent from the status `verbs`, refused `unknown_verb` by I.3, each with a question):
+`door-open`, `door-close` (Q72), `nearby-chargers` (Q76), `key-add` (Q73), `key-temporary` (Q74), and `auto-secure`
+on a car whose VIN is not a Model X (Q77). `supported_this_build` becomes:
+
+```rust
+pub(crate) fn supported_this_build(row: &Row, car: &CarFacts) -> bool {
+    !row.internal && row.phase != Phase::PS                    // S verbs: piece 4
+        && !UNSUPPORTED_THIS_BUILD.contains(&row.verb)          // SPEC-Q72, Q73, Q74, Q76
+        && (row.verb != "auto-secure" || car.model_x)           // SPEC-Q77
+}
+```
+
+`check::Local::supported` changes from `fn(&Row) -> bool` to `&dyn Fn(&Row) -> bool` (piece 1, one line) so the
+VIN can be captured; `CarFacts { model_x: bool }` is computed once from `Env::vin()` at `Core::open` and after
+pairing.
+
+**State values** (D.6: bool, integer, short enum or `null` = could not read). A read that failed, or a field the car
+did not send, gives `null` for every key from it.
+
+| key | value |
+|---|---|
+| `asleep` | BCS `vehicleSleepStatus` ASLEEP → true, AWAKE → false, UNKNOWN → null |
+| `locked` | BCS `vehicleLockState` LOCKED, INTERNAL_LOCKED → true; UNLOCKED, SELECTIVE_UNLOCKED → false |
+| `frunk_open`, `trunk_open`, `tonneau_open`, `charge_port_open` | BCS `closureStatuses.frontTrunk/rearTrunk/tonneau/chargePort`: CLOSED → false; OPEN, AJAR, OPENING, CLOSING → true; UNKNOWN, FAILED_UNLATCH → null (Q79) |
+| `doors_open` | bitmask over BCS `frontDriverDoor` (bit 0), `frontPassengerDoor` (1), `rearDriverDoor` (2), `rearPassengerDoor` (3), each open as above; null if any door is null (SPEC-Q72) |
+| `drive_enabled` | Clo `remote_start` |
+| `cable_latched` | C `charge_port_latch` Engaged → true, Disengaged → false, SNA/Blocking/absent → null |
+| `charging` | C `charging_state` Starting, Charging → true; Disconnected, NoPower, Complete, Stopped, Calibrating → false; Unknown/absent → null |
+| `limit_pct`, `amps` | C `charge_limit_soc`, `charge_current_request` |
+| `precond_on` | C `manual_precon_status` Heating, KeepHot → true; Idle → false; else null |
+| `hvac_on`, `bioweapon`, `wheel_heat` | Cl `is_climate_on`, `bioweapon_mode_on`, `steering_wheel_heater` |
+| `set_dc` | round(Cl `driver_temp_setting` × 10) |
+| `defrost_on` | Cl `defrost_mode` Max → true; Off, Normal → false (Q79) |
+| `seat_level` | Cl `seat_heater_left/right/rear_left/rear_center/rear_right/third_row_left/third_row_right` for the `seat` arg (0..=3) |
+| `seat_cool`, `auto_seat` | Cl `seat_fan_front_left/right` (0..=3), `auto_seat_climate_left/right` for the `seat` arg |
+| `keeper` | Cl `climate_keeper_mode` Off → "off", On → "keep", Dog → "dog", Party → "camp" (Q79), Unknown → null |
+| `cop` | Cl `cabin_overheat_protection` → "off" / "on" / "fan_only" |
+| `cop_level` | Cl `cop_activation_temperature` → "low" / "medium" / "high"; Unspecified → null |
+| `windows_open` | Clo any `window_open_*` true → true; all four present and false → false; else null |
+| `sunroof_pct` | Clo `sun_roof_percent_open`, clamped 0..=100 |
+| `sentry_on` | Clo `sentry_mode_state`: Off → false, any other variant → true (`responses::sentry_mode_token`) |
+| `valet_on`, `limit_on` | Clo `valet_mode`, `speed_limit_mode.active` |
+| `limit_mph` | round(Clo `speed_limit_mode.current_limit_mph`) when finite and 0..=200 |
+| `volume` | round(M `audio_volume` × 10) when finite and 0..=200 |
+| `update_state` | SW `status`: Installing → "installing", Scheduled → "scheduled", Available → "available", DownloadingWifiWait → "wifi_wait", Downloading → "downloading", Unknown/absent → null |
+| `guest_on`, `keep_acc`, `low_power`, `p2d_on` | always null: no BLE read carries them (SPEC-Q79) |
+
+## P3.3 B1: `crates/tesla_ble` additions
+
+New module `tesla_ble::carlink` with three files; nothing existing changes behaviour for its current callers
+(the keep-awake path, Home Assistant, the Charging and Climate pages keep `send_checked` / `run_action`).
+
+### `carlink::cmd`: the typed commands
+
+```rust
+#[derive(Clone, PartialEq, Serialize, Deserialize)]          // Debug redacts pin, name and key bytes
+#[serde(tag = "c", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CarCmd {
+    Wake, Lock, Unlock, AutoSecure, RemoteDrive,
+    Closure { part: ClosurePart, mv: ClosureMove },          // ClosurePart: Frunk, Trunk, Tonneau
+                                                             // (doors: none in this build, Q72)
+                                                             // ClosureMove: Open, Close, Stop. No Move variant.
+    ChargePortOpen, ChargePortClose, ChargeStart, ChargeStop,
+    SetChargeLimit { pct: u8 }, SetChargingAmps { amps: u8 },
+    Climate { on: bool }, ClimateTemp { driver_dc: u16, passenger_dc: u16 },
+    DefrostMax { on: bool }, BatteryPrecondition { on: bool },
+    SeatHeater { seat: HeatSeat, level: u8 }, SeatCooler { seat: FrontSeat, level: u8 },
+    AutoSeatClimate { seat: FrontSeat, on: bool }, SteeringHeater { on: bool },
+    ClimateKeeper { mode: KeeperMode }, Bioweapon { on: bool },
+    CabinOverheat { on: bool, fan_only: bool }, CopTemp { level: CopLevel },
+    Windows { mv: WindowMove /* Vent, Close */ }, Sunroof { mv: SunroofMove /* Vent, Open, Close */ },
+    Sentry { on: bool }, Honk, Flash, Homelink { lat: f32, lon: f32 },
+    MediaToggle, MediaNext, MediaPrev, MediaFavNext, MediaFavPrev,
+    VolumeAbs { x10: u8 }, VolumeDelta { delta: i8 },
+    GuestMode { on: bool }, KeepAccessory { on: bool }, LowPower { on: bool },
+    SpeedLimitSet { mph: u8 }, SpeedLimit { activate: bool, pin: Pin4 }, SpeedLimitClearPin { pin: Pin4 },
+    Valet { on: bool, pin: Option<Pin4> }, ValetResetPin,
+    PinToDrive { on: bool, pin: Pin4 }, PinToDriveReset,
+    SwUpdateSchedule { offset_s: u32 }, SwUpdateCancel, SetVehicleName { name: String },
+    KeyRemove { pub65: Pub65 },
+}
+pub enum Repeat { Safe, Once }
+impl CarCmd {
+    pub fn build(&self) -> Result<ActionPayload, BuildError>; // validates every range again (E.3), returns
+                                                              // the domain and the inner bytes
+    pub fn domain(&self) -> Domain;
+    pub fn est_ms(&self) -> u64;                              // 3000 VCSEC, 5000 infotainment (D.3)
+    pub fn repeat(&self) -> Repeat;                           // the Rep column of P3.2
+}
+```
+
+`Pin4` (exactly 4 ASCII digits), `Pub65` (65 bytes, 0x04 first, on P-256) and the name rules are checked again in
+`build`, so a bad value from any caller is a `BuildError`, never a frame. Builders reuse the existing ones in
+`actions.rs` where they exist (sentry, charge port, charging, climate, climate temp with two values, defrost,
+manual preconditioning, keep accessory, wake). New VCSEC builders: `rke(action: RkeAction)` for LOCK 1, UNLOCK 0,
+REMOTE_DRIVE 20, AUTO_SECURE 29 (an enum of exactly those four plus WAKE 30; RKE values not in `vcsec.proto` cannot
+be named) and `closure_move(part, mv)` writing one `ClosureMoveRequest` field with 2, 3 or 4.
+
+### `carlink::read`: typed readings
+
+```rust
+pub struct Bcs { pub sleep: Sleep /* Awake, Asleep, Unknown */, pub user_present: Option<bool>,
+                 pub lock: LockState, pub closures: Closures /* fl, fr, rl, rr, trunk, frunk, charge_port,
+                 tonneau: ClosureState */, pub tonneau_pct: Option<u32> }
+pub struct DriveSnap { pub shift: Option<ShiftFull>,          // P, R, N, D, Sna, Invalid (not collapsed)
+                       pub speed: Option<i64> }               // field 102, else field 106 rounded away from 0
+                                                              // (a moving car never reads as 0, SPEC-Q70)
+pub struct ChargeSnap { charging_state, limit_soc, current_request, latch, precon_status, plugged: Option<bool> }
+pub struct ClimateSnap { /* the Cl fields of P3.2 */ }
+pub struct ClosuresSnap { /* windows, sunroof pct, sentry, valet, speed limit mode, remote_start */ }
+pub struct LocationSnap { pub lat: Option<f32>, pub lon: Option<f32> }
+pub struct MediaSnap { pub volume: Option<f32> }
+pub struct SwUpdateSnap { pub status: Option<SwStatus> }
+pub struct WhitelistEntry { pub pub65: Vec<u8>, pub role: i32, pub slot: u32 }
+```
+
+Serde (they cross the IPC line), built from the existing decoders (`body_controller`, `responses::parse_*`). `plugged`
+is `Some(true)` for `charging_state` NoPower, Starting, Charging, Complete, Stopped, Calibrating, `Some(false)` for
+Disconnected, `None` otherwise (SPEC-Q71). `WhitelistEntry` comes from two new unauthenticated VCSEC
+`InformationRequest`s sent like `body_controller::query`: GET_WHITELIST_INFO (5) for the `slotMask`, then
+GET_WHITELIST_ENTRY_INFO (6) with `key.slot` per set bit (`WhitelistEntryInfo.publicKey`, `.keyRole`).
+
+### `PersistentSession`: one guarded send, no hidden resend
+
+```rust
+pub struct SendGuard { pub not_after: Instant, pub cancel: Arc<AtomicBool> }
+pub enum SendOutcome {
+    /// Nothing of the action was written.
+    NotSent(NotSent),                  // Guard, Cancelled, Connect(String), Handshake(String)
+    /// The car answered.
+    Replied(Reply),                    // Ok, Already(String), Refused(String)
+    /// The car answered that it did not run it: a SessionInfo refresh, OPERATIONSTATUS_WAIT, or a
+    /// MessageFault of BUSY 1, TIMEOUT 2, INVALID_SIGNATURE 5, INVALID_TOKEN_OR_COUNTER 6, INTERNAL 11,
+    /// INCORRECT_EPOCH 15, TIME_EXPIRED 17, REPEATED_COUNTER 26 (SPEC-Q66).
+    NotExecuted(String),
+    /// Written, no usable answer: no reply in 15 s, a transport error during or after the write, a reply that
+    /// could not be decrypted or decoded, or RESPONSE_MTU_EXCEEDED 25. The car may have run it.
+    Unknown { why: UnknownWhy /* Timeout, Transport, Unreadable */, msg: String },
+}
+impl PersistentSession {
+    pub async fn send_once(&self, action: ActionPayload, guard: SendGuard) -> SendOutcome;
+    pub async fn domain_sessions(&self) -> (bool /*vcsec*/, bool /*infotainment*/); // no BLE traffic
+    pub async fn whitelist(&self) -> Result<Vec<WhitelistEntry>>;
+}
+```
+
+`send_once` is a new `Command::SignedOnce`. It runs `ensure_connected` (error → `NotSent::Connect`) and
+`ensure_domain_session` (error → `NotSent::Handshake`), then checks the guard **immediately before**
+`conn.round_trip` writes the frame (`Instant::now() > not_after` → `NotSent::Guard`; `cancel` set →
+`NotSent::Cancelled`), and makes exactly one write. It never loops: a SessionInfo refresh is applied to the session
+state (as today) and returned as `NotExecuted`; a stale-session decrypt failure drops the cached domain session (as
+today) and returns `Unknown::Unreadable`. Every other fault code is `Replied(Refused("fault <n>: <name>"))` with the
+`MESSAGEFAULT_*` name from `universal_message.proto` (`INSUFFICIENT_PRIVILEGES`, `COMMAND_REQUIRES_ACCOUNT_CREDENTIALS`,
+…). The reply bytes go through a new `responses::classify_reply(domain, bytes) -> Reply`, which is
+`check_action_reply` without hiding the "already" reasons (`is_already_done` → `Already(reason)`); `check_action_reply`
+keeps its current behaviour for the old callers. A VCSEC `WhitelistOperation_status` with ERROR becomes
+`Refused("vehicle security: <WhitelistOperation_information_E name>")`.
+
+### `carlink::lease`: the JSON-lines protocol
+
+One JSON object per line, UTF-8, at most 16 KiB. Times are absolute `CLOCK_MONOTONIC` ms (`lease::mono_ms()`,
+`libc::clock_gettime`), the same clock in the API, the helper and the daemon.
+
+```
+→ {"n":1,"op":"hello"}                     ← {"n":1,"t0":..,"t1":..,"r":{"hello":{"via":"daemon","vcsec":true,"infotainment":false}}}
+→ {"n":2,"op":"bcs"}                       ← {"n":2,"t0":..,"t1":..,"r":{"bcs":{…Bcs}}}
+→ {"n":3,"op":"read","what":"drive"}       ← {"n":3,"t0":..,"t1":..,"r":{"drive":{…}}}   (drive|charge|climate|
+                                                                                          closures|location|media|sw_update)
+→ {"n":4,"op":"whitelist"}                 ← {"n":4,…,"r":{"whitelist":[…]}}
+→ {"n":5,"op":"wake","not_after":123456}   ← {"n":5,…,"r":{"send":{…SendOutcome}}}
+→ {"n":6,"op":"send","cmd":{"c":"lock"},"not_after":123460}  ← {"n":6,…,"r":{"send":{…}}}
+→ {"op":"cancel"}                          (no reply; sets the lease's cancel flag at once, even while an op runs)
+→ {"n":7,"op":"bye"}                       ← {"n":7,…,"r":"bye"} and the lease ends
+   any op                                  ← {"n":k,…,"r":{"err":{"kind":"connect|handshake|timeout|refused|unreadable|other","msg":"…"}}}
+```
+
+`t0`/`t1` are taken around the BLE round trip in the server, so the executor's gate sees when the read started and
+finished. `serve_op<C: LeaseCar>(car: &C, op: Op, cancel: &Arc<AtomicBool>) -> Reply` is generic over a small trait
+(`bcs`, `read`, `whitelist`, `send_once`, `domain_sessions`) that `PersistentSession` implements and the tests fake.
+`serve_lines(reader, writer, car)` drives a whole lease; both the daemon and the helper call it.
+
+**Daemon** (`tesla_telemetry`): `action_socket::process` recognises the first line `carlink-lease`. It replies
+`{"lease":"ok","via":"daemon"}` or `{"lease":"err","kind":"ble_off|no_vin|no_key|radio_busy","msg":…}` (the same
+gates `handle_action_request` applies today: BLE enabled, VIN set, session started, radio lock), then forwards each
+op line to the main loop through a new `ActionRequest::Lease { ops: mpsc::Receiver<(Op, oneshot<Reply>)>, cancel }`
+variant. The main loop's arm runs `serve` until `bye`, EOF, 10 s idle or 150 s total, with no tick in between. A
+`cancel` line is handled in the socket task itself (sets the `AtomicBool`), so it takes effect while an op waits on
+the car. The existing one-line verbs are unchanged, except that one arriving while a lease runs is answered at
+once with `ERR busy: Sentry Mate car control is using the car, try again shortly` (the client reads it as
+`DaemonRejected` and does not go to direct BLE); it is never queued to run after the lease, when its client has
+already given up.
+
+**Helper** (`sentryusb-ble-action carlink-lease`): stdin/stdout. If the socket accepts, it sends `carlink-lease\n` and
+copies lines both ways (the daemon's first line is passed on). If no daemon listens, it opens its own
+`PersistentSession` (the direct path of `run()`) and serves the ops itself, first line
+`{"lease":"ok","via":"direct"}`. Every direct path of the helper (the one-line verbs that fall back to direct BLE,
+keep-awake's `sentry-ensure` among them, and the direct lease) holds an exclusive `flock` on
+`/tmp/sentryusb-ble-direct.lock` while its session runs, so two direct sessions never share the adapter: a direct
+verb waits up to 60 s for it, the direct lease up to 20 s and then answers
+`{"lease":"err","kind":"radio_busy",…}`. A daemon that answers `{"lease":"err",…}` is not bypassed (as for the existing verbs:
+the same failure would follow on the direct path).
+
+**Sentry hold path** (shared with B2): `tesla_ble::carlink::sentry_hold_path() -> PathBuf` =
+`<mutable_dir>/sentry-mate-control/sentry-hold` and `carlink_sentry_hold_active() -> bool` (the file exists and
+parses). `command::run_keep_awake_verb(SENTRY_ENSURE)` checks it first and again right before its `sentry-on`; while
+it is active it sends nothing (no wake either) and prints `HeldOff`.
+
+## P3.4 B2: the executor (`crates/api/src/carlink/exec.rs`)
+
+### Interfaces inside the API
+
+```rust
+// port.rs
+pub(crate) trait CarPort: Send + Sync {                       // HelperPort in production, SimCar in tests
+    fn lease(&self) -> BoxFut<'_, Result<Box<dyn Lease>, PortError>>;
+}
+pub(crate) trait Lease: Send {
+    fn op(&mut self, op: Op) -> BoxFut<'_, Result<OpReply, PortError>>; // OpReply { t0, t1, r: Reply }
+    fn cancel(&self);                                         // writes {"op":"cancel"} out of band
+    fn bye(self: Box<Self>) -> BoxFut<'static, ()>;
+}
+pub(crate) enum PortError { Spawn(String), Lease { kind: String, msg: String }, Io(String), OpTimeout }
+// HelperPort: tokio::process::Command::new(BLE_ACTION).arg("carlink-lease"), kill_on_drop, stdin/stdout piped;
+// each op has a client timeout of 25 s (15 s session reply + margin); a timeout kills the helper (ends the lease).
+
+// verbs.rs (pure)
+pub(crate) struct VerbPlan {
+    pub cmd: CmdPlan,               // a CarCmd, or Homelink/KeyRemove that need a pre-read to finish
+    pub src: Option<Src>,           // where before/after come from (P3.2), None for no state keys
+    pub keys: &'static [&'static str], // = row.state_keys
+    pub target: Option<Obj>,        // P3.2 target column
+    pub pre: Pre,                   // None, PluggedIn, Location, RemoteStart, KeyRemove, NotAsleep
+    pub repeat: Repeat,
+}
+pub(crate) fn plan(resolved: &Resolved, args: &Obj) -> VerbPlan;  // infallible for a verb check() accepted
+pub(crate) fn state(src: Src, keys: &[&str], snap: &Snap, args: &Obj) -> Obj; // P3.2 value table
+
+// exec.rs
+pub(crate) struct Job { pub head: Head, pub resolved: Resolved, pub args: Obj,
+                        pub receipt_ms: u64, pub deadline_ms: u64, pub accepted_mono: u64,
+                        pub cancel: Arc<Cancel> }   // made by Core under its lock when it accepts
+                                                     // (cancel, master off, unpair set it there too)
+pub(crate) struct CarResult { pub status: ResStatus, pub code: String, pub msg: Option<String>,
+                              pub woke: bool, pub attempts: u64, pub before: Obj, pub after: Obj }
+pub(crate) async fn run(job: &Job, port: &dyn CarPort, env: &dyn Env, ctl: &RunCtl, fx: &dyn SideFx) -> CarResult;
+pub(crate) struct RunCtl { pub cancel: Arc<AtomicBool> }    // set by cancel, master off, unpair
+pub(crate) trait SideFx: Send + Sync {
+    fn before_first_send(&self, job: &Job) -> Result<(), String>; // sentry-off: write the hold;
+                                                              // unlock/remote-start: save the watch record;
+                                                              // Err → failed/internal, nothing sent
+    fn observed(&self, r: &Observed);                         // every BCS/drive reading: status cache,
+                                                              // hold clearing on R/N/D
+}
+```
+
+### The exact order for one car verb
+
+Times: wall `now` (`Env::now_ms`) only for the D.3 deadline; everything the gate compares uses `CLOCK_MONOTONIC`
+(`Env::mono_ms`, which B2 switches to `lease::mono_ms()`); `deadline_mono = mono_now + (deadline_ms − now)` is
+recomputed before each send. `accepted_mono` is taken when `Core` signs `accepted`, before `run` starts.
+
+0. **Before anything.** `cancel` set → `cancelled`. `now > deadline_ms` → `expired`. `Env::car().ble`: `no_key` →
+   `failed`/`no_session` ("the Pi has no paired BLE key"); `error`/`adapter_off` (the relaxed BLE health gate the
+   Pi's wake-capable controls use, `ble::wake_controls_health_is_ok`: "delayed" and "idle" pass, faults, re-pair and
+   radio pauses do not) → `failed`/`ble_down` (SPEC-Q85). Open a lease (`hello`); failure → `failed`/`ble_down` with the
+   helper's words.
+1. **BCS** (`bcs`). Failed → `refused`/`gear_unknown` (E.2 step 3: no wake is decided on a missing read).
+2. **Wake rule.**
+   - `IsWake` (the `wake` verb): `before.asleep` from step 1. Awake → `done`/`already`, `attempts` 0, nothing sent
+     (SPEC-Q67). Asleep → the wake send of step 6 with the gate skipped (exempt), then poll as below.
+   - `NoneRefuseAsleep` (media rows): asleep → `refused`/`precondition` ("the car is asleep").
+   - `IfAsleep` and BCS asleep: check `now + max(3000, est_ms(verb)) ≤ deadline` (the car is not woken for an
+     action that could no longer be sent, SPEC-Q94), else `expired` with `woke:false`; `wake` op with
+     `not_after = deadline_mono − 3000`; `NotSent::Guard` → `expired`; a refusal → `refused`/`car_refused`;
+     `NotSent::Connect`/`Handshake` → `failed`/`ble_down`/`no_session`; otherwise `woke = true` and poll `bcs` every
+     1 s until AWAKE, at most 20 s and never past `deadline_mono − est_ms(verb)`. Not awake: past that bound because of
+     the deadline → `expired` (woke true); else `failed`/`wake_failed`.
+   - `None`: never wakes; an asleep car stays asleep and gets the VCSEC send (E.2 step 1).
+3. **Pre-reads** (only the rows that need them; each is a read, never a send): `PluggedIn` (GVD charge;
+   `plugged != Some(true)` → `refused`/`precondition`), `Location` (GVD location; no lat/lon → `refused`/`precondition`
+   "could not read the car's location", E.3 homelink), `KeyRemove` (`whitelist`; the target is the Pi's own
+   BLE key, its role is not DRIVER, VEHICLE_MONITOR, CHARGING_MANAGER or GUEST (OWNER, FM, SERVICE, NONE or an
+   unknown role), it is not on the list, or the list cannot be read → `refused`/`precondition`, SPEC-Q75, SPEC-Q93).
+4. **`before`** read from `src` (BCS reuses step 1 or the latest poll; GVD sources one `read`), mapped by `state()`;
+   a failed read gives `null` for its keys; no `src` gives `{}` (D.6). It comes before the gate so the gate's reads
+   stay the newest ones at the send (SPEC-Q84).
+5. **Gate** (`park::gate` with `GateInput { accepted_ms: accepted_mono, send_ms: mono_now + 300, bcs, drive }`,
+   300 ms being the allowance for the op to reach the session task):
+   - `Need(Bcs)` → `bcs` op; `Need(Drive)` → `read drive` (it always starts after `accepted_mono`). A drive read that
+     fails with `connect`/`timeout` within 5 s of a wake is read once more after 1 s if the deadline allows (SPEC-Q69);
+     any other failure is `Read::Failed`. Ask again until the gate answers.
+   - `Refuse(NotInPark)` → `refused`/`not_in_park`; `Refuse(GearUnknown)` → `refused`/`gear_unknown` (with
+     `attempts` = sends made so far, E.2).
+   - `Exempt` (only `wake`), `PassAsleep`, `Pass` → go on. `remote-start`: also `park::remote_start_ok(bcs)` on this
+     same BCS read, else `refused`/`precondition`.
+   - Every reading goes to `fx.observed` (status cache; an R/N/D drive reading clears the Sentry hold, P3.5).
+6. **Send** (`attempt` = 0 before the first):
+   - `cancel` set → `cancelled`. `now + est_ms > deadline_ms` → `expired` (D.3). `attempt == 0` →
+     `fx.before_first_send` (the Sentry hold for `sentry-off`, the watch record for `unlock`/`remote-start`, P3.5);
+     an error there → `failed`/`internal` with nothing sent.
+   - `send` op with `cmd` and `not_after = min(gate_finished_mono + 2000, deadline_mono − est_ms)`, where
+     `gate_finished_mono` is the **older** of the gate's BCS and drive `t1` (BCS only after `PassAsleep`).
+   - Outcome:
+     - `Replied(Ok)` → `done`/`ok` (or `already`, step 9). `Replied(Already(r))` → `done`/`already` with `msg` = `r`
+       only when `r` fits the verb (any "already…"; `is_charging` for `charge-start`; `not_charging` for
+       `charge-stop`), else `refused`/`car_refused` (SPEC-Q95). A VCSEC `NominalError` is a `Refused` reply.
+       `Replied(Refused(r))` → `refused`/`car_refused`, `msg` = `r` (cleaned and cut to 200 chars, D.6). No retry.
+     - `NotSent(Guard)`: nothing was sent and the gate read is too old or the deadline is near: back to step 5 with
+       fresh reads (not an attempt; at most 3 such loops, then `failed`/`ble_error`).
+     - `NotSent(Cancelled)` → `cancelled`. `NotSent(Connect)` / `NotSent(Handshake)`: not an attempt; retried as below
+       (they become `ble_down` / `no_session` if they end the command).
+     - `NotExecuted(r)`: `attempt += 1`; retried as below.
+     - `Unknown { why }`: `attempt += 1`; retried only when `repeat == Safe`; for `Once` the command ends `failed`
+       with `timeout` (Timeout) or `ble_error` (Transport, Unreadable), `msg` "no usable reply from the car; it may
+       have happened" (SPEC-Q66).
+   - **Retry:** only while `attempt < 3` (SPEC-Q66) and `now + 1000 + est_ms ≤ deadline_ms`; wait 1 s (400 ms after a
+     WAIT), then **back to step 5** (cancel check, fresh BCS, fresh drive read, gate, deadline, guard). A retry the
+     deadline no longer allows ends `expired` (`woke` and `attempts` as they are, D.3); one stopped by the cap ends
+     `failed` with the last outcome's code (`ble_down`, `no_session`, `timeout`, `ble_error`).
+7. **`after`** read, when at least one send was made (`attempts > 0`, or the `wake` verb's send), whatever the
+   outcome: same `src` as `before`; the `wake` verb's `after` is the last poll. A failed read gives `null`s. The
+   after read is a read: it is made even past the deadline (bounded by the op timeout).
+8. **Bye** (the lease ends; telemetry resumes).
+9. **Code.** `done` with `ok` becomes `already` when `before` equals `target` on every target key (all non-null)
+   (D.6 "before was the target"). The car's OK still decides `done`; `already` never skips the send (SPEC-Q67).
+10. **Final.** `took_ms = now − receipt_ms`, `woke`, `attempts` (action sends written: `Replied`, `NotExecuted`,
+    `Unknown`; the auto-wake is not counted, the `wake` verb's wake is, SPEC-Q65), `before`, `after` (keys only from
+    `row.state_keys`), through `Core::finish_car` (P3.6). After a `done`, as `integration/control.rs` does today:
+    `ble::invalidate_latest_sample()`, `charging::invalidate_latest_charge()` and `SIGUSR1` to the daemon.
+
+`cancel` while the action's send is already on the wire, or after it was answered OK, does not rewrite the outcome:
+a command the car ran ends `done` (SPEC-Q68); `cancelled` means no further send was made.
+
+### Code map (D.6 closed set)
+
+| situation | status / code |
+|---|---|
+| gate refuses | `refused` / `not_in_park`, `gear_unknown` |
+| remote-start not locked or someone present; media asleep; unplugged; no location; key-remove target | `refused` / `precondition` |
+| the car said no (ActionStatus ERROR, VCSEC ERROR, a non-transient MessageFault) | `refused` / `car_refused`, msg = car's reason |
+| no lease, BLE health gate, connect failures | `failed` / `ble_down` |
+| no BLE key, handshake failed (not on the whitelist, …) | `failed` / `no_session` |
+| wake sent, car not awake in time (deadline not the cause) | `failed` / `wake_failed` |
+| sent, no reply (Once verb, or retries used up) | `failed` / `timeout` |
+| sent, reply unusable or transport broke | `failed` / `ble_error` |
+| a step that should not happen (a `plan` error, a lease protocol error) | `failed` / `internal` |
+| D.3 deadline before a send | `expired` / `expired` (with `woke` and `attempts` as they are) |
+| cancel flag before a send | `cancelled` / `cancelled` |
+
+## P3.5 Side effects (`crates/api/src/carlink/sidefx.rs`)
+
+All three run in the API service, take the same BLE mutex as the executor (one lease at a time, P3.6), and are
+stopped by the local master switch going off, unpair, and `cancel` (P3.6). They never wake the car: BCS is VCSEC and
+answers asleep; GVD reads are made only when the last BCS said awake.
+
+### Auto-relock (I.6)
+
+- **Start:** a final `unlock` `done` (`ok` or `already`). Replaces any running relock watch. `window =
+  settings.relock_s` (new field in `carlink::state::Settings`, default 60, owner-adjustable 30..=300 on the Pi page,
+  validated on load; not in SM's status).
+- **Every 5 s** until `t0 + window` (one short lease per poll): `bcs`; when BCS says awake, `read drive` in the same
+  lease. **Ends without a send** when: any door, the trunk or the frunk reads open (P3.2 mapping: OPEN, AJAR, OPENING,
+  CLOSING); BCS `user_present = true`; a drive reading or the telemetry gate file (age ≤ 10 s, and read after the
+  watch started, SPEC-Q92) shows R, N or D; a `lock` from Sentry Mate ends `done` (SPEC-Q97); BCS reads locked
+  (someone locked it); `cancel` names the unlock's id or `all`; master off; unpair. A failed poll changes nothing.
+  The watch's stop flag is registered in `Core` under its lock, which refuses a new watch while the master switch is
+  off or the Pi is unpaired (G.5).
+- **At `t0 + window`, and before every retry:** one more `bcs` (+ drive when awake) on the same lease as the send,
+  with the same end conditions (SPEC-Q92), then the send: `lock`
+  (RKE 1) with `not_after = mono_now + 5000` and the lease cancel flag, **no Park gate** (I.6, the one exception),
+  reply checked. `NotExecuted`/`Unknown`/`NotSent(Connect)` are retried (lock is `Safe`) every 2 s for at most 30 s
+  (SPEC-Q81). A BCS that cannot be read at this point does not stop the lock (locking is always safe, SPEC-Q81).
+- **Log:** one `relock {id: <unlock id>, status, code}` entry (D.8) when a lock was sent: `done`/`ok`, `refused`/
+  `car_refused`, or `failed`/`<code>`. A watch that ends without a send writes nothing (the cancel or master-off has
+  its own `kill` entry).
+- **Persisted** (SPEC-Q98): `relock-unlock.json` / `relock-remote-start.json` in the control folder
+  (`{"v":1,"id":…,"end_wall_ms":…}`), written by `before_first_send` (no end yet), given its end when the watch
+  starts, removed when the watch ends or when the command ends without starting one. At service start a record
+  resumes its watch for what is left of the window (a whole window when the end is not known), only while the master
+  switch is on and the Pi is paired.
+
+### Remote-start re-lock (I.6)
+
+- **Start:** a final `remote-start` `done`, also when a `cancel` naming it arrived after the car ran it
+  (SPEC-Q96). **Every 5 s for 120 s:** `bcs` + `read drive` (car is awake after remote
+  start) and the gate file; any reading of D ends the watch. **At 120 s** without D: `lock` exactly as the relock
+  above (no gate, reply checked, same retry rule) and a `relock {id: <remote-start id>, …}` entry. Ends early on
+  master off, unpair or a `cancel` naming it (SPEC-Q82).
+
+### Sentry hold (I.6)
+
+- **File:** `<control root>/sentry-hold` (`tesla_ble::carlink::sentry_hold_path()`; a test asserts it equals
+  `state_root().join("sentry-hold")`), JSON `{"v":1,"set_ms":…,"id":"<ULID>"}`, mode 0600, written with
+  `fsutil::write_atomic`. In the control folder, so it survives reboots and is never in a backup or the file manager
+  (P2.2).
+- **Set:** by the executor's `before_first_send` for `sentry-off` (after the gate passed, before the first send, so
+  keep-awake cannot turn Sentry back on between the send and the reply); the existing `/tmp/keep_awake_sentry_hold`
+  flag is removed at the same moment (`command::release_sentry_hold_at`, as every `sentry-off` does today). A hold
+  that is already there is kept as it is (its id and `set_ms`). If the command then ends with nothing sent or
+  `car_refused`, the hold file is removed again only when its id is this command's; any other outcome keeps it
+  (SPEC-Q83, SPEC-Q91). A hold that cannot be written ends the command `failed`/`internal` with nothing sent.
+- **Cleared:** by a `sentry-on` from Sentry Mate ending `done`; by the Pi page ("Release the Sentry hold", login only,
+  route `POST /api/carlink/sentry-hold/release`); and when any reading shows the car left P (`fx.observed` drive
+  readings R/N/D, or the telemetry gate file R/N/D with age ≤ 30 s and read after `set_ms`, checked on the service's
+  1 s tick, SPEC-Q92). A clear is a
+  `tracing::info!` line; D.8 has no kind for it (SPEC-Q83).
+- **Respected by** (all read the file through `carlink_sentry_hold_active()`):
+  - `command::run_keep_awake_verb(SENTRY_ENSURE)` (the bash `sentry_hold_loop` and the IPC verb): sends nothing,
+    prints `HeldOff`.
+  - `tesla_telemetry::keep_awake::mode(…, hold_flag, carlink_hold)`: with the carlink hold, `SentryHold` is never
+    chosen (the mode is `AwakeOnly`), so the in-band hold never plans `EnableSentry`; `refresh_sentry_hold` is not
+    called.
+  - `run/awake_start`: when `/mutable/sentry-mate-control/sentry-hold` exists, it neither touches
+    `$SENTRY_HOLD_FLAG` nor sends `sentry-on`; it logs "Sentry Mode stays off: Sentry Mate hold" and continues as
+    SENTRY_CASE 3 (SPEC-Q83).
+- **Page:** the View gains `sentry_hold: Option<{since_ms}>`; the status is unchanged.
+
+## P3.6 Core and Service changes
+
+- `Core::handle_req` → `check` with `Local { busy: self.running.is_some(), sched_queue_full: false,
+  supported: &|r| supported_this_build(r, &self.facts) }`. On `Accept` of a car verb (not system, not Pi-only):
+  sign and cache `accepted` (piece 2), set `self.running = Some(Running { id, verb })`, record
+  `accepted_mono = env.mono_ms()`, and return `Out::Run(Job)` instead of a final. `ping`, `cancel`, `log-sync` keep
+  running while busy (I.3/I.5 order is piece 1's); a second car verb gets `busy`.
+- `Core::finish_car(&Job, CarResult, env) -> Vec<Out>`: piece 2's final sequence with the executor's `FinalInfo`
+  (`woke`, `attempts`, `before`, `after`, filtered to `row.state_keys` once more), then `running = None`.
+  `Core::relock_log(id, status, code)` appends the `relock` entry. `Core::set_sentry_hold` / `clear_sentry_hold`
+  write the hold file.
+- `cancel {ids}|{all}`: `Core` answers `done`/`ok` as now and adds `Out::Cancel(scope)`. The service sets the running
+  job's `RunCtl.cancel` and calls `Lease::cancel` when the scope names it (or `all`), and ends relock/remote-start
+  watches it names; when something was stopped, `Core` appends `kill {what:"cancel", ids}`.
+- **Master off** (local page) and **unpair**: the same, with `kill {what:"master_off"}` (G.5 "stops the current action
+  before its next BLE send").
+- `Service` gains `exec: tokio::sync::Mutex<()>` (the BLE mutex: executor, relock polls and sends take it),
+  `running: Mutex<Option<(Ulid, String, Arc<AtomicBool>)>>`, `watches: Mutex<Watches>`, `car_cache: Mutex<CarCache>`,
+  `port: Arc<dyn CarPort>`. `dispatch` spawns `exec::run` for `Out::Run`, then `with_core(|c| c.finish_car(...))`.
+  A Core failure there is fatal (piece 2 rule: the next start answers the id with the D.3 restart answer).
+- **Status** (D.7): `busy: {"id","verb"}` while running; `verbs` from `supported_this_build`; `vehicle.asleep`,
+  `user_present`, `bcs {locked, doors_open, frunk_open, trunk_open, charge_port_open, age_ms}` from `CarCache` (the
+  newest BCS any lease made, kept 10 min), `gear`/`gear_age_ms` from the newer of the cache's drive reading and the
+  gate file; `session {vcsec, infotainment}` from the last lease's `hello` (false when older than 5 min). Fills SPEC-Q49.
+- **Settings page:** "Lock again after unlock if no door opens within [60] s" (30..=300), and the Sentry hold line
+  with its Release button.
+
+## P3.7 Tests
+
+**B1 (`crates/tesla_ble`)**
+
+- Every `CarCmd` variant: `build()` decodes back (prost) to exactly the P3.2 message, field values and domain;
+  `est_ms` 3000/5000; `repeat` per the table. Exact inner bytes for `lock` (`UnsignedMessage{RKEAction=1}` =
+  `10 01`), `unlock` (`10 00`: a oneof member is written even at 0), `trunk-open` (`22 02 28 03`), `tonneau` stop (`22 02 40 02`).
+- No builder emits `ClosureMoveType` 1, `EraseUserDataAction`, VA#79, VA#89, `removeAllImpermanentKeys`, or a key role
+  OWNER/FM: a test builds every variant with every enum value and checks the decoded oneof against a deny list.
+- `BuildError` for every out-of-range value (pct 49/101, dc 149/281, amps 0/81, mph 49/121, pin "123"/"12a4", name
+  21 chars, a key not on P-256).
+- `classify_reply`: OK, ERROR with reason, "already" reasons, VCSEC CommandStatus OK/WAIT/ERROR,
+  WhitelistOperation ERROR; the MessageFault classes of `SendOutcome`.
+- `SignedOnce`: the session task has no transport seam to script, so the two decisions are pure functions called
+  from it and tested directly: `guard_check(now, &guard) -> Result<(), NotSent>` (called on the line before
+  `round_trip`; past `not_after` → `Guard`, cancel set → `Cancelled`) and `once_outcome(result) -> SendOutcome`
+  (every `QueryOutcome`, fault code and error marker mapped as above; a SessionInfo refresh is `NotExecuted`, never a
+  second write). A code-review check: `send_once` contains exactly one `round_trip` call and no loop.
+- Lease: serde round trip of every op and reply; `serve_lines` with a fake `LeaseCar` (ordering, `cancel` mid-op,
+  `bye`, idle end, oversize line refused); the helper's proxy mode against an in-process fake socket.
+- `run_keep_awake_verb(SENTRY_ENSURE)` with the carlink hold present: nothing sent, `HeldOff` (pure decision fn).
+- `tesla_telemetry`: `keep_awake::mode` with `carlink_hold` → never `SentryHold`; the lease arm runs no tick while
+  open (fake tick counter).
+
+**B2 (`crates/api/src/carlink`, a simulated car)**
+
+`SimCar` implements `CarPort`; its state is a script (`asleep`, `user_present`, `locked`, closures, gear, speed,
+charge/climate/closures fields, per-op latency, per-send outcome queue, a wake that makes the car AWAKE after N s) on
+`tokio::time::pause` with `FakeEnv` wall and mono clocks advanced by the same amounts. It records an event log
+(`op`, `t0`, `t1`, `not_after`, guard result). One assertion helper runs on **every** test's log: each action send was
+preceded by a BCS read finished ≤ 2 s before it (and a drive read started after `accepted` and finished ≤ 2 s before,
+unless the gate passed on asleep), each send started with `now + est_ms ≤ deadline`, and no send followed a set
+cancel flag.
+
+- K.1/E.2 Park cases (the `park.json` vectors replayed through the executor): asleep + `lock` (VCSEC only, no GVD
+  read, no wake); asleep + `climate-on` (wake, poll, drive read, send, `woke:true`); awake P; D → `not_in_park`,
+  `attempts:0`; SNA speed 0 nobody present → pass; SNA speed 3 → `gear_unknown`; Invalid + user present →
+  `gear_unknown`; BCS read fails → `gear_unknown`; drive read fails twice → `gear_unknown`.
+- Freshness: a slow `before` read forces a new gate read; a session reconnect longer than 2 s makes the sim return
+  `NotSent(Guard)` and the executor re-reads, not resends; a gate read made before `accepted_mono` is never used.
+- Retry re-runs the gate: `NotExecuted` on attempt 1, gear switched to D before attempt 2 → `refused`/`not_in_park`,
+  `attempts:1`.
+- Deadline: first send not allowed (`expired`, `attempts:0`); a wake that uses the window (`expired`, `woke:true`);
+  retries stop at the deadline (`expired`, `attempts:2`); no send after the deadline in any test.
+- Cancel: before the first send (`cancelled`, `attempts:0`); mid-retry (`cancelled`, `attempts:1`); during a wake;
+  after a successful send (stays `done`).
+- Replies: refusal → `car_refused` with the reason; "already_set" → `done`/`already`; `before` equal to target →
+  `already` (and the send still happened).
+- Unknown outcomes: `honk` timeout → `failed`/`timeout`, one send only; `lock` timeout then OK → `done`, `attempts:2`;
+  three `NotExecuted` → `failed`, `attempts:3`.
+- Preconditions: remote-start unlocked or user present → `precondition`; media asleep; cable-unlatch unplugged;
+  homelink without location; key-remove of the Pi's own key, of an OWNER key, of a missing key.
+- Results: `before`/`after` keys exactly the row's `state_keys`; `null` on a failed read; `{}` for keyless verbs;
+  `took_ms` from receipt; `wake` verb awake → `already`, `attempts:0`; asleep → `attempts:1`, `woke:true`; never awake →
+  `wake_failed`.
+- Busy: a second car verb while one runs → `busy`; `ping`, `cancel`, `log-sync` answered meanwhile; status `busy`.
+- Restart: a process "crash" (drop the executor future) after `accepted` → next `Core::open` gives the D.3 restart
+  answer (piece 2 path).
+- Auto-relock: no door opens → LOCK at 60 s with the car in D in the sim (no gate) and one `relock` entry; door opens
+  at 20 s → no send; a `lock` command accepted → watch ends; user present; R/N/D; locked by someone else; master off;
+  cancel all; `relock_s` 30 and 300; a failed final BCS still locks; a refused relock is logged `refused`.
+- Remote-start: no D in 120 s → lock + entry; D at 30 s → nothing.
+- Sentry hold: `sentry-off` done → file present and `/tmp` flag gone; refused → file removed; nothing sent → removed;
+  timeout → kept; `sentry-on` done → cleared; drive D reading → cleared; page release → cleared; the path equality
+  test.
+- Supported list: every supported verb maps to a `CarCmd` (`plan` never fails for an accepted verb); the five
+  unsupported verbs and non-X `auto-secure` are refused `unknown_verb` and absent from `verbs`; BLOCK names stay
+  `blocked_verb` (piece 1).
+- Piece 2 tests that expect car verbs to be `unknown_verb` are changed to use an unsupported verb (`door-open`).
+- `HelperPort` against a fake helper (a test binary that speaks the protocol from a script): op timeouts kill it,
+  a `{"lease":"err"}` first line maps to `ble_down`.
+
+## P3.8 Build plan
+
+### B1: `tesla_ble` builders, reads, guarded send, lease (with the daemon and helper wiring)
+
+1. `proto` unchanged. `state_query::VehicleDataState` gains `Media = 15`, `SoftwareUpdate = 17`; `responses` gains
+   `parse_media`, `parse_sw_update`, `shift_state_full`, `classify_reply` (+ `Reply`).
+2. `carlink/cmd.rs` (`CarCmd`, `Repeat`, `BuildError`, `Pin4`, `Pub65`, new VCSEC builders), `carlink/read.rs`
+   (snapshot types and converters, whitelist requests), `carlink/lease.rs` (`Op`, `OpReply`, `Reply`, `LeaseCar`,
+   `serve_op`, `serve_lines`, `mono_ms`), `carlink/mod.rs` (`sentry_hold_path`, `carlink_sentry_hold_active`).
+3. `manager.rs`: `Command::SignedOnce`, `send_once`, `SendGuard`, `SendOutcome`, `domain_sessions`, `whitelist`.
+4. `command.rs`: the carlink hold check in `SENTRY_ENSURE`.
+5. `bin/sentryusb_ble_action.rs`: `carlink-lease` (proxy or direct).
+6. `tesla_telemetry`: `action_socket` lease handshake and `ActionRequest::Lease`; the main-loop arm; `keep_awake::mode`
+   gains `carlink_hold`.
+7. Tests of P3.7 B1. No API change is visible to users after B1 (nothing calls the lease yet).
+
+### B2: executor, gate, side effects in `crates/api/src/carlink`
+
+1. `carlink` crate: `check::Local::supported` as `&dyn Fn`; `state::Settings.relock_s` (default 60, 30..=300,
+   SPEC-Q81).
+2. `api/src/carlink/port.rs` (`CarPort`, `Lease`, `HelperPort`), `verbs.rs`, `exec.rs`, `sidefx.rs`, `#[cfg(test)]
+   sim.rs`; `core.rs` (`Out::Run`, `Out::Cancel`, `running`, `finish_car`, `relock_log`, hold file, `supported_this_build`
+   with `CarFacts`); `mod.rs` (BLE mutex, dispatch, watches, car cache, tick clearing the hold); `env.rs`
+   (`mono_ms` = `CLOCK_MONOTONIC`); `ui.rs`/`routes.rs` (relock seconds, hold release).
+3. `run/awake_start`: the hold check.
+4. Web: the two new settings rows (`CarlinkArea`), with the Vitest updates.
+5. Tests of P3.7 B2; `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`.
+
+### The interface between B1 and B2 (exact)
+
+B2 uses only these items from `sentryusb_tesla_ble`:
+
+```rust
+carlink::cmd::{CarCmd, ClosurePart, ClosureMove, HeatSeat, FrontSeat, KeeperMode, CopLevel, WindowMove,
+               SunroofMove, Pin4, Pub65, Repeat, BuildError}          // CarCmd::{est_ms, repeat, domain}
+carlink::read::{Bcs, Sleep, LockState, Closures, ClosureState, DriveSnap, ShiftFull, ChargeSnap, ClimateSnap,
+                ClosuresSnap, LocationSnap, MediaSnap, SwUpdateSnap, WhitelistEntry, ChargingState,
+                LatchState, PreconStatus, KeeperState, CopState, SwStatus}
+carlink::lease::{Op, ReadWhat, OpReply /* n, t0, t1, r */, Reply /* Hello, Bcs, Read(Snap), Whitelist, Send,
+                 Err{kind, msg}, Bye */, SendOutcome, NotSent, UnknownWhy, CarReply /* Ok, Already, Refused */,
+                 LeaseStart /* {"lease":"ok"|"err",…} */, mono_ms, LINE_MAX /* 16384 */}
+carlink::{sentry_hold_path, carlink_sentry_hold_active}
+command::release_sentry_hold_at, command::SENTRY_HOLD_FLAG
+keys::KeyPair (the Pi's own public key for the key-remove precondition)
+```
+
+and the helper contract: `/root/bin/sentryusb-ble-action carlink-lease`, JSON lines on stdin/stdout, first line a
+`LeaseStart`, ops answered in order, `{"op":"cancel"}` honoured at any time, EOF ends the lease. B2's `SimCar`
+implements `CarPort` directly over these types; it never needs the helper.

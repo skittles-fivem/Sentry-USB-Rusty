@@ -34,14 +34,22 @@ pub struct Clock {
 }
 
 /// Runtime state the store does not hold.
-#[derive(Debug, Clone, Copy)]
-pub struct Local {
+#[derive(Clone, Copy)]
+pub struct Local<'a> {
     /// The serial executor is running a car command (I.5).
     pub busy: bool,
     /// The schedule-store queue for Pi-only edits is full (depth 8).
     pub sched_queue_full: bool,
-    /// Rows this build supports (the status `verbs` list).
-    pub supported: fn(&Row) -> bool,
+    /// Rows this build supports (the status `verbs` list). A closure, so a
+    /// build can make a row depend on the paired car (piece 3: `auto-secure`
+    /// only on a Model X, SPEC-Q77).
+    pub supported: &'a dyn Fn(&Row) -> bool,
+}
+
+impl std::fmt::Debug for Local<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Local").field("busy", &self.busy).field("sched_queue_full", &self.sched_queue_full).finish_non_exhaustive()
+    }
 }
 
 /// Why an envelope was dropped silently (for the local, rate-limited log and
@@ -146,7 +154,7 @@ fn str_field(o: &crate::json::Obj, k: &str) -> Option<String> {
 ///
 /// Returns `Err` only when the store could not be written; then nothing may be
 /// published for this envelope.
-pub fn check(bytes: &[u8], store: &mut Store, clock: Clock, local: &Local) -> Result<Outcome, StateError> {
+pub fn check(bytes: &[u8], store: &mut Store, clock: Clock, local: &Local<'_>) -> Result<Outcome, StateError> {
     let now = clock.now_ms;
     let Some(pairing) = store.pairing().cloned() else { return Ok(Outcome::Drop(DropReason::NotPaired)) };
     let sm_kid = pairing.sm_kid();

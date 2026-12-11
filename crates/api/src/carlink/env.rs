@@ -33,6 +33,9 @@ pub(crate) trait Env: Send + Sync + 'static {
     fn car(&self, now_ms: u64) -> CarView;
     /// ≤ 32 characters.
     fn version(&self) -> String;
+    /// A car verb ended `done`: the Pi's other pages read the car again
+    /// (as `integration/control.rs` does after a command).
+    fn after_car_done(&self) {}
 }
 
 /// D.4 from one `adjtimex(modes = 0)` result, by the rule systemd uses for
@@ -88,11 +91,14 @@ impl RealEnv {
                 return s;
             }
         }
-        // SPEC-Q49: no command session in this build; `connected` means the BLE
-        // health gate of the Pi's existing controls passes.
+        // SPEC-Q49, SPEC-Q85: `connected` means the BLE health gate of the Pi's
+        // wake-capable controls (climate, charge limit) passes: it accepts a
+        // parked car polled every few minutes and a sleeping car ("delayed",
+        // "idle"), and still blocks faults, re-pair and radio pauses. The strict
+        // green-only gate would refuse every command to a sleeping car.
         let s = if !sentryusb_tesla_ble::keys::key_is_usable(std::path::Path::new(BLE_KEY)) {
             BleState::NoKey
-        } else if crate::ble::controls_health_is_green_blocking((now_ms / 1000) as i64) {
+        } else if crate::ble::wake_controls_health_is_ok_blocking((now_ms / 1000) as i64) {
             BleState::Connected
         } else {
             BleState::Error
@@ -107,9 +113,9 @@ impl Env for RealEnv {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
     }
 
+    /// `CLOCK_MONOTONIC`: the clock the BLE lease's `t0`/`t1` use (P3.4).
     fn mono_ms(&self) -> u64 {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+        sentryusb_tesla_ble::carlink::lease::mono_ms()
     }
 
     fn clock_synced(&self) -> bool {
@@ -136,6 +142,16 @@ impl Env for RealEnv {
     fn version(&self) -> String {
         short_version(&crate::support::installed_version_raw().unwrap_or_default())
     }
+
+    fn after_car_done(&self) {
+        crate::ble::invalidate_latest_sample();
+        crate::charging::invalidate_latest_charge();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async {
+                let _ = sentryusb_shell::run("systemctl", &["kill", "-s", "SIGUSR1", "sentryusb-telemetry"]).await;
+            });
+        }
+    }
 }
 
 /// A settable environment for tests.
@@ -147,10 +163,25 @@ pub(crate) struct FakeEnv {
     pub mono: std::sync::atomic::AtomicU64,
     pub vin: Mutex<Option<String>>,
     pub car: Mutex<CarView>,
+    /// When set, both clocks also move with tokio's (paused) clock from this
+    /// instant on (the simulated-car tests).
+    pub tokio_base: Mutex<Option<tokio::time::Instant>>,
+    /// When set, the gate file's gear was read at this wall time (its age
+    /// grows with the clock, as the real file's does).
+    pub gear_read_wall: Mutex<Option<u64>>,
 }
 
 #[cfg(test)]
 impl FakeEnv {
+    /// Both clocks follow tokio's clock from now on.
+    pub(crate) fn follow_tokio(&self) {
+        *self.tokio_base.lock().unwrap() = Some(tokio::time::Instant::now());
+    }
+
+    fn tokio_ms(&self) -> u64 {
+        self.tokio_base.lock().unwrap().map_or(0, |b| b.elapsed().as_millis() as u64)
+    }
+
     pub(crate) fn new(now_ms: u64) -> Self {
         FakeEnv {
             now: now_ms.into(),
@@ -158,6 +189,8 @@ impl FakeEnv {
             mono: 1_000_000.into(),
             vin: Mutex::new(Some("5YJ3E1EA4JF000001".into())),
             car: Mutex::new(CarView::default()),
+            tokio_base: Mutex::new(None),
+            gear_read_wall: Mutex::new(None),
         }
     }
 
@@ -179,10 +212,10 @@ impl FakeEnv {
 #[cfg(test)]
 impl Env for FakeEnv {
     fn now_ms(&self) -> u64 {
-        self.now.load(std::sync::atomic::Ordering::SeqCst)
+        self.now.load(std::sync::atomic::Ordering::SeqCst) + self.tokio_ms()
     }
     fn mono_ms(&self) -> u64 {
-        self.mono.load(std::sync::atomic::Ordering::SeqCst)
+        self.mono.load(std::sync::atomic::Ordering::SeqCst) + self.tokio_ms()
     }
     fn clock_synced(&self) -> bool {
         self.synced.load(std::sync::atomic::Ordering::SeqCst)
@@ -190,8 +223,14 @@ impl Env for FakeEnv {
     fn vin(&self) -> Option<String> {
         self.vin.lock().unwrap().clone()
     }
-    fn car(&self, _now_ms: u64) -> CarView {
-        self.car.lock().unwrap().clone()
+    fn car(&self, now_ms: u64) -> CarView {
+        let mut c = self.car.lock().unwrap().clone();
+        if let Some(at) = *self.gear_read_wall.lock().unwrap()
+            && c.vehicle.gear.is_some()
+        {
+            c.vehicle.gear_age_ms = Some(now_ms.saturating_sub(at));
+        }
+        c
     }
     fn version(&self) -> String {
         "test-1.0".into()

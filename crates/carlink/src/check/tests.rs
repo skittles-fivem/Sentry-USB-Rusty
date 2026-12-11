@@ -27,7 +27,7 @@ struct Fx {
     seq: u64,
     now: u64,
     synced: bool,
-    local: Local,
+    local: Local<'static>,
 }
 
 fn obj(s: &str) -> Obj {
@@ -35,7 +35,7 @@ fn obj(s: &str) -> Obj {
 }
 
 fn all_groups() -> Settings {
-    Settings { master_on: true, groups: Group::SWITCHABLE.into_iter().collect(), opening_per_h: 3 }
+    Settings { master_on: true, groups: Group::SWITCHABLE.into_iter().collect(), opening_per_h: 3, ..Settings::default() }
 }
 
 impl Fx {
@@ -58,7 +58,7 @@ impl Fx {
             seq: 0,
             now: T0,
             synced: true,
-            local: Local { busy: false, sched_queue_full: false, supported: supported_all },
+            local: Local { busy: false, sched_queue_full: false, supported: &supported_all },
         }
     }
 
@@ -400,7 +400,7 @@ fn verb_lookup() {
     r.exec_deadline_ms = r.issued_ms + 999_000;
     refused(&f.run(&r), "blocked_verb");
     // Unsupported by this build (S verbs while SPEC-Q2..Q18 are open).
-    f.local.supported = supported_v1;
+    f.local.supported = &supported_v1;
     refused(&f.send("warmup-test-start", "{}"), "unknown_verb");
     accepted(&f.send("lock", "{}"));
 }

@@ -506,16 +506,15 @@ pub(crate) fn charging_controls_health_is_green(
     )
 }
 
-/// The same gate as `charging_controls_health_is_green`, opening its own
-/// read-only connection to the telemetry database (for callers without the
-/// drive store, such as the car-control status). Blocking; false when the
-/// database cannot be opened.
-pub(crate) fn controls_health_is_green_blocking(now_ts: i64) -> bool {
+/// `wake_controls_health_is_ok` with its own read-only connection to the
+/// telemetry database (the car-control executor, which wakes the car itself).
+/// Blocking; false when the database cannot be opened.
+pub(crate) fn wake_controls_health_is_ok_blocking(now_ts: i64) -> bool {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     match rusqlite::Connection::open_with_flags(sentryusb_drives::DEFAULT_DB_PATH, flags) {
         Ok(conn) => {
             let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-            charging_controls_health_is_green(&conn, now_ts)
+            wake_controls_health_is_ok(&conn, now_ts)
         }
         Err(_) => false,
     }

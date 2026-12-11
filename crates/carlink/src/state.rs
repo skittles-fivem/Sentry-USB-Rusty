@@ -194,11 +194,20 @@ pub struct Settings {
     pub groups: BTreeSet<Group>,
     /// I.4 opening verbs per hour, 0..=3.
     pub opening_per_h: u32,
+    /// I.6 auto-relock: seconds after an `unlock` with no door opened before
+    /// the Pi locks again ([`RELOCK_MIN_S`]..=[`RELOCK_MAX_S`], default
+    /// [`RELOCK_DEFAULT_S`]). The Pi's own setting, not in SM's status.
+    pub relock_s: u32,
 }
+
+/// SPEC-Q81: the owner-adjustable auto-relock window.
+pub const RELOCK_DEFAULT_S: u32 = 60;
+pub const RELOCK_MIN_S: u32 = 30;
+pub const RELOCK_MAX_S: u32 = 300;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { master_on: false, groups: BTreeSet::new(), opening_per_h: OPENING_MAX }
+        Settings { master_on: false, groups: BTreeSet::new(), opening_per_h: OPENING_MAX, relock_s: RELOCK_DEFAULT_S }
     }
 }
 
@@ -220,11 +229,12 @@ impl Settings {
         o.push_bool("master_on", self.master_on);
         o.push("groups", Value::Arr(self.groups.iter().map(|g| Value::Str(g.as_str().into())).collect()));
         o.push_u64("opening_per_h", u64::from(self.opening_per_h));
+        o.push_u64("relock_s", u64::from(self.relock_s));
         o.to_bytes()
     }
 
     fn from_obj(o: &Obj) -> Option<Settings> {
-        o.only_keys(&["v", "master_on", "groups", "opening_per_h"]).ok()?;
+        o.only_keys(&["v", "master_on", "groups", "opening_per_h", "relock_s"]).ok()?;
         (o.get("v")? == &Value::Int(1)).then_some(())?;
         let mut groups = BTreeSet::new();
         for g in o.get("groups")?.as_arr()? {
@@ -232,7 +242,13 @@ impl Settings {
             groups.insert(g);
         }
         let opening = o.get("opening_per_h")?.as_u64().filter(|n| *n <= u64::from(OPENING_MAX))?;
-        Some(Settings { master_on: o.get("master_on")?.as_bool()?, groups, opening_per_h: opening as u32 })
+        // SPEC-Q81: a file from piece 2 has no `relock_s` (the default); a value
+        // out of range makes the file damaged, like any other bad field.
+        let relock_s = match o.get("relock_s") {
+            None => RELOCK_DEFAULT_S,
+            Some(v) => v.as_u64().filter(|n| (u64::from(RELOCK_MIN_S)..=u64::from(RELOCK_MAX_S)).contains(n))? as u32,
+        };
+        Some(Settings { master_on: o.get("master_on")?.as_bool()?, groups, opening_per_h: opening as u32, relock_s })
     }
 }
 
@@ -1006,6 +1022,21 @@ mod tests {
         s.set_pairing(Some(pairing.clone())).unwrap();
         s.rotate_sm_key(old).unwrap();
         assert_eq!(s.pairing().unwrap().sm_pub, old);
+    }
+
+    #[test]
+    fn relock_seconds_default_and_range() {
+        let parse = |j: &str| Settings::from_obj(&json::parse_object(j.as_bytes(), &ParseOptions::PAYLOAD).unwrap());
+        let base = r#"{"v":1,"master_on":false,"groups":[],"opening_per_h":3"#;
+        assert_eq!(parse(&format!("{base}}}")).unwrap().relock_s, RELOCK_DEFAULT_S, "piece 2 file");
+        assert_eq!(parse(&format!(r#"{base},"relock_s":30}}"#)).unwrap().relock_s, 30);
+        assert_eq!(parse(&format!(r#"{base},"relock_s":300}}"#)).unwrap().relock_s, 300);
+        for bad in ["29", "301", "null", "\"60\""] {
+            assert!(parse(&format!(r#"{base},"relock_s":{bad}}}"#)).is_none(), "{bad}");
+        }
+        let s = Settings { relock_s: 45, ..Settings::default() };
+        let back = Settings::from_obj(&json::parse_object(&s.to_bytes(), &ParseOptions::PAYLOAD).unwrap()).unwrap();
+        assert_eq!(back, s);
     }
 
     #[test]

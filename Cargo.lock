@@ -3094,6 +3094,7 @@ dependencies = [
  "protoc-bin-vendored",
  "rand 0.10.4",
  "sentryusb-ble-health",
+ "sentryusb-carlink",
  "sentryusb-config",
  "serde",
  "serde_json",

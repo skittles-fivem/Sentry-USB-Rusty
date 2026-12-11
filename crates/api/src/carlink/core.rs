@@ -1,15 +1,16 @@
 //! `Core`: the only owner of the car-control state (design P2.4, P2.7). All
 //! blocking; the service calls it under `spawn_blocking` with its mutex held.
 //!
-//! This build answers only Sentry Mate's system verbs: `supported` is
-//! `row.is_system()`, so every car verb is refused `unknown_verb` by the I.3
-//! checks and the status `verbs` list holds only `ping`, `cancel`, `log-sync`
-//! and `rotate-key`.
+//! Piece 3: an accepted car verb becomes [`Out::Run`]; the service runs it
+//! on the serial executor and hands the result back to [`Core::finish_car`].
+//! The S verbs and the rows of `verbs::UNSUPPORTED_THIS_BUILD` stay refused
+//! `unknown_verb`.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -30,7 +31,11 @@ use sentryusb_carlink::registry::{self, Group, Row};
 use sentryusb_carlink::state::{Pairing, PendingCmd, Settings, StateDir, StateError, Store};
 
 use super::env::Env;
+use super::exec::{CarResult, Job};
+use super::port::Cancel;
+use super::sidefx::CarCache;
 use super::ui::*;
+use super::verbs::CarFacts;
 use crate::mqtt_wire::{BrokerUrl, parse_broker_url};
 
 pub(crate) const PI_KEY: &str = "pi.key";
@@ -55,14 +60,29 @@ const RESET_FILES: &[&str] = &[
 ];
 const LINK_FILE_NEW: &str = "link.json.new";
 
-/// This build answers only the system verbs (piece 3 adds the car executor).
-pub(crate) fn supported_this_build(row: &Row) -> bool {
-    row.is_system()
-}
+pub(crate) use super::verbs::supported_this_build;
 
 /// The status `verbs` list: what this build supports, in registry order.
-pub(crate) fn supported_verbs() -> Vec<String> {
-    registry::wire_verbs().filter(|r| supported_this_build(r)).map(|r| r.verb.to_string()).collect()
+pub(crate) fn supported_verbs(car: &CarFacts) -> Vec<String> {
+    registry::wire_verbs().filter(|r| supported_this_build(r, car)).map(|r| r.verb.to_string()).collect()
+}
+
+/// What the service stops (`cancel`, master off, unpair).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StopScope {
+    Ids(Vec<encoding::Ulid>),
+    All,
+}
+
+/// The car verb running now, with its cancel flag. The flag is made here,
+/// under the core's lock, when the command is accepted, so a master off,
+/// unpair or `cancel` that the core sees after that always reaches the
+/// executor (G.5), however late the service starts it.
+#[derive(Debug, Clone)]
+struct Running {
+    id: encoding::Ulid,
+    verb: String,
+    cancel: Arc<Cancel>,
 }
 
 /// A failure inside the core. `fatal` stops the service (the log and the
@@ -109,6 +129,10 @@ pub(crate) enum Out {
     Status { epoch: u64, bytes: Vec<u8> },
     /// A `log-sync` job for the service (paced, one batch per second).
     LogSync { from_n: u64, upto_n: u64 },
+    /// An accepted car verb for the executor (its `accepted` is already out).
+    Run(Box<Job>),
+    /// Stop the running command and the relock watches in scope.
+    Stop(StopScope),
 }
 
 /// What one connection to the broker needs.
@@ -349,6 +373,17 @@ pub(crate) struct Core {
     drops: DropCounter,
     last_ping_ms: Option<u64>,
     last_req_ms: Option<u64>,
+    facts: CarFacts,
+    running: Option<Running>,
+    /// Relock and remote-start watches running now (their command ids and
+    /// stop flags, set under the core's lock like `running`'s).
+    watches: Vec<(encoding::Ulid, Arc<Cancel>)>,
+    /// The newest readings any lease made (status, P3.6).
+    cache: Arc<Mutex<CarCache>>,
+}
+
+fn lock_cache(m: &Mutex<CarCache>) -> std::sync::MutexGuard<'_, CarCache> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Core {
@@ -386,6 +421,10 @@ impl Core {
             drops: DropCounter::default(),
             last_ping_ms: None,
             last_req_ms: None,
+            facts: CarFacts::from_vin(env.vin().as_deref()),
+            running: None,
+            watches: Vec::new(),
+            cache: Arc::new(Mutex::new(CarCache::default())),
         };
         let mut out = Vec::new();
         if core.store.pairing().is_some() {
@@ -533,7 +572,9 @@ impl Core {
         self.last_req_ms = Some(receipt);
         // SPEC-Q53: the kernel's NTP state, read for this envelope.
         let clock = Clock { now_ms: receipt, synced: env.clock_synced() };
-        let local = Local { busy: false, sched_queue_full: false, supported: supported_this_build };
+        let facts = self.facts;
+        let supported = move |r: &Row| supported_this_build(r, &facts);
+        let local = Local { busy: self.running.is_some(), sched_queue_full: false, supported: &supported };
         let mut out = Vec::new();
         // SPEC-Q62: once the receipt is saved, a final is owed. Any failure from
         // there on stops the service, so the next start owes the D.3 restart
@@ -600,15 +641,31 @@ impl Core {
                     actor: encoding::is_actor(&req.actor).then(|| req.actor.clone()),
                     cc_slot: req.cc.as_ref().map(|c| c.slot.clone()),
                 };
+                if a.resolved.touches_car() {
+                    // I.5: one car verb at a time; its final comes from the executor.
+                    let cancel = Cancel::new();
+                    self.running = Some(Running { id: req.id, verb: req.verb.clone(), cancel: Arc::clone(&cancel) });
+                    out.push(Out::Run(Box::new(Job {
+                        head,
+                        resolved: a.resolved,
+                        args: req.args.clone(),
+                        receipt_ms: receipt,
+                        deadline_ms: req.exec_deadline_ms,
+                        accepted_mono: env.mono_ms(),
+                        cancel,
+                    })));
+                    return Ok(());
+                }
                 let mut after = Vec::new();
                 let (status, code) = match a.resolved.row.verb {
                     "ping" => {
                         self.last_ping_ms = Some(receipt);
                         (ResStatus::Done, "ok")
                     }
-                    // Nothing runs in this build, so there is nothing to end
-                    // and no `kill` entry; piece 3 plugs its executor in here.
-                    "cancel" => (ResStatus::Done, "ok"),
+                    "cancel" => {
+                        self.cancel(&req.args, env, out)?;
+                        (ResStatus::Done, "ok")
+                    }
                     "log-sync" => {
                         let from_n = req.args.get_opt("from_n").and_then(Value::as_u64).unwrap_or(1);
                         after.push(from_n);
@@ -647,6 +704,107 @@ impl Core {
         Ok((ResStatus::Done, "ok"))
     }
 
+    /// `cancel {ids}|{all}`: stop what it names (the running car verb, the
+    /// relock watches) and log `kill {cancel}` when something was stopped.
+    fn cancel(&mut self, args: &sentryusb_carlink::json::Obj, env: &dyn Env, out: &mut Vec<Out>) -> Result<(), CoreError> {
+        let all = args.get_opt("all").and_then(Value::as_bool) == Some(true);
+        let named: Vec<encoding::Ulid> = args
+            .get_opt("ids")
+            .and_then(Value::as_arr)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v.as_str().and_then(|s| encoding::Ulid::parse(s).ok()))
+            .collect();
+        let stopped: Vec<encoding::Ulid> = self.stoppable().into_iter().filter(|id| all || named.contains(id)).collect();
+        if stopped.is_empty() {
+            return Ok(());
+        }
+        let scope = if all { StopScope::All } else { StopScope::Ids(stopped.clone()) };
+        self.stop_flags(&scope);
+        out.extend(self.append(env.now_ms(), LogKind::Kill { what: KillWhat::Cancel, ids: stopped })?);
+        out.push(Out::Stop(scope));
+        Ok(())
+    }
+
+    /// Set the cancel flag of the running command and the stop flag of every
+    /// watch in `scope`, under the core's lock (G.5).
+    pub(crate) fn stop_flags(&self, scope: &StopScope) {
+        let named = |id: &encoding::Ulid| match scope {
+            StopScope::All => true,
+            StopScope::Ids(ids) => ids.contains(id),
+        };
+        if let Some(r) = self.running.as_ref().filter(|r| named(&r.id)) {
+            r.cancel.set();
+        }
+        for (id, stop) in &self.watches {
+            if named(id) {
+                stop.set();
+            }
+        }
+    }
+
+    /// The running command and the watches, in that order.
+    fn stoppable(&self) -> Vec<encoding::Ulid> {
+        let mut ids: Vec<encoding::Ulid> = self.running.iter().map(|r| r.id).collect();
+        for (w, _) in &self.watches {
+            if !ids.contains(w) {
+                ids.push(*w);
+            }
+        }
+        ids
+    }
+
+    /// The executor's result for `job` (P3.6): piece 2's final sequence with
+    /// the D.6 fields. Nothing is published once the Pi is unpaired.
+    pub(crate) fn finish_car(&mut self, job: &Job, r: &CarResult, env: &dyn Env) -> Result<Vec<Out>, CoreError> {
+        if self.running.as_ref().is_some_and(|x| x.id == job.head.id) {
+            self.running = None;
+        }
+        if self.pairing().is_none() || self.key.is_none() {
+            return Ok(Vec::new());
+        }
+        let keys = job.resolved.row.state_keys;
+        let extra = FinExtra {
+            woke: r.woke,
+            attempts: r.attempts,
+            before: super::exec::only_keys(&r.before, keys),
+            after: super::exec::only_keys(&r.after, keys),
+        };
+        let mut out = Vec::new();
+        self.finish_with(&job.head, r.status, &r.code, r.msg.as_deref(), job.receipt_ms, extra, env, &mut out)?;
+        Ok(out)
+    }
+
+    /// A relock or remote-start watch is about to start (for `cancel` and the
+    /// `kill` entries). False, and nothing registered, while the master switch
+    /// is off or the Pi is unpaired: a watch's lock is a BLE send, and G.5
+    /// stops every action then.
+    pub(crate) fn watch_started(&mut self, id: encoding::Ulid, stop: Arc<Cancel>) -> bool {
+        if !self.store.settings().master_on || self.pairing().is_none() || self.key.is_none() {
+            return false;
+        }
+        self.watches.retain(|(w, _)| *w != id);
+        self.watches.push((id, stop));
+        true
+    }
+    pub(crate) fn watch_ended(&mut self, id: encoding::Ulid, stop: &Arc<Cancel>) {
+        self.watches.retain(|(w, s)| !(*w == id && Arc::ptr_eq(s, stop)));
+    }
+
+    /// I.6: one `relock` entry for a lock a watch sent.
+    pub(crate) fn relock_log(&mut self, id: encoding::Ulid, status: ResStatus, code: &str, env: &dyn Env) -> Result<Vec<Out>, CoreError> {
+        Ok(self.append(env.now_ms(), LogKind::Relock { id, status, code: code.to_string() })?.into_iter().collect())
+    }
+
+    /// The status cache the executor and the watches fill.
+    pub(crate) fn cache(&self) -> Arc<Mutex<CarCache>> {
+        Arc::clone(&self.cache)
+    }
+
+    pub(crate) fn relock_s(&self) -> u32 {
+        self.store.settings().relock_s
+    }
+
     /// The final sequence (piece 1): reserve `n` → sign the final with
     /// `log_n` → cache it with its `cmd` entry → append → publish both.
     #[allow(clippy::too_many_arguments)]
@@ -657,6 +815,21 @@ impl Core {
         code: &str,
         msg: Option<&str>,
         receipt_ms: u64,
+        env: &dyn Env,
+        out: &mut Vec<Out>,
+    ) -> Result<(), CoreError> {
+        self.finish_with(head, status, code, msg, receipt_ms, FinExtra::default(), env, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_with(
+        &mut self,
+        head: &Head,
+        status: ResStatus,
+        code: &str,
+        msg: Option<&str>,
+        receipt_ms: u64,
+        extra: FinExtra,
         env: &dyn Env,
         out: &mut Vec<Out>,
     ) -> Result<(), CoreError> {
@@ -675,10 +848,10 @@ impl Core {
             at_ms: now,
             fin: Some(FinalInfo {
                 took_ms: now.saturating_sub(receipt_ms),
-                woke: false,
-                attempts: 0,
-                before: Default::default(),
-                after: Default::default(),
+                woke: extra.woke,
+                attempts: extra.attempts,
+                before: extra.before,
+                after: extra.after,
                 log_n: n,
             }),
             sched: None,
@@ -781,6 +954,9 @@ impl Core {
         let key = self.key.as_ref()?;
         let c = self.conn.as_ref()?;
         let car = env.car(now);
+        let mono = env.mono_ms();
+        let cache = lock_cache(&self.cache).clone();
+        let (session_vcsec, session_infotainment) = cache.session(mono);
         let settings = self.store.settings();
         let sm_kid = p.sm_kid();
         Some(Status {
@@ -798,16 +974,16 @@ impl Core {
             allow: Group::SWITCHABLE.iter().filter(|g| settings.groups.contains(g)).map(|g| g.as_str().to_string()).collect(),
             ble: car.ble,
             rssi: car.rssi,
-            // SPEC-Q49: this build opens no command session.
-            session_vcsec: false,
-            session_infotainment: false,
-            vehicle: car.vehicle,
-            busy: None,
+            // SPEC-Q49: from the last lease's hello and the newest readings.
+            session_vcsec,
+            session_infotainment,
+            vehicle: cache.vehicle(car.vehicle, mono),
+            busy: self.running.as_ref().map(|r| sentryusb_carlink::payload::Busy { id: r.id, verb: r.verb.clone() }),
             last_seq: self.store.last_seq(&sm_kid),
             access_used_hour: self.store.caps().used(Bucket::Opening, now) as u64,
             car_code_slots: self.store.carcodes().slots().len() as u64,
             car_code_required: self.store.carcodes().required,
-            verbs: supported_verbs(),
+            verbs: supported_verbs(&self.facts),
             warmup: None,
             sched_ver: None,
             version: env.version(),
@@ -821,6 +997,9 @@ impl Core {
         let mut s = self.status_payload(env, env.now_ms(), 1)?;
         s.pi_ms = 0;
         s.vehicle.gear_age_ms = None;
+        if let Some(b) = s.vehicle.bcs.as_mut() {
+            b.age_ms = 0;
+        }
         s.to_bytes().ok()
     }
 
@@ -910,13 +1089,16 @@ impl Core {
                     .collect(),
                 max: MAX_SLOTS,
             },
-            verbs: supported_verbs(),
+            verbs: supported_verbs(&self.facts),
             drops: DropsView {
                 count: self.drops.total,
                 reasons: self.drops.total_reasons.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             },
             log: LogHeadView { head_n: self.log.head().n },
             vin_configured: vin_h_now.is_some(),
+            relock_s: settings.relock_s,
+            sentry_hold: super::sidefx::hold_state(&self.root).map(|since_ms| SentryHoldView { since_ms }),
+            busy: self.running.as_ref().map(|r| BusyView { id: r.id.as_str().to_string(), verb: r.verb.clone() }),
         }
     }
 
@@ -998,6 +1180,7 @@ impl Core {
         let pi_kid = key.public().kid();
         self.key = Some(key);
         self.link = Some(link);
+        self.facts = CarFacts::from_vin(env.vin().as_deref());
         let now = env.now_ms();
         let kind = LogKind::Pair { what: PairWhat::Paired, sm_kid: Some(sm.kid()), pi_kid: Some(pi_kid) };
         let out = self.append(now, kind)?.into_iter().collect();
@@ -1008,6 +1191,8 @@ impl Core {
     /// I.1 unpair. Nothing is published afterwards; the Pi key and the log stay.
     pub(crate) fn unpair(&mut self, env: &dyn Env) -> Result<(), UiError> {
         let Some(sm_kid) = self.pairing().map(|p| p.sm_kid()) else { return Err(UiError::not_paired()) };
+        // G.5: whatever runs stops before its next BLE send, whatever fails below.
+        self.stop_flags(&StopScope::All);
         // Nothing may be published for the old pairing, whatever fails below.
         self.link = None;
         self.conn = None;
@@ -1019,6 +1204,11 @@ impl Core {
         self.link = None;
         self.conn = None;
         self.key = None;
+        // Logged like the master switch going off.
+        let ids = self.stoppable();
+        if !ids.is_empty() {
+            self.append(env.now_ms(), LogKind::Kill { what: KillWhat::MasterOff, ids })?;
+        }
         let kind = LogKind::Pair { what: PairWhat::Unpaired, sm_kid: Some(sm_kid), pi_kid: None };
         self.append(env.now_ms(), kind)?;
         Ok(())
@@ -1100,6 +1290,12 @@ impl Core {
             }
             s.opening_per_h = n;
         }
+        if let Some(n) = req.relock_s {
+            if !(sentryusb_carlink::state::RELOCK_MIN_S..=sentryusb_carlink::state::RELOCK_MAX_S).contains(&n) {
+                return Err(UiError::bad("Lock again after 30 to 300 seconds"));
+            }
+            s.relock_s = n;
+        }
         let was_on = self.store.settings().master_on;
         if s.master_on && self.pairing().is_none() {
             return Err(UiError::not_paired());
@@ -1107,7 +1303,11 @@ impl Core {
         self.store.set_settings(s).map_err(CoreError::from)?;
         let mut out = Vec::new();
         if was_on && !self.store.settings().master_on {
-            out.extend(self.append(env.now_ms(), LogKind::Kill { what: KillWhat::MasterOff, ids: Vec::new() })?);
+            // G.5: the current action stops before its next BLE send.
+            self.stop_flags(&StopScope::All);
+            let ids = self.stoppable();
+            out.extend(self.append(env.now_ms(), LogKind::Kill { what: KillWhat::MasterOff, ids })?);
+            out.push(Out::Stop(StopScope::All));
         }
         Ok(out)
     }
@@ -1219,6 +1419,15 @@ impl Core {
     pub(crate) fn pi_public(&self) -> Option<PublicKey> {
         self.key.as_ref().map(|k| k.public())
     }
+}
+
+/// The D.6 fields a car verb's final adds.
+#[derive(Default)]
+struct FinExtra {
+    woke: bool,
+    attempts: u64,
+    before: sentryusb_carlink::json::Obj,
+    after: sentryusb_carlink::json::Obj,
 }
 
 /// SPEC-Q64: the owner's local reset when the state cannot be opened. Removes

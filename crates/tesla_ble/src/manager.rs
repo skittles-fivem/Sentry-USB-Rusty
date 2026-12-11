@@ -41,6 +41,7 @@ use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 use crate::auth;
+use crate::carlink::lease::{NotSent, SendOutcome};
 use crate::crypto::{SessionKey, derive_session_key};
 use crate::gatt::Connection;
 use crate::pairing::PairingRole;
@@ -199,6 +200,159 @@ fn inflate_zlib_reply(input: &[u8]) -> std::result::Result<Vec<u8>, ReplyDecodeE
 #[derive(Clone)]
 pub struct PersistentSession {
     cmd_tx: mpsc::Sender<Command>,
+    /// The Pi's own BLE public key (uncompressed SEC1), for the carlink lease's
+    /// "never remove our own key" check.
+    own_pub: std::sync::Arc<Vec<u8>>,
+}
+
+/// The last check before a carlink send writes its frame
+/// (docs/car-control-pi-design.md P3.3): no frame after `not_after_mono_ms`
+/// (absolute `CLOCK_MONOTONIC` ms, `carlink::lease::mono_ms`) or once `cancel`
+/// is set.
+#[derive(Debug, Clone)]
+pub struct SendGuard {
+    pub not_after_mono_ms: u64,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The guard's decision at `now_mono_ms`: a set cancel flag wins, then the
+/// time limit. Called at the start of `send_once` and on the line before the
+/// frame is written.
+pub fn guard_check(now_mono_ms: u64, guard: &SendGuard) -> std::result::Result<(), NotSent> {
+    if guard.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(NotSent::Cancelled);
+    }
+    if now_mono_ms > guard.not_after_mono_ms {
+        return Err(NotSent::Guard);
+    }
+    Ok(())
+}
+
+/// Marker: a guarded send stopped before its frame was written.
+#[derive(Debug, Clone)]
+struct NotWritten(NotSent);
+
+impl std::fmt::Display for NotWritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "send not written: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for NotWritten {}
+
+/// Marker: a status-only reply with OPERATIONSTATUS_ERROR (the car said no,
+/// without an encrypted payload).
+#[derive(Debug, Clone)]
+struct StatusOnlyError(String);
+
+impl std::fmt::Display for StatusOnlyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StatusOnlyError {}
+
+/// MessageFault codes that mean the car did not run the command and a resend
+/// can work (SPEC-Q66): BUSY 1, TIMEOUT 2, INVALID_SIGNATURE 5,
+/// INVALID_TOKEN_OR_COUNTER 6, INTERNAL 11, INCORRECT_EPOCH 15, TIME_EXPIRED 17,
+/// REPEATED_COUNTER 26.
+fn fault_not_executed(fault: u32) -> bool {
+    matches!(fault, 1 | 2 | 5 | 6 | 11 | 15 | 17 | 26)
+}
+
+/// `fault <n>: <MESSAGEFAULT_* name>`.
+fn fault_text(fault: u32) -> String {
+    let name = i32::try_from(fault)
+        .ok()
+        .and_then(|f| crate::proto::universal_message::MessageFaultE::try_from(f).ok())
+        .map(|e| e.as_str_name().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("fault {fault}: {name}")
+}
+
+/// Map one guarded send's result to its [`SendOutcome`] (P3.3). Pure, so every
+/// class is tested without a car. The session side effects (applying a
+/// SessionInfo refresh, pinning the car's key) happen before this is called.
+fn once_outcome(domain: Domain, result: &Result<QueryOutcome>) -> SendOutcome {
+    use crate::carlink::lease::{CarReply, UnknownWhy};
+    let e = match result {
+        Ok(QueryOutcome::Plaintext(bytes)) => {
+            return match crate::responses::classify_reply(domain, bytes) {
+                crate::responses::ReplyClass::Car(r) => SendOutcome::Replied(r),
+                crate::responses::ReplyClass::VcsecWait => SendOutcome::Unknown {
+                    // SPEC-Q86: a VCSEC WAIT is "in progress" without a final answer;
+                    // the car may run it, so it is never taken as done or as not run.
+                    why: UnknownWhy::Unreadable,
+                    msg: "vehicle security answered WAIT (in progress) and gave no final answer".into(),
+                },
+                crate::responses::ReplyClass::Unreadable => SendOutcome::Unknown {
+                    why: UnknownWhy::Unreadable,
+                    msg: format!("the car's {domain:?} reply could not be decoded"),
+                },
+            };
+        }
+        Ok(QueryOutcome::SessionRefresh(..)) => {
+            return SendOutcome::NotExecuted("the car asked for a session refresh".into());
+        }
+        Ok(QueryOutcome::OperationWait) => {
+            return SendOutcome::NotExecuted("the car answered OPERATIONSTATUS_WAIT".into());
+        }
+        Err(e) => e,
+    };
+    let msg = crate::carlink::lease::one_line(&format!("{e:#}"));
+    if let Some(NotWritten(ns)) = e.downcast_ref::<NotWritten>() {
+        return SendOutcome::NotSent(ns.clone());
+    }
+    if let Some(VehicleFault(f)) = e.downcast_ref::<VehicleFault>() {
+        return if fault_not_executed(*f) {
+            SendOutcome::NotExecuted(fault_text(*f))
+        } else {
+            SendOutcome::Replied(CarReply::Refused(fault_text(*f)))
+        };
+    }
+    if is_response_too_large(e) {
+        return SendOutcome::Unknown { why: UnknownWhy::Unreadable, msg: fault_text(25) };
+    }
+    if e.downcast_ref::<StatusOnlyError>().is_some() {
+        return SendOutcome::Replied(CarReply::Refused("operation status error".into()));
+    }
+    if let Some(se) = e.downcast_ref::<session::SessionError>() {
+        return match se {
+            session::SessionError::KeyNotPaired => {
+                SendOutcome::Replied(CarReply::Refused("the car does not have the Pi's key (not on whitelist)".into()))
+            }
+            _ => SendOutcome::NotExecuted(format!("session refresh discarded: {msg}")),
+        };
+    }
+    if is_query_response_timeout(e) {
+        return SendOutcome::Unknown { why: UnknownWhy::Timeout, msg };
+    }
+    if is_decrypt_error(e) || is_unreadable_reply(e) {
+        return SendOutcome::Unknown { why: UnknownWhy::Unreadable, msg };
+    }
+    if is_transport_error(e) {
+        return SendOutcome::Unknown { why: UnknownWhy::Transport, msg };
+    }
+    SendOutcome::Unknown { why: UnknownWhy::Unreadable, msg }
+}
+
+/// The lease error class of a failed read.
+pub fn op_error_kind(e: &anyhow::Error) -> crate::carlink::lease::ErrKind {
+    use crate::carlink::lease::ErrKind;
+    if is_connect_failure(e) {
+        ErrKind::Connect
+    } else if e.downcast_ref::<session::SessionError>().is_some() {
+        ErrKind::Handshake
+    } else if is_query_response_timeout(e) {
+        ErrKind::Timeout
+    } else if e.downcast_ref::<VehicleFault>().is_some() {
+        ErrKind::Refused
+    } else if is_response_too_large(e) || is_unreadable_reply(e) || is_decrypt_error(e) {
+        ErrKind::Unreadable
+    } else {
+        ErrKind::Other
+    }
 }
 
 /// Result of an on-demand pairing probe ([`Command::CheckPairing`]).
@@ -314,6 +468,22 @@ enum Command {
     ForceReconnect {
         reason: String,
         reply: oneshot::Sender<ForceReconnectOutcome>,
+    },
+    /// Car control: one signed send, guarded, written at most once, never
+    /// resent here (P3.3).
+    SignedOnce {
+        domain: Domain,
+        inner: Vec<u8>,
+        guard: SendGuard,
+        reply: oneshot::Sender<SendOutcome>,
+    },
+    /// The car's key list (unauthenticated VCSEC information requests).
+    Whitelist {
+        reply: oneshot::Sender<Result<Vec<crate::carlink::read::WhitelistEntry>>>,
+    },
+    /// Which domain sessions are established. No BLE traffic.
+    DomainSessions {
+        reply: oneshot::Sender<(bool, bool)>,
     },
     Shutdown,
 }
@@ -521,6 +691,7 @@ impl PersistentSession {
         adapter_name: Option<String>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let own_pub = std::sync::Arc::new(keypair.pub_uncompressed.clone());
         let state = SessionState {
             keypair,
             vin,
@@ -545,7 +716,62 @@ impl PersistentSession {
             last_force_reconnect_at: None,
         };
         tokio::spawn(run_session_task(state, cmd_rx));
-        Self { cmd_tx }
+        Self { cmd_tx, own_pub }
+    }
+
+    /// The Pi's own BLE public key (65-byte uncompressed SEC1).
+    pub fn public_key(&self) -> &[u8] {
+        &self.own_pub
+    }
+
+    /// Car control: send `action` once, signed, with the reply checked and
+    /// classified (P3.3). `guard` is checked before connecting and again on the
+    /// line before the frame is written; nothing is resent here (a SessionInfo
+    /// refresh is applied and returned as `NotExecuted`).
+    pub async fn send_once(&self, action: crate::actions::ActionPayload, guard: SendGuard) -> SendOutcome {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(Command::SignedOnce { domain: action.domain, inner: action.inner, guard, reply: tx })
+            .await
+            .is_err()
+        {
+            return SendOutcome::NotSent(NotSent::Connect("BLE session task has stopped".into()));
+        }
+        rx.await.unwrap_or_else(|_| SendOutcome::NotSent(NotSent::Connect("BLE session task dropped the reply".into())))
+    }
+
+    /// Which domain sessions (VCSEC, infotainment) are established now. No BLE
+    /// traffic; `(false, false)` when the task is gone.
+    pub async fn domain_sessions(&self) -> (bool, bool) {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(Command::DomainSessions { reply: tx }).await.is_err() {
+            return (false, false);
+        }
+        rx.await.unwrap_or((false, false))
+    }
+
+    /// The car's key list: VCSEC GET_WHITELIST_INFO, then GET_WHITELIST_ENTRY_INFO
+    /// for every slot in its mask (unauthenticated, never wakes the car).
+    pub async fn whitelist(&self) -> Result<Vec<crate::carlink::read::WhitelistEntry>> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::Whitelist { reply: tx })
+            .await
+            .context("PersistentSession background task has stopped")?;
+        rx.await.context("session task dropped the reply channel")?
+    }
+
+    /// `state media` (GetVehicleData field 15).
+    pub async fn get_media(&self) -> Result<crate::proto::car_server::MediaState> {
+        let bytes = self.query(Domain::Infotainment, VehicleDataState::Media).await?;
+        crate::responses::parse_media(&bytes)
+    }
+
+    /// `state software-update` (GetVehicleData field 17).
+    pub async fn get_software_update(&self) -> Result<crate::proto::car_server::SoftwareUpdateState> {
+        let bytes = self.query(Domain::Infotainment, VehicleDataState::SoftwareUpdate).await?;
+        crate::responses::parse_sw_update(&bytes)
     }
 
     /// Issue an authenticated state query. Blocks until the response
@@ -1073,6 +1299,29 @@ async fn run_session_task(
                 let outcome = handle_force_reconnect(&mut state, &reason).await;
                 let _ = reply.send(outcome);
             }
+            Command::SignedOnce { domain, inner, guard, reply } => {
+                let outcome = handle_signed_once(&mut state, domain, &inner, &guard).await;
+                if matches!(outcome, SendOutcome::Replied(_)) {
+                    clear_authenticated_health_fault();
+                    note_successful_query(&mut state, started.elapsed().as_millis());
+                }
+                let _ = reply.send(outcome);
+            }
+            Command::Whitelist { reply } => {
+                let result = handle_whitelist(&mut state).await;
+                handle_transport_error_if_any(&mut state, &result).await;
+                if result.is_ok() {
+                    note_successful_query(&mut state, started.elapsed().as_millis());
+                }
+                let _ = reply.send(result);
+            }
+            Command::DomainSessions { reply } => {
+                let _ = reply.send((
+                    state.domains.contains_key(&Domain::VehicleSecurity),
+                    state.domains.contains_key(&Domain::Infotainment),
+                ));
+                continue;
+            }
             Command::Shutdown => break,
         }
         // Fold any framing-desync recoveries from this command into the
@@ -1170,7 +1419,7 @@ async fn signed_request_with_refresh_retry(
     let mut stale_retries_left = 1u32;
 
     loop {
-        match try_signed_request_once(state, domain, &inner, request_flags).await {
+        match try_signed_request_once(state, domain, &inner, request_flags, None).await {
             Ok(QueryOutcome::Plaintext(bytes)) => {
                 pin_vehicle_key(state, domain);
                 return Ok(bytes);
@@ -1298,6 +1547,7 @@ async fn try_signed_request_once(
     domain: Domain,
     inner: &[u8],
     request_flags: u32,
+    guard: Option<&SendGuard>,
 ) -> Result<QueryOutcome> {
     ensure_connected(state).await?;
     ensure_domain_session(state, domain).await?;
@@ -1315,12 +1565,16 @@ async fn try_signed_request_once(
         .is_some_and(|d| d.counter == u32::MAX)
     {
         state.domains.remove(&domain);
-        bail!(
+        let msg = format!(
             "counter rollover: domain {:?} counter hit u32::MAX. \
              Dropped cached session state; the next query re-handshakes \
              from scratch.",
             domain
         );
+        if guard.is_some() {
+            return Err(anyhow::Error::new(NotWritten(NotSent::Handshake(msg))));
+        }
+        bail!(msg);
     }
 
     let conn = state
@@ -1379,6 +1633,14 @@ async fn try_signed_request_once(
     // "no sub_sig_data" (a VCSEC body-controller reply) failures. See
     // `crate::correlate`.
     let (our_uuid, our_addr) = crate::correlate::our_correlators(&envelope);
+    // Car control's last check (P3.3): nothing is written after the guard's
+    // time or once the lease is cancelled, however long the connect, the
+    // handshake or a queued keepalive took.
+    if let Some(g) = guard {
+        if let Err(ns) = guard_check(crate::carlink::lease::mono_ms(), g) {
+            return Err(anyhow::Error::new(NotWritten(ns)));
+        }
+    }
     let resp_bytes = conn
         .round_trip(&envelope, QUERY_TIMEOUT, |b| {
             crate::correlate::is_response_to(b, &our_uuid, &our_addr, domain)
@@ -1560,12 +1822,12 @@ async fn try_signed_request_once(
             return Ok(QueryOutcome::OperationWait);
         }
         if op_status == OPERATIONSTATUS_ERROR {
-            bail!(
+            return Err(anyhow::Error::new(StatusOnlyError(format!(
                 "car returned OPERATIONSTATUS_ERROR for {:?} (status-only \
                  reply, no encrypted payload). request_uuid={}",
                 domain,
                 hex::encode(&rm.request_uuid),
-            );
+            ))));
         }
         // Unknown non-OK status.
         bail!(
@@ -1949,6 +2211,69 @@ async fn handle_body_controller(
         .context("ensure_connected returned without a connection")?;
     // Success-bookkeeping is done by the caller (run_session_task).
     crate::body_controller::query(conn).await
+}
+
+/// [`Command::SignedOnce`] handler (P3.3): connect, handshake, then exactly
+/// one guarded write. No loop: a SessionInfo refresh is applied and reported
+/// as `NotExecuted`; a stale-session decrypt failure drops the cached domain
+/// session (inside `try_signed_request_once`) and is `Unknown`.
+async fn handle_signed_once(
+    state: &mut SessionState,
+    domain: Domain,
+    inner: &[u8],
+    guard: &SendGuard,
+) -> SendOutcome {
+    if let Err(ns) = guard_check(crate::carlink::lease::mono_ms(), guard) {
+        return SendOutcome::NotSent(ns);
+    }
+    if let Err(e) = ensure_connected(state).await {
+        let msg = crate::carlink::lease::one_line(&format!("{e:#}"));
+        handle_transport_error_if_any::<()>(state, &Err(e)).await;
+        return SendOutcome::NotSent(NotSent::Connect(msg));
+    }
+    if let Err(e) = ensure_domain_session(state, domain).await {
+        let msg = crate::carlink::lease::one_line(&format!("{e:#}"));
+        handle_transport_error_if_any::<()>(state, &Err(e)).await;
+        return SendOutcome::NotSent(NotSent::Handshake(msg));
+    }
+    let result = try_signed_request_once(state, domain, inner, COMMAND_FLAGS, Some(guard)).await;
+    let written = !matches!(&result, Err(e) if e.downcast_ref::<NotWritten>().is_some());
+    if written {
+        handle_transport_error_if_any(state, &result).await;
+    }
+    match &result {
+        Ok(QueryOutcome::Plaintext(_)) => pin_vehicle_key(state, domain),
+        Ok(QueryOutcome::SessionRefresh(info, key)) => {
+            apply_session_refresh(state, domain, info.clone(), key.clone());
+        }
+        _ => {}
+    }
+    let outcome = once_outcome(domain, &result);
+    info!("PersistentSession: carlink send to {domain:?} -> {outcome:?}");
+    outcome
+}
+
+/// [`Command::Whitelist`] handler.
+async fn handle_whitelist(state: &mut SessionState) -> Result<Vec<crate::carlink::read::WhitelistEntry>> {
+    ensure_connected(state).await?;
+    let conn = state
+        .conn
+        .as_mut()
+        .context("ensure_connected returned without a connection")?;
+    let info = crate::body_controller::whitelist_info(conn).await?;
+    let mut out = Vec::new();
+    for slot in 0..32u32 {
+        if info.slot_mask & (1 << slot) == 0 {
+            continue;
+        }
+        let e = crate::body_controller::whitelist_entry(conn, slot).await?;
+        out.push(crate::carlink::read::WhitelistEntry {
+            pub65: e.public_key.map(|k| k.public_key_raw).unwrap_or_default(),
+            role: e.key_role,
+            slot: e.slot,
+        });
+    }
+    Ok(out)
 }
 
 /// [`Command::AddKey`] handler: send the unauthenticated
@@ -2932,5 +3257,114 @@ mod tests {
         // (BLE connect failures aren't matched by is_transport_error
         // either — they're caught upstream in ensure_connected's own
         // error path with ConnectFailure context.)
+    }
+}
+
+#[cfg(test)]
+mod carlink_tests {
+    use super::{
+        Domain, NotWritten, QueryOutcome, ResponseTooLarge, SendGuard, StatusOnlyError, VehicleFault,
+        guard_check, once_outcome,
+    };
+    use crate::carlink::lease::{CarReply, NotSent, SendOutcome, UnknownWhy};
+    use prost::Message;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn g(not_after: u64) -> SendGuard {
+        SendGuard { not_after_mono_ms: not_after, cancel: Arc::new(AtomicBool::new(false)) }
+    }
+
+    #[test]
+    fn the_guard_stops_late_and_cancelled_sends() {
+        assert_eq!(guard_check(100, &g(100)), Ok(()));
+        assert_eq!(guard_check(101, &g(100)), Err(NotSent::Guard));
+        let c = g(1000);
+        c.cancel.store(true, Ordering::SeqCst);
+        assert_eq!(guard_check(0, &c), Err(NotSent::Cancelled));
+        // Cancel wins over the time limit.
+        assert_eq!(guard_check(2000, &c), Err(NotSent::Cancelled));
+    }
+
+    fn err(e: anyhow::Error) -> anyhow::Result<QueryOutcome> {
+        Err(e)
+    }
+
+    #[test]
+    fn every_send_result_maps_to_one_outcome() {
+        let d = Domain::Infotainment;
+        let ok = crate::proto::car_server::Response::default().encode_to_vec();
+        assert_eq!(once_outcome(d, &Ok(QueryOutcome::Plaintext(ok))), SendOutcome::Replied(CarReply::Ok));
+        assert_eq!(
+            once_outcome(Domain::VehicleSecurity, &Ok(QueryOutcome::Plaintext(b"\xff\xff".to_vec()))),
+            SendOutcome::Unknown { why: UnknownWhy::Unreadable, msg: "the car's VehicleSecurity reply could not be decoded".into() }
+        );
+        assert!(matches!(once_outcome(d, &Ok(QueryOutcome::OperationWait)), SendOutcome::NotExecuted(_)));
+        for f in [1u32, 2, 5, 6, 11, 15, 17, 26] {
+            assert!(matches!(once_outcome(d, &err(anyhow::Error::new(VehicleFault(f)))), SendOutcome::NotExecuted(_)), "{f}");
+        }
+        assert_eq!(
+            once_outcome(d, &err(anyhow::Error::new(VehicleFault(7)).context("x"))),
+            SendOutcome::Replied(CarReply::Refused("fault 7: MESSAGEFAULT_ERROR_INSUFFICIENT_PRIVILEGES".into()))
+        );
+        assert_eq!(
+            once_outcome(d, &err(anyhow::Error::new(VehicleFault(999)))),
+            SendOutcome::Replied(CarReply::Refused("fault 999: unknown".into()))
+        );
+        assert!(matches!(
+            once_outcome(d, &err(anyhow::Error::new(ResponseTooLarge))),
+            SendOutcome::Unknown { why: UnknownWhy::Unreadable, .. }
+        ));
+        assert_eq!(
+            once_outcome(d, &err(anyhow::Error::new(StatusOnlyError("e".into())))),
+            SendOutcome::Replied(CarReply::Refused("operation status error".into()))
+        );
+        assert!(matches!(
+            once_outcome(d, &err(anyhow::Error::new(crate::session::SessionError::KeyNotPaired).context("c"))),
+            SendOutcome::Replied(CarReply::Refused(_))
+        ));
+        assert_eq!(
+            once_outcome(d, &err(anyhow::Error::new(NotWritten(NotSent::Guard)))),
+            SendOutcome::NotSent(NotSent::Guard)
+        );
+        assert_eq!(
+            once_outcome(d, &err(anyhow::Error::new(NotWritten(NotSent::Cancelled)))),
+            SendOutcome::NotSent(NotSent::Cancelled)
+        );
+        let timeout = anyhow::anyhow!("deadline has elapsed").context("waiting for response");
+        assert!(matches!(once_outcome(d, &err(timeout)), SendOutcome::Unknown { why: UnknownWhy::Timeout, .. }));
+        let gone = anyhow::anyhow!("notification stream ended");
+        assert!(matches!(once_outcome(d, &err(gone)), SendOutcome::Unknown { why: UnknownWhy::Transport, .. }));
+        let stale = anyhow::anyhow!("AES-GCM response decrypt failed");
+        assert!(matches!(once_outcome(d, &err(stale)), SendOutcome::Unknown { why: UnknownWhy::Unreadable, .. }));
+        // Anything unexplained after the write is "may have happened", never "not run".
+        assert!(matches!(once_outcome(d, &err(anyhow::anyhow!("odd"))), SendOutcome::Unknown { .. }));
+    }
+
+    /// Code-review check (P3.7): the guarded send has no loop and exactly one
+    /// write, and the guard is checked right before that write.
+    #[test]
+    fn the_guarded_send_writes_once() {
+        let src = include_str!("manager.rs");
+        // The function's code without its comments.
+        let body = |name: &str| -> String {
+            let start = src.find(&format!("async fn {name}(")).unwrap();
+            let end = start + src[start..].find("\n}\n").unwrap();
+            src[start..end].lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+        };
+        let is_loop = |code: &str| {
+            code.contains("loop {")
+                || code.contains("while ")
+                || code.lines().any(|l| l.trim_start().starts_with("for ") && l.contains(" in "))
+        };
+        let once = body("handle_signed_once");
+        assert_eq!(once.matches("try_signed_request_once(").count(), 1);
+        assert!(!is_loop(&once) && !once.contains(".round_trip("));
+        let attempt = body("try_signed_request_once");
+        assert_eq!(attempt.matches(".round_trip(").count(), 1);
+        assert!(!is_loop(&attempt));
+        let check = attempt.find("guard_check(").unwrap();
+        let write = attempt.find(".round_trip(").unwrap();
+        assert!(check < write && !attempt[check..write].contains(".await"), "nothing awaits between the guard and the write");
     }
 }

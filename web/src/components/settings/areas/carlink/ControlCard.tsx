@@ -1,7 +1,7 @@
 import { useState } from "react"
-import { RowSegmented } from "@/components/settings/rows/RowControls"
-import { RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
-import { GROUPS, carlink, parseView, type GroupName, type View } from "./api"
+import { RowInput, RowSegmented } from "@/components/settings/rows/RowControls"
+import { RowButton, RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
+import { GROUPS, RELOCK_MAX_S, RELOCK_MIN_S, carlink, parseView, piTime, type GroupName, type View } from "./api"
 
 const OPENING = ["0", "1", "2", "3"] as const
 
@@ -14,7 +14,15 @@ export function ControlCard({ view, onView }: { view: View; onView: (view: View)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  async function save(body: { master_on?: boolean; groups?: Partial<Record<GroupName, boolean>>; opening_per_h?: number }) {
+  // The text being typed; null shows the saved value.
+  const [draft, setDraft] = useState<string | null>(null)
+  const relock = draft ?? String(view.relock_s)
+  const relockN = Number(relock)
+  const relockOk = /^\d+$/.test(relock) && relockN >= RELOCK_MIN_S && relockN <= RELOCK_MAX_S
+
+  async function save(body: {
+    master_on?: boolean; groups?: Partial<Record<GroupName, boolean>>; opening_per_h?: number; relock_s?: number
+  }) {
     setBusy(true)
     setError(null)
     try {
@@ -26,7 +34,20 @@ export function ControlCard({ view, onView }: { view: View; onView: (view: View)
     }
   }
 
+  async function releaseHold() {
+    setBusy(true)
+    setError(null)
+    try {
+      onView(await carlink("POST", "/sentry-hold/release", parseView, { confirm: true }))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const master = view.control_on
+  const holdSince = view.sentry_hold ? piTime(view.sentry_hold.since_ms) : null
   return (
     <SettingsGroup title="Control">
       <SettingRow id="carlink-master" label="Accept commands from Sentry Mate"
@@ -49,6 +70,24 @@ export function ControlCard({ view, onView }: { view: View; onView: (view: View)
         <RowSegmented label="Opening commands per hour" value={String(view.opening_per_h)} disabled={busy}
           options={OPENING.map((value) => ({ value, label: value }))}
           onChange={(next) => { void save({ opening_per_h: Number(next) }) }} />
+      </SettingRow>
+      <SettingRow id="carlink-relock" label="Lock again after unlock if no door opens within"
+        hint={`${RELOCK_MIN_S} to ${RELOCK_MAX_S} seconds. After an unlock from Sentry Mate, the Pi locks the car again unless a door, the trunk or the frunk opens, someone is in the car, or it leaves Park.`}>
+        <RowInput small aria-label="Relock seconds" inputMode="numeric" suffix="s" value={relock} bad={!relockOk}
+          disabled={busy} onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => {
+            if (!relockOk) return
+            setDraft(null)
+            if (relockN !== view.relock_s) void save({ relock_s: relockN })
+          }} />
+      </SettingRow>
+      <SettingRow id="carlink-sentry-hold" label="Sentry hold"
+        hint={view.sentry_hold
+          ? `Sentry Mate turned Sentry Mode off${holdSince ? ` (${holdSince})` : ""}. Keep-awake leaves it off until Sentry Mate turns it on, the car leaves Park, or you release the hold. After a release, Sentry Mode comes back on at the next keep-awake start, not during one already running.`
+          : "None. A Sentry Mode off from Sentry Mate keeps keep-awake from turning it back on."}>
+        {view.sentry_hold && (
+          <RowButton disabled={busy} onClick={() => { void releaseHold() }}>Release the Sentry hold</RowButton>
+        )}
       </SettingRow>
       <SettingRow id="carlink-groups" hint="The allow list is a policy, not a lock: the Pi's key in the car is a full key."
         label="About the allow list" />

@@ -1,8 +1,10 @@
-//! Sentry Mate car control on the Pi, piece 2 (`docs/car-control-pi-design.md`
-//! P2): the link to Sentry Mate's broker, the signed status, the system verbs
-//! (`ping`, `cancel`, `log-sync`, `rotate-key`), the D.8 log and the local
-//! pages' operations. Car verbs are not executed by this build: they are
-//! refused `unknown_verb` (I.3) and are not in the status `verbs` list.
+//! Sentry Mate car control on the Pi (`docs/car-control-pi-design.md`).
+//! Piece 2: the link to Sentry Mate's broker, the signed status, the system
+//! verbs (`ping`, `cancel`, `log-sync`, `rotate-key`), the D.8 log and the
+//! local pages' operations. Piece 3: the car verbs, run one at a time by the
+//! serial executor (`exec`) over a BLE lease (`port`), with the Park gate on
+//! fresh reads before every send, and the I.6 side effects (`sidefx`): the
+//! auto-relock, the remote-start re-lock and the Sentry hold.
 //!
 //! Off by default: nothing connects until the owner pairs on the Pi's own
 //! page, and the master switch "Accept commands from Sentry Mate" and every
@@ -10,24 +12,37 @@
 
 pub(crate) mod core;
 pub(crate) mod env;
+pub(crate) mod exec;
 pub(crate) mod link;
+pub(crate) mod port;
 pub(crate) mod qr;
 pub mod routes;
+pub(crate) mod sidefx;
 pub(crate) mod ui;
+pub(crate) mod verbs;
 
 #[cfg(test)]
+mod sim;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_exec;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use sentryusb_carlink::encoding::Ulid;
 use sentryusb_carlink::envelope::Topic;
+use sentryusb_carlink::payload::ResStatus;
 use tokio::sync::{Notify, mpsc, watch};
 
-use self::core::{ConnectPlan, Core, CoreError, EnrolDraft, LinkConfig, Out};
+use self::core::{ConnectPlan, Core, CoreError, EnrolDraft, LinkConfig, Out, StopScope};
 use self::env::{Env, RealEnv};
+use self::exec::{CarResult, Job, Observed, SideFx};
 use self::link::{Host, LinkEvent, Msg, Outbox, Timing};
+use self::port::{CarPort, Cancel, HelperPort};
+use self::sidefx::{WatchDeps, WatchKind};
 use self::ui::*;
 
 /// The state folder's name under `/mutable` (never in a backup, the support
@@ -56,6 +71,13 @@ struct ConnState {
     retry_in_ms: Option<u64>,
 }
 
+/// A relock or remote-start watch.
+struct WatchHandle {
+    id: Ulid,
+    kind: WatchKind,
+    stop: Arc<Cancel>,
+}
+
 struct Enrol {
     token: String,
     draft: EnrolDraft,
@@ -78,6 +100,18 @@ pub(crate) struct Service {
     /// The paced `log-sync` job: (next n, last n).
     log_job: Mutex<Option<(u64, u64)>>,
     events: mpsc::UnboundedSender<LinkEvent>,
+    /// The way to the car (the BLE helper; a simulated car in tests).
+    port: Arc<dyn CarPort>,
+    /// The BLE mutex: the executor holds it for a whole command, a watch for
+    /// one poll or one send (P3.6).
+    ble: Arc<tokio::sync::Mutex<()>>,
+    /// The car verb running now and its cancel flag.
+    running: Mutex<Option<(Ulid, Arc<Cancel>)>>,
+    watches: Mutex<Vec<WatchHandle>>,
+    /// This service, once it is `'static` (tasks need it).
+    me: OnceLock<&'static Service>,
+    /// keep-awake's own `/tmp` Sentry hold flag (removed by a remote sentry-off).
+    keep_awake_flag: PathBuf,
 }
 
 static SERVICE: OnceLock<&'static Service> = OnceLock::new();
@@ -93,11 +127,13 @@ pub fn spawn() {
     if SERVICE.get().is_some() {
         return;
     }
-    let (svc, events) = Service::new(&state_root(), Arc::new(RealEnv::new()));
+    let (svc, events) = Service::new(&state_root(), Arc::new(RealEnv::new()), Arc::new(HelperPort::default()));
     let svc: &'static Service = Box::leak(Box::new(svc));
+    let _ = svc.me.set(svc);
     if SERVICE.set(svc).is_err() {
         return;
     }
+    svc.resume_watches();
     let host: Arc<dyn Host> = Arc::new(HostRef(svc));
     tokio::spawn(link::run(svc.link_cfg.subscribe(), host, svc.outbox.clone(), Timing::default()));
     tokio::spawn(service_loop(svc, events));
@@ -108,7 +144,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Service {
-    fn new(root: &Path, env: Arc<dyn Env>) -> (Service, mpsc::UnboundedReceiver<LinkEvent>) {
+    fn new(root: &Path, env: Arc<dyn Env>, port: Arc<dyn CarPort>) -> (Service, mpsc::UnboundedReceiver<LinkEvent>) {
         let (events, rx) = mpsc::unbounded_channel();
         let outbox = Arc::new(Outbox::default());
         let (core, outs, cfg) = match Core::open(root, &*env) {
@@ -134,6 +170,12 @@ impl Service {
             enrol: Mutex::new(None),
             log_job: Mutex::new(None),
             events,
+            port,
+            ble: Arc::new(tokio::sync::Mutex::new(())),
+            running: Mutex::new(None),
+            watches: Mutex::new(Vec::new()),
+            me: OnceLock::new(),
+            keep_awake_flag: PathBuf::from(sentryusb_tesla_ble::command::SENTRY_HOLD_FLAG),
         };
         svc.dispatch(outs);
         (svc, rx)
@@ -142,7 +184,26 @@ impl Service {
     /// A service on `root` with no tasks (tests, and the route tests of step B).
     #[cfg(test)]
     pub(crate) fn for_tests(root: &Path, env: Arc<dyn Env>) -> &'static Service {
-        Box::leak(Box::new(Service::new(root, env).0))
+        Self::for_tests_with(root, env, Arc::new(sim::NoCar), None)
+    }
+
+    /// A service with a car port (and keep-awake's flag at `flag`); car verbs
+    /// run as tasks on the current runtime.
+    #[cfg(test)]
+    pub(crate) fn for_tests_with(
+        root: &Path,
+        env: Arc<dyn Env>,
+        port: Arc<dyn CarPort>,
+        flag: Option<PathBuf>,
+    ) -> &'static Service {
+        let mut svc = Service::new(root, env, port).0;
+        if let Some(f) = flag {
+            svc.keep_awake_flag = f;
+        }
+        let svc: &'static Service = Box::leak(Box::new(svc));
+        let _ = svc.me.set(svc);
+        svc.resume_watches();
+        svc
     }
 
     /// Run `f` on the core. A fatal core error stops the service (link off).
@@ -153,8 +214,12 @@ impl Service {
             Ok(r) => Ok(r),
             Err(e) if e.fatal => {
                 tracing::error!("Sentry Mate control stopped: {}", e.msg);
+                // G.5: nothing runs on once the service has stopped; in the
+                // failed state the owner's master switch can no longer reach it.
+                core.stop_flags(&StopScope::All);
                 *g = Err(format!("Car control stopped: {}", e.msg));
                 drop(g);
+                self.stop(&StopScope::All);
                 self.link_cfg.send_replace(None);
                 self.outbox.clear();
                 Err(e.msg)
@@ -181,8 +246,229 @@ impl Service {
                 Out::Status { epoch, bytes } => self.outbox.push(Msg { epoch: Some(epoch), ..Msg::new(Topic::Status, bytes) }),
                 // SPEC-Q51: a newer log-sync replaces the batches still owed.
                 Out::LogSync { from_n, upto_n } => *lock(&self.log_job) = Some((from_n, upto_n)),
+                Out::Run(job) => self.start_job(*job),
+                Out::Stop(scope) => self.stop(&scope),
             }
         }
+    }
+
+    // ------------------------------------------------------------ car verbs (piece 3)
+
+    /// Start the executor for an accepted car verb. Its cancel flag comes
+    /// with the job (made by the core), so a stop that landed before this ran
+    /// is already set and the executor sends nothing.
+    fn start_job(&self, job: Job) {
+        *lock(&self.running) = Some((job.head.id, Arc::clone(&job.cancel)));
+        match (self.me.get().copied(), tokio::runtime::Handle::try_current()) {
+            (Some(me), Ok(h)) => {
+                h.spawn(me.run_job(job));
+            }
+            _ => {
+                let r = CarResult {
+                    status: ResStatus::Failed,
+                    code: "internal".into(),
+                    msg: Some("the executor is not running".into()),
+                    woke: false,
+                    attempts: 0,
+                    before: Default::default(),
+                    after: Default::default(),
+                };
+                self.job_done(&job, r);
+            }
+        }
+    }
+
+    async fn run_job(&'static self, job: Job) {
+        let fx = ServiceFx(self);
+        let r = {
+            let _g = self.ble.lock().await;
+            exec::run(&job, &*self.port, &*self.env, &job.cancel, &fx).await
+        };
+        let _ = tokio::task::spawn_blocking(move || self.job_done(&job, r)).await;
+    }
+
+    /// The executor finished: side effects, then the final.
+    fn job_done(&self, job: &Job, r: CarResult) {
+        let verb = job.resolved.row.verb;
+        let cancelled = job.cancel.is_set();
+        let done = r.status == ResStatus::Done;
+        match verb {
+            // SPEC-Q83, SPEC-Q91: nothing sent, or the car said no: the hold
+            // this command wrote goes again (an older one stays).
+            "sentry-off" if r.attempts == 0 || r.code == "car_refused" => {
+                if let Err(e) = sidefx::clear_hold_of(&self.root, job.head.id.as_str(), "sentry-off was not run") {
+                    tracing::warn!("Sentry Mate control: could not remove the Sentry hold: {e}");
+                }
+            }
+            "sentry-on" if done => self.clear_hold("Sentry Mate turned Sentry Mode on"),
+            // SPEC-Q90: an unlock whose cancel arrived after the car ran it starts no watch.
+            "unlock" if done && !cancelled => {
+                let window = self.with_core(|c, _| Ok(c.relock_s())).unwrap_or(sentryusb_carlink::state::RELOCK_DEFAULT_S);
+                self.start_watch(job.head.id, WatchKind::Unlock, u64::from(window) * 1000, None);
+            }
+            // SPEC-Q96: a remote-start the car ran always gets its re-lock (a
+            // late cancel does not undo the start; master off and unpair
+            // still keep the watch from starting).
+            "remote-start" if done => {
+                self.start_watch(job.head.id, WatchKind::RemoteStart, sidefx::REMOTE_START_WINDOW_MS, None);
+            }
+            // I.6, SPEC-Q97: the unlock watch ends once a lock has worked, not
+            // when it is accepted.
+            "lock" if done => self.stop_watches(|w| w.kind == WatchKind::Unlock),
+            _ => {}
+        }
+        // SPEC-Q98: the record of a watch that did not start is not kept.
+        if let Some(kind) = WatchKind::of_verb(verb)
+            && !lock(&self.watches).iter().any(|w| w.id == job.head.id && w.kind == kind)
+        {
+            sidefx::remove_watch_record(&self.root, kind, job.head.id.as_str());
+        }
+        if done {
+            self.env.after_car_done();
+        }
+        let outs = self.with_core(|c, e| c.finish_car(job, &r, e));
+        {
+            let mut run = lock(&self.running);
+            if run.as_ref().is_some_and(|(id, _)| *id == job.head.id) {
+                *run = None;
+            }
+        }
+        if let Ok(outs) = outs {
+            self.changed(outs);
+        }
+    }
+
+    fn clear_hold(&self, why: &str) {
+        if let Err(e) = sidefx::clear_hold(&self.root, why) {
+            tracing::warn!("Sentry Mate control: could not remove the Sentry hold: {e}");
+        }
+    }
+
+    /// Start a watch. `end_wall_ms`: a watch resumed after a restart keeps
+    /// its old end (SPEC-Q98); otherwise it ends `window_ms` from now.
+    fn start_watch(&self, id: Ulid, kind: WatchKind, window_ms: u64, end_wall_ms: Option<u64>) -> bool {
+        let (Some(me), Ok(h)) = (self.me.get().copied(), tokio::runtime::Handle::try_current()) else { return false };
+        // A new watch of the same kind replaces the old one.
+        self.stop_watches(|w| w.kind == kind);
+        let stop = Cancel::new();
+        // Registered under the core's lock, which refuses it while the master
+        // switch is off or the Pi is unpaired (G.5); a stop after this sets `stop`.
+        if !self.with_core(|c, _| Ok(c.watch_started(id, Arc::clone(&stop)))).unwrap_or(false) {
+            return false;
+        }
+        lock(&self.watches).push(WatchHandle { id, kind, stop: Arc::clone(&stop) });
+        let end_wall = end_wall_ms.unwrap_or_else(|| self.env.now_ms().saturating_add(window_ms));
+        let window_ms = end_wall.saturating_sub(self.env.now_ms()).min(window_ms);
+        if let Err(e) = sidefx::write_watch_record(&self.root, kind, id.as_str(), Some(end_wall)) {
+            tracing::warn!("Sentry Mate control: could not save the relock watch: {e}");
+        }
+        let deps = WatchDeps {
+            port: Arc::clone(&self.port),
+            env: Arc::clone(&self.env),
+            ble: Arc::clone(&self.ble),
+            stop: Arc::clone(&stop),
+            fx: Arc::new(ServiceFx(me)),
+        };
+        h.spawn(async move {
+            let r = sidefx::watch(kind, window_ms, &deps).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                lock(&me.watches).retain(|w| !Arc::ptr_eq(&w.stop, &stop));
+                sidefx::remove_watch_record(&me.root, kind, id.as_str());
+                let outs = me.with_core(|c, e| {
+                    c.watch_ended(id, &stop);
+                    match r {
+                        Some((status, code)) => c.relock_log(id, status, code, e),
+                        None => Ok(Vec::new()),
+                    }
+                });
+                if let Ok(outs) = outs {
+                    me.changed(outs);
+                }
+            })
+            .await;
+        });
+        true
+    }
+
+    /// SPEC-Q98: after a restart, a relock watch whose record is still in the
+    /// control folder runs again for what is left of its window (at once when
+    /// the window is over, or the command was still running): BCS and the
+    /// drive state are read first, and the lock goes only when the car is
+    /// still unlocked with nobody in it and nothing open.
+    fn resume_watches(&self) {
+        for kind in [WatchKind::Unlock, WatchKind::RemoteStart] {
+            let Some(rec) = sidefx::read_watch_record(&self.root, kind) else { continue };
+            let Ok(id) = Ulid::parse(&rec.id) else {
+                sidefx::remove_watch_record(&self.root, kind, &rec.id);
+                continue;
+            };
+            let window = match kind {
+                WatchKind::Unlock => {
+                    let s = self.with_core(|c, _| Ok(c.relock_s())).unwrap_or(sentryusb_carlink::state::RELOCK_DEFAULT_S);
+                    u64::from(s) * 1000
+                }
+                WatchKind::RemoteStart => sidefx::REMOTE_START_WINDOW_MS,
+            };
+            // The command was still running: a whole window from now.
+            let end = rec.end_wall_ms.unwrap_or_else(|| self.env.now_ms().saturating_add(window));
+            if self.start_watch(id, kind, window, Some(end)) {
+                tracing::warn!("Sentry Mate control: the relock watch of {} resumed after a restart", rec.id);
+            } else {
+                tracing::warn!("Sentry Mate control: the relock watch of {} was lost (control is off)", rec.id);
+                sidefx::remove_watch_record(&self.root, kind, &rec.id);
+            }
+        }
+    }
+
+    fn stop_watches(&self, pick: impl Fn(&WatchHandle) -> bool) {
+        for w in lock(&self.watches).iter().filter(|w| pick(w)) {
+            w.stop.set();
+        }
+    }
+
+    /// `cancel`, master off, unpair: stop before the next BLE send.
+    fn stop(&self, scope: &StopScope) {
+        let named = |id: &Ulid| match scope {
+            StopScope::All => true,
+            StopScope::Ids(ids) => ids.contains(id),
+        };
+        if let Some((id, c)) = lock(&self.running).as_ref()
+            && named(id)
+        {
+            c.set();
+        }
+        self.stop_watches(|w| named(&w.id));
+    }
+
+    /// The 1 s check of the Sentry hold: the telemetry gate file shows the car
+    /// left P (age ≤ 30 s), in a reading made after the hold was set
+    /// (SPEC-Q92).
+    fn hold_tick(&self) {
+        let Some(since) = sidefx::hold_state(&self.root) else { return };
+        if matches!(
+            sidefx::gate_file_gear(&*self.env, 30_000, since),
+            Some(sentryusb_carlink::payload::Gear::R | sentryusb_carlink::payload::Gear::N | sentryusb_carlink::payload::Gear::D)
+        ) {
+            self.clear_hold("the car left Park");
+        }
+    }
+
+    /// The page's "Release the Sentry hold".
+    pub(crate) fn release_hold(&self) -> Result<View, UiError> {
+        sidefx::clear_hold(&self.root, "released on the Pi page")
+            .map_err(|e| UiError::internal(format!("Could not release the Sentry hold: {e}")))?;
+        self.poke.notify_one();
+        Ok(self.view())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_count(&self) -> usize {
+        lock(&self.watches).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        lock(&self.running).is_some()
     }
 
     /// After a change on the page: a status soon (the 2 s spacing applies).
@@ -325,7 +611,7 @@ impl Service {
         let g = lock(&self.core);
         let mut v = match g.as_ref() {
             Ok(core) => core.view(&*self.env),
-            Err(e) => failed_view(e, &*self.env),
+            Err(e) => failed_view(e, &*self.env, &self.root),
         };
         drop(g);
         let c = lock(&self.conn).clone();
@@ -368,6 +654,8 @@ impl Service {
         }
         self.link_off();
         let r = self.ui(|c, e| c.unpair(e));
+        // G.5: the running command and every watch stop.
+        self.stop(&StopScope::All);
         self.link_from_core();
         r?;
         Ok(self.view())
@@ -516,7 +804,7 @@ impl Service {
     }
 }
 
-fn failed_view(error: &str, env: &dyn Env) -> View {
+fn failed_view(error: &str, env: &dyn Env, root: &Path) -> View {
     View {
         state: "failed",
         error: Some(error.to_string()),
@@ -528,10 +816,13 @@ fn failed_view(error: &str, env: &dyn Env) -> View {
         groups: Vec::new(),
         opening_per_h: 0,
         car_codes: CarCodesView { required: false, slots: Vec::new(), max: sentryusb_carlink::carcode::MAX_SLOTS },
-        verbs: core::supported_verbs(),
+        verbs: core::supported_verbs(&verbs::CarFacts::default()),
         drops: DropsView::default(),
         log: LogHeadView::default(),
         vin_configured: false,
+        relock_s: sentryusb_carlink::state::RELOCK_DEFAULT_S,
+        sentry_hold: sidefx::hold_state(root).map(|since_ms| SentryHoldView { since_ms }),
+        busy: None,
     }
 }
 
@@ -586,6 +877,7 @@ async fn service_loop(svc: &'static Service, mut events: mpsc::UnboundedReceiver
             _ = tick.tick() => {
                 let _ = tokio::task::spawn_blocking(move || {
                     svc.retry_open();
+                    svc.hold_tick();
                     svc.status_tick();
                     svc.log_sync_step();
                 }).await;
@@ -602,6 +894,43 @@ async fn service_loop(svc: &'static Service, mut events: mpsc::UnboundedReceiver
             _ = drops.tick() => {
                 let _ = tokio::task::spawn_blocking(move || svc.flush_drops()).await;
             }
+        }
+    }
+}
+
+/// The executor's side effects, on the service.
+struct ServiceFx(&'static Service);
+
+impl SideFx for ServiceFx {
+    fn before_first_send(&self, job: &Job) -> Result<(), String> {
+        let verb = job.resolved.row.verb;
+        // SPEC-Q98: the relock watch's record is saved before the unlock (or
+        // remote-start) is sent, so a restart cannot lose the relock.
+        if let Some(kind) = WatchKind::of_verb(verb) {
+            sidefx::write_watch_record(&self.0.root, kind, job.head.id.as_str(), None)
+                .map_err(|e| format!("could not save the relock watch: {e}"))?;
+        }
+        if verb != "sentry-off" {
+            return Ok(());
+        }
+        // P3.5: after the gate passed and before the first send, so keep-awake
+        // cannot turn Sentry back on between the send and the reply. SPEC-Q91:
+        // without the hold, nothing is sent.
+        sidefx::write_hold(&self.0.root, job.head.id.as_str(), self.0.env.now_ms())
+            .map_err(|e| format!("could not write the Sentry hold: {e}"))?;
+        sentryusb_tesla_ble::command::release_sentry_hold_at(&self.0.keep_awake_flag);
+        Ok(())
+    }
+
+    fn observed(&self, r: &Observed<'_>) {
+        let cache = lock(&self.0.core).as_ref().ok().map(|c| c.cache());
+        if let Some(cache) = cache {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).observe(r);
+        }
+        if let Observed::Drive { drive, .. } = r
+            && sidefx::left_park(drive.shift)
+        {
+            self.0.clear_hold("the car left Park");
         }
     }
 }
