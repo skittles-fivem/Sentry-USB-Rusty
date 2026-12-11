@@ -533,6 +533,38 @@ pub async fn install_required_packages(emitter: &SetupEmitter) -> Result<bool> {
     Ok(true)
 }
 
+/// Installs smartmontools (`smartctl`) so the web UI can show the drive's
+/// health percentage. Best effort: a failure only logs, setup goes on.
+/// Recommends are skipped (they pull in a mail system), and the `smartd`
+/// daemon it ships is disabled: Sentry USB reads SMART itself, rarely.
+pub async fn install_smartmontools(emitter: &SetupEmitter) -> bool {
+    if smartctl_present() {
+        return false;
+    }
+    emitter.progress("Installing smartmontools (drive health)...");
+    let args = ["-y", "--no-install-recommends", "install", "smartmontools"];
+    let timeout = Duration::from_secs(300);
+    let mut ok = sentryusb_shell::run_with_timeout(timeout, "apt-get", &args).await.is_ok();
+    if !ok {
+        let _ = sentryusb_shell::run_with_timeout(Duration::from_secs(300), "apt-get", &["update"]).await;
+        ok = sentryusb_shell::run_with_timeout(timeout, "apt-get", &args).await.is_ok();
+    }
+    if !ok {
+        emitter.progress("smartmontools not installed (no internet?); drive health won't be shown. Continuing.");
+        return false;
+    }
+    for unit in ["smartmontools.service", "smartd.service"] {
+        let _ = sentryusb_shell::run("systemctl", &["disable", "--now", unit]).await;
+    }
+    true
+}
+
+fn smartctl_present() -> bool {
+    ["/usr/sbin/smartctl", "/sbin/smartctl", "/usr/local/sbin/smartctl"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+}
+
 /// Sets the system timezone and keeps `/etc/timezone` aligned with `/etc/localtime`.
 pub async fn configure_timezone(env: &SetupEnv, emitter: &SetupEmitter) -> Result<bool> {
     let raw = match env.config.get("TIME_ZONE") {

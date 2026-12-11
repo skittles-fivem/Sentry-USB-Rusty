@@ -205,6 +205,8 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
 
     // Required packages (announces its own phase on work).
     crate::system::install_required_packages(&emitter).await?;
+    // Drive health (smartctl); never fails setup.
+    crate::system::install_smartmontools(&emitter).await;
 
     // Runtime helper scripts.
     crate::scripts::install_runtime_scripts(&emitter).await?;

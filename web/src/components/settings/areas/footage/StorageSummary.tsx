@@ -1,5 +1,7 @@
-import { useEffect, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useState, type ReactNode } from "react"
 import { SettingRow } from "@/components/settings/rows/SettingsRows"
+import { DriveHealthLine } from "@/components/storage/DriveHealth"
+import { diskHealthOf, needsRecheck, type DiskHealth } from "@/components/storage/diskHealth"
 import type { PiStatus } from "@/lib/api"
 import { cn, formatBytes } from "@/lib/utils"
 
@@ -29,17 +31,49 @@ function Value({ children, small }: { children: ReactNode; small?: string | null
   )
 }
 
+const POLL_MS = 3000
+/** About two minutes: enough for a slow drive check, then it stops asking. */
+const MAX_POLLS = 40
+
 /** Space, snapshots and the footage drive's health. */
 export function StorageSummary({ status }: { status: PiStatus | null }) {
   const [health, setHealth] = useState<StorageHealth | null>(null)
+  const [disk, setDisk] = useState<DiskHealth | null>(null)
+  const [checking, setChecking] = useState(false)
+  // Bumped by "Check again"; the effect below fetches (and polls) again.
+  const [request, setRequest] = useState({ refresh: false, n: 0 })
+  const apply = useCallback((data: StorageHealth | null) => {
+    if (!data || typeof data.state !== "string") return
+    setHealth(data)
+    setDisk(diskHealthOf(data))
+  }, [])
   useEffect(() => {
     let cancelled = false
-    fetch("/api/storage/health")
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data: StorageHealth | null) => { if (!cancelled && data && typeof data.state === "string") setHealth(data) })
-      .catch(() => {})
-    return () => { cancelled = true }
-  }, [])
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let polls = 0
+    // The first check after start, and "Check again", run in the background
+    // on the server: ask again every few seconds until it has finished.
+    const load = (url: string) => {
+      fetch(url)
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data: StorageHealth | null) => {
+          if (cancelled) return
+          apply(data)
+          if (needsRecheck(diskHealthOf(data)) && polls++ < MAX_POLLS) timer = setTimeout(() => load("/api/storage/health"), POLL_MS)
+          else setChecking(false)
+        })
+        .catch(() => { if (!cancelled) setChecking(false) })
+    }
+    load(request.refresh ? "/api/storage/health?refresh_disk=1" : "/api/storage/health")
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [apply, request])
+  const checkAgain = () => {
+    setChecking(true)
+    setRequest((r) => ({ refresh: true, n: r.n + 1 }))
+  }
 
   const total = parseInt(status?.total_space ?? "")
   const free = parseInt(status?.free_space ?? "")
@@ -72,6 +106,26 @@ export function StorageSummary({ status }: { status: PiStatus | null }) {
           </Value>
         )}
       </SettingRow>
+      {disk && (
+        <SettingRow id="storage-drive-health" label="Drive health">
+          <div className="flex min-w-0 flex-col items-end gap-2">
+            {disk.drives.length === 0 && <span className="text-xs text-slate-400">Not checked yet</span>}
+            {disk.drives.map((drive) => (
+              <div key={drive.device} className="w-full text-right">
+                {disk.drives.length > 1 && (
+                  <div className="text-[10.5px] uppercase tracking-wide text-slate-500">
+                    {drive.roles.includes("footage") ? (drive.roles.includes("system") ? "Footage & system drive" : "Footage drive") : "System drive"}
+                  </div>
+                )}
+                <DriveHealthLine drive={drive} alignEnd />
+              </div>
+            ))}
+            <button type="button" className="action-chip" disabled={checking || disk.refreshing === true} onClick={checkAgain}>
+              {checking || disk.refreshing ? "Checking…" : "Check again"}
+            </button>
+          </div>
+        </SettingRow>
+      )}
     </>
   )
 }

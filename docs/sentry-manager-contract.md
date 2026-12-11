@@ -359,6 +359,14 @@ field is optional and left out when the Pi doesn't know it:
   footage. A `failed` Pi often can't write this file at all (its drive is
   gone): an old `written_unix` together with a last `storage_health` of
   `warning` is a strong hint.
+
+  It may also have `drive_health`, the footage drive's own wear reading,
+  when the drive reports one (checked every 6 hours): `kind` (`nvme`,
+  `ssd`, `hdd`, `emmc`, `unknown`), `level` (`ok`, `warning`: e.g.
+  reallocated sectors; `failed`: under 10% life left, SMART says failing,
+  or eMMC end of life) and `percent` (life left, 0-100) when the drive
+  reports wear. Hard drives have no `percent`. SD cards and USB adapters
+  that block SMART give no `drive_health` at all.
 - `car`: the car's latest readings from the Pi's Tesla BLE telemetry. No
   `car` key when there are none; inside it, unknown readings are left out.
   - `battery`: `pct` (0-100), `charging` (when known), `at`.

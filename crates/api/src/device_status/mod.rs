@@ -70,7 +70,7 @@ pub struct Facts {
     pub cpu_temp_c: Option<f64>,
     pub car: Option<Value>,
     /// The footage-drive health monitor: `{state, since_unix?, reason?,
-    /// first_line?}` (crate::storage_health).
+    /// first_line?, drive_health?}` (crate::storage_health).
     pub storage_health: Option<Value>,
 }
 

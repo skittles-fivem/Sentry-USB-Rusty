@@ -171,6 +171,15 @@ in_chroot apt-get update
 in_chroot apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 # shellcheck disable=SC2086
 in_chroot apt-get -y install $PACKAGES
+# Drive health in the web UI (smartctl). Without recommends (they pull in a
+# mail system), and without the smartd daemon: Sentry USB reads SMART itself.
+if in_chroot apt-get -y --no-install-recommends install smartmontools; then
+    # smartd.service is an alias of smartmontools.service: disable the unit
+    # itself, on its own, so an error on the alias name cannot skip it.
+    in_chroot systemctl disable smartmontools.service 2>/dev/null || true
+else
+    info "smartmontools not installed; drive health will show as unavailable"
+fi
 
 info "Installing Sentry USB $TAG..."
 install -m 755 "$INSTALLER" "$ROOT/tmp/install-pi.sh"

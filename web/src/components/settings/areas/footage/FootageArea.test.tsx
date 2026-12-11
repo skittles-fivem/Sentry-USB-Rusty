@@ -43,7 +43,10 @@ async function withArea(config: Record<string, string>, run: (area: Area) => Pro
     if (url === "/api/setup/config") return Response.json(Object.fromEntries(Object.entries(config).map(([key, value]) => [key, { value, active: true }])))
     if (url === "/api/config/preference") return Response.json({})
     if (url === "/api/system/block-devices") return Response.json([{ path: "/dev/sdz", name: "/dev/sdz (fixture)", size_gb: "1", model: "x" }])
-    if (url === "/api/storage/health") return Response.json({ state: "healthy", external: true, repairable: true, device: "/dev/fixture", fstype: "xfs", mounted: true, mountpoint: "/backingfiles", cam_disk_present: true, dmesg_errors: [], last_repair_log: null })
+    if (url === "/api/storage/health") return Response.json({ state: "healthy", external: true, repairable: true, device: "/dev/fixture", fstype: "xfs", mounted: true, mountpoint: "/backingfiles", cam_disk_present: true, dmesg_errors: [], last_repair_log: null, disk_health: { checked_at: 1, drives: [
+      { device: "sda", roles: ["footage"], kind: "ssd", transport: "usb", model: "Fixture SSD", available: true, health_percent: 93, source: "ata-attr-231", level: "ok", smart_passed: true, power_on_hours: 10, warnings: [], reason: null, checked_at: 1 },
+      { device: "mmcblk0", roles: ["system"], kind: "sd", transport: "mmc", model: null, available: false, health_percent: null, source: null, level: "unknown", smart_passed: null, power_on_hours: null, warnings: [], reason: "Not available for SD cards", checked_at: 1 },
+    ] } })
     if (url === "/api/setup/test-archive") return Response.json({ success: true })
     if (url === "/api/setup/find-shares") return Response.json({ shares: [{ path: "/volume1/cam", clients: "*", allowed: true }], pi_address: null })
     return Response.json({})
@@ -91,7 +94,7 @@ test("the rows file has one entry per id", () => {
 })
 
 test("NFS: its fields, Find shares and Test connection", async () => withArea(NFS, async (area) => {
-  for (const label of ["Recent clips", "Only Recent Clips from driving", "NFS server", "NFS version", "Export path", "Dashcam", "Use ExFAT filesystem", "95% used", "12 kept", "Healthy"]) {
+  for (const label of ["Recent clips", "Only Recent Clips from driving", "NFS server", "NFS version", "Export path", "Dashcam", "Use ExFAT filesystem", "95% used", "12 kept", "Healthy", "Drive health:", "93%", "SSD (USB) · Fixture SSD", "Not available for SD cards", "Check again"]) {
     assert.ok(area.text().includes(label), `shows ${label}`)
   }
   assert.ok(area.text().includes("Large dashcam sizes leave very little room for snapshots."), "the 100 GB warning")
