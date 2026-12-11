@@ -45,6 +45,10 @@ pub enum BuildError {
     FrunkMove,
     #[error("the Pi's own BLE key cannot be removed")]
     OwnKey,
+    #[error("a door can only be opened or closed")]
+    DoorMove,
+    #[error("a key add is sent only as a key-card request")]
+    TapOnly,
 }
 
 /// Exactly 4 ASCII digits (E.3 `pin`). Debug never shows the digits.
@@ -140,15 +144,42 @@ impl fmt::Debug for VehicleName {
     }
 }
 
-/// A closure that can be moved by `ClosureMoveRequest`. Doors are not here in
-/// this build (SPEC-Q72: fl/fr cannot be mapped to the car's driver/passenger
-/// doors on right-hand-drive cars).
+/// A closure that can be moved by `ClosureMoveRequest`. The doors are named by
+/// the car's own driver/passenger side (E.3 `door`, v1.2), so no left/right
+/// mapping is needed; a door is only ever opened or closed (no STOP verb).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClosurePart {
     Frunk,
     Trunk,
     Tonneau,
+    DriverFrontDoor,
+    PassengerFrontDoor,
+    DriverRearDoor,
+    PassengerRearDoor,
+}
+
+impl ClosurePart {
+    /// The E.3 `door` arg (`driver_front`, `passenger_front`, `driver_rear`,
+    /// `passenger_rear`).
+    pub fn door(s: &str) -> Option<ClosurePart> {
+        Some(match s {
+            "driver_front" => ClosurePart::DriverFrontDoor,
+            "passenger_front" => ClosurePart::PassengerFrontDoor,
+            "driver_rear" => ClosurePart::DriverRearDoor,
+            "passenger_rear" => ClosurePart::PassengerRearDoor,
+            _ => return None,
+        })
+    }
+    pub fn is_door(self) -> bool {
+        matches!(
+            self,
+            ClosurePart::DriverFrontDoor
+                | ClosurePart::PassengerFrontDoor
+                | ClosurePart::DriverRearDoor
+                | ClosurePart::PassengerRearDoor
+        )
+    }
 }
 
 /// OPEN (3), CLOSE (4) or STOP (2). There is no MOVE.
@@ -299,8 +330,8 @@ pub enum SunroofMove {
     Close,
 }
 
-/// Roles a future `key-add` / `key-temporary` could ask for (E.3 `role`). OWNER and
-/// FM cannot be named. No command uses it in this build (SPEC-Q73, SPEC-Q74).
+/// Roles `key-add` / `key-temporary` can ask for (E.3 `role`). OWNER and FM
+/// cannot be named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AddableRole {
@@ -310,12 +341,47 @@ pub enum AddableRole {
 }
 
 impl AddableRole {
+    pub fn parse(s: &str) -> Option<AddableRole> {
+        Some(match s {
+            "driver" => AddableRole::Driver,
+            "charging_manager" => AddableRole::ChargingManager,
+            "vehicle_monitor" => AddableRole::VehicleMonitor,
+            _ => return None,
+        })
+    }
     pub fn proto(self) -> crate::proto::keys::Role {
         use crate::proto::keys::Role;
         match self {
             AddableRole::Driver => Role::Driver,
             AddableRole::ChargingManager => Role::ChargingManager,
             AddableRole::VehicleMonitor => Role::VehicleMonitor,
+        }
+    }
+}
+
+/// E.3 `form`: the key's `KeyMetadata.keyFormFactor` (6, 7, 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyForm {
+    IosDevice,
+    AndroidDevice,
+    CloudKey,
+}
+
+impl KeyForm {
+    pub fn parse(s: &str) -> Option<KeyForm> {
+        Some(match s {
+            "ios_device" => KeyForm::IosDevice,
+            "android_device" => KeyForm::AndroidDevice,
+            "cloud_key" => KeyForm::CloudKey,
+            _ => return None,
+        })
+    }
+    fn proto(self) -> vcsec::KeyFormFactor {
+        match self {
+            KeyForm::IosDevice => vcsec::KeyFormFactor::IosDevice,
+            KeyForm::AndroidDevice => vcsec::KeyFormFactor::AndroidDevice,
+            KeyForm::CloudKey => vcsec::KeyFormFactor::CloudKey,
         }
     }
 }
@@ -388,6 +454,12 @@ pub enum CarCmd {
     SwUpdateCancel,
     SetVehicleName { name: VehicleName },
     KeyRemove { pub65: Pub65 },
+    /// E.3 `key-add`: only the unsigned key-card request
+    /// (`addKeyToWhitelistAndAddPermissions`), never a signed add.
+    KeyAdd { pub65: Pub65, role: AddableRole, form: KeyForm },
+    /// E.3 `key-temporary`: `addImpermanentKey` through the same key-card
+    /// request (never `…AndRemoveExisting`).
+    KeyTemporary { pub65: Pub65, role: AddableRole, form: KeyForm, seconds: u32 },
 }
 
 /// D.3 `est_ms` of a VCSEC send.
@@ -429,6 +501,10 @@ fn closure_move(part: ClosurePart, mv: ClosureMove) -> ActionPayload {
         ClosurePart::Frunk => req.front_trunk = m,
         ClosurePart::Trunk => req.rear_trunk = m,
         ClosurePart::Tonneau => req.tonneau = m,
+        ClosurePart::DriverFrontDoor => req.front_driver_door = m,
+        ClosurePart::PassengerFrontDoor => req.front_passenger_door = m,
+        ClosurePart::DriverRearDoor => req.rear_driver_door = m,
+        ClosurePart::PassengerRearDoor => req.rear_passenger_door = m,
     }
     vcsec_unsigned(unsigned_message::SubMessage::ClosureMoveRequest(req))
 }
@@ -465,7 +541,9 @@ impl CarCmd {
             | CarCmd::AutoSecure
             | CarCmd::RemoteDrive
             | CarCmd::Closure { .. }
-            | CarCmd::KeyRemove { .. } => Domain::VehicleSecurity,
+            | CarCmd::KeyRemove { .. }
+            | CarCmd::KeyAdd { .. }
+            | CarCmd::KeyTemporary { .. } => Domain::VehicleSecurity,
             _ => Domain::Infotainment,
         }
     }
@@ -475,10 +553,21 @@ impl CarCmd {
         if self.domain() == Domain::VehicleSecurity { EST_MS_VCSEC } else { EST_MS_INFOTAINMENT }
     }
 
-    /// The P3.2 Rep column (SPEC-Q66).
+    /// The resend class (I.5, E.3 "Resend class"), a cross-check of
+    /// `registry::Resolved::resend`, which the executor uses: one-shot actions,
+    /// non-idempotent setters and every powered motion are `Once`.
     pub fn repeat(&self) -> Repeat {
         match self {
-            CarCmd::AutoSecure
+            CarCmd::Closure { part: ClosurePart::Frunk, .. } | CarCmd::Closure { mv: ClosureMove::Stop, .. } => {
+                Repeat::Safe
+            }
+            CarCmd::Closure { .. }
+            | CarCmd::Windows { .. }
+            | CarCmd::Sunroof { .. }
+            | CarCmd::ChargePortClose
+            | CarCmd::KeyAdd { .. }
+            | CarCmd::KeyTemporary { .. }
+            | CarCmd::AutoSecure
             | CarCmd::RemoteDrive
             | CarCmd::Honk
             | CarCmd::Flash
@@ -522,6 +611,10 @@ impl CarCmd {
                 // E.3 has only `frunk-open`.
                 if *part == ClosurePart::Frunk && *mv != ClosureMove::Open {
                     return Err(BuildError::FrunkMove);
+                }
+                // E.3 `door-open`/`door-close`: OPEN or CLOSE only.
+                if part.is_door() && *mv == ClosureMove::Stop {
+                    return Err(BuildError::DoorMove);
                 }
                 closure_move(*part, *mv)
             }
@@ -746,9 +839,9 @@ impl CarCmd {
                 cs::VehicleControlCancelSoftwareUpdateAction {},
             )),
             CarCmd::SetVehicleName { name } => {
-                let nfc = sentryusb_carlink::encoding::check_name(&name.0, 20)
+                let checked = sentryusb_carlink::encoding::check_name(&name.0, 20)
                     .map_err(|e| BuildError::Name(e.to_string()))?;
-                va(Va::SetVehicleNameAction(cs::SetVehicleNameAction { vehicle_name: nfc }))
+                va(Va::SetVehicleNameAction(cs::SetVehicleNameAction { vehicle_name: checked }))
             }
             CarCmd::KeyRemove { pub65 } => {
                 let key = Pub65::new(pub65.as_bytes())?;
@@ -759,7 +852,55 @@ impl CarCmd {
                     metadata_for_key: None,
                 }))
             }
+            CarCmd::KeyAdd { .. } | CarCmd::KeyTemporary { .. } => return Err(BuildError::TapOnly),
         })
+    }
+
+    /// The key adds' unsigned key-card request (E.3, I.5): the serialized
+    /// `ToVCSECMessage` with a `PRESENT_KEY` `SignedMessage` around the
+    /// `UnsignedMessage`, written as one frame with no session. The car shows
+    /// the request and applies it after a key-card tap. `None` for every other
+    /// command (they go through [`CarCmd::build`] and the signed send).
+    pub fn tap_request(&self) -> Option<Result<Vec<u8>, BuildError>> {
+        let (pub65, role, form, op) = match self {
+            CarCmd::KeyAdd { pub65, role, form } => (pub65, *role, *form, None),
+            CarCmd::KeyTemporary { pub65, role, form, seconds } => (pub65, *role, *form, Some(*seconds)),
+            _ => return None,
+        };
+        Some((|| {
+            let key = Pub65::new(pub65.as_bytes())?;
+            let change = |secs: u32| vcsec::PermissionChange {
+                key: Some(vcsec::PublicKey { public_key_raw: key.0.clone() }),
+                seconds_to_be_active: secs,
+                key_role: role.proto() as i32,
+            };
+            let sub = match op {
+                None => whitelist_operation::SubMessage::AddKeyToWhitelistAndAddPermissions(change(0)),
+                Some(s) => whitelist_operation::SubMessage::AddImpermanentKey(change(range(s, 60, 604_800, "seconds")?)),
+            };
+            let unsigned = UnsignedMessage {
+                sub_message: Some(unsigned_message::SubMessage::WhitelistOperation(vcsec::WhitelistOperation {
+                    sub_message: Some(sub),
+                    metadata_for_key: Some(vcsec::KeyMetadata { key_form_factor: form.proto() as i32 }),
+                })),
+            };
+            Ok(vcsec::ToVcsecMessage {
+                signed_message: Some(vcsec::SignedMessage {
+                    protobuf_message_as_bytes: unsigned.encode_to_vec(),
+                    signature_type: vcsec::SignatureType::PresentKey as i32,
+                }),
+            }
+            .encode_to_vec())
+        })())
+    }
+
+    /// The command can be sent at all: [`CarCmd::build`], or for a key add
+    /// [`CarCmd::tap_request`].
+    pub fn validate(&self) -> Result<(), BuildError> {
+        match self.tap_request() {
+            Some(r) => r.map(|_| ()),
+            None => self.build().map(|_| ()),
+        }
     }
 }
 
@@ -829,6 +970,11 @@ mod tests {
                 v.push(CarCmd::Closure { part, mv });
             }
         }
+        for part in DOORS {
+            for mv in [ClosureMove::Open, ClosureMove::Close] {
+                v.push(CarCmd::Closure { part, mv });
+            }
+        }
         for on in [false, true] {
             v.extend([
                 CarCmd::Climate { on },
@@ -869,6 +1015,25 @@ mod tests {
         }
         for mv in [SunroofMove::Vent, SunroofMove::Open, SunroofMove::Close] {
             v.push(CarCmd::Sunroof { mv });
+        }
+        v
+    }
+
+    const DOORS: [ClosurePart; 4] = [
+        ClosurePart::DriverFrontDoor,
+        ClosurePart::PassengerFrontDoor,
+        ClosurePart::DriverRearDoor,
+        ClosurePart::PassengerRearDoor,
+    ];
+
+    fn key_adds() -> Vec<CarCmd> {
+        let mut v = Vec::new();
+        for role in [AddableRole::Driver, AddableRole::ChargingManager, AddableRole::VehicleMonitor] {
+            for form in [KeyForm::IosDevice, KeyForm::AndroidDevice, KeyForm::CloudKey] {
+                v.push(CarCmd::KeyAdd { pub65: a_pub(), role, form });
+                v.push(CarCmd::KeyTemporary { pub65: a_pub(), role, form, seconds: 60 });
+                v.push(CarCmd::KeyTemporary { pub65: a_pub(), role, form, seconds: 604_800 });
+            }
         }
         v
     }
@@ -1118,10 +1283,10 @@ mod tests {
             Va::VehicleControlScheduleSoftwareUpdateAction(cs::VehicleControlScheduleSoftwareUpdateAction { offset_sec: 3600 })
         );
         assert_eq!(info(&b(CarCmd::SwUpdateCancel)), Va::VehicleControlCancelSoftwareUpdateAction(Default::default()));
-        // NFC: "e" + combining acute becomes one scalar.
+        // v1.2: the name is sent exactly as received (no NFC).
         assert_eq!(
             info(&b(CarCmd::SetVehicleName { name: VehicleName("Cafe\u{301}".into()) })),
-            Va::SetVehicleNameAction(cs::SetVehicleNameAction { vehicle_name: "Caf\u{e9}".into() })
+            Va::SetVehicleNameAction(cs::SetVehicleNameAction { vehicle_name: "Cafe\u{301}".into() })
         );
         assert_eq!(info(&b(CarCmd::Sentry { on: false })), Va::VehicleControlSetSentryModeAction(cs::VehicleControlSetSentryModeAction { on: false }));
         assert_eq!(info(&b(CarCmd::ChargePortOpen)), Va::ChargePortDoorOpen(Default::default()));
@@ -1182,8 +1347,14 @@ mod tests {
                         ];
                         assert!(!all.contains(&(ClosureMoveTypeE::ClosureMoveTypeMove as i32)), "{c:?}");
                         assert_eq!(all.iter().filter(|m| **m != 0).count(), 1, "{c:?}");
-                        // Doors are not movable in this build (SPEC-Q72).
-                        assert_eq!(&all[..4], &[0, 0, 0, 0], "{c:?}");
+                        // A door is only ever opened or closed (E.3).
+                        for d in &all[..4] {
+                            assert!(
+                                [0, ClosureMoveTypeE::ClosureMoveTypeOpen as i32, ClosureMoveTypeE::ClosureMoveTypeClose as i32]
+                                    .contains(d),
+                                "{c:?}"
+                            );
+                        }
                     }
                     U::WhitelistOperation(w) => {
                         assert!(
@@ -1217,6 +1388,49 @@ mod tests {
         for bad in [r#""owner""#, r#""fm""#, r#""fleet_manager""#] {
             assert!(serde_json::from_str::<AddableRole>(bad).is_err());
         }
+        // Key adds: never a signed frame, only the key-card request.
+        for c in key_adds() {
+            assert!(matches!(c.build(), Err(BuildError::TapOnly)), "{c:?}");
+            assert!(c.validate().is_ok());
+            assert_eq!(c.domain(), Domain::VehicleSecurity);
+        }
+        for c in every_cmd() {
+            assert!(c.tap_request().is_none(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn key_adds_are_unsigned_key_card_requests() {
+        use crate::proto::keys::Role;
+        use crate::proto::vcsec::{KeyFormFactor, SignatureType, ToVcsecMessage};
+        for c in key_adds() {
+            let bytes = c.tap_request().unwrap().unwrap();
+            let env = ToVcsecMessage::decode(bytes.as_slice()).unwrap();
+            let signed = env.signed_message.unwrap();
+            assert_eq!(signed.signature_type, SignatureType::PresentKey as i32);
+            let um = UnsignedMessage::decode(signed.protobuf_message_as_bytes.as_slice()).unwrap();
+            let Some(unsigned_message::SubMessage::WhitelistOperation(op)) = um.sub_message else { panic!() };
+            let form = op.metadata_for_key.unwrap().key_form_factor;
+            assert!([6, 7, 9].contains(&form), "{c:?}");
+            let (pc, secs) = match (&c, op.sub_message.unwrap()) {
+                (CarCmd::KeyAdd { form: f, .. }, whitelist_operation::SubMessage::AddKeyToWhitelistAndAddPermissions(pc)) => {
+                    assert_eq!(form, f.proto() as i32);
+                    (pc, 0)
+                }
+                (CarCmd::KeyTemporary { seconds, .. }, whitelist_operation::SubMessage::AddImpermanentKey(pc)) => {
+                    (pc, *seconds)
+                }
+                (c, m) => panic!("{c:?}: {m:?}"),
+            };
+            assert_eq!(pc.seconds_to_be_active, secs);
+            assert!(!matches!(Role::try_from(pc.key_role), Ok(Role::Owner | Role::Fm | Role::None | Role::Service)));
+            assert_eq!(pc.key.unwrap().public_key_raw, a_pub().as_bytes());
+        }
+        assert_eq!(KeyFormFactor::IosDevice as i32, 6);
+        for s in [59, 604_801] {
+            let c = CarCmd::KeyTemporary { pub65: a_pub(), role: AddableRole::Driver, form: KeyForm::CloudKey, seconds: s };
+            assert!(c.tap_request().unwrap().is_err(), "{s}");
+        }
     }
 
     #[test]
@@ -1246,6 +1460,8 @@ mod tests {
             CarCmd::SetVehicleName { name: VehicleName("a\u{202e}b".into()) },
             CarCmd::Closure { part: ClosurePart::Frunk, mv: ClosureMove::Close },
             CarCmd::Closure { part: ClosurePart::Frunk, mv: ClosureMove::Stop },
+            CarCmd::Closure { part: ClosurePart::DriverFrontDoor, mv: ClosureMove::Stop },
+            CarCmd::Closure { part: ClosurePart::PassengerRearDoor, mv: ClosureMove::Stop },
         ];
         for c in bad {
             assert!(c.build().is_err(), "{c:?}");
@@ -1294,9 +1510,22 @@ mod tests {
             CarCmd::PinToDriveReset,
             CarCmd::SwUpdateSchedule { offset_s: 0 },
         ];
-        for c in every_cmd() {
-            assert_eq!(c.repeat() == Repeat::Once, once.iter().any(|o| std::mem::discriminant(o) == std::mem::discriminant(&c)), "{c:?}");
+        // Every powered motion is `once` (I.5, SPEC-Q66); stops and the frunk
+        // latch release stay `safe`.
+        let motion = |c: &CarCmd| match c {
+            CarCmd::Closure { part, mv } => *part != ClosurePart::Frunk && *mv != ClosureMove::Stop,
+            CarCmd::Windows { .. } | CarCmd::Sunroof { .. } | CarCmd::ChargePortClose => true,
+            _ => false,
+        };
+        for c in every_cmd().into_iter().chain(key_adds()) {
+            let want = motion(&c)
+                || matches!(c, CarCmd::KeyAdd { .. } | CarCmd::KeyTemporary { .. })
+                || once.iter().any(|o| std::mem::discriminant(o) == std::mem::discriminant(&c));
+            assert_eq!(c.repeat() == Repeat::Once, want, "{c:?}");
         }
+        assert_eq!(CarCmd::Closure { part: ClosurePart::Trunk, mv: ClosureMove::Stop }.repeat(), Repeat::Safe);
+        assert_eq!(CarCmd::Closure { part: ClosurePart::Frunk, mv: ClosureMove::Open }.repeat(), Repeat::Safe);
+        assert_eq!(CarCmd::ChargePortOpen.repeat(), Repeat::Safe);
         assert_eq!(CarCmd::VolumeAbs { x10: 1 }.repeat(), Repeat::Safe);
         assert_eq!(CarCmd::KeyRemove { pub65: a_pub() }.domain(), Domain::VehicleSecurity);
         assert_eq!(CarCmd::KeyRemove { pub65: a_pub() }.est_ms(), 3000);
@@ -1305,7 +1534,7 @@ mod tests {
 
     #[test]
     fn json_round_trip_and_strictness() {
-        for c in every_cmd() {
+        for c in every_cmd().into_iter().chain(key_adds()) {
             let j = serde_json::to_string(&c).unwrap();
             let back: CarCmd = serde_json::from_str(&j).unwrap();
             assert_eq!(back, c, "{j}");

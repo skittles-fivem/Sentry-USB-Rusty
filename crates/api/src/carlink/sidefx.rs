@@ -183,6 +183,14 @@ pub(crate) enum WatchKind {
 }
 
 impl WatchKind {
+    /// The D.8 `relock` `why` of this watch.
+    pub(crate) fn why(self) -> sentryusb_carlink::payload::RelockWhy {
+        match self {
+            WatchKind::Unlock => sentryusb_carlink::payload::RelockWhy::NoDoor,
+            WatchKind::RemoteStart => sentryusb_carlink::payload::RelockWhy::RemoteStart,
+        }
+    }
+
     /// The verb whose `done` starts this kind of watch.
     pub(crate) fn of_verb(verb: &str) -> Option<WatchKind> {
         match verb {
@@ -199,19 +207,57 @@ impl WatchKind {
     }
 }
 
-/// A saved watch (SPEC-Q98): written before the unlock or remote-start is
-/// sent, given its end when the watch starts, removed when the watch ends.
+/// A saved watch (I.6, answer Q98): `{id, why, saved_ms}` written (fsync)
+/// before the unlock or remote-start is sent, given its window end when the
+/// watch starts, removed when the watch ends. A record with no `saved_ms` (an
+/// older build's) fails the age check and is dropped.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WatchRecord {
     pub v: u32,
     pub id: String,
-    /// Wall ms the window ends; None while the command still runs.
+    /// Wall ms the record was saved (the age check after a restart, on the
+    /// synced clock).
+    #[serde(default)]
+    pub saved_ms: u64,
+    /// Wall ms the window ends (display, and what is left after a restart);
+    /// None while the command still runs.
     #[serde(default)]
     pub end_wall_ms: Option<u64>,
 }
 
-pub(crate) fn write_watch_record(root: &Path, kind: WatchKind, id: &str, end_wall_ms: Option<u64>) -> io::Result<()> {
-    let rec = WatchRecord { v: 1, id: id.to_string(), end_wall_ms };
+/// I.6: a record older than this at the (synced) restart is dropped.
+pub(crate) const RECORD_MAX_AGE_MS: u64 = 15 * 60_000;
+
+/// What a running watch did so far (for the `relock` entry of a watch that
+/// master off or unpair drops, D.8): lock frames written, the last try's code.
+#[derive(Debug, Default)]
+pub(crate) struct WatchProgress {
+    attempts: std::sync::atomic::AtomicU64,
+    code: std::sync::Mutex<Option<&'static str>>,
+}
+
+impl WatchProgress {
+    pub(crate) fn new() -> Arc<WatchProgress> {
+        Arc::new(WatchProgress::default())
+    }
+    fn set(&self, attempts: u64, code: &'static str) {
+        self.attempts.store(attempts, std::sync::atomic::Ordering::SeqCst);
+        *self.code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+    }
+    /// `(attempts, last code)`; no code while no lock was tried.
+    pub(crate) fn get(&self) -> (u64, Option<&'static str>) {
+        (self.attempts.load(std::sync::atomic::Ordering::SeqCst), *self.code.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+pub(crate) fn write_watch_record(
+    root: &Path,
+    kind: WatchKind,
+    id: &str,
+    saved_ms: u64,
+    end_wall_ms: Option<u64>,
+) -> io::Result<()> {
+    let rec = WatchRecord { v: 2, id: id.to_string(), saved_ms, end_wall_ms };
     let bytes = serde_json::to_vec(&rec).map_err(io::Error::other)?;
     fsutil::write_atomic(root, kind.file(), &bytes, 0o600)
 }
@@ -252,10 +298,12 @@ pub(crate) struct WatchDeps {
     pub env: Arc<dyn Env>,
     /// The BLE mutex the executor holds for a whole command.
     pub ble: Arc<tokio::sync::Mutex<()>>,
-    /// Set by cancel, master off, unpair, and (for an unlock watch) a `lock`
-    /// the Pi accepted.
+    /// Set by master off and unpair (which write the watch's `dropped`
+    /// entry), and for an unlock watch by a `lock` that ended `done`. Never
+    /// by a cancel (I.6).
     pub stop: Arc<Cancel>,
     pub fx: Arc<dyn SideFx>,
+    pub progress: Arc<WatchProgress>,
 }
 
 enum Poll {
@@ -302,8 +350,8 @@ fn ends(kind: WatchKind, bcs: Option<Bcs>, drive: Option<DriveSnap>, d: &WatchDe
             }
             left_park(shift) || gear_left_park(file)
         }
-        // SPEC-Q82: only a reading of D ends it.
-        WatchKind::RemoteStart => shift == Some(ShiftFull::D) || file == Some(Gear::D),
+        // I.6, answer Q82: R, N or D ends it; `user_present` does not.
+        WatchKind::RemoteStart => left_park(shift) || gear_left_park(file),
     }
 }
 
@@ -326,9 +374,11 @@ async fn poll(kind: WatchKind, d: &WatchDeps, start_wall: u64) -> Poll {
     Poll::Go
 }
 
-/// Run one watch. Returns the `relock` entry's `(status, code)` when a lock
-/// was sent; None when the watch ended without a send.
-pub(crate) async fn watch(kind: WatchKind, window_ms: u64, d: &WatchDeps) -> Option<(ResStatus, &'static str)> {
+/// Run one watch (the window and polls on the monotonic clock, I.6). Returns
+/// the `relock` entry's `(status, code, attempts)`; None when the watch ended
+/// with no entry: an end condition before any lock was written, or a stop
+/// (master off and unpair write their own `dropped` entry).
+pub(crate) async fn watch(kind: WatchKind, window_ms: u64, d: &WatchDeps) -> Option<(ResStatus, &'static str, u64)> {
     let start_wall = d.env.now_ms();
     let end_at = d.env.mono_ms() + window_ms;
     loop {
@@ -357,30 +407,38 @@ pub(crate) async fn watch(kind: WatchKind, window_ms: u64, d: &WatchDeps) -> Opt
 // own lease, under the BLE mutex, and stops with no send on any of the
 // watch's end conditions, so the one send that skips the Park gate never
 // goes out after a door opened, someone got in or the car left P.
-async fn lock_now(kind: WatchKind, d: &WatchDeps, start_wall: u64) -> Option<(ResStatus, &'static str)> {
+async fn lock_now(kind: WatchKind, d: &WatchDeps, start_wall: u64) -> Option<(ResStatus, &'static str, u64)> {
     let start = d.env.mono_ms();
     let mut written = false;
+    // D.8 `relock` `attempts` (D.6 rule): lock frames written to the car, whatever came
+    // back; a connect or handshake failure writes nothing and is not counted.
+    let mut sends: u64 = 0;
     let mut last: &'static str = "ble_down";
     loop {
         if d.stop.is_set() {
-            return written.then_some((ResStatus::Failed, last));
+            return None;
         }
         let outcome = {
             let _g = d.ble.lock().await;
             if d.stop.is_set() {
-                return written.then_some((ResStatus::Failed, last));
+                return None;
             }
             match d.port.lease(Arc::clone(&d.stop)).await {
                 Err(_) => SendOutcome::NotSent(NotSent::Connect("no lease".into())),
                 Ok(mut lease) => {
                     let (bcs, drive) = readings(&mut lease, d).await;
-                    if reads_locked(kind, bcs) || ends(kind, bcs, drive, d, start_wall) || d.stop.is_set() {
+                    if d.stop.is_set() {
                         lease.bye().await;
-                        // Locked: a lock written before has worked (or someone locked it).
+                        return None;
+                    }
+                    if reads_locked(kind, bcs) || ends(kind, bcs, drive, d, start_wall) {
+                        lease.bye().await;
+                        // Locked: a lock written before has worked (or someone
+                        // locked it); locked before any lock was written: no entry.
                         return if reads_locked(kind, bcs) {
-                            written.then_some((ResStatus::Done, "ok"))
+                            written.then_some((ResStatus::Done, "ok", sends))
                         } else {
-                            written.then_some((ResStatus::Failed, last))
+                            written.then_some((ResStatus::Failed, last, sends))
                         };
                     }
                     let not_after = d.env.mono_ms() + LOCK_NOT_AFTER_MS;
@@ -394,11 +452,20 @@ async fn lock_now(kind: WatchKind, d: &WatchDeps, start_wall: u64) -> Option<(Re
                 }
             }
         };
+        if matches!(
+            outcome,
+            SendOutcome::Replied(_) | SendOutcome::NotExecuted(_) | SendOutcome::Unknown { .. } | SendOutcome::WaitingForTap
+        ) {
+            sends += 1;
+        }
         match outcome {
-            SendOutcome::Replied(CarReply::Ok | CarReply::Already(_)) => return Some((ResStatus::Done, "ok")),
-            SendOutcome::Replied(CarReply::Refused(_)) => return Some((ResStatus::Refused, "car_refused")),
-            SendOutcome::NotSent(NotSent::Handshake(_)) => return Some((ResStatus::Failed, "no_session")),
-            SendOutcome::NotSent(NotSent::Cancelled) => return written.then_some((ResStatus::Failed, last)),
+            SendOutcome::Replied(CarReply::Ok) => return Some((ResStatus::Done, "ok", sends)),
+            // I.6: the car's "already locked" is `done`/`already`.
+            SendOutcome::Replied(CarReply::Already(_)) => return Some((ResStatus::Done, "already", sends)),
+            // D.8: a relock entry is `done` or `failed`.
+            SendOutcome::Replied(CarReply::Refused(_)) => return Some((ResStatus::Failed, "car_refused", sends)),
+            SendOutcome::NotSent(NotSent::Handshake(_)) => return Some((ResStatus::Failed, "no_session", sends)),
+            SendOutcome::NotSent(NotSent::Cancelled) => return None,
             SendOutcome::NotSent(NotSent::Connect(_) | NotSent::Guard) => {
                 if !written {
                     last = "ble_down";
@@ -412,9 +479,17 @@ async fn lock_now(kind: WatchKind, d: &WatchDeps, start_wall: u64) -> Option<(Re
                 written = true;
                 last = if why == UnknownWhy::Timeout { "timeout" } else { "ble_error" };
             }
+            SendOutcome::WaitingForTap => {
+                written = true;
+                last = "ble_error";
+            }
+        }
+        // D.8 `dropped`: the last try's code once a lock was written.
+        if written {
+            d.progress.set(sends, last);
         }
         if d.env.mono_ms().saturating_sub(start) + LOCK_RETRY_MS > LOCK_RETRY_FOR_MS {
-            return Some((ResStatus::Failed, last));
+            return Some((ResStatus::Failed, last, sends));
         }
         tokio::time::sleep(Duration::from_millis(LOCK_RETRY_MS)).await;
     }

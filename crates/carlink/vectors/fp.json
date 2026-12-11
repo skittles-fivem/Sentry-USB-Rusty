@@ -1,96 +1,824 @@
 {
- "source": "pi-provisional",
- "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
- "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
- "cases": [
-  {
-   "name": "sm",
-   "seed_hex": "0101010101010101010101010101010101010101010101010101010101010101",
-   "pub_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-   "smk1": "smk1:iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
-   "spk1": "spk1:iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
-   "kid": "34750f98bd59fcfc",
-   "fingerprint": "7AHE-H3CB-JED3-VZZ7-7VZL-YETQ-3ZD3-7WWB"
+  "about": "Key text (smk1:/spk1:), kid, fingerprint, and the refusals of a pasted key text. parse_key_text takes the text exactly (a UI trims surrounding whitespace before). A key both sides pin must be a canonical encoding of a point that is not of small order (check_public).",
+  "cases": [
+    {
+      "in": {
+        "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "side": "sm"
+      },
+      "name": "sm key text, kid and fingerprint",
+      "op": "key_text",
+      "out": {
+        "fingerprint": "TMOZ-VZEN-3W3F-ULKC-67WP-R5HX-PRP3-2G7M",
+        "kid": "56475aa75463474c",
+        "pub": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+        "text": "smk1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+      }
+    },
+    {
+      "in": {
+        "seed": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "side": "pi"
+      },
+      "name": "pi key text, kid and fingerprint",
+      "op": "key_text",
+      "out": {
+        "fingerprint": "7QXA-52JC-FFTD-63LT-TH7X-RBUY-OUB7-2BUV",
+        "kid": "24f6ed6acbfe1009",
+        "pub": "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+        "text": "spk1:Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+      }
+    },
+    {
+      "in": {
+        "seed": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+        "side": "sm"
+      },
+      "name": "sm2 key text, kid and fingerprint",
+      "op": "key_text",
+      "out": {
+        "fingerprint": "ISTX-I23T-QCU7-QFSL-WF3A-OGFH-7UJ6-C2EH",
+        "kid": "03396219237f75a6",
+        "pub": "2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
+        "text": "smk1:JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "smk1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+      },
+      "name": "an SM key where an SM key belongs",
+      "op": "parse_key_text",
+      "out": {
+        "pub": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "spk1:Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+      },
+      "name": "a Pi key where a Pi key belongs",
+      "op": "parse_key_text",
+      "out": {
+        "pub": "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "smk1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+      },
+      "name": "an SM key pasted where the Pi key belongs",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is a Sentry Mate key; paste the Pi key here",
+        "result": "is_sm_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "spk1:Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+      },
+      "name": "a Pi key pasted where the SM key belongs",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is a Sentry USB key; paste the Sentry Mate key here",
+        "result": "is_pi_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "smk2:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+      },
+      "name": "an unknown prefix",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_prefix"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "SMK1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+      },
+      "name": "an upper-case prefix",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_prefix"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+      },
+      "name": "no prefix",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_prefix"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "smk1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+      },
+      "name": "with = padding",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "smk1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg\n"
+      },
+      "name": "with a trailing newline",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "smk1:A6EHv_POEL 4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+      },
+      "name": "with a space inside",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "smk1:+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+"
+      },
+      "name": "standard base64 alphabet (+/)",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "smk1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMQ"
+      },
+      "name": "31 bytes",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_length"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "smk1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbgA"
+      },
+      "name": "33 bytes",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_length"
+      }
+    },
+    {
+      "in": {
+        "expect": "sm",
+        "text": "smk1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbh"
+      },
+      "name": "non-zero trailing bits in the last character",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "pub": "0100000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "weak key: identity (order 1)",
+      "op": "check_public",
+      "out": {
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "spk1:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "name": "weak key as spk1 text: identity (order 1)",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "weak key: order 2 (y = -1)",
+      "op": "check_public",
+      "out": {
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "spk1:7P_______________________________________38"
+      },
+      "name": "weak key as spk1 text: order 2 (y = -1)",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "weak key: order 4 (y = 0, x positive)",
+      "op": "check_public",
+      "out": {
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "spk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "name": "weak key as spk1 text: order 4 (y = 0, x positive)",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "0000000000000000000000000000000000000000000000000000000000000080"
+      },
+      "name": "weak key: order 4 (y = 0, x negative)",
+      "op": "check_public",
+      "out": {
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "spk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA"
+      },
+      "name": "weak key as spk1 text: order 4 (y = 0, x negative)",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"
+      },
+      "name": "weak key: order 8 (a)",
+      "op": "check_public",
+      "out": {
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "spk1:JuiVj8KyJ7BFw_SJ8u-Y8NXfrAXTxjM5sTgCiG1T_AU"
+      },
+      "name": "weak key as spk1 text: order 8 (a)",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+      },
+      "name": "weak key: order 8 (b)",
+      "op": "check_public",
+      "out": {
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "spk1:JuiVj8KyJ7BFw_SJ8u-Y8NXfrAXTxjM5sTgCiG1T_IU"
+      },
+      "name": "weak key as spk1 text: order 8 (b)",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+      },
+      "name": "weak key: order 8 (c)",
+      "op": "check_public",
+      "out": {
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "spk1:xxdqcD1N2E-6PAt2DRBnDyogU_osOczGTsf9d5KsA3o"
+      },
+      "name": "weak key as spk1 text: order 8 (c)",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"
+      },
+      "name": "weak key: order 8 (d)",
+      "op": "check_public",
+      "out": {
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "expect": "pi",
+        "text": "spk1:xxdqcD1N2E-6PAt2DRBnDyogU_osOczGTsf9d5KsA_o"
+      },
+      "name": "weak key as spk1 text: order 8 (d)",
+      "op": "parse_key_text",
+      "out": {
+        "message": "This is not a valid key",
+        "result": "weak_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 0",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 0, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 1",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 1, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 2",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 2, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 3",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 3, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 4",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 4, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 5",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 5, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 6",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 6, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f4ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 7",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "f4ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 7, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "f5ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 8",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "f5ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 8, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 9",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 9, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 10",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 10, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 11",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 11, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "f9ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 12",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "f9ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 12, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "faffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 13",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "faffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 13, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 14",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 14, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 15",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 15, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 16",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 16, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 17",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 17, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 18",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 18, sign bit set",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "0100000000000000000000000000000000000000000000000000000000000080"
+      },
+      "name": "identity with the sign bit set (x = 0; dalek decodes it, so non_canonical_key, see the README)",
+      "op": "check_public",
+      "out": {
+        "result": "non_canonical_key"
+      }
+    },
+    {
+      "in": {
+        "pub": "0200000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "not a point (no x for this y)",
+      "op": "check_public",
+      "out": {
+        "result": "not_a_point"
+      }
+    },
+    {
+      "in": {
+        "pub": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+      },
+      "name": "the SM test key",
+      "op": "check_public",
+      "out": {
+        "result": "ok"
+      }
+    }
+  ],
+  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "file": "fp.json",
+  "fixtures": {
+    "car": "c1",
+    "pi": {
+      "kid": "24f6ed6acbfe1009",
+      "pub": "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+      "seed": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    },
+    "sm": {
+      "kid": "56475aa75463474c",
+      "pub": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    "sm2": {
+      "kid": "03396219237f75a6",
+      "pub": "2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
+      "seed": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+    },
+    "vin": "XP7YGCEK0RB000042",
+    "vin_h": "79f68468e28241b9"
   },
-  {
-   "name": "pi",
-   "seed_hex": "0202020202020202020202020202020202020202020202020202020202020202",
-   "pub_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-   "smk1": "smk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
-   "spk1": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
-   "kid": "6a3803d5f059902a",
-   "fingerprint": "3L5G-TEX5-GBLK-U4LY-CCPM-SVNX-L7UY-V63S"
-  },
-  {
-   "name": "other",
-   "seed_hex": "0303030303030303030303030303030303030303030303030303030303030303",
-   "pub_hex": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
-   "smk1": "smk1:7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E",
-   "spk1": "spk1:7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E",
-   "kid": "b62e867fa2f33afe",
-   "fingerprint": "NKPX-KPAN-ZORZ-E2YR-3I4I-QG23-HZ3N-BKGN"
-  }
- ],
- "refusals": [
-  {
-   "text": "smk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
-   "want": "spk1",
-   "error": "is_sentry_mate_key"
-  },
-  {
-   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
-   "want": "smk1",
-   "error": "is_pi_key"
-  },
-  {
-   "text": "xpk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
-   "want": "spk1",
-   "error": "prefix"
-  },
-  {
-   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q=",
-   "want": "spk1",
-   "error": "encoding"
-  },
-  {
-   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5R",
-   "want": "spk1",
-   "error": "encoding"
-  },
-  {
-   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js",
-   "want": "spk1",
-   "error": "encoding"
-  },
-  {
-   "text": "spk1:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-   "want": "spk1",
-   "error": "bad_point"
-  },
-  {
-   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q\n",
-   "want": "spk1",
-   "error": "encoding"
-  },
-  {
-   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q ",
-   "want": "spk1",
-   "error": "encoding"
-  },
-  {
-   "text": " spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
-   "want": "spk1",
-   "error": "prefix"
-  },
-  {
-   "text": " spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
-   "want": "spk1",
-   "error": "prefix"
-  },
-  {
-   "text": "spk1:gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q　",
-   "want": "spk1",
-   "error": "encoding"
-  }
- ]
+  "sections": "B.1, B.1a"
 }

@@ -1,665 +1,2585 @@
 {
- "source": "pi-provisional",
- "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
- "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
- "base64url": [
-  {
-   "hex": "",
-   "text": ""
-  },
-  {
-   "hex": "fb",
-   "text": "-w"
-  },
-  {
-   "hex": "fbff",
-   "text": "-_8"
-  },
-  {
-   "hex": "000102",
-   "text": "AAEC"
-  },
-  {
-   "hex": "ffffffffffffffffffffffff",
-   "text": "________________"
-  }
- ],
- "base64url_refusals": [
-  "-w==",
-  "-_8=",
-  "-x",
-  "-_9",
-  "+/8",
-  "-_ 8",
-  " AAEC",
-  "AAEC\n",
-  "A",
-  "AA*C"
- ],
- "hex": [
-  {
-   "text": "00abff",
-   "len": 3,
-   "ok": true
-  },
-  {
-   "text": "00ABff",
-   "len": 3,
-   "ok": false
-  },
-  {
-   "text": "00abf",
-   "len": 3,
-   "ok": false
-  },
-  {
-   "text": "00abfg",
-   "len": 3,
-   "ok": false
-  }
- ],
- "ulid": [
-  {
-   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2X",
-   "ok": true
-  },
-  {
-   "text": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ",
-   "ok": true
-  },
-  {
-   "text": "01jf3q8v7y5k2m9n4p6r8t0w2x",
-   "ok": false
-  },
-  {
-   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2I",
-   "ok": false
-  },
-  {
-   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2L",
-   "ok": false
-  },
-  {
-   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2O",
-   "ok": false
-  },
-  {
-   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2U",
-   "ok": false
-  },
-  {
-   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2",
-   "ok": false
-  },
-  {
-   "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2XX",
-   "ok": false
-  }
- ],
- "ulid_new": [
-  {
-   "now_ms": 0,
-   "rand_hex": "00000000000000000000",
-   "text": "00000000000000000000000000"
-  },
-  {
-   "now_ms": 1765390000000,
-   "rand_hex": "00010203040506070809",
-   "text": "01KC4Q37W0000G40R40M30E209"
-  },
-  {
-   "now_ms": 281474976710655,
-   "rand_hex": "ffffffffffffffffffff",
-   "text": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
-  }
- ],
- "car_slug": [
-  {
-   "text": "c1",
-   "ok": true
-  },
-  {
-   "text": "c9",
-   "ok": true
-  },
-  {
-   "text": "c1234567890",
-   "ok": true
-  },
-  {
-   "text": "c12345678901",
-   "ok": false
-  },
-  {
-   "text": "c0",
-   "ok": false
-  },
-  {
-   "text": "c01",
-   "ok": false
-  },
-  {
-   "text": "C1",
-   "ok": false
-  },
-  {
-   "text": "c",
-   "ok": false
-  },
-  {
-   "text": "c1/",
-   "ok": false
-  },
-  {
-   "text": "c+",
-   "ok": false
-  },
-  {
-   "text": "c#",
-   "ok": false
-  },
-  {
-   "text": "d1",
-   "ok": false
-  }
- ],
- "item_id": [
-  {
-   "text": "ch-1765300000",
-   "ok": true
-  },
-  {
-   "text": "pc-1765300500",
-   "ok": true
-  },
-  {
-   "text": "ch-18446744073709551615",
-   "ok": true
-  },
-  {
-   "text": "ch-18446744073709551616",
-   "ok": false
-  },
-  {
-   "text": "ch-0",
-   "ok": false
-  },
-  {
-   "text": "ch-01",
-   "ok": false
-  },
-  {
-   "text": "ch-",
-   "ok": false
-  },
-  {
-   "text": "lc",
-   "ok": true
-  },
-  {
-   "text": "ld",
-   "ok": true
-  },
-  {
-   "text": "wu",
-   "ok": true
-  },
-  {
-   "text": "bh-1a2b3c4d",
-   "ok": true
-  },
-  {
-   "text": "bh-1A2B3C4D",
-   "ok": false
-  },
-  {
-   "text": "bh-1a2b3c4",
-   "ok": false
-  },
-  {
-   "text": "bh-1a2b3c4d5",
-   "ok": false
-  },
-  {
-   "text": "LC",
-   "ok": false
-  },
-  {
-   "text": "xx-1",
-   "ok": false
-  },
-  {
-   "text": "pc-9007199254740993",
-   "ok": true
-  }
- ],
- "sched_id": [
-  {
-   "text": "0",
-   "value": "0"
-  },
-  {
-   "text": "1",
-   "value": "1"
-  },
-  {
-   "text": "9007199254740993",
-   "value": "9007199254740993"
-  },
-  {
-   "text": "18446744073709551615",
-   "value": "18446744073709551615"
-  },
-  {
-   "text": "18446744073709551616",
-   "value": null
-  },
-  {
-   "text": "01",
-   "value": null
-  },
-  {
-   "text": "-1",
-   "value": null
-  },
-  {
-   "text": "",
-   "value": null
-  },
-  {
-   "text": "1e3",
-   "value": null
-  }
- ],
- "actor": [
-  {
-   "text": "u-3f9a0c1d2e4b",
-   "ok": true
-  },
-  {
-   "text": "sched-1",
-   "ok": true
-  },
-  {
-   "text": "sched-12345678901234567890",
-   "ok": true
-  },
-  {
-   "text": "sys",
-   "ok": true
-  },
-  {
-   "text": "u-3F9A0C1D2E4B",
-   "ok": false
-  },
-  {
-   "text": "u-3f9a0c1d2e4",
-   "ok": false
-  },
-  {
-   "text": "sched-0",
-   "ok": false
-  },
-  {
-   "text": "sched-01",
-   "ok": false
-  },
-  {
-   "text": "sched-123456789012345678901",
-   "ok": false
-  },
-  {
-   "text": "system",
-   "ok": false
-  },
-  {
-   "text": "",
-   "ok": false
-  }
- ],
- "idem": [
-  {
-   "text": "5c0e5c0e5c0e5c0e5c0e5c0e5c0e5c0e",
-   "ok": true
-  },
-  {
-   "text": "5C0E5C0E5C0E5C0E5C0E5C0E5C0E5C0E",
-   "ok": false
-  },
-  {
-   "text": "5c0e5c0e5c0e5c0e5c0e5c0e5c0e",
-   "ok": false
-  },
-  {
-   "text": "gggggggggggggggggggggggggggggggg",
-   "ok": false
-  }
- ],
- "f_to_dc": [
-  {
-   "f": -40,
-   "dc": -400
-  },
-  {
-   "f": -22,
-   "dc": -300
-  },
-  {
-   "f": 0,
-   "dc": -178
-  },
-  {
-   "f": 14,
-   "dc": -100
-  },
-  {
-   "f": 32,
-   "dc": 0
-  },
-  {
-   "f": 50,
-   "dc": 100
-  },
-  {
-   "f": 77,
-   "dc": 250
-  },
-  {
-   "f": 212,
-   "dc": 1000
-  }
- ],
- "dc_to_f": [
-  {
-   "dc": -400,
-   "f": -40
-  },
-  {
-   "dc": -300,
-   "f": -22
-  },
-  {
-   "dc": -200,
-   "f": -4
-  },
-  {
-   "dc": -178,
-   "f": 0
-  },
-  {
-   "dc": -25,
-   "f": 28
-  },
-  {
-   "dc": 0,
-   "f": 32
-  },
-  {
-   "dc": 25,
-   "f": 37
-  },
-  {
-   "dc": 100,
-   "f": 50
-  },
-  {
-   "dc": 250,
-   "f": 77
-  },
-  {
-   "dc": -475,
-   "f": -54
-  },
-  {
-   "dc": 475,
-   "f": 118
-  }
- ],
- "name": [
-  {
-   "text": "Home",
-   "max": 32,
-   "ok": true,
-   "nfc": "Home"
-  },
-  {
-   "text": "é",
-   "max": 1,
-   "ok": true,
-   "nfc": "é"
-  },
-  {
-   "text": "   ",
-   "max": 32,
-   "ok": false
-  },
-  {
-   "text": "",
-   "max": 32,
-   "ok": false
-  },
-  {
-   "text": "a‮b",
-   "max": 32,
-   "ok": false
-  },
-  {
-   "text": "a\nb",
-   "max": 32,
-   "ok": false
-  },
-  {
-   "text": "a b",
-   "max": 32,
-   "ok": false
-  },
-  {
-   "text": "a b",
-   "max": 32,
-   "ok": false
-  },
-  {
-   "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-   "max": 32,
-   "ok": true,
-   "nfc": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-  },
-  {
-   "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-   "max": 32,
-   "ok": false
-  },
-  {
-   "text": "Café 😀",
-   "max": 32,
-   "ok": true,
-   "nfc": "Café 😀"
-  },
-  {
-   "text": "­",
-   "max": 32,
-   "ok": false
-  },
-  {
-   "text": "a​b",
-   "max": 32,
-   "ok": false
-  }
- ],
- "json_numbers": [
-  {
-   "json": "{\"v\":1,\"x\":80.0}",
-   "error": "not_integer"
-  },
-  {
-   "json": "{\"v\":1,\"x\":8e1}",
-   "error": "not_integer"
-  },
-  {
-   "json": "{\"v\":1,\"x\":8E1}",
-   "error": "not_integer"
-  },
-  {
-   "json": "{\"v\":1,\"x\":080}",
-   "error": "leading_zero"
-  },
-  {
-   "json": "{\"v\":1,\"x\":00}",
-   "error": "leading_zero"
-  },
-  {
-   "json": "{\"v\":1,\"rssi\":-0}",
-   "error": "negative_zero"
-  },
-  {
-   "json": "{\"v\":1,\"x\":+1}",
-   "error": "unexpected"
-  },
-  {
-   "json": "{\"v\":1,\"x\":9007199254740991}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"x\":9007199254740992}",
-   "error": "out_of_range"
-  },
-  {
-   "json": "{\"v\":1,\"lat\":-9007199254740991}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"lat\":-9007199254740992}",
-   "error": "out_of_range"
-  },
-  {
-   "json": "{\"v\":1,\"x\":0}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"rssi\":-1}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"lat\":-1}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"lon\":-1}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"delta\":-1}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"below_dc\":-1}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"stop_dc\":-1}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"pack_min_dc\":-1}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"pack_max_dc\":-1}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"a\":{\"b\":{\"below_dc\":-300}}}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"seq\":-1}",
-   "error": "negative"
-  },
-  {
-   "json": "{\"v\":1,\"pct\":-1}",
-   "error": "negative"
-  },
-  {
-   "json": "{\"v\":1,\"unknown_key\":-1}",
-   "error": "negative"
-  },
-  {
-   "json": "{\"v\":1,\"lat\":[-1]}",
-   "error": "negative"
-  },
-  {
-   "json": "{\"v\":1,\"x\":[{\"lat\":-1}]}",
-   "ok": true
-  }
- ],
- "json_structure": [
-  {
-   "json": "{\"v\":1,\"x\":1,\"x\":1}",
-   "error": "duplicate_key"
-  },
-  {
-   "json": "{\"v\":1,\"x\":1,\"\\u0078\":2}",
-   "error": "duplicate_key"
-  },
-  {
-   "json": "{\"v\":1,\"o\":{\"a\":1,\"a\":2}}",
-   "error": "duplicate_key"
-  },
-  {
-   "json": "{\"v\":1,\"o\":[{\"a\":1,\"a\":2}]}",
-   "error": "duplicate_key"
-  },
-  {
-   "json_hex": "efbbbf7b2276223a317d",
-   "error": "bom"
-  },
-  {
-   "json_hex": "7b2276223a312c2273223a22ff227d",
-   "error": "utf8"
-  },
-  {
-   "json": "{\"v\":1,\"s\":\"\\ud800\"}",
-   "error": "surrogate"
-  },
-  {
-   "json": "{\"v\":1,\"s\":\"\\udc00\"}",
-   "error": "surrogate"
-  },
-  {
-   "json": "{\"v\":1,\"s\":\"\\ud800\\u0041\"}",
-   "error": "surrogate"
-  },
-  {
-   "json": "{\"v\":1,\"s\":\"\\ud83d\\ude00\"}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"s\":\"\n\"}",
-   "error": "control_in_string"
-  },
-  {
-   "json": "{\"v\":1} x",
-   "error": "trailing"
-  },
-  {
-   "json": "{\"v\":1,}",
-   "error": "unexpected"
-  },
-  {
-   "json": "{\"v\":1",
-   "error": "eof"
-  },
-  {
-   "json": " \t\r\n{\"v\":1} \n",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"a\":[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]}",
-   "ok": true
-  },
-  {
-   "json": "{\"v\":1,\"a\":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]}",
-   "error": "too_deep"
-  }
- ]
+  "about": "Canonical encodings: strict base64url, lowercase hex, upper-case ULIDs, car slugs, schedule item ids, car schedule ids above 2^53, the D.1 number and JSON rules (json: strict parse of a payload's bytes, given as text or hex), which fields may be negative (schema: a payload's schema check by type), the result and status schema edges, login_car (the car slug in a carlink broker login name, or null), spki_pin (a pasted TLS pin as stored: 64 lowercase hex, or null when refused), and res_kept: for a result that passed schema, the sched SM keeps (null: dropped) and before/after after the D.6 filter, given the verb of the command it answers.",
+  "cases": [
+    {
+      "in": {
+        "text": ""
+      },
+      "name": "b64url: empty",
+      "op": "b64url_decode",
+      "out": {
+        "hex": "",
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "_w"
+      },
+      "name": "b64url: one byte",
+      "op": "b64url_decode",
+      "out": {
+        "hex": "ff",
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "__8"
+      },
+      "name": "b64url: two bytes",
+      "op": "b64url_decode",
+      "out": {
+        "hex": "ffff",
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "____"
+      },
+      "name": "b64url: three bytes",
+      "op": "b64url_decode",
+      "out": {
+        "hex": "ffffff",
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "_w=="
+      },
+      "name": "b64url: padding",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "text": "__8="
+      },
+      "name": "b64url: one = of padding",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "text": "__ 8"
+      },
+      "name": "b64url: a space",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "text": "____\n"
+      },
+      "name": "b64url: a newline",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "text": "+w"
+      },
+      "name": "b64url: standard alphabet +",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "text": "/w"
+      },
+      "name": "b64url: standard alphabet /",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "text": "_*"
+      },
+      "name": "b64url: a character outside base64",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "text": "_x"
+      },
+      "name": "b64url: non-zero trailing bits (one byte, last char x)",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "text": "__9"
+      },
+      "name": "b64url: non-zero trailing bits (two bytes, last char 9)",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "text": "_____"
+      },
+      "name": "b64url: an impossible length (1 mod 4)",
+      "op": "b64url_decode",
+      "out": {
+        "result": "bad_base64"
+      }
+    },
+    {
+      "in": {
+        "hex": "000102030405060708090a0b"
+      },
+      "name": "b64url: encode 12 bytes (a conn)",
+      "op": "b64url_encode",
+      "out": {
+        "text": "AAECAwQFBgcICQoL"
+      }
+    },
+    {
+      "in": {
+        "hex": "fffb"
+      },
+      "name": "b64url: encode ff fb",
+      "op": "b64url_encode",
+      "out": {
+        "text": "__s"
+      }
+    },
+    {
+      "in": {
+        "text": "00ff9a"
+      },
+      "name": "hex: lower case",
+      "op": "hex_decode",
+      "out": {
+        "len": 3,
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "00FF9A"
+      },
+      "name": "hex: upper case refused",
+      "op": "hex_decode",
+      "out": {
+        "result": "bad_hex"
+      }
+    },
+    {
+      "in": {
+        "text": "0ff"
+      },
+      "name": "hex: odd length",
+      "op": "hex_decode",
+      "out": {
+        "result": "bad_hex"
+      }
+    },
+    {
+      "in": {
+        "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2X"
+      },
+      "name": "ulid: upper case",
+      "op": "ulid",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "01jf3q8v7y5k2m9n4p6r8t0w2x"
+      },
+      "name": "ulid: lower case",
+      "op": "ulid",
+      "out": {
+        "result": "bad_ulid"
+      }
+    },
+    {
+      "in": {
+        "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2x"
+      },
+      "name": "ulid: one lower-case letter",
+      "op": "ulid",
+      "out": {
+        "result": "bad_ulid"
+      }
+    },
+    {
+      "in": {
+        "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2"
+      },
+      "name": "ulid: 25 characters",
+      "op": "ulid",
+      "out": {
+        "result": "bad_ulid"
+      }
+    },
+    {
+      "in": {
+        "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2XA"
+      },
+      "name": "ulid: 27 characters",
+      "op": "ulid",
+      "out": {
+        "result": "bad_ulid"
+      }
+    },
+    {
+      "in": {
+        "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2I"
+      },
+      "name": "ulid: letter I",
+      "op": "ulid",
+      "out": {
+        "result": "bad_ulid"
+      }
+    },
+    {
+      "in": {
+        "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2L"
+      },
+      "name": "ulid: letter L",
+      "op": "ulid",
+      "out": {
+        "result": "bad_ulid"
+      }
+    },
+    {
+      "in": {
+        "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2O"
+      },
+      "name": "ulid: letter O",
+      "op": "ulid",
+      "out": {
+        "result": "bad_ulid"
+      }
+    },
+    {
+      "in": {
+        "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2U"
+      },
+      "name": "ulid: letter U",
+      "op": "ulid",
+      "out": {
+        "result": "bad_ulid"
+      }
+    },
+    {
+      "in": {
+        "text": "8ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+      },
+      "name": "ulid: first character above 7 (still the D.5 regex)",
+      "op": "ulid",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "c1"
+      },
+      "name": "car slug \"c1\"",
+      "op": "car_slug",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "c9999999999"
+      },
+      "name": "car slug \"c9999999999\"",
+      "op": "car_slug",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "c10000000000"
+      },
+      "name": "car slug \"c10000000000\"",
+      "op": "car_slug",
+      "out": {
+        "result": "bad_slug"
+      }
+    },
+    {
+      "in": {
+        "text": "c0"
+      },
+      "name": "car slug \"c0\"",
+      "op": "car_slug",
+      "out": {
+        "result": "bad_slug"
+      }
+    },
+    {
+      "in": {
+        "text": "c01"
+      },
+      "name": "car slug \"c01\"",
+      "op": "car_slug",
+      "out": {
+        "result": "bad_slug"
+      }
+    },
+    {
+      "in": {
+        "text": "C1"
+      },
+      "name": "car slug \"C1\"",
+      "op": "car_slug",
+      "out": {
+        "result": "bad_slug"
+      }
+    },
+    {
+      "in": {
+        "text": "c"
+      },
+      "name": "car slug \"c\"",
+      "op": "car_slug",
+      "out": {
+        "result": "bad_slug"
+      }
+    },
+    {
+      "in": {
+        "text": "c1/"
+      },
+      "name": "car slug \"c1/\"",
+      "op": "car_slug",
+      "out": {
+        "result": "bad_slug"
+      }
+    },
+    {
+      "in": {
+        "text": "c+"
+      },
+      "name": "car slug \"c+\"",
+      "op": "car_slug",
+      "out": {
+        "result": "bad_slug"
+      }
+    },
+    {
+      "in": {
+        "text": "c#"
+      },
+      "name": "car slug \"c#\"",
+      "op": "car_slug",
+      "out": {
+        "result": "bad_slug"
+      }
+    },
+    {
+      "in": {
+        "text": "c-1"
+      },
+      "name": "car slug \"c-1\"",
+      "op": "car_slug",
+      "out": {
+        "result": "bad_slug"
+      }
+    },
+    {
+      "in": {
+        "id": 1
+      },
+      "name": "car slug of id 1",
+      "op": "car_slug_of_id",
+      "out": {
+        "result": "ok",
+        "text": "c1"
+      }
+    },
+    {
+      "in": {
+        "id": 1234567
+      },
+      "name": "car slug of id 1234567",
+      "op": "car_slug_of_id",
+      "out": {
+        "result": "ok",
+        "text": "c1234567"
+      }
+    },
+    {
+      "in": {
+        "id": 0
+      },
+      "name": "car slug of id 0",
+      "op": "car_slug_of_id",
+      "out": {
+        "result": "bad_id"
+      }
+    },
+    {
+      "in": {
+        "text": "ch-1765300000"
+      },
+      "name": "item id \"ch-1765300000\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": false,
+        "result": "ok",
+        "type": "charge"
+      }
+    },
+    {
+      "in": {
+        "text": "pc-1765300500"
+      },
+      "name": "item id \"pc-1765300500\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": false,
+        "result": "ok",
+        "type": "precond"
+      }
+    },
+    {
+      "in": {
+        "text": "ch-18446744073709551615"
+      },
+      "name": "item id \"ch-18446744073709551615\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": false,
+        "result": "ok",
+        "type": "charge"
+      }
+    },
+    {
+      "in": {
+        "text": "ch-18446744073709551616"
+      },
+      "name": "item id \"ch-18446744073709551616\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "ch-9007199254740993"
+      },
+      "name": "item id \"ch-9007199254740993\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": false,
+        "result": "ok",
+        "type": "charge"
+      }
+    },
+    {
+      "in": {
+        "text": "ch-0"
+      },
+      "name": "item id \"ch-0\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "ch-01"
+      },
+      "name": "item id \"ch-01\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "ch-"
+      },
+      "name": "item id \"ch-\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "pc-1a"
+      },
+      "name": "item id \"pc-1a\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "lc"
+      },
+      "name": "item id \"lc\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": false,
+        "result": "ok",
+        "type": "legacy_charge"
+      }
+    },
+    {
+      "in": {
+        "text": "ld"
+      },
+      "name": "item id \"ld\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": false,
+        "result": "ok",
+        "type": "legacy_departure"
+      }
+    },
+    {
+      "in": {
+        "text": "wu"
+      },
+      "name": "item id \"wu\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": true,
+        "result": "ok",
+        "type": "warmup"
+      }
+    },
+    {
+      "in": {
+        "text": "LC"
+      },
+      "name": "item id \"LC\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "bh-1765380000"
+      },
+      "name": "item id \"bh-1765380000\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": true,
+        "result": "ok",
+        "type": "battery_heat"
+      }
+    },
+    {
+      "in": {
+        "text": "bh-18446744073709551615"
+      },
+      "name": "item id \"bh-18446744073709551615\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": true,
+        "result": "ok",
+        "type": "battery_heat"
+      }
+    },
+    {
+      "in": {
+        "text": "bh-9007199254740993"
+      },
+      "name": "item id \"bh-9007199254740993\"",
+      "op": "item_id",
+      "out": {
+        "pi_only": true,
+        "result": "ok",
+        "type": "battery_heat"
+      }
+    },
+    {
+      "in": {
+        "text": "bh-18446744073709551616"
+      },
+      "name": "item id \"bh-18446744073709551616\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "bh-0"
+      },
+      "name": "item id \"bh-0\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "bh-01"
+      },
+      "name": "item id \"bh-01\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "bh-"
+      },
+      "name": "item id \"bh-\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "bh-1a2b3c4d"
+      },
+      "name": "item id \"bh-1a2b3c4d\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "bh-1A2B3C4D"
+      },
+      "name": "item id \"bh-1A2B3C4D\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "cc-1a2b3c4d"
+      },
+      "name": "item id \"cc-1a2b3c4d\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "xx-1"
+      },
+      "name": "item id \"xx-1\"",
+      "op": "item_id",
+      "out": {
+        "result": "bad_item_id"
+      }
+    },
+    {
+      "in": {
+        "text": "0",
+        "zero_ok": true
+      },
+      "name": "sched_id \"0\" (zero_ok true)",
+      "op": "sched_id",
+      "out": {
+        "above_2_53": false,
+        "result": "ok",
+        "value": "0"
+      }
+    },
+    {
+      "in": {
+        "text": "0",
+        "zero_ok": false
+      },
+      "name": "sched_id \"0\" (zero_ok false)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": "1",
+        "zero_ok": false
+      },
+      "name": "sched_id \"1\" (zero_ok false)",
+      "op": "sched_id",
+      "out": {
+        "above_2_53": false,
+        "result": "ok",
+        "value": "1"
+      }
+    },
+    {
+      "in": {
+        "text": "9007199254740992",
+        "zero_ok": false
+      },
+      "name": "sched_id \"9007199254740992\" (zero_ok false)",
+      "op": "sched_id",
+      "out": {
+        "above_2_53": false,
+        "result": "ok",
+        "value": "9007199254740992"
+      }
+    },
+    {
+      "in": {
+        "text": "9007199254740993",
+        "zero_ok": false
+      },
+      "name": "sched_id \"9007199254740993\" (zero_ok false)",
+      "op": "sched_id",
+      "out": {
+        "above_2_53": true,
+        "result": "ok",
+        "value": "9007199254740993"
+      }
+    },
+    {
+      "in": {
+        "text": "18446744073709551615",
+        "zero_ok": false
+      },
+      "name": "sched_id \"18446744073709551615\" (zero_ok false)",
+      "op": "sched_id",
+      "out": {
+        "above_2_53": true,
+        "result": "ok",
+        "value": "18446744073709551615"
+      }
+    },
+    {
+      "in": {
+        "text": "18446744073709551616",
+        "zero_ok": false
+      },
+      "name": "sched_id \"18446744073709551616\" (zero_ok false)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": "99999999999999999999",
+        "zero_ok": false
+      },
+      "name": "sched_id \"99999999999999999999\" (zero_ok false)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": "123456789012345678901",
+        "zero_ok": false
+      },
+      "name": "sched_id \"123456789012345678901\" (zero_ok false)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": "01",
+        "zero_ok": true
+      },
+      "name": "sched_id \"01\" (zero_ok true)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": "00",
+        "zero_ok": true
+      },
+      "name": "sched_id \"00\" (zero_ok true)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": "-1",
+        "zero_ok": true
+      },
+      "name": "sched_id \"-1\" (zero_ok true)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": "+1",
+        "zero_ok": true
+      },
+      "name": "sched_id \"+1\" (zero_ok true)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": " 1",
+        "zero_ok": true
+      },
+      "name": "sched_id \" 1\" (zero_ok true)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": "",
+        "zero_ok": true
+      },
+      "name": "sched_id \"\" (zero_ok true)",
+      "op": "sched_id",
+      "out": {
+        "result": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c1-0a1b2c3d"
+      },
+      "name": "login name \"carlink-c1-0a1b2c3d\"",
+      "op": "login_car",
+      "out": {
+        "car": "c1"
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c1234567890-ffffffff"
+      },
+      "name": "login name \"carlink-c1234567890-ffffffff\"",
+      "op": "login_car",
+      "out": {
+        "car": "c1234567890"
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c01-0a1b2c3d"
+      },
+      "name": "login name \"carlink-c01-0a1b2c3d\"",
+      "op": "login_car",
+      "out": {
+        "car": null
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c1-0A1B2C3D"
+      },
+      "name": "login name \"carlink-c1-0A1B2C3D\"",
+      "op": "login_car",
+      "out": {
+        "car": null
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c1-0a1b2c3"
+      },
+      "name": "login name \"carlink-c1-0a1b2c3\"",
+      "op": "login_car",
+      "out": {
+        "car": null
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c1-0a1b2c3d4"
+      },
+      "name": "login name \"carlink-c1-0a1b2c3d4\"",
+      "op": "login_car",
+      "out": {
+        "car": null
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c0-0a1b2c3d"
+      },
+      "name": "login name \"carlink-c0-0a1b2c3d\"",
+      "op": "login_car",
+      "out": {
+        "car": null
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c1"
+      },
+      "name": "login name \"carlink-c1\"",
+      "op": "login_car",
+      "out": {
+        "car": null
+      }
+    },
+    {
+      "in": {
+        "text": "xcarlink-c1-0a1b2c3d"
+      },
+      "name": "login name \"xcarlink-c1-0a1b2c3d\"",
+      "op": "login_car",
+      "out": {
+        "car": null
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c1-0a1b2c3d "
+      },
+      "name": "login name \"carlink-c1-0a1b2c3d \"",
+      "op": "login_car",
+      "out": {
+        "car": null
+      }
+    },
+    {
+      "in": {
+        "text": "carlink-c12345678901-0a1b2c3d"
+      },
+      "name": "login name \"carlink-c12345678901-0a1b2c3d\"",
+      "op": "login_car",
+      "out": {
+        "car": null
+      }
+    },
+    {
+      "in": {
+        "text": "9F:86:D0:81:88:4C:7D:65:9A:2F:EA:A0:C5:5A:D0:15:A3:BF:4F:1B:2B:0B:82:2C:D1:5D:6C:15:B0:F0:0A:08"
+      },
+      "name": "spki pin: colon-separated upper-case pairs",
+      "op": "spki_pin",
+      "out": {
+        "pin": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+      }
+    },
+    {
+      "in": {
+        "text": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+      },
+      "name": "spki pin: 64 lowercase hex characters",
+      "op": "spki_pin",
+      "out": {
+        "pin": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+      }
+    },
+    {
+      "in": {
+        "text": "9F 86 D0 81 88 4C 7D 65 9A 2F EA A0 C5 5A D0 15 A3 BF 4F 1B 2B 0B 82 2C D1 5D 6C 15 B0 F0 0A 08"
+      },
+      "name": "spki pin: pairs separated by spaces",
+      "op": "spki_pin",
+      "out": {
+        "pin": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+      }
+    },
+    {
+      "in": {
+        "text": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\n"
+      },
+      "name": "spki pin: with a trailing newline",
+      "op": "spki_pin",
+      "out": {
+        "pin": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+      }
+    },
+    {
+      "in": {
+        "text": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0"
+      },
+      "name": "spki pin: 63 hex characters",
+      "op": "spki_pin",
+      "out": {
+        "pin": null
+      }
+    },
+    {
+      "in": {
+        "text": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a080"
+      },
+      "name": "spki pin: 65 hex characters",
+      "op": "spki_pin",
+      "out": {
+        "pin": null
+      }
+    },
+    {
+      "in": {
+        "text": "gf86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+      },
+      "name": "spki pin: a g",
+      "op": "spki_pin",
+      "out": {
+        "pin": null
+      }
+    },
+    {
+      "in": {
+        "text": "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg"
+      },
+      "name": "spki pin: base64 text",
+      "op": "spki_pin",
+      "out": {
+        "pin": null
+      }
+    },
+    {
+      "in": {
+        "text": ""
+      },
+      "name": "spki pin: empty",
+      "op": "spki_pin",
+      "out": {
+        "pin": null
+      }
+    },
+    {
+      "in": {
+        "text": "9007199254740993",
+        "zero_ok": false
+      },
+      "name": "sched_id 2^53 + 1 stays exact",
+      "op": "sched_id",
+      "out": {
+        "above_2_53": true,
+        "result": "ok",
+        "value": "9007199254740993"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"pct\":80}"
+      },
+      "name": "json: an integer",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"pct\":80.0}"
+      },
+      "name": "json: 80.0",
+      "op": "json",
+      "out": {
+        "code": "bad_number",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"pct\":8e1}"
+      },
+      "name": "json: 8e1",
+      "op": "json",
+      "out": {
+        "code": "bad_number",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"pct\":8E1}"
+      },
+      "name": "json: 8E1",
+      "op": "json",
+      "out": {
+        "code": "bad_number",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"a\":[1e2]}"
+      },
+      "name": "json: 1e2 in an array",
+      "op": "json",
+      "out": {
+        "code": "bad_number",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"pct\":080}"
+      },
+      "name": "json: 080",
+      "op": "json",
+      "out": {
+        "code": "bad_number",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"pct\":00}"
+      },
+      "name": "json: 00",
+      "op": "json",
+      "out": {
+        "code": "bad_number",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"delta\":-0}"
+      },
+      "name": "json: -0",
+      "op": "json",
+      "out": {
+        "code": "bad_number",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"delta\":-0.0}"
+      },
+      "name": "json: -0.0",
+      "op": "json",
+      "out": {
+        "code": "bad_number",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"pct\":0}"
+      },
+      "name": "json: 0",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"delta\":-1}"
+      },
+      "name": "json: -1",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"n\":9007199254740991}"
+      },
+      "name": "json: 2^53-1",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"n\":-9007199254740991}"
+      },
+      "name": "json: -(2^53-1)",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"n\":9007199254740992}"
+      },
+      "name": "json: 2^53",
+      "op": "json",
+      "out": {
+        "code": "number_out_of_range",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"n\":-9007199254740992}"
+      },
+      "name": "json: -(2^53)",
+      "op": "json",
+      "out": {
+        "code": "number_out_of_range",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"n\":12345678901234567890}"
+      },
+      "name": "json: 20 digits",
+      "op": "json",
+      "out": {
+        "code": "number_out_of_range",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"n\":+1}"
+      },
+      "name": "json: +1",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"n\":-}"
+      },
+      "name": "json: a bare minus",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"n\":NaN}"
+      },
+      "name": "json: NaN",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"n\":Infinity}"
+      },
+      "name": "json: Infinity",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"a\":1,\"a\":1}"
+      },
+      "name": "json: a duplicate key",
+      "op": "json",
+      "out": {
+        "code": "duplicate_key",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"args\":{\"pct\":80,\"pct\":90}}"
+      },
+      "name": "json: a duplicate key in a nested object",
+      "op": "json",
+      "out": {
+        "code": "duplicate_key",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"items\":[{\"id\":\"wu\",\"id\":\"wu\"}]}"
+      },
+      "name": "json: a duplicate key in an object in an array",
+      "op": "json",
+      "out": {
+        "code": "duplicate_key",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"car\":\"c1\",\"\\u0063ar\":\"c2\"}"
+      },
+      "name": "json: a duplicate key spelled with an escape",
+      "op": "json",
+      "out": {
+        "code": "duplicate_key",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"v\":1,\"car\":\"c1\",\"car\":{\"asleep\":true}}"
+      },
+      "name": "json: two car keys (status car + vehicle as car)",
+      "op": "json",
+      "out": {
+        "code": "duplicate_key",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"a\":{\"k\":1},\"b\":{\"k\":1}}"
+      },
+      "name": "json: the same key in two objects",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"msg\":\"\\ud800\"}"
+      },
+      "name": "json: a lone high surrogate",
+      "op": "json",
+      "out": {
+        "code": "lone_surrogate",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"msg\":\"\\udc00\"}"
+      },
+      "name": "json: a lone low surrogate",
+      "op": "json",
+      "out": {
+        "code": "lone_surrogate",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"msg\":\"\\ud800\\u0041\"}"
+      },
+      "name": "json: a high surrogate then a non-surrogate escape",
+      "op": "json",
+      "out": {
+        "code": "lone_surrogate",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"msg\":\"\\ude00\\ud83d\"}"
+      },
+      "name": "json: a surrogate pair in the wrong order",
+      "op": "json",
+      "out": {
+        "code": "lone_surrogate",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"msg\":\"\\ud83d\\ude00\"}"
+      },
+      "name": "json: a surrogate pair",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "[1]"
+      },
+      "name": "json: an array at the top",
+      "op": "json",
+      "out": {
+        "code": "not_object",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "\"x\""
+      },
+      "name": "json: a string at the top",
+      "op": "json",
+      "out": {
+        "code": "not_object",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"a\":1,}"
+      },
+      "name": "json: a trailing comma",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"a\":1}x"
+      },
+      "name": "json: text after the object",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": " \t\r\n{ \"a\" : 1 } \n"
+      },
+      "name": "json: whitespace around",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"msg\":\"a\u0001b\"}"
+      },
+      "name": "json: a raw control character in a string",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"msg\":\"a\tb\"}"
+      },
+      "name": "json: a raw tab in a string",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{'a':1}"
+      },
+      "name": "json: a single-quoted string",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"msg\":\"\\q\"}"
+      },
+      "name": "json: an unknown escape",
+      "op": "json",
+      "out": {
+        "code": "bad_json",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"name\":\"Zuhause Süd\"}"
+      },
+      "name": "json: a non-ASCII key and value",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"msg\":\"﻿x\"}"
+      },
+      "name": "json: U+FEFF inside a string (not a BOM)",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "hex": "efbbbf7b2261223a317d"
+      },
+      "name": "json: a UTF-8 BOM",
+      "op": "json",
+      "out": {
+        "code": "bom",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "hex": "7b226d7367223a22ff227d"
+      },
+      "name": "json: invalid UTF-8",
+      "op": "json",
+      "out": {
+        "code": "bad_utf8",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "hex": "7b226d7367223a22c0af227d"
+      },
+      "name": "json: an overlong UTF-8 encoding",
+      "op": "json",
+      "out": {
+        "code": "bad_utf8",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "hex": "7b226d7367223a22eda080227d"
+      },
+      "name": "json: a UTF-8 encoded surrogate",
+      "op": "json",
+      "out": {
+        "code": "bad_utf8",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+      },
+      "name": "json: nesting of 127",
+      "op": "json",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+      },
+      "name": "json: nesting of 128 (too deep)",
+      "op": "json",
+      "out": {
+        "code": "too_deep",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "text": "{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+      },
+      "name": "json: nesting of 129 (too deep)",
+      "op": "json",
+      "out": {
+        "code": "too_deep",
+        "result": "refused"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "negative: status rssi -58",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "negative: status warmup pack temperatures",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":-1,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "negative: status last_seq -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "last_seq",
+        "result": "refused",
+        "why": "missing_or_not_a_non_negative_integer"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":-1,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "negative: status n -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "n",
+        "result": "refused",
+        "why": "missing_or_not_a_non_negative_integer"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":-1,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "negative: status pi_ms -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "pi_ms",
+        "result": "refused",
+        "why": "missing_or_not_a_non_negative_integer"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}",
+        "t": "sched"
+      },
+      "name": "negative: sched lat/lon and warm-up temperatures",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":-1,\"vin_h\":\"79f68468e28241b9\"}",
+        "t": "sched"
+      },
+      "name": "negative: sched ver -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "ver",
+        "result": "refused",
+        "why": "missing_or_not_an_integer"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{\"limit_pct\":80},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{\"limit_pct\":90},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"seq\":1043,\"status\":\"done\",\"took_ms\":-1,\"v\":1,\"woke\":false}",
+        "t": "res"
+      },
+      "name": "negative: res took_ms -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "took_ms",
+        "result": "refused",
+        "why": "missing_or_not_a_non_negative_integer"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{\"limit_pct\":80},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{\"limit_pct\":-3},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "verb": "set-charge-limit"
+      },
+      "name": "negative: res before value -3 (the result passes; the value is dropped by the D.6 filter)",
+      "op": "res_kept",
+      "out": {
+        "after": {
+          "limit_pct": 80
+        },
+        "before": {},
+        "result": "ok",
+        "sched": null
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"actor\":\"u-bda5fae0233a\",\"args\":{\"pct\":80},\"car\":\"c1\",\"exec_deadline_ms\":1765390040000,\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"idem\":\"dbdc1d8501c09f1af417df16ac5f5c09\",\"issued_ms\":1765390000000,\"seq\":-1,\"tier\":0,\"v\":1,\"verb\":\"set-charge-limit\",\"vin_h\":\"79f68468e28241b9\"}",
+        "t": "req"
+      },
+      "name": "negative: req seq -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "seq",
+        "result": "refused",
+        "why": "bad_req"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"actor\":\"u-bda5fae0233a\",\"args\":{\"pct\":80},\"car\":\"c1\",\"exec_deadline_ms\":1765390040000,\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"idem\":\"dbdc1d8501c09f1af417df16ac5f5c09\",\"issued_ms\":1765390000000,\"seq\":1043,\"tier\":-1,\"v\":1,\"verb\":\"set-charge-limit\",\"vin_h\":\"79f68468e28241b9\"}",
+        "t": "req"
+      },
+      "name": "negative: req tier -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "tier",
+        "result": "refused",
+        "why": "bad_req"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"actor\":\"u-bda5fae0233a\",\"args\":{\"pct\":80},\"car\":\"c1\",\"exec_deadline_ms\":1765390040000,\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"idem\":\"dbdc1d8501c09f1af417df16ac5f5c09\",\"issued_ms\":-1,\"seq\":1043,\"tier\":0,\"v\":1,\"verb\":\"set-charge-limit\",\"vin_h\":\"79f68468e28241b9\"}",
+        "t": "req"
+      },
+      "name": "negative: req issued_ms -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "issued_ms",
+        "result": "refused",
+        "why": "bad_req"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"future_key\":{\"x\":1},\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "unknown top-level keys are ignored (status)",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"actor\":\"u-bda5fae0233a\",\"args\":{\"pct\":80},\"car\":\"c1\",\"exec_deadline_ms\":1765390040000,\"future_key\":1,\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"idem\":\"dbdc1d8501c09f1af417df16ac5f5c09\",\"issued_ms\":1765390000000,\"seq\":1043,\"tier\":0,\"v\":1,\"verb\":\"set-charge-limit\",\"vin_h\":\"79f68468e28241b9\"}",
+        "t": "req"
+      },
+      "name": "unknown top-level keys are ignored (req)",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false},\"x\":[-1]}",
+        "t": "status"
+      },
+      "name": "negative: an unknown status key holding [-1] is ignored",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":-1,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "negative: status vehicle.bcs.doors_open -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "vehicle.bcs.doors_open",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":-1,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}",
+        "t": "sched"
+      },
+      "name": "negative: a sched item with days -1 refused",
+      "op": "schema",
+      "out": {
+        "field": "items[0].days",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-289,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}",
+        "t": "sched"
+      },
+      "name": "negative: a wu item with low_dc -289 (the lowest)",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":null,\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "null equals absent: status prev_conn null",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765390000100,\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"seq\":1043,\"status\":\"accepted\",\"v\":1}",
+        "t": "res"
+      },
+      "name": "res: accepted",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765390000100,\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"seq\":1043,\"status\":\"accepted\",\"took_ms\":1,\"v\":1}",
+        "t": "res"
+      },
+      "name": "res: accepted with the final-only key took_ms",
+      "op": "schema",
+      "out": {
+        "field": "took_ms",
+        "result": "refused",
+        "why": "not_on_accepted"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765390000100,\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":1,\"seq\":1043,\"status\":\"accepted\",\"v\":1}",
+        "t": "res"
+      },
+      "name": "res: accepted with the final-only key log_n",
+      "op": "schema",
+      "out": {
+        "field": "log_n",
+        "result": "refused",
+        "why": "not_on_accepted"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765390000100,\"before\":{},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"seq\":1043,\"status\":\"accepted\",\"v\":1}",
+        "t": "res"
+      },
+      "name": "res: accepted with before",
+      "op": "schema",
+      "out": {
+        "field": "before",
+        "result": "refused",
+        "why": "not_on_accepted"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{\"limit_pct\":80},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{\"limit_pct\":90},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"msg\":\"\",\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "t": "res"
+      },
+      "name": "res: final without log_n",
+      "op": "schema",
+      "out": {
+        "field": "log_n",
+        "result": "refused",
+        "why": "missing_or_not_a_non_negative_integer"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{\"limit_pct\":80},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{\"limit_pct\":90},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":0,\"msg\":\"\",\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "t": "res"
+      },
+      "name": "res: final with log_n 0",
+      "op": "schema",
+      "out": {
+        "field": "log_n",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765390003100,\"attempts\":1,\"before\":{\"limit_pct\":90},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "t": "res"
+      },
+      "name": "res: final without after",
+      "op": "schema",
+      "out": {
+        "field": "after",
+        "result": "refused",
+        "why": "missing_or_not_an_object"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"bh-1765380000\",\"ver\":413},\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "verb": "sched-edit"
+      },
+      "name": "res_kept: sched on done of sched-edit is kept",
+      "op": "res_kept",
+      "out": {
+        "after": {},
+        "before": {},
+        "result": "ok",
+        "sched": {
+          "item": "bh-1765380000",
+          "ver": 413
+        }
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"bh-1765380000\",\"ver\":413},\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "verb": "set-charge-limit"
+      },
+      "name": "res_kept: sched on done of a non-S verb is dropped",
+      "op": "res_kept",
+      "out": {
+        "after": {},
+        "before": {},
+        "result": "ok",
+        "sched": null
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"bh-1765380000\",\"ver\":413},\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "verb": "warmup-test-start"
+      },
+      "name": "res_kept: sched on done of warmup-test-start is dropped (only the four D.6 verbs)",
+      "op": "res_kept",
+      "out": {
+        "after": {},
+        "before": {},
+        "result": "ok",
+        "sched": null
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"changed_on_pi\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"bh-1765380000\",\"ver\":413},\"seq\":1043,\"status\":\"refused\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "verb": "sched-delete"
+      },
+      "name": "res_kept: sched on refused changed_on_pi of sched-delete is kept",
+      "op": "res_kept",
+      "out": {
+        "after": {},
+        "before": {},
+        "result": "ok",
+        "sched": {
+          "item": "bh-1765380000",
+          "ver": 413
+        }
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"timeout\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"bh-1765380000\",\"ver\":413},\"seq\":1043,\"status\":\"failed\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "verb": "sched-edit"
+      },
+      "name": "res_kept: sched on failed is dropped",
+      "op": "res_kept",
+      "out": {
+        "after": {},
+        "before": {},
+        "result": "ok",
+        "sched": null
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"timeout\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"nope\",\"ver\":0},\"seq\":1043,\"status\":\"failed\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "verb": "sched-edit"
+      },
+      "name": "res_kept: a malformed sched on failed is ignored, not a refusal",
+      "op": "res_kept",
+      "out": {
+        "after": {},
+        "before": {},
+        "result": "ok",
+        "sched": null
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765390000100,\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"sched\":{\"item\":\"bh-1765380000\",\"ver\":413},\"seq\":1043,\"status\":\"accepted\",\"v\":1}",
+        "verb": "sched-edit"
+      },
+      "name": "res_kept: sched on accepted is ignored, not a refusal",
+      "op": "res_kept",
+      "out": {
+        "result": "ok",
+        "sched": null
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"bh-1765380000\",\"ver\":0},\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "t": "res"
+      },
+      "name": "res: sched ver 0 on done refused (S.2: ver >= 1)",
+      "op": "schema",
+      "out": {
+        "field": "sched.ver",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"ch-1765300000\",\"read_back\":false,\"ver\":412},\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "t": "res"
+      },
+      "name": "res: sched read_back false on a car-item done",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"ch-1765300000\",\"read_back\":true,\"ver\":412},\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "t": "res"
+      },
+      "name": "res: sched read_back true refused",
+      "op": "schema",
+      "out": {
+        "field": "sched.read_back",
+        "result": "refused",
+        "why": "only_false"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{},\"car\":\"c1\",\"code\":\"changed_on_pi\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"sched\":{\"item\":\"ch-1765300000\",\"read_back\":false,\"ver\":412},\"seq\":1043,\"status\":\"refused\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "t": "res"
+      },
+      "name": "res: sched read_back on changed_on_pi refused",
+      "op": "schema",
+      "out": {
+        "field": "sched.read_back",
+        "result": "refused",
+        "why": "only_on_done"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{\"limit_pct\":\"x-y\"},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{\"limit_pct\":90,\"locked\":true},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "verb": "set-charge-limit"
+      },
+      "name": "res_kept: before/after keys outside the verb's whitelist are dropped",
+      "op": "res_kept",
+      "out": {
+        "after": {},
+        "before": {
+          "limit_pct": 90
+        },
+        "result": "ok",
+        "sched": null
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"after\":{\"limit_pct\":null},\"at_ms\":1765390003100,\"attempts\":1,\"before\":{\"limit_pct\":90},\"car\":\"c1\",\"code\":\"ok\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"log_n\":5512,\"msg\":\"\",\"seq\":1043,\"status\":\"done\",\"took_ms\":3100,\"v\":1,\"woke\":false}",
+        "verb": "set-charge-limit"
+      },
+      "name": "res_kept: a before/after null is kept (the Pi could not read it)",
+      "op": "res_kept",
+      "out": {
+        "after": {
+          "limit_pct": null
+        },
+        "before": {
+          "limit_pct": 90
+        },
+        "result": "ok",
+        "sched": null
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"comfort\",\"internal\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: allow with internal refused (only the I.7 group names)",
+      "op": "schema",
+      "out": {
+        "field": "allow",
+        "result": "refused",
+        "why": "unknown_group"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"basic\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: allow with basic refused (not a Pi switch)",
+      "op": "schema",
+      "out": {
+        "field": "allow",
+        "result": "refused",
+        "why": "unknown_group"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"system\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: allow with system refused (not a Pi switch)",
+      "op": "schema",
+      "out": {
+        "field": "allow",
+        "result": "refused",
+        "why": "unknown_group"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"security\",\"access\",\"charging\",\"comfort\",\"schedules\",\"alerts\",\"media\",\"software\",\"admin\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: allow with every switchable group",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup waiting without how",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup waiting with how refused (S.5: only while heating)",
+      "op": "schema",
+      "out": {
+        "field": "warmup.how",
+        "result": "refused",
+        "why": "only_while_heating"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"climate\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"off\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup off with how refused",
+      "op": "schema",
+      "out": {
+        "field": "warmup.how",
+        "result": "refused",
+        "why": "only_while_heating"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup heating without how refused",
+      "op": "schema",
+      "out": {
+        "field": "warmup.how",
+        "result": "refused",
+        "why": "missing_while_heating"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"heat\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup heating with how heat refused",
+      "op": "schema",
+      "out": {
+        "field": "warmup.how",
+        "result": "refused",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"defrost\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup heating with how defrost refused (v1.2: manual, climate, max)",
+      "op": "schema",
+      "out": {
+        "field": "warmup.how",
+        "result": "refused",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"max\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup heating with how max",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"off\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state off",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"not_configured\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state not_configured",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"no_data\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state no_data",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"unplugged\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state unplugged",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"not_in_park\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state not_in_park",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"outside_window\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state outside_window",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state waiting",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state heating",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"cooldown\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state cooldown",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"done\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state done",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"error\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state error",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"cool\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup state cool refused",
+      "op": "schema",
+      "out": {
+        "field": "warmup.state",
+        "result": "refused",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"cooldown\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup cooldown with how refused",
+      "op": "schema",
+      "out": {
+        "field": "warmup.how",
+        "result": "refused",
+        "why": "only_while_heating"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"msg\":\"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\",\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"error\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup error with a msg of 200 characters",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"msg\":\"ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\",\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"error\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup error with a msg of 201 characters refused",
+      "op": "schema",
+      "out": {
+        "field": "warmup.msg",
+        "result": "refused",
+        "why": "too_long"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"msg\":\"x\",\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup waiting with a msg refused (only on error)",
+      "op": "schema",
+      "out": {
+        "field": "warmup.msg",
+        "result": "refused",
+        "why": "only_on_error"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"busy\":null,\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: busy null (as absent)",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"busy\":{\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"verb\":\"lock\"},\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: busy with id and verb",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":null,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: vehicle gear null and no gear_age_ms",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":false},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"gear\":\"P\",\"gear_age_ms\":1000},\"verbs\":[\"ping\",\"cancel\",\"log-sync\",\"rotate-key\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: from a system-verbs-only Pi",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: vehicle {}",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: allow empty",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"relock_s\":30,\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: relock_s 30",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"relock_s\":300,\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: relock_s 300",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"relock_s\":29,\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: relock_s 29",
+      "op": "schema",
+      "out": {
+        "field": "relock_s",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"relock_s\":301,\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: relock_s 301",
+      "op": "schema",
+      "out": {
+        "field": "relock_s",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    }
+  ],
+  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "file": "encoding.json",
+  "fixtures": {
+    "car": "c1",
+    "pi": {
+      "kid": "24f6ed6acbfe1009",
+      "pub": "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+      "seed": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    },
+    "sm": {
+      "kid": "56475aa75463474c",
+      "pub": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    "sm2": {
+      "kid": "03396219237f75a6",
+      "pub": "2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
+      "seed": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+    },
+    "vin": "XP7YGCEK0RB000042",
+    "vin_h": "79f68468e28241b9"
+  },
+  "sections": "B.1a, D.1, D.6, D.7, S.5"
 }

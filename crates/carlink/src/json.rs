@@ -10,58 +10,50 @@ use std::collections::BTreeSet;
 /// Largest integer magnitude D.1 allows: 2^53 − 1.
 pub const MAX_SAFE: i64 = (1 << 53) - 1;
 
-/// Keys whose value may be a negative integer (D.1).
-// SPEC-Q21: the rule is applied to the value of an object member with one of these
-// keys at any depth, never to array elements, and also refused under unknown keys.
-pub const NEGATIVE_OK: &[&str] = &[
-    "rssi",
-    "lat",
-    "lon",
-    "delta",
-    "below_dc",
-    "stop_dc",
-    "pack_min_dc",
-    "pack_max_dc",
-];
+/// Arrays and objects nested deeper than this are refused, the top object
+/// counting as level 1 (B.1a, vectors README "json"). That is exactly where
+/// `serde_json::from_slice` with its default recursion limit stops.
+pub const MAX_DEPTH: usize = 127;
 
-/// Maximum nesting of objects and arrays.
-// SPEC-Q21: the spec sets no depth limit; every payload it defines is at most 4 deep.
-pub const MAX_DEPTH: usize = 16;
-
+/// Why bytes are not strict D.1 JSON. [`JsonError::code`] is the vectors' word.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum JsonError {
-    #[error("invalid UTF-8")]
-    Utf8,
     #[error("byte-order mark")]
     Bom,
-    #[error("unexpected end of input")]
-    Eof,
-    #[error("unexpected character at byte {0}")]
-    Unexpected(usize),
-    #[error("trailing data at byte {0}")]
-    Trailing(usize),
+    #[error("invalid UTF-8")]
+    BadUtf8,
+    #[error("not JSON (byte {0})")]
+    Syntax(usize),
     #[error("duplicate key {0:?}")]
     DuplicateKey(String),
-    #[error("number with a fraction or exponent at byte {0}")]
-    NotInteger(usize),
-    #[error("number with a leading zero at byte {0}")]
-    LeadingZero(usize),
-    #[error("-0 at byte {0}")]
-    NegativeZero(usize),
-    #[error("integer outside ±(2^53−1) at byte {0}")]
-    OutOfRange(usize),
-    #[error("negative integer not allowed here at byte {0}")]
-    Negative(usize),
-    #[error("control character in string at byte {0}")]
-    ControlInString(usize),
-    #[error("bad escape at byte {0}")]
-    BadEscape(usize),
-    #[error("unpaired surrogate escape at byte {0}")]
-    Surrogate(usize),
-    #[error("nesting deeper than the limit")]
+    /// A fraction, an exponent, a leading zero or `-0`.
+    #[error("number with a fraction, an exponent, a leading zero, or -0")]
+    BadNumber,
+    #[error("integer outside ±(2^53−1)")]
+    OutOfRange,
+    #[error("unpaired surrogate escape")]
+    LoneSurrogate,
+    #[error("nesting deeper than 127 levels")]
     TooDeep,
     #[error("expected a JSON object")]
     NotObject,
+}
+
+impl JsonError {
+    /// The vectors' word (`encoding.json` `json`, `envelope.json` `bad_payload` detail).
+    pub fn code(&self) -> &'static str {
+        match self {
+            JsonError::Bom => "bom",
+            JsonError::BadUtf8 => "bad_utf8",
+            JsonError::Syntax(_) => "bad_json",
+            JsonError::DuplicateKey(_) => "duplicate_key",
+            JsonError::BadNumber => "bad_number",
+            JsonError::OutOfRange => "number_out_of_range",
+            JsonError::LoneSurrogate => "lone_surrogate",
+            JsonError::TooDeep => "too_deep",
+            JsonError::NotObject => "not_object",
+        }
+    }
 }
 
 /// A parsed value. Numbers are integers only.
@@ -191,13 +183,12 @@ impl Obj {
 /// Parser settings.
 #[derive(Debug, Clone, Copy)]
 pub struct ParseOptions {
-    pub negative_ok: &'static [&'static str],
     pub max_depth: usize,
 }
 
 impl ParseOptions {
     /// The D.1 payload rules.
-    pub const PAYLOAD: ParseOptions = ParseOptions { negative_ok: NEGATIVE_OK, max_depth: MAX_DEPTH };
+    pub const PAYLOAD: ParseOptions = ParseOptions { max_depth: MAX_DEPTH };
 }
 
 impl Default for ParseOptions {
@@ -211,13 +202,13 @@ pub fn parse(bytes: &[u8], opts: &ParseOptions) -> Result<Value, JsonError> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err(JsonError::Bom);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| JsonError::Utf8)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| JsonError::BadUtf8)?;
     let mut p = Parser { b: text.as_bytes(), i: 0, opts };
     p.ws();
-    let v = p.value(0, false)?;
+    let v = p.value(0)?;
     p.ws();
     if p.i != p.b.len() {
-        return Err(JsonError::Trailing(p.i));
+        return Err(JsonError::Syntax(p.i));
     }
     Ok(v)
 }
@@ -248,21 +239,19 @@ impl Parser<'_> {
     }
 
     fn peek(&self) -> Result<u8, JsonError> {
-        self.b.get(self.i).copied().ok_or(JsonError::Eof)
+        self.b.get(self.i).copied().ok_or(JsonError::Syntax(self.i))
     }
 
     fn lit(&mut self, word: &[u8], v: Value) -> Result<Value, JsonError> {
         if self.b.get(self.i..self.i + word.len()) == Some(word) {
             self.i += word.len();
             Ok(v)
-        } else if self.i + word.len() > self.b.len() {
-            Err(JsonError::Eof)
         } else {
-            Err(JsonError::Unexpected(self.i))
+            Err(JsonError::Syntax(self.i))
         }
     }
 
-    fn value(&mut self, depth: usize, neg_ok: bool) -> Result<Value, JsonError> {
+    fn value(&mut self, depth: usize) -> Result<Value, JsonError> {
         match self.peek()? {
             b'{' => self.object(depth + 1),
             b'[' => self.array(depth + 1),
@@ -270,8 +259,8 @@ impl Parser<'_> {
             b't' => self.lit(b"true", Value::Bool(true)),
             b'f' => self.lit(b"false", Value::Bool(false)),
             b'n' => self.lit(b"null", Value::Null),
-            b'-' | b'0'..=b'9' => self.number(neg_ok),
-            _ => Err(JsonError::Unexpected(self.i)),
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => Err(JsonError::Syntax(self.i)),
         }
     }
 
@@ -290,20 +279,20 @@ impl Parser<'_> {
         loop {
             self.ws();
             if self.peek()? != b'"' {
-                return Err(JsonError::Unexpected(self.i));
+                return Err(JsonError::Syntax(self.i));
             }
             let key = self.string()?;
-            if !seen.insert(key.clone()) {
-                return Err(JsonError::DuplicateKey(key));
-            }
             self.ws();
             if self.peek()? != b':' {
-                return Err(JsonError::Unexpected(self.i));
+                return Err(JsonError::Syntax(self.i));
             }
             self.i += 1;
             self.ws();
-            let neg_ok = self.opts.negative_ok.contains(&key.as_str());
-            let v = self.value(depth, neg_ok)?;
+            let v = self.value(depth)?;
+            // (after the value, as Sentry Mate's reader does, so the first fault agrees)
+            if !seen.insert(key.clone()) {
+                return Err(JsonError::DuplicateKey(key));
+            }
             obj.0.push((key, v));
             self.ws();
             match self.peek()? {
@@ -312,7 +301,7 @@ impl Parser<'_> {
                     self.i += 1;
                     return Ok(Value::Obj(obj));
                 }
-                _ => return Err(JsonError::Unexpected(self.i)),
+                _ => return Err(JsonError::Syntax(self.i)),
             }
         }
     }
@@ -330,7 +319,7 @@ impl Parser<'_> {
         }
         loop {
             self.ws();
-            out.push(self.value(depth, false)?);
+            out.push(self.value(depth)?);
             self.ws();
             match self.peek()? {
                 b',' => self.i += 1,
@@ -338,60 +327,53 @@ impl Parser<'_> {
                     self.i += 1;
                     return Ok(Value::Arr(out));
                 }
-                _ => return Err(JsonError::Unexpected(self.i)),
+                _ => return Err(JsonError::Syntax(self.i)),
             }
         }
     }
 
-    fn number(&mut self, neg_ok: bool) -> Result<Value, JsonError> {
-        let start = self.i;
+    /// An integer; whether it may be negative is each field's rule (the schema's).
+    fn number(&mut self) -> Result<Value, JsonError> {
         let neg = self.peek()? == b'-';
         if neg {
             self.i += 1;
-        }
-        let first = self.peek()?;
-        if !first.is_ascii_digit() {
-            return Err(JsonError::Unexpected(self.i));
         }
         let digits_start = self.i;
         while self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
             self.i += 1;
         }
         let digits = &self.b[digits_start..self.i];
+        if digits.is_empty() {
+            return Err(JsonError::Syntax(self.i));
+        }
         if matches!(self.b.get(self.i), Some(b'.' | b'e' | b'E')) {
-            return Err(JsonError::NotInteger(start));
+            return Err(JsonError::BadNumber);
         }
         if digits.len() > 1 && digits[0] == b'0' {
-            return Err(JsonError::LeadingZero(start));
+            return Err(JsonError::BadNumber);
         }
         if neg && digits == b"0" {
-            return Err(JsonError::NegativeZero(start));
+            return Err(JsonError::BadNumber);
         }
         // 2^53−1 has 16 digits; anything longer is out of range.
         if digits.len() > 16 {
-            return Err(JsonError::OutOfRange(start));
+            return Err(JsonError::OutOfRange);
         }
         let mut n: i64 = 0;
         for d in digits {
             n = n * 10 + i64::from(d - b'0');
         }
         if n > MAX_SAFE {
-            return Err(JsonError::OutOfRange(start));
+            return Err(JsonError::OutOfRange);
         }
-        if neg {
-            if !neg_ok {
-                return Err(JsonError::Negative(start));
-            }
-            n = -n;
-        }
-        Ok(Value::Int(n))
+        Ok(Value::Int(if neg { -n } else { n }))
     }
 
     fn hex4(&mut self) -> Result<u32, JsonError> {
-        let s = self.b.get(self.i..self.i + 4).ok_or(JsonError::Eof)?;
+        let s = self.b.get(self.i..self.i + 4).ok_or(JsonError::Syntax(self.i))?;
         let mut v = 0u32;
         for &c in s {
-            let d = (c as char).to_digit(16).ok_or(JsonError::BadEscape(self.i))?;
+            let d = (c as char).to_digit(16).ok_or(JsonError::Syntax(self.i))?;
             v = v * 16 + d;
         }
         self.i += 4;
@@ -411,7 +393,7 @@ impl Parser<'_> {
                 self.i += 1;
             }
             if self.i > start {
-                let run = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| JsonError::Utf8)?;
+                let run = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| JsonError::BadUtf8)?;
                 out.push_str(run);
             }
             let c = self.peek()?;
@@ -438,25 +420,25 @@ impl Parser<'_> {
                             let hi = self.hex4()?;
                             let cp = if (0xD800..0xDC00).contains(&hi) {
                                 if self.b.get(self.i..self.i + 2) != Some(b"\\u") {
-                                    return Err(JsonError::Surrogate(esc_at));
+                                    return Err(JsonError::LoneSurrogate);
                                 }
                                 self.i += 2;
                                 let lo = self.hex4()?;
                                 if !(0xDC00..0xE000).contains(&lo) {
-                                    return Err(JsonError::Surrogate(esc_at));
+                                    return Err(JsonError::LoneSurrogate);
                                 }
                                 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
                             } else if (0xDC00..0xE000).contains(&hi) {
-                                return Err(JsonError::Surrogate(esc_at));
+                                return Err(JsonError::LoneSurrogate);
                             } else {
                                 hi
                             };
-                            out.push(char::from_u32(cp).ok_or(JsonError::BadEscape(esc_at))?);
+                            out.push(char::from_u32(cp).ok_or(JsonError::LoneSurrogate)?);
                         }
-                        _ => return Err(JsonError::BadEscape(esc_at)),
+                        _ => return Err(JsonError::Syntax(esc_at)),
                     }
                 }
-                _ => return Err(JsonError::ControlInString(self.i)),
+                _ => return Err(JsonError::Syntax(self.i)),
             }
         }
     }
@@ -538,62 +520,44 @@ mod tests {
 
     #[test]
     fn numbers() {
-        assert!(matches!(p(r#"{"a":80.0}"#), Err(JsonError::NotInteger(_))));
-        assert!(matches!(p(r#"{"a":8e1}"#), Err(JsonError::NotInteger(_))));
-        assert!(matches!(p(r#"{"a":8E1}"#), Err(JsonError::NotInteger(_))));
-        assert!(matches!(p(r#"{"a":080}"#), Err(JsonError::LeadingZero(_))));
-        assert!(matches!(p(r#"{"rssi":-0}"#), Err(JsonError::NegativeZero(_))));
-        assert!(matches!(p(r#"{"a":+1}"#), Err(JsonError::Unexpected(_))));
+        assert_eq!(p(r#"{"a":80.0}"#), Err(JsonError::BadNumber));
+        assert_eq!(p(r#"{"a":8e1}"#), Err(JsonError::BadNumber));
+        assert_eq!(p(r#"{"a":080}"#), Err(JsonError::BadNumber));
+        assert_eq!(p(r#"{"rssi":-0}"#), Err(JsonError::BadNumber));
+        assert!(matches!(p(r#"{"a":+1}"#), Err(JsonError::Syntax(_))));
         assert_eq!(p(r#"{"a":9007199254740991}"#).unwrap().as_obj().unwrap().get("a"), Some(&Value::Int(MAX_SAFE)));
-        assert!(matches!(p(r#"{"a":9007199254740992}"#), Err(JsonError::OutOfRange(_))));
-        assert!(matches!(p(r#"{"a":99999999999999999999999}"#), Err(JsonError::OutOfRange(_))));
+        assert_eq!(p(r#"{"a":9007199254740992}"#), Err(JsonError::OutOfRange));
         assert_eq!(p(r#"{"lat":-9007199254740991}"#).unwrap().as_obj().unwrap().get("lat"), Some(&Value::Int(-MAX_SAFE)));
-        assert!(matches!(p(r#"{"lat":-9007199254740992}"#), Err(JsonError::OutOfRange(_))));
-        assert_eq!(p(r#"{"a":0}"#).unwrap().as_obj().unwrap().get("a"), Some(&Value::Int(0)));
-    }
-
-    #[test]
-    fn negatives_only_under_listed_keys() {
-        assert!(p(r#"{"rssi":-58}"#).is_ok());
-        assert!(p(r#"{"x":{"y":{"below_dc":-50}}}"#).is_ok());
-        assert!(matches!(p(r#"{"seq":-1}"#), Err(JsonError::Negative(_))));
-        assert!(matches!(p(r#"{"unknown":-1}"#), Err(JsonError::Negative(_))));
-        assert!(matches!(p(r#"{"lat":[-1]}"#), Err(JsonError::Negative(_))));
-        assert!(matches!(p(r#"[-1]"#), Err(JsonError::Negative(_))));
+        // Negatives are a per-field schema rule (v1.2), not the parser's.
+        assert_eq!(p(r#"{"seq":-1}"#).unwrap().as_obj().unwrap().get("seq"), Some(&Value::Int(-1)));
     }
 
     #[test]
     fn duplicates_and_structure() {
         assert!(matches!(p(r#"{"a":1,"a":2}"#), Err(JsonError::DuplicateKey(_))));
-        assert!(matches!(p(r#"{"a":1,"a":2}"#), Err(JsonError::DuplicateKey(_))));
-        assert!(matches!(p(r#"{"x":{"a":1,"a":1}}"#), Err(JsonError::DuplicateKey(_))));
         assert!(matches!(p(r#"{"x":[{"a":1,"a":1}]}"#), Err(JsonError::DuplicateKey(_))));
-        assert!(matches!(p(r#"{"a":1} x"#), Err(JsonError::Trailing(_))));
-        assert!(matches!(p(r#"{"a":1,}"#), Err(JsonError::Unexpected(_))));
-        assert!(matches!(p(r#"{"a":1"#), Err(JsonError::Eof)));
-        assert!(matches!(p(r#"{'a':1}"#), Err(JsonError::Unexpected(_))));
-        assert!(matches!(p(r#"{"a":tru}"#), Err(JsonError::Unexpected(_)) | Err(JsonError::Eof)));
+        // The value is read before the duplicate is seen.
+        assert_eq!(p(r#"{"a":1,"a":-0}"#), Err(JsonError::BadNumber));
+        assert!(matches!(p(r#"{"a":1} x"#), Err(JsonError::Syntax(_))));
+        assert!(matches!(p(r#"{"a":1,}"#), Err(JsonError::Syntax(_))));
+        assert!(matches!(p(r#"{"a":1"#), Err(JsonError::Syntax(_))));
     }
 
     #[test]
     fn encoding_rules() {
         assert_eq!(parse(b"\xEF\xBB\xBF{}", &ParseOptions::PAYLOAD), Err(JsonError::Bom));
-        assert_eq!(parse(b"{\"a\":\"\xff\"}", &ParseOptions::PAYLOAD), Err(JsonError::Utf8));
-        assert!(matches!(p(r#"{"a":"\ud800"}"#), Err(JsonError::Surrogate(_))));
-        assert!(matches!(p(r#"{"a":"\udc00"}"#), Err(JsonError::Surrogate(_))));
-        assert!(matches!(p(r#"{"a":"\ud800A"}"#), Err(JsonError::Surrogate(_))));
-        assert!(matches!(p("{\"a\":\"\n\"}"), Err(JsonError::ControlInString(_))));
-        assert!(matches!(p(r#"{"a":"\x"}"#), Err(JsonError::BadEscape(_))));
+        assert_eq!(parse(b"{\"a\":\"\xff\"}", &ParseOptions::PAYLOAD), Err(JsonError::BadUtf8));
+        assert_eq!(p(r#"{"a":"\ud800"}"#), Err(JsonError::LoneSurrogate));
+        assert_eq!(p(r#"{"a":"\udc00"}"#), Err(JsonError::LoneSurrogate));
+        assert!(matches!(p("{\"a\":\"\n\"}"), Err(JsonError::Syntax(_))));
     }
 
     #[test]
     fn depth() {
-        let ok = format!("{}{}", "[".repeat(16), "]".repeat(16));
+        let ok = format!("{}{}", "[".repeat(127), "]".repeat(127));
         assert!(p(&ok).is_ok());
-        let deep = format!("{}{}", "[".repeat(17), "]".repeat(17));
+        let deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
         assert_eq!(p(&deep), Err(JsonError::TooDeep));
-        let deep_obj = format!("{}1{}", "{\"a\":".repeat(17), "}".repeat(17));
-        assert_eq!(p(&deep_obj), Err(JsonError::TooDeep));
     }
 
     #[test]

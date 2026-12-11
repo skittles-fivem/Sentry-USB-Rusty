@@ -1,0 +1,5762 @@
+{
+ "file": "pi-extra/sched.json",
+ "contract": "docs/car-control.md v1.2 2026-12-11",
+ "sections": "S, B.1a",
+ "about": "The Pi's own window, days, temperature, coordinate and S.4 mirror cases (from its v1.1 tests). Same ops and output as ../sched.json.",
+ "fixtures": {},
+ "cases": [
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 0 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 1320
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 1 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 1439
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 0
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 119
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 2 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 3 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 4 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 5 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 2 wd 6 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 2,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 0
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 119
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 0 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 0,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 1 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 1,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 2 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 2,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 3 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 3,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 4 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 4,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 5 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 5,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 1320
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 1320-120 days 64 wd 6 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 64,
+    "start": 1320,
+    "end": 120,
+    "weekday": 6,
+    "minute": 1439
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 240
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 419
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 0 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 240
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 419
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 1 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 240
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 419
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 2 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 240
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 419
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 3 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 240
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 419
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 4 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 240
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 419
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 5 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 240
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 419
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 127 wd 6 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 127,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 240
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 419
+   },
+   "out": {
+    "active": true
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 0 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 0,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 1 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 1,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 2 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 2,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 3 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 3,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 4 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 4,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 5 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 5,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 0",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 0
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 119",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 119
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 120",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 120
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 239",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 239
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 240",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 240
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 419",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 419
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 420",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 420
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 1319",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 1319
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 1320",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 1320
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "days_active 240-420 days 1 wd 6 min 1439",
+   "op": "days_active",
+   "in": {
+    "days": 1,
+    "start": 240,
+    "end": 420,
+    "weekday": 6,
+    "minute": 1439
+   },
+   "out": {
+    "active": false
+   }
+  },
+  {
+   "name": "dc_from_f -8",
+   "op": "dc_from_f",
+   "in": {
+    "f": -8
+   },
+   "out": {
+    "dc": -222
+   }
+  },
+  {
+   "name": "dc_from_f 14",
+   "op": "dc_from_f",
+   "in": {
+    "f": 14
+   },
+   "out": {
+    "dc": -100
+   }
+  },
+  {
+   "name": "micro_degrees 42517b1a",
+   "op": "micro_degrees",
+   "in": {
+    "f32_bits": "42517b1a"
+   },
+   "out": {
+    "f32_exact_as_f64": "5.23702163696289062e1",
+    "micro": 52370216
+   }
+  },
+  {
+   "name": "micro_degrees 409ca537",
+   "op": "micro_degrees",
+   "in": {
+    "f32_bits": "409ca537"
+   },
+   "out": {
+    "f32_exact_as_f64": "4.89516782760620117e0",
+    "micro": 4895168
+   }
+  },
+  {
+   "name": "micro_degrees c20779ac",
+   "op": "micro_degrees",
+   "in": {
+    "f32_bits": "c20779ac"
+   },
+   "out": {
+    "f32_exact_as_f64": "-3.38688201904296875e1",
+    "micro": -33868820
+   }
+  },
+  {
+   "name": "micro_degrees 43173594",
+   "op": "micro_degrees",
+   "in": {
+    "f32_bits": "43173594"
+   },
+   "out": {
+    "f32_exact_as_f64": "1.51209289550781250e2",
+    "micro": 151209290
+   }
+  },
+  {
+   "name": "micro_degrees b50637bd",
+   "op": "micro_degrees",
+   "in": {
+    "f32_bits": "b50637bd"
+   },
+   "out": {
+    "f32_exact_as_f64": "-4.99999998737621354e-7",
+    "micro": 0
+   }
+  },
+  {
+   "name": "micro_degrees 42171987",
+   "op": "micro_degrees",
+   "in": {
+    "f32_bits": "42171987"
+   },
+   "out": {
+    "f32_exact_as_f64": "3.77749290466308594e1",
+    "micro": 37774929
+   }
+  },
+  {
+   "name": "latlon_equal 52370216 52370236",
+   "op": "latlon_equal",
+   "in": {
+    "a": 52370216,
+    "b": 52370236
+   },
+   "out": {
+    "equal": true
+   }
+  },
+  {
+   "name": "latlon_equal 52370216 52370237",
+   "op": "latlon_equal",
+   "in": {
+    "a": 52370216,
+    "b": 52370237
+   },
+   "out": {
+    "equal": false
+   }
+  },
+  {
+   "name": "latlon_equal 52370216 52370196",
+   "op": "latlon_equal",
+   "in": {
+    "a": 52370216,
+    "b": 52370196
+   },
+   "out": {
+    "equal": true
+   }
+  },
+  {
+   "name": "latlon_equal 52370216 52370195",
+   "op": "latlon_equal",
+   "in": {
+    "a": 52370216,
+    "b": 52370195
+   },
+   "out": {
+    "equal": false
+   }
+  },
+  {
+   "name": "latlon_equal -5 15",
+   "op": "latlon_equal",
+   "in": {
+    "a": -5,
+    "b": 15
+   },
+   "out": {
+    "equal": true
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 4/9 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 4,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 4/9 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 4,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 4/10 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 4,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 4/10 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 4,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 4/11 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 4,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 4/11 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 4,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 5/9 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 5,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 5/9 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 5,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 5/10 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 5,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 5/10 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 5,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 5/11 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 5,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 5/11 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 5,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 6/9 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 6,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "conflict"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 6/9 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 6,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "conflict"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 6/10 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 6,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 6/10 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 6,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "conflict"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 6/11 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 6,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=True last 5/10 msg 6/11 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": {
+      "shared": true,
+      "tz": "Europe/Amsterdam",
+      "items": [
+       {
+        "at_ms": 1765380000000,
+        "days": 62,
+        "enabled": true,
+        "end": 360,
+        "id": "ch-1765300000",
+        "lat": 37774899,
+        "lon": -122419403,
+        "name": "Home",
+        "one_time": false,
+        "origin": "car",
+        "start": 120,
+        "type": "charge",
+        "ver": 9
+       }
+      ]
+     }
+    },
+    "msg": {
+     "n": 6,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 4/9 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 4,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 4/9 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 4,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 4/10 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 4,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 4/10 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 4,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 4/11 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 4,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 4/11 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 4,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "drop"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 5/9 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 5,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "conflict"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 5/9 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 5,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "conflict"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 5/10 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 5,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 5/10 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 5,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 5/11 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 5,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 5/11 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 5,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 6/9 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 6,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "conflict"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 6/9 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 6,
+     "ver": 9,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "conflict"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 6/10 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 6,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 6/10 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 6,
+     "ver": 10,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 6/11 same=True",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 6,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 120,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  },
+  {
+   "name": "mirror stored=False last 5/10 msg 6/11 same=False",
+   "op": "mirror",
+   "in": {
+    "mirror": {
+     "last_n": 5,
+     "last_ver": 10,
+     "stored": null
+    },
+    "msg": {
+     "n": 6,
+     "ver": 11,
+     "shared": true,
+     "tz": "Europe/Amsterdam",
+     "items": [
+      {
+       "at_ms": 1765380000000,
+       "days": 62,
+       "enabled": true,
+       "end": 360,
+       "id": "ch-1765300000",
+       "lat": 37774899,
+       "lon": -122419403,
+       "name": "Home",
+       "one_time": false,
+       "origin": "car",
+       "start": 150,
+       "type": "charge",
+       "ver": 9
+      }
+     ]
+    }
+   },
+   "out": {
+    "action": "accept"
+   }
+  }
+ ]
+}

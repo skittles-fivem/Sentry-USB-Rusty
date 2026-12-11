@@ -1,0 +1,100 @@
+{
+ "file": "pi-extra/log.json",
+ "contract": "docs/car-control.md v1.2 2026-12-11",
+ "sections": "D.8",
+ "about": "The Pi's own log lines, hashes and batch checks (from its v1.1 tests). Same ops as ../log.json.",
+ "fixtures": {},
+ "cases": [
+  {
+   "name": "entry_hash line 1",
+   "op": "entry_hash",
+   "in": {
+    "line": "{\"n\":1,\"prev\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"at_ms\":1765390001000,\"kind\":\"cmd\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2X\",\"verb\":\"lock\",\"actor\":\"u-3f9a0c1d2e4b\",\"seq\":1043,\"status\":\"done\",\"code\":\"ok\"}"
+   },
+   "out": {
+    "hash": "385ca4c5a10c15451a7dc7454f22ba935412fab17079e3dd5710295a963df737"
+   }
+  },
+  {
+   "name": "entry_hash line 2",
+   "op": "entry_hash",
+   "in": {
+    "line": "{\"n\":2,\"prev\":\"385ca4c5a10c15451a7dc7454f22ba935412fab17079e3dd5710295a963df737\",\"at_ms\":1765390002000,\"kind\":\"sched\",\"ver\":412,\"origin\":\"pi\",\"items_changed\":[\"bh-1a2b3c4d\"]}"
+   },
+   "out": {
+    "hash": "2951dfc33f71a8688080ee2d1e118428ee603b1378356901eb0e5d55b9c0d7f8"
+   }
+  },
+  {
+   "name": "entry_hash line 3",
+   "op": "entry_hash",
+   "in": {
+    "line": "{\"n\":3,\"prev\":\"2951dfc33f71a8688080ee2d1e118428ee603b1378356901eb0e5d55b9c0d7f8\",\"at_ms\":1765390003000,\"kind\":\"cmd\",\"id\":\"01JF3Q8V7Y5K2M9N4P6R8T0W2Y\",\"verb\":\"unlock\",\"actor\":\"u-3f9a0c1d2e4b\",\"seq\":1044,\"status\":\"refused\",\"code\":\"car_code_wrong\",\"cc_slot\":\"cc-1a2b3c4d\"}"
+   },
+   "out": {
+    "hash": "7614923a893f22dc41ad6d8120bab1a841a2cef4a2945c75c237efb3104d3188"
+   }
+  },
+  {
+   "name": "entry_hash line 4",
+   "op": "entry_hash",
+   "in": {
+    "line": "{\"n\":4,\"prev\":\"7614923a893f22dc41ad6d8120bab1a841a2cef4a2945c75c237efb3104d3188\",\"at_ms\":1765390004000,\"kind\":\"boot\",\"version\":\"1.2.3\"}"
+   },
+   "out": {
+    "hash": "d8c238416fff1d7e2a77ed73638d78ed50bcf62d0f2c718a38e1cbc05851f2a9"
+   }
+  },
+  {
+   "name": "log_batch of the Pi batch payload",
+   "op": "log_batch",
+   "in": {
+    "first_n": 1,
+    "entries": [
+     "eyJuIjoxLCJwcmV2IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsImF0X21zIjoxNzY1MzkwMDAxMDAwLCJraW5kIjoiY21kIiwiaWQiOiIwMUpGM1E4VjdZNUsyTTlONFA2UjhUMFcyWCIsInZlcmIiOiJsb2NrIiwiYWN0b3IiOiJ1LTNmOWEwYzFkMmU0YiIsInNlcSI6MTA0Mywic3RhdHVzIjoiZG9uZSIsImNvZGUiOiJvayJ9",
+     "eyJuIjoyLCJwcmV2IjoiMzg1Y2E0YzVhMTBjMTU0NTFhN2RjNzQ1NGYyMmJhOTM1NDEyZmFiMTcwNzllM2RkNTcxMDI5NWE5NjNkZjczNyIsImF0X21zIjoxNzY1MzkwMDAyMDAwLCJraW5kIjoic2NoZWQiLCJ2ZXIiOjQxMiwib3JpZ2luIjoicGkiLCJpdGVtc19jaGFuZ2VkIjpbImJoLTFhMmIzYzRkIl19",
+     "eyJuIjozLCJwcmV2IjoiMjk1MWRmYzMzZjcxYTg2ODgwODBlZTJkMWUxMTg0MjhlZTYwM2IxMzc4MzU2OTAxZWIwZTVkNTViOWMwZDdmOCIsImF0X21zIjoxNzY1MzkwMDAzMDAwLCJraW5kIjoiY21kIiwiaWQiOiIwMUpGM1E4VjdZNUsyTTlONFA2UjhUMFcyWSIsInZlcmIiOiJ1bmxvY2siLCJhY3RvciI6InUtM2Y5YTBjMWQyZTRiIiwic2VxIjoxMDQ0LCJzdGF0dXMiOiJyZWZ1c2VkIiwiY29kZSI6ImNhcl9jb2RlX3dyb25nIiwiY2Nfc2xvdCI6ImNjLTFhMmIzYzRkIn0",
+     "eyJuIjo0LCJwcmV2IjoiNzYxNDkyM2E4OTNmMjJkYzQxYWQ2ZDgxMjBiYWIxYTg0MWEyY2VmNGEyOTQ1Yzc1YzIzN2VmYjMxMDRkMzE4OCIsImF0X21zIjoxNzY1MzkwMDA0MDAwLCJraW5kIjoiYm9vdCIsInZlcnNpb24iOiIxLjIuMyJ9"
+    ],
+    "prev_hash": null
+   },
+   "out": {
+    "result": "ok",
+    "last_hash": "d8c238416fff1d7e2a77ed73638d78ed50bcf62d0f2c718a38e1cbc05851f2a9"
+   }
+  },
+  {
+   "name": "log_batch: entry 2 re-serialised with spaces breaks the chain at 3",
+   "op": "log_batch",
+   "in": {
+    "first_n": 1,
+    "entries": [
+     "eyJuIjoxLCJwcmV2IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsImF0X21zIjoxNzY1MzkwMDAxMDAwLCJraW5kIjoiY21kIiwiaWQiOiIwMUpGM1E4VjdZNUsyTTlONFA2UjhUMFcyWCIsInZlcmIiOiJsb2NrIiwiYWN0b3IiOiJ1LTNmOWEwYzFkMmU0YiIsInNlcSI6MTA0Mywic3RhdHVzIjoiZG9uZSIsImNvZGUiOiJvayJ9",
+     "eyJuIjogMiwgInByZXYiOiAiMzg1Y2E0YzVhMTBjMTU0NTFhN2RjNzQ1NGYyMmJhOTM1NDEyZmFiMTcwNzllM2RkNTcxMDI5NWE5NjNkZjczNyIsICJhdF9tcyI6IDE3NjUzOTAwMDIwMDAsICJraW5kIjogInNjaGVkIiwgInZlciI6IDQxMiwgIm9yaWdpbiI6ICJwaSIsICJpdGVtc19jaGFuZ2VkIjogWyJiaC0xYTJiM2M0ZCJdfQ",
+     "eyJuIjozLCJwcmV2IjoiMjk1MWRmYzMzZjcxYTg2ODgwODBlZTJkMWUxMTg0MjhlZTYwM2IxMzc4MzU2OTAxZWIwZTVkNTViOWMwZDdmOCIsImF0X21zIjoxNzY1MzkwMDAzMDAwLCJraW5kIjoiY21kIiwiaWQiOiIwMUpGM1E4VjdZNUsyTTlONFA2UjhUMFcyWSIsInZlcmIiOiJ1bmxvY2siLCJhY3RvciI6InUtM2Y5YTBjMWQyZTRiIiwic2VxIjoxMDQ0LCJzdGF0dXMiOiJyZWZ1c2VkIiwiY29kZSI6ImNhcl9jb2RlX3dyb25nIiwiY2Nfc2xvdCI6ImNjLTFhMmIzYzRkIn0",
+     "eyJuIjo0LCJwcmV2IjoiNzYxNDkyM2E4OTNmMjJkYzQxYWQ2ZDgxMjBiYWIxYTg0MWEyY2VmNGEyOTQ1Yzc1YzIzN2VmYjMxMDRkMzE4OCIsImF0X21zIjoxNzY1MzkwMDA0MDAwLCJraW5kIjoiYm9vdCIsInZlcnNpb24iOiIxLjIuMyJ9"
+    ],
+    "prev_hash": null
+   },
+   "out": {
+    "result": "break@3"
+   }
+  },
+  {
+   "name": "log_batch: a missing entry 2 is wrong_n at 2",
+   "op": "log_batch",
+   "in": {
+    "first_n": 1,
+    "entries": [
+     "eyJuIjoxLCJwcmV2IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsImF0X21zIjoxNzY1MzkwMDAxMDAwLCJraW5kIjoiY21kIiwiaWQiOiIwMUpGM1E4VjdZNUsyTTlONFA2UjhUMFcyWCIsInZlcmIiOiJsb2NrIiwiYWN0b3IiOiJ1LTNmOWEwYzFkMmU0YiIsInNlcSI6MTA0Mywic3RhdHVzIjoiZG9uZSIsImNvZGUiOiJvayJ9",
+     "eyJuIjozLCJwcmV2IjoiMjk1MWRmYzMzZjcxYTg2ODgwODBlZTJkMWUxMTg0MjhlZTYwM2IxMzc4MzU2OTAxZWIwZTVkNTViOWMwZDdmOCIsImF0X21zIjoxNzY1MzkwMDAzMDAwLCJraW5kIjoiY21kIiwiaWQiOiIwMUpGM1E4VjdZNUsyTTlONFA2UjhUMFcyWSIsInZlcmIiOiJ1bmxvY2siLCJhY3RvciI6InUtM2Y5YTBjMWQyZTRiIiwic2VxIjoxMDQ0LCJzdGF0dXMiOiJyZWZ1c2VkIiwiY29kZSI6ImNhcl9jb2RlX3dyb25nIiwiY2Nfc2xvdCI6ImNjLTFhMmIzYzRkIn0",
+     "eyJuIjo0LCJwcmV2IjoiNzYxNDkyM2E4OTNmMjJkYzQxYWQ2ZDgxMjBiYWIxYTg0MWEyY2VmNGEyOTQ1Yzc1YzIzN2VmYjMxMDRkMzE4OCIsImF0X21zIjoxNzY1MzkwMDA0MDAwLCJraW5kIjoiYm9vdCIsInZlcnNpb24iOiIxLjIuMyJ9"
+    ],
+    "prev_hash": null
+   },
+   "out": {
+    "result": "wrong_n@2"
+   }
+  }
+ ]
+}

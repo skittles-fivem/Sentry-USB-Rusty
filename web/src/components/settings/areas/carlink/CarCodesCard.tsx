@@ -21,7 +21,9 @@ function EnrolDialog({ start, onClose, onView }: { start: EnrolStart; onClose: (
       onView(await carlink("POST", "/car-codes/finish", parseView, { token: start.token, code }))
       onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      // B.5: a code is never tried twice; the next one comes within 30 s.
+      setError(`${(err instanceof Error ? err.message : String(err)).replace(/\.$/, "")}. Wait for a new code`)
+      setCode("")
     } finally {
       setSaving(false)
     }
@@ -124,6 +126,7 @@ export function CarCodesCard({ view, now, onView }: { view: View; now: number; o
         )
       })}
       <SettingRow id="carlink-car-codes" label={none ? "No one has a car code yet" : `${cc.slots.length} of ${cc.max} people`}
+        hint={none ? undefined : "Each code works once, even when the command is then refused (limit, busy, repeat): wait for a new code (at most 30 s)."}
         below={error && <RowError>{error}</RowError>}>
         <RowButton kind="primary" disabled={busy || cc.slots.length >= cc.max} onClick={() => { void addPerson() }}>Add person</RowButton>
       </SettingRow>

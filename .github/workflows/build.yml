@@ -413,6 +413,7 @@ jobs:
           bash test/archiveloop-camdisk-supervisor.test.sh
           bash test/archiveloop-archive-verify.test.sh
           bash test/archiveloop-clock-checkpoint.test.sh
+          bash test/archiveloop-set-time.test.sh
           bash test/archiveloop-home-verify.test.sh
           bash test/archiveloop-device-status.test.sh
           bash -n run/release_snapshot.sh

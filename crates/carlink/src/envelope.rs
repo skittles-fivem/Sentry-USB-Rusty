@@ -50,36 +50,49 @@ impl Topic {
     }
 }
 
-/// Why an envelope was not accepted. None of these produces a reply; each is
-/// distinct so the drop counter can name it.
+/// Why an envelope was not accepted (D.1, I.3). None of these produces a
+/// reply. [`EnvelopeError::code`] and [`EnvelopeError::detail`] are the
+/// vectors' words (`envelope.json` `open`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnvelopeError {
     #[error("envelope over the {0}-byte cap")]
     TooLarge(usize),
-    #[error("outer object is not strict JSON: {0}")]
-    OuterJson(json::JsonError),
-    #[error("outer object must have exactly v, t, kid, p, sig")]
-    OuterKeys,
-    #[error("outer field has the wrong JSON type")]
-    OuterType,
-    #[error("v is not 1")]
-    Version,
-    #[error("unknown t")]
-    UnknownTopic,
-    #[error("t does not match the topic")]
-    TopicMismatch,
-    #[error("kid does not match the pinned key")]
-    KidMismatch,
-    #[error("p is not canonical base64url")]
-    PayloadEncoding,
-    #[error("sig is not 64 bytes of canonical base64url")]
-    SigEncoding,
+    /// Detail: `json`, `keys`, `v`, `type`, `p`, `sig` or `sig_length`.
+    #[error("bad outer object ({0})")]
+    BadOuter(&'static str),
+    #[error("t is not the topic's type")]
+    WrongType,
+    #[error("kid is not the pinned signer's")]
+    WrongKid,
     #[error("signature does not verify")]
     BadSignature,
     #[error("payload is not strict JSON: {0}")]
-    PayloadJson(json::JsonError),
+    BadPayload(json::JsonError),
     #[error("payload v is not 1")]
-    PayloadVersion,
+    BadVersion,
+}
+
+impl EnvelopeError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            EnvelopeError::TooLarge(_) => "too_large",
+            EnvelopeError::BadOuter(_) => "bad_outer",
+            EnvelopeError::WrongType => "wrong_type",
+            EnvelopeError::WrongKid => "wrong_kid",
+            EnvelopeError::BadSignature => "bad_signature",
+            EnvelopeError::BadPayload(_) => "bad_payload",
+            EnvelopeError::BadVersion => "bad_version",
+        }
+    }
+
+    /// The finer reason: which outer rule, or the payload's JSON error code.
+    pub fn detail(&self) -> &'static str {
+        match self {
+            EnvelopeError::BadOuter(w) => w,
+            EnvelopeError::BadPayload(e) => e.code(),
+            _ => "",
+        }
+    }
 }
 
 /// `"sentrymate-cmd/v1/" + t ‖ 0x00 ‖ payload`.
@@ -123,9 +136,9 @@ pub fn outer_len(t: Topic, payload_len: usize) -> usize {
 }
 
 fn check_payload(payload: &[u8]) -> Result<Obj, EnvelopeError> {
-    let obj = json::parse_object(payload, &ParseOptions::PAYLOAD).map_err(EnvelopeError::PayloadJson)?;
+    let obj = json::parse_object(payload, &ParseOptions::PAYLOAD).map_err(EnvelopeError::BadPayload)?;
     if obj.get("v") != Some(&Value::Int(1)) {
-        return Err(EnvelopeError::PayloadVersion);
+        return Err(EnvelopeError::BadVersion);
     }
     Ok(obj)
 }
@@ -139,44 +152,38 @@ pub struct Opened {
     pub body: Obj,
 }
 
-/// Open an envelope in I.3 order: size cap, outer strict parse with exactly
-/// v/t/kid/p/sig, `v` == 1, `t` == `expect_t`, `kid` == `expect_kid`, strict
-/// base64url `p` and `sig` (64 bytes), `verify_strict`; only then the payload's
-/// strict parse and its `v` == 1.
+/// Open an envelope in the D.1 / I.3 order, the first failure answering:
+/// the type's size cap; the outer object (strict JSON, exactly `v`, `t`, `kid`,
+/// `p`, `sig`, `v` the integer 1, the others strings); `t` is the topic's type;
+/// `kid` is the pinned signer's; strict base64url `p`, then `sig`, then `sig` is
+/// 64 bytes; `verify_strict`; only then the payload's strict parse and its `v` == 1.
 pub fn open(bytes: &[u8], expect_t: Topic, expect_kid: &str, key: &PublicKey) -> Result<Opened, EnvelopeError> {
     if bytes.len() > expect_t.size_cap() {
         return Err(EnvelopeError::TooLarge(expect_t.size_cap()));
     }
-    let o = json::parse_object(bytes, &ParseOptions::PAYLOAD).map_err(EnvelopeError::OuterJson)?;
+    let o = json::parse_object(bytes, &ParseOptions::PAYLOAD).map_err(|_| EnvelopeError::BadOuter("json"))?;
     if o.len() != 5 || o.only_keys(&["v", "t", "kid", "p", "sig"]).is_err() {
-        return Err(EnvelopeError::OuterKeys);
+        return Err(EnvelopeError::BadOuter("keys"));
     }
-    let field = |k: &str| o.get(k).ok_or(EnvelopeError::OuterKeys);
-    let v = field("v")?.as_int().ok_or(EnvelopeError::OuterType)?;
-    let t = field("t")?.as_str().ok_or(EnvelopeError::OuterType)?;
-    let kid = field("kid")?.as_str().ok_or(EnvelopeError::OuterType)?;
-    let p = field("p")?.as_str().ok_or(EnvelopeError::OuterType)?;
-    let sig = field("sig")?.as_str().ok_or(EnvelopeError::OuterType)?;
-    if v != 1 {
-        return Err(EnvelopeError::Version);
+    if o.get("v").and_then(Value::as_int) != Some(1) {
+        return Err(EnvelopeError::BadOuter("v"));
     }
-    let topic = Topic::parse(t).ok_or(EnvelopeError::UnknownTopic)?;
-    if topic != expect_t {
-        return Err(EnvelopeError::TopicMismatch);
+    let field = |k: &str| o.get(k).and_then(Value::as_str).ok_or(EnvelopeError::BadOuter("type"));
+    let (t, kid, p, sig) = (field("t")?, field("kid")?, field("p")?, field("sig")?);
+    if t != expect_t.as_str() {
+        return Err(EnvelopeError::WrongType);
     }
     if kid.as_bytes() != expect_kid.as_bytes() {
-        return Err(EnvelopeError::KidMismatch);
+        return Err(EnvelopeError::WrongKid);
     }
-    let payload = b64url_decode(p).map_err(|_| EnvelopeError::PayloadEncoding)?;
-    let sig: [u8; 64] = b64url_decode(sig)
-        .ok()
-        .and_then(|s| s.as_slice().try_into().ok())
-        .ok_or(EnvelopeError::SigEncoding)?;
-    if !key.verify_strict(&signed_message(topic, &payload), &sig) {
+    let payload = b64url_decode(p).map_err(|_| EnvelopeError::BadOuter("p"))?;
+    let sig = b64url_decode(sig).map_err(|_| EnvelopeError::BadOuter("sig"))?;
+    let sig: [u8; 64] = sig.as_slice().try_into().map_err(|_| EnvelopeError::BadOuter("sig_length"))?;
+    if !key.verify_strict(&signed_message(expect_t, &payload), &sig) {
         return Err(EnvelopeError::BadSignature);
     }
     let body = check_payload(&payload)?;
-    Ok(Opened { t: topic, kid: kid.to_string(), payload, body })
+    Ok(Opened { t: expect_t, kid: kid.to_string(), payload, body })
 }
 
 #[cfg(test)]
@@ -205,7 +212,7 @@ mod tests {
         let k = key();
         let pubk = k.public();
         let env = seal(&k, Topic::Res, br#"{"v":1}"#).unwrap();
-        assert_eq!(open(&env, Topic::Status, &pubk.kid(), &pubk).unwrap_err(), EnvelopeError::TopicMismatch);
+        assert_eq!(open(&env, Topic::Status, &pubk.kid(), &pubk).unwrap_err(), EnvelopeError::WrongType);
         // Re-labelled outer `t` with the same signature fails verification.
         let s = String::from_utf8(env).unwrap().replace("\"t\":\"res\"", "\"t\":\"status\"");
         assert_eq!(open(s.as_bytes(), Topic::Status, &pubk.kid(), &pubk).unwrap_err(), EnvelopeError::BadSignature);
@@ -218,20 +225,20 @@ mod tests {
         let kid = pubk.kid();
         let env = String::from_utf8(seal(&k, Topic::Req, br#"{"v":1}"#).unwrap()).unwrap();
         let extra = env.replacen('{', "{\"x\":1,", 1);
-        assert_eq!(open(extra.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::OuterKeys);
+        assert_eq!(open(extra.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::BadOuter("keys"));
         let dup = env.replacen('{', "{\"v\":1,", 1);
-        assert!(matches!(open(dup.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::OuterJson(_)));
+        assert!(matches!(open(dup.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::BadOuter("json")));
         let missing = env.replacen("\"v\":1,", "", 1);
-        assert_eq!(open(missing.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::OuterKeys);
+        assert_eq!(open(missing.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::BadOuter("keys"));
         let v2 = env.replacen("\"v\":1", "\"v\":2", 1);
-        assert_eq!(open(v2.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::Version);
+        assert_eq!(open(v2.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::BadOuter("v"));
         let vs = env.replacen("\"v\":1", "\"v\":\"1\"", 1);
-        assert_eq!(open(vs.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::OuterType);
-        assert_eq!(open(env.as_bytes(), Topic::Req, "0000000000000000", &pubk).unwrap_err(), EnvelopeError::KidMismatch);
+        assert_eq!(open(vs.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::BadOuter("v"));
+        assert_eq!(open(env.as_bytes(), Topic::Req, "0000000000000000", &pubk).unwrap_err(), EnvelopeError::WrongKid);
         let other = PiKey::from_seed(&[3; 32]).public();
         assert_eq!(open(env.as_bytes(), Topic::Req, &kid, &other).unwrap_err(), EnvelopeError::BadSignature);
         let unk = env.replacen("\"t\":\"req\"", "\"t\":\"pair\"", 1);
-        assert_eq!(open(unk.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::UnknownTopic);
+        assert_eq!(open(unk.as_bytes(), Topic::Req, &kid, &pubk).unwrap_err(), EnvelopeError::WrongType);
     }
 
     #[test]
@@ -250,7 +257,7 @@ mod tests {
             let env = outer(Topic::Req, &kid, bad, &sig);
             let err = open(&env, Topic::Req, &kid, &pubk).unwrap_err();
             assert!(
-                matches!(err, EnvelopeError::PayloadJson(_) | EnvelopeError::PayloadVersion),
+                matches!(err, EnvelopeError::BadPayload(_) | EnvelopeError::BadVersion),
                 "{want}: {err:?}"
             );
         }

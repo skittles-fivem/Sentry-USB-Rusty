@@ -6,8 +6,6 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use unicode_general_category::{GeneralCategory, get_general_category};
-use unicode_normalization::UnicodeNormalization as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EncodingError {
@@ -82,6 +80,14 @@ pub fn parse_hex_lower(s: &str, len: usize) -> Result<Vec<u8>, EncodingError> {
             _ => Err(EncodingError::Hex),
         })
         .collect()
+}
+
+/// Strict hex of any length (B.1a): an even number of `0-9a-f` characters.
+pub fn hex_decode(s: &str) -> Result<Vec<u8>, EncodingError> {
+    if !s.len().is_multiple_of(2) {
+        return Err(EncodingError::Hex);
+    }
+    parse_hex_lower(s, s.len() / 2)
 }
 
 /// `^[0-9a-f]{n}$`
@@ -162,6 +168,31 @@ pub fn is_car_slug(s: &str) -> bool {
     }
 }
 
+/// The car slug of an SM car id: `c` + the decimal id; `None` for 0 or more
+/// than 10 digits.
+pub fn car_slug(car_id: u64) -> Option<String> {
+    (1..=9_999_999_999).contains(&car_id).then(|| format!("c{car_id}"))
+}
+
+/// The car slug in a carlink broker login name (B.1a, B.2):
+/// `^carlink-(c[1-9][0-9]{0,9})-[0-9a-f]{8}$`. `None` for any other text.
+pub fn login_car(name: &str) -> Option<&str> {
+    let (car, hex) = name.strip_prefix("carlink-")?.rsplit_once('-')?;
+    (is_car_slug(car) && is_hex_lower(hex, 8)).then_some(car)
+}
+
+/// A pasted TLS pin (B.2, I.2): the SHA-256 of the leaf's DER
+/// SubjectPublicKeyInfo as 64 hex characters, after removing `:` and ASCII
+/// whitespace; either case. Anything else (another length, base64) is refused.
+pub fn parse_spki_pin(text: &str) -> Option<[u8; 32]> {
+    let hex: String = text
+        .chars()
+        .filter(|c| *c != ':' && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    parse_hex_lower(&hex, 32).ok()?.try_into().ok()
+}
+
 /// `actor` on the wire: `^(u-[0-9a-f]{12}|sched-[1-9][0-9]{0,19}|sys)$`.
 pub fn is_actor(s: &str) -> bool {
     if s == "sys" {
@@ -200,38 +231,44 @@ pub fn is_idempotency_key(s: &str) -> bool {
 }
 
 /// E.3 `sched_id`: `^(0|[1-9][0-9]{0,19})$` and ≤ u64::MAX. A string on the
-/// wire because car ids can exceed 2^53.
-pub fn parse_sched_id(s: &str) -> Result<u64, EncodingError> {
-    let b = s.as_bytes();
-    if s != "0" && !is_decimal_no_lead(b, 20) {
+/// wire because car ids can exceed 2^53. `"0"` ("new") only where `zero_ok`.
+pub fn sched_id(s: &str, zero_ok: bool) -> Result<u64, EncodingError> {
+    if s == "0" {
+        return if zero_ok { Ok(0) } else { Err(EncodingError::SchedId) };
+    }
+    if !is_decimal_no_lead(s.as_bytes(), 20) {
         return Err(EncodingError::SchedId);
     }
     s.parse::<u64>().map_err(|_| EncodingError::SchedId)
 }
 
+/// [`sched_id`] with `"0"` allowed.
+pub fn parse_sched_id(s: &str) -> Result<u64, EncodingError> {
+    sched_id(s, true)
+}
+
 // ---------------------------------------------------------------- item ids
 
-/// A schedule item id (B.1a, S.2).
+/// A schedule item id (B.1a, S.2). The variant order is the S.2 list order:
+/// `ch-`, `pc-`, `lc`, `ld`, `bh-`, `wu` (ids numerically within a kind).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ItemId {
     /// `ch-<car id>`
     Charge(u64),
     /// `pc-<car id>`
     Precond(u64),
-    /// `bh-<8 hex>`
-    // SPEC-Q2: the Pi branch's battery-heat ids are numeric; the spec's 8-hex form is
-    // kept here behind one variant so the answer is a single change.
-    BatteryHeat(u32),
     /// `lc`
     LegacyCharge,
     /// `ld`
     LegacyDeparture,
+    /// `bh-<u64>`: a battery-heat item on the Pi (v1.2, Q2: decimal, sorts numerically).
+    BatteryHeat(u64),
     /// `wu`
     Warmup,
 }
 
 impl ItemId {
-    /// `^(ch|pc)-[1-9][0-9]{0,19}$|^(lc|ld|wu)$|^bh-[0-9a-f]{8}$`, car ids ≤ u64::MAX.
+    /// `^(ch|pc|bh)-[1-9][0-9]{0,19}$|^(lc|ld|wu)$`, the decimal ≤ u64::MAX.
     pub fn parse(s: &str) -> Result<Self, EncodingError> {
         match s {
             "lc" => return Ok(ItemId::LegacyCharge),
@@ -252,10 +289,26 @@ impl ItemId {
             return car_id(rest).map(ItemId::Precond);
         }
         if let Some(rest) = s.strip_prefix("bh-") {
-            let b = parse_hex_lower(rest, 4).map_err(|_| EncodingError::ItemId)?;
-            return Ok(ItemId::BatteryHeat(u32::from_be_bytes([b[0], b[1], b[2], b[3]])));
+            return car_id(rest).map(ItemId::BatteryHeat);
         }
         Err(EncodingError::ItemId)
+    }
+
+    /// The S.2 item `type` this id belongs to.
+    pub fn item_type(self) -> &'static str {
+        match self {
+            ItemId::Charge(_) => "charge",
+            ItemId::Precond(_) => "precond",
+            ItemId::LegacyCharge => "legacy_charge",
+            ItemId::LegacyDeparture => "legacy_departure",
+            ItemId::BatteryHeat(_) => "battery_heat",
+            ItemId::Warmup => "warmup",
+        }
+    }
+
+    /// Stored only on the Pi (no BLE): `bh-` and `wu`.
+    pub fn pi_only(self) -> bool {
+        matches!(self, ItemId::BatteryHeat(_) | ItemId::Warmup)
     }
 }
 
@@ -264,7 +317,7 @@ impl std::fmt::Display for ItemId {
         match self {
             ItemId::Charge(n) => write!(f, "ch-{n}"),
             ItemId::Precond(n) => write!(f, "pc-{n}"),
-            ItemId::BatteryHeat(n) => write!(f, "bh-{n:08x}"),
+            ItemId::BatteryHeat(n) => write!(f, "bh-{n}"),
             ItemId::LegacyCharge => f.write_str("lc"),
             ItemId::LegacyDeparture => f.write_str("ld"),
             ItemId::Warmup => f.write_str("wu"),
@@ -276,7 +329,7 @@ impl std::fmt::Display for ItemId {
 
 /// B.1a VIN form: trimmed, upper case, 17 ASCII letters and digits.
 pub fn canonical_vin(vin: &str) -> Result<String, EncodingError> {
-    let v = vin.trim().to_ascii_uppercase();
+    let v = vin.trim_matches(|c: char| c.is_ascii_whitespace()).to_ascii_uppercase();
     if v.len() != 17 || !v.bytes().all(|c| c.is_ascii_alphanumeric()) {
         return Err(EncodingError::Vin);
     }
@@ -309,42 +362,47 @@ pub fn dc_from_f(f: i32) -> i32 {
 
 // ---------------------------------------------------------------- names
 
-fn refused_category(c: char) -> bool {
-    matches!(
-        get_general_category(c),
-        GeneralCategory::Control
-            | GeneralCategory::Format
-            | GeneralCategory::LineSeparator
-            | GeneralCategory::ParagraphSeparator
-    )
+/// Unicode general category Cf (format characters, bidi controls included),
+/// Unicode 16.0, as a fixed list so both sides refuse exactly the same names
+/// whatever Unicode version a library ships (B.1a "Names").
+pub fn is_format_char(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
+        | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001
+        | 0xE0020..=0xE007F)
 }
 
-/// `set-vehicle-name` rules (E.3), reused by S.3 names: NFC, then
-/// 1..=`max_scalars` Unicode scalar values, no Cc, Cf (bidi included), Zl or
-/// Zp, not all whitespace. Returns the NFC form.
+/// A character no name may hold: Cc, Cf, U+2028, U+2029.
+fn refused_char(c: char) -> bool {
+    c.is_control() || is_format_char(c) || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// The name rule of `set-vehicle-name` and schedule names (B.1a "Names"):
+/// 1..=`max_scalars` Unicode scalar values counted as received (never
+/// normalised; SM sends NFC), no Cc, Cf, U+2028 or U+2029, not all White_Space.
+/// Leading and trailing spaces are allowed. Returns the name unchanged.
 pub fn check_name(s: &str, max_scalars: usize) -> Result<String, EncodingError> {
-    let n: String = s.nfc().collect();
-    let count = n.chars().count();
+    let count = s.chars().count();
     if count == 0 || count > max_scalars {
         return Err(EncodingError::NameLength);
     }
-    if n.chars().any(refused_category) {
+    if s.chars().any(refused_char) {
         return Err(EncodingError::NameChar);
     }
-    if n.chars().all(char::is_whitespace) {
+    if s.chars().all(char::is_whitespace) {
         return Err(EncodingError::NameBlank);
     }
-    Ok(n)
+    Ok(s.to_string())
 }
 
-/// S.2 normalisation of a name read from the car: NFC, cut to `max_scalars`.
-// SPEC-Q19: also strips Cc/Cf/Zl/Zp before the cut, so a car name cannot make the
-// whole `sched` message fail the S.3 rules on Sentry Mate.
-pub fn sanitise_name(s: &str, max_scalars: usize) -> String {
-    s.nfc()
-        .filter(|c| !refused_category(*c))
-        .take(max_scalars)
-        .collect()
+/// S.2 "Car field values": the name the Pi publishes for a name read from the
+/// car. Every Cc, Cf, U+2028 and U+2029 is removed, then the rest is cut to
+/// `max_scalars`; `None` (no `name` key) when nothing or only White_Space is
+/// left. The result always passes [`check_name`].
+pub fn sanitise_name(s: &str, max_scalars: usize) -> Option<String> {
+    let kept: String = s.chars().filter(|c| !refused_char(*c)).take(max_scalars).collect();
+    (!kept.chars().all(char::is_whitespace)).then_some(kept)
 }
 
 #[cfg(test)]
@@ -419,10 +477,10 @@ mod tests {
         assert!(parse_sched_id("18446744073709551616").is_err());
         assert!(parse_sched_id("01").is_err());
         assert_eq!(parse_sched_id("9007199254740993").unwrap(), 9_007_199_254_740_993);
-        for s in ["ch-1765300000", "pc-18446744073709551615", "lc", "ld", "wu", "bh-1a2b3c4d"] {
+        for s in ["ch-1765300000", "pc-18446744073709551615", "lc", "ld", "wu", "bh-1765380000"] {
             assert_eq!(ItemId::parse(s).unwrap().to_string(), s);
         }
-        for s in ["ch-0", "ch-01", "pc-18446744073709551616", "bh-1A2B3C4D", "bh-1a2b3c4", "xx", "ch-"] {
+        for s in ["ch-0", "ch-01", "pc-18446744073709551616", "bh-1a2b3c4d", "bh-0", "xx", "ch-"] {
             assert!(ItemId::parse(s).is_err(), "{s}");
         }
     }
@@ -444,13 +502,16 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(check_name("Home", 32).unwrap(), "Home");
-        assert_eq!(check_name("e\u{301}", 1).unwrap(), "\u{e9}");
+        // Counted as received, never normalised (v1.2).
+        assert_eq!(check_name("e\u{301}", 1), Err(EncodingError::NameLength));
+        assert_eq!(check_name(" Home ", 32).unwrap(), " Home ");
         assert_eq!(check_name("   ", 32), Err(EncodingError::NameBlank));
         assert_eq!(check_name("", 32), Err(EncodingError::NameLength));
         assert_eq!(check_name("a\u{202e}b", 32), Err(EncodingError::NameChar));
         assert_eq!(check_name("a\nb", 32), Err(EncodingError::NameChar));
         assert_eq!(check_name("a\u{2028}", 32), Err(EncodingError::NameChar));
         assert_eq!(check_name(&"x".repeat(33), 32), Err(EncodingError::NameLength));
-        assert_eq!(sanitise_name("a\u{202e}b\ncd", 3), "abc");
+        assert_eq!(sanitise_name("a\u{202e}b\ncd", 3).as_deref(), Some("abc"));
+        assert_eq!(sanitise_name(" \u{200b} ", 40), None);
     }
 }

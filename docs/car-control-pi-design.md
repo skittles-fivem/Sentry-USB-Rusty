@@ -1641,3 +1641,442 @@ keys::KeyPair (the Pi's own public key for the key-remove precondition)
 and the helper contract: `/root/bin/sentryusb-ble-action carlink-lease`, JSON lines on stdin/stdout, first line a
 `LeaseStart`, ops answered in order, `{"op":"cancel"}` honoured at any time, EOF ends the lease. B2's `SimCar`
 implements `CarPort` directly over these types; it never needs the helper.
+
+---
+
+# v1.2 conformance (pieces 1 to 3)
+
+The change list that brings pieces 1 to 3 to contract v1.2 (`docs/spec/car-control.md` v1.2, answers in
+`docs/spec/car-control-answers.md`, vectors from Sentry Mate `f2ad7d8` in `crates/carlink/vectors/`). Each item names
+the file and function, then the answer (Q) and spec section it comes from. Where a vector and the prose differ, the
+vector wins. New questions: Q99 (copy check), Q100 (`verb` keys that only describe SM). Every `// SPEC-Q<n>` comment
+whose answer is now settled is rewritten as a plain spec citation (`grep -rn SPEC-Q crates/`), and the crate's doc
+line in `lib.rs` names the v1.2 contract and `f2ad7d8`.
+
+## A. `crates/carlink` and the vector runner
+
+**A0. Vector runner (`tests/vectors.rs`, rewrite).** (Q1, I.8, B.1a, README "Ops")
+- One generic loader: each file is `{file, contract, sections, about, fixtures, cases}`; every case `{name, op, in,
+  out}` goes to `run_op(file, fixtures, op, in) -> serde_json::Value` and is compared to `out` as a whole object
+  (key order ignored). Unknown op: fail. Byte inputs `{text}`/`{hex}`. Count the cases per file and assert the
+  totals (cc 38, checks 111, encoding 228, envelope 89, fp 74, hash 16, log 25, park 79, registry 584, sched 125 =
+  1,369), so a dropped case fails.
+- Compare everything except the informative keys the README names (`message`, `field`/`why`, `hashed_hex`,
+  `hmac_msg_hex`, `legacy_verify_accepts`, `detail` only where it is informative) and, until Q100 is answered, the
+  `verb` op's `can`, `evidence`, `was`, `args[].rule`. Hex, base64 and envelope strings always exactly.
+- Op adapters (each calls the crate's public function, no logic in the test): `key_text`, `parse_key_text`,
+  `check_public` (keys.rs); `vin_h`, `actor`, `idem` + `key_format_ok` (keys.rs, encoding::is_idempotency_key);
+  `b64url_*`, `hex_decode`, `ulid`, `car_slug`, `car_slug_of_id`, `item_id`, `sched_id`, `login_car`, `spki_pin`,
+  `json`, `schema`, `res_kept` (encoding.rs, json.rs, payload.rs); `seal`, `open` (envelope.rs); `verb`, `name`,
+  `args`, `cable_check` (registry.rs); `park`, `fresh`, `heat_stop` (park.rs); `totp`, `car_code`, `cc_rule`
+  (carcode.rs); `sched_message`, `days_active`, `days_to_protocol`, `f_from_dc`, `dc_from_f`, `micro_degrees`,
+  `latlon_equal`, `mirror`, `car_name` (payload.rs, sched.rs, encoding.rs); `entry_hash`, `log_batch` (log.rs);
+  `i3` (check.rs, through the seam of A9).
+- Runs `vectors/pi-extra/*.json` with the same runner (A0c).
+- Drop the stand-in runner and its file shapes (`json_err`, `env_err`, `key_err` string maps go; the crate's
+  error types get `code()` methods instead, A2 to A4).
+
+**A0b. Copy check (new test `vectors_match_source`, file `tests/vectors.sha256`).** (Q1, I.8; Q99)
+- `tests/vectors.sha256`, outside the copied folder: line 1 `source <40-hex commit>`, then `<sha256>  <path>` for
+  `README.md` and the 10 `.json` files. The test: `SOURCE` (trimmed, one line) equals the manifest's commit; the set
+  of files under `vectors/` minus `SOURCE` and `pi-extra/**` equals the manifest's set; each SHA-256 matches (`sha2`
+  is already a dependency). The manifest is written only by an `#[ignore]` test run with `CARLINK_VECTORS_MANIFEST=1`
+  while re-copying, so editing a copied file fails CI. Q99 asks SM for a `SHA256SUMS` in the folder to check against.
+
+**A0c. `vectors/pi-extra/` (new files).** (Q1, I.8, pi-extra/README)
+- Rewrite the stand-ins (read-only copy in the scratchpad) into the shared case format and op names, one file per
+  topic (`park.json`, `registry.json`, `sched.json`, `encoding.json`, `envelope.json`, `cc.json`, `log.json`), with the
+  fixture VIN `XP7YGCEK0RB000042` and the README seeds. Keep only cases that add something: drop any whose `in`
+  equals a shared case, drop the decomposed-é name case (Q1), and rewrite (not keep) cases v1.2 changed (doors
+  `fl`/`fr`, `bh-<8 hex>` ids, `below_dc`/`stop_dc`, 32-scalar names, depth 16, negatives as a parser rule, Pi
+  error words). Stale-read timing cases go to `fresh`; anything needing Pi-only inputs (read timings beyond `fresh`)
+  stays in the crate's unit tests (pi-extra README).
+- After commit: a questions-file entry asking for the SM PR that copies `pi-extra/`, naming the Pi commit; any case
+  SM answers differently becomes a new question (neither side changes until answered).
+
+**A1. Registry (`src/registry.rs`).** (Q66, Q71 to Q76, Q34, E.3, E.4, D.3, `registry.json`)
+- `Wake`: rename to the wire words `is_wake`, `none`, `none_refused_if_asleep`, `if_asleep`, `not_applicable`; add
+  `NoneAlreadyIfAsleep` (`none_already_if_asleep`). `sentry-off` row: wake `NoneAlreadyIfAsleep` (Q34; today
+  `IfAsleep`). Pi-only cases (`warmup-set`, `sched-*` on `bh-`) resolve to wake `none` (not `NoCar`); system verbs
+  `not_applicable`.
+- Add `Resolved::resend()` (`Safe`/`Once`) exactly as E.3 "Resend class": `once` for `auto-secure`, `remote-start`,
+  `honk`, `flash`, `homelink`, the five `media-*`, `volume` with `delta`, `speed-limit-activate`/`-deactivate`/
+  `-clear-pin`, `valet-mode`, `valet-reset-pin`, `pin-to-drive`, `pin-to-drive-reset`, `sw-update-schedule`,
+  `key-add`, `key-temporary`, and every powered motion: `trunk-open`, `trunk-close`, `door-open`, `door-close`,
+  `tonneau` open/close, `sunroof` (all actions), `windows-vent`, `windows-close`, `charge-port-close`. Everything else
+  `safe` (Q66, I.5, change list 31).
+- Add `Resolved::est_ms() -> Option<u64>`: `None` for Pi-only and system; 3000 for `is_wake`/`none`; 5000 for
+  `if_asleep`, `none_refused_if_asleep`, `none_already_if_asleep` (D.3, README reading 22).
+- Add `pub fn cable_check(verb, charging_state: Option<&str>) -> Result<(), Precondition>` with `CABLE_PLUGGED` =
+  NoPower, Starting, Charging, Complete, Stopped, Calibrating; `charge-port-open` only on exactly `Disconnected`,
+  `charge-cable-unlatch` only on a plugged state, other verbs ok (Q71, E.3, `cable_check`).
+- Rows: `door-open`/`door-close` arg `door` ∈ `driver_front`, `passenger_front`, `driver_rear`, `passenger_rear`
+  (Q72); `key-add` args `pub`, `role`, `form` ∈ `ios_device`/`android_device`/`cloud_key` (Q73); `key-temporary`
+  args `pub`, `seconds`, `role`, `form`, window 90 s (Q74); `charge-cable-unlatch` phase P2; remove `nearby-chargers`
+  (row and `nearby_chargers`) and add it to `RESERVED` (Q76).
+- Internal add rows: `charge_schedule_add` and `precondition_schedule_add` take the S.3 field set of their type plus
+  `sched_id` (never `"0"`) and `name`; `precondition-schedule-add` refuses `start`/`end` (Q20, E.3 notes).
+- `sched_add`/`sched_edit`/`warmup_set` validators to v1.2 S.3: `battery_heat` = `start`, optional `max_minutes`
+  5..=120, `one_time`, optional `times` (keys `sun`..`sat`, 0..=1439, canonical in args else `bad_args`),
+  optional `target_dc`/`start_below_dc` 0..=378 with `target_dc ≥ start_below_dc`, `name` 1..=40, `days`,
+  `enabled`; `end`/`how` refused. `wu`/`warmup-set`: `mode` `range`/`once`, `low_dc` −289..=267, `high_dc` ≤ 378 and
+  ≥ `low_dc` + 27, `target_dc` 0..=378, `how` `manual`/`climate`/`max`, `start ≠ end`. Charge/precond `days` 0..=127,
+  0 only with `one_time`; names 1..=40 (Q3 to Q11, Q19, S.3). Delete `supported_v1`'s S exclusion comment (the
+  exclusion itself stays until piece 4 ships the S store).
+- The `verb` op needs per row: `s_verb`, `backend`, the row tier as the highest its args can give (tonneau,
+  sunroof, keeper, sched-edit, warmup-set report 1 or 2), and arg names with `required`. Keep the row's lowest tier
+  internally if convenient, but export `max_tier()` for the vector.
+- `ArgError` keeps its informative field; details `unknown_field`, `unknown_day`, `not_normalized` are text only,
+  never codes (Q3, Q5, S.3).
+
+**A2. JSON (`src/json.rs`).** (Q1, Q21, D.1, `encoding.json` `json`)
+- `MAX_DEPTH` 127 with the top object as level 1 (128 and 129 `too_deep`).
+- Remove `NEGATIVE_OK` and `JsonError::Negative`: the parser accepts any integer in ±(2^53−1). Negatives become a
+  per-field schema rule (A5).
+- `JsonError::code()` with SM's words: `bom`, `bad_utf8`, `bad_json` (EOF, unexpected, trailing, control in string,
+  bad escape, `+1`, NaN), `duplicate_key`, `bad_number` (fraction, exponent, leading zero, `-0`, `-0.0`),
+  `number_out_of_range`, `lone_surrogate`, `too_deep`, `not_object`.
+
+**A3. Keys (`src/keys.rs`).** (Q1, B.1, `fp.json`, `hash.json`)
+- `KeyError::code()`: `is_sm_key`, `is_pi_key`, `bad_prefix`, `bad_base64`, `bad_length`, `not_a_point`,
+  `non_canonical_key`, `weak_key`; check order `not_a_point`, `non_canonical_key`, `weak_key` (the identity is
+  `weak_key`, identity with sign bit `non_canonical_key`). `vin_h` refusal word `bad_vin`.
+
+**A4. Envelope (`src/envelope.rs`).** (Q1, D.1, `envelope.json` `open`)
+- `EnvelopeError::code()/detail()`: `too_large`; `bad_outer` + `json`/`keys`/`v`/`type`; `wrong_type`; `wrong_kid`;
+  `bad_outer` + `p`/`sig`/`sig_length`; `bad_signature`; `bad_payload` + the A2 json code; `bad_version`. Check the
+  open order matches README steps 1 to 8 (base64 and sig length after `wrong_kid`).
+
+**A5. Payload schemas (`src/payload.rs`).** (Q21, Q36, Q48, Q49, Q81, Q13, D.1, D.6 to D.9, S.2, S.3, S.5)
+- Negatives allowed only at: status `rssi`; `lat`/`lon` in charge/precond args, internal add rows and `sched` items;
+  `volume.delta`; `low_dc`/`high_dc` in `warmup-set` args and the `wu` item; status `warmup.pack_min_dc`/
+  `pack_max_dc`. Every other integer reader refuses a negative (`out_of_range`). Result `before`/`after`: never a
+  schema refusal; a negative is dropped by the filter (A6).
+- `Status`: add optional `relock_s` 30..=300; omit `busy` and `gear` when empty and read `null` as absent;
+  `allow` is a set (duplicates ok) of the 9 switchable names only; a build without the executor may send only system
+  verbs (Q49); `version` ≤ 32 characters; `doors_open` ≤ 15.
+- `WarmupState`: the 11 states `off`, `not_configured`, `no_data`, `unplugged`, `not_in_park`, `outside_window`,
+  `waiting`, `heating`, `cooldown`, `done`, `error`; `how` required exactly while `heating`; `msg` (≤ 200 scalars)
+  only with `error`. `How` = `manual`, `climate`, `max` (Q11, Q13, S.5).
+- `ItemBody::BatteryHeat` and `::Warmup` to the v1.2 fields (A1 list); `NAME_MAX` 40; `BATTERY_HEAT_MAX` 20; charge/
+  precond `days` 0 only with `one_time`; `Sched.tz` always required (Q32); `car_read.unaddressable` absent rather
+  than 0; S.2 ordering with `bh-` ids sorted numerically; refusal `why` words as `sched.json`.
+- `Res`: an `accepted` with any final-only key is refused whole; a final needs `took_ms`, `woke`, `attempts`,
+  `log_n ≥ 1`, `before`/`after` objects; `sched` checked only on `done` and `refused`/`changed_on_pi`, ignored
+  elsewhere (D.6).
+- Log kinds (`LogKind`, Q28, Q50, Q64, Q90, D.8): `Relock { id, why: no_door|remote_start, status: done|failed,
+  code, attempts, dropped: Option<master_off|unpaired|restart> }`; `Kill { what: master_off|queue_dropped|cancel|
+  unpaired, ids (≤ 32), more: Option<u64> }`; `PairWhat::Reset`; `pair` carries `sm_kid` only for
+  paired/unpaired; optional fields omitted, never `null`; entry line ≤ 2048 bytes (oversize is `bad_entry`).
+  `Dropped.reasons` keys are the `checks.json` drop words (A9).
+
+**A6. New pure helpers for vector ops.** (D.6, D.7, `encoding.json`)
+- `encoding::login_car(text) -> Option<String>` (`^carlink-(c[1-9][0-9]{0,9})-[0-9a-f]{8}$`, Q44) and
+  `encoding::spki_pin(text) -> Option<String>` (strip `:` and ASCII whitespace, either case, 64 lowercase hex, Q45);
+  move the parsing in `crates/api/src/carlink/core.rs` `parse_pin` and the web's `carFromUser` onto these rules.
+- `payload::res_kept(verb, &Res) -> (Option<ResSched>, before, after)`: SM's D.6 filter (whitelist, value types,
+  negatives dropped). The Pi uses it in a self-check that its own finals survive SM's filter.
+
+**A7. Park (`src/park.rs`).** (Q16, Q37, Q70, E.2, `park.json`)
+- Split the gate: `gate(verb: &Resolved, bcs: &Read<Bcs>, drive: &Read<Drive>) -> Gate` (pure, as `park`: `exempt`,
+  `pass_asleep`, `pass`, `not_in_park`, `gear_unknown`, `precondition`) and `fresh(accepted_ms, send_ms,
+  bcs_finished_ms, drive: Option<(started, finished)>) -> Fresh` (`ok`/`need_bcs`/`need_drive`, exactly 2000 passes,
+  drive started strictly after accepted). The executor calls both (A7 keeps today's "read again" loop).
+- Into the gate: media (`none_refused_if_asleep`) while asleep → `precondition`; step 1 passes for `none` and
+  `none_already_if_asleep`; a failed or not-taken BCS read → `gear_unknown` (not "need"); `remote-start` `locked`/
+  `user_present` check after a pass → `precondition` (move `remote_start_ok` in).
+- `DriveRead.speed: Option<f64>` = max(|speed|, |speed_float|) of the fields present; only exactly 0 is still;
+  NaN/inf moving (Q70).
+- New `heat_stop(how, bcs, drive) -> HeatStop { Send, Release }`: `manual` always `send`; `climate`/`max` only when
+  BCS asleep or GVD.Drive `P`, else `release` (Q16, E.2 stop rule).
+- All times monotonic (`CLOCK_BOOTTIME`) in the doc comments and callers (Q37).
+
+**A8. Car codes and caps (`src/carcode.rs`, `src/caps.rs`, `src/state.rs`).** (Q26, Q27, Q38, Q41, B.5, I.4, `cc.json`)
+- `carcode::verify`: the clock-step clamp first (a failure stamped > 900 s ahead re-stamped to now, a lock cut to
+  ≤ now + 900 s, `last_step` never back); expose a `car_code(slot, code, now) -> slot_after` shape for the vector.
+  `cc_rule(tier, cc, pi_switch)` helper for the `cc_rule` op.
+- Caps: counted only at accept for every accepted envelope, system verbs included; `cancel` counted, never refused;
+  `access_used_hour` = accepted opening envelopes; I.4 clamp for cap stamps, `idem` records and id-cache `recv_ms`.
+
+**A9. I.3 (`src/check.rs`).** (Q22, Q23, Q25, Q26, Q27, Q39, Q43, I.3, `checks.json`)
+- Seam for the `i3` op: put the lookups behind a trait (`I3Env`: `id_state`, `car_code_check`, `caps_ok`,
+  `idem_earlier`, `executor_busy`, `store_queue_full`, plus the state fields) implemented by `Store` + `Local` and by
+  the test from `fixtures.state`/`lookups`. Return `persist_seq` (true once past the replay check).
+- Drop words = `checks.json` names: `too_large`, `bad_outer`, `wrong_type`, `wrong_kid`, `bad_signature`,
+  `bad_payload`, `bad_version`, `wrong_car`, `wrong_vin_h`, `bad_id`, `bad_seq`, `in_progress`, `old_seq`
+  (`DropReason::as_str`; replace `Unanswerable` by `BadId`/`BadSeq`, `WrongVin` → `wrong_vin_h`; these are the D.8
+  `dropped` reason keys, Q50).
+- Order after the replay check (persist `last_seq` + received first): 6 `clock_unsynced`; 7 `issued_ms` missing or
+  not an integer → `bad_args`, then `clock_skew`; 8 `exec_deadline_ms` missing → `bad_args`, then `expired`; 9 `verb`
+  not a string → `bad_args`, then `blocked_verb`/`unknown_verb`; 10 window; 11 actor; 12 idem; 13 args; 14 tier
+  (missing, not 0..=2 or above → `bad_args`, below → `tier_too_low`); **14a** actor binding (new: `ping`/`cancel`/
+  `log-sync` need `sys`, `sys` with any other verb refused, `rotate-key` needs `u-`, a `sched-` actor refused with a
+  system verb, an S verb or tier 2); **15** `cc` malformed or on tier < 2 → `bad_args` (move it here: today the cc
+  format is checked before args and tier); 16 `control_off` (ping/cancel/log-sync exempt) **and** while the BLE
+  key's VIN does not match the paired `vin_h` (new `Local.vin_mismatch`, Q43); 17 `group_off`; 18 car code (verify
+  whenever `cc` is present, used up even if a later step refuses; `car_code_needed` only with the switch on); 19 caps
+  (never `cancel`); 20 `duplicate_of`; 21 `busy`. Today a malformed field anywhere answers `bad_args` before
+  `clock_unsynced`/`expired`; `Req::from_obj` must keep the parsed fields and the first bad one with its step.
+- A malformed `cc` counts nowhere (no failure, no lock; Q26). An `idem` is recorded only on accept (Q24).
+
+**A10. Schedules helpers (`src/sched.rs`, `src/encoding.rs`).** (Q2, Q5, Q19, S.2, S.3, B.1a, `sched.json`)
+- `ItemId::BatteryHeat(u64)` for `bh-<decimal>` (no leading zero, not 0, ≤ u64::MAX; numeric order).
+- `days_to_protocol`: 0..=127 (0 with `one_time` only, checked by the caller), still the identity (README reading
+  27: confirmed against `crates/tesla_ble/src/schedules.rs`, Sunday = bit 0; say so in the questions file).
+- `car_name(name) -> Option<String>`: remove Cc/Cf/U+2028/U+2029, cut to 40 scalars, all-whitespace or empty →
+  `None`, leading/trailing spaces kept (check `sanitise_name` against the 12 cases).
+- `days_active` = `in_window`; `mirror` unchanged; `f_from_dc`/`dc_from_f` half away from zero.
+- `bh` id high-water mark rules (Q2) are store logic: piece 4 (E).
+
+**A11. Log (`src/log.rs`).** (Q29, Q64, D.8)
+- `batch_from`: batches of 1..=20 entries whose whole MQTT payload is ≤ 24576 bytes (not a fixed count).
+- A log replaced after a local reset starts at `n` = 1, `prev` = 64 zeros, first entry `pair`/`reset`.
+
+## B. `crates/tesla_ble` and `crates/tesla_telemetry`
+
+- **B1. Resend class from the registry** (`carlink/cmd.rs` `CarCmd::repeat`). (Q66) Mark `Once` the powered motions:
+  `Closure{Trunk, Open|Close}`, `Closure{Tonneau, Open|Close}`, doors, `Windows{..}`, `Sunroof{..}`,
+  `ChargePortClose`, `KeyAdd`, `KeyTemporary`. Better: the executor uses `Resolved::resend()` (A1) and `repeat()`
+  stays only as a test cross-check against it for every args case in `registry.json`.
+- **B2. "No usable answer"** (`manager.rs` `fault_not_executed`, `once_outcome`). (Q66, I.5) Drop MessageFault
+  TIMEOUT (2) and INTERNAL (11) from the "not run" list; map them to `SendOutcome::Unknown` (code `ble_error`, msg
+  `fault <n>: <name>`). Update `every_send_result_maps_to_one_outcome`.
+- **B3. Doors** (`carlink/cmd.rs`). (Q72, E.3) Add `ClosurePart::Door(DoorPos)` with `DoorPos` `DriverFront`,
+  `PassengerFront`, `DriverRear`, `PassengerRear` → `ClosureMoveRequest.front_driver_door` /
+  `front_passenger_door` / `rear_driver_door` / `rear_passenger_door`, OPEN or CLOSE only (never MOVE, no STOP verb).
+  Remove the "doors not movable" refusal (cmd.rs ~1185). `read.rs` `doors_open` bit order stays driver/passenger.
+- **B4. Key adds** (`carlink/cmd.rs`, `carlink/lease.rs`, `carlink/read.rs`). (Q73, Q74, Q86, E.3, I.5)
+  `CarCmd::KeyAdd { pub65, role: AddableRole, form: KeyForm }` as the unsigned
+  `WhitelistOperation.addKeyToWhitelistAndAddPermissions` (with `KeyMetadata.keyFormFactor` 6/7/9) and
+  `CarCmd::KeyTemporary { pub65, role, form, seconds }` as `addImpermanentKey` through the same tap flow (never
+  `…AndRemoveExisting`). A VCSEC WAIT for these two is `SendOutcome::WaitingForTap` (not "no usable answer"), and the
+  lease gets a whitelist poll op used every 5 s until the deadline. Finals: listed with the role → `done`/`ok`;
+  another role → `failed`/`internal`; never appeared → `failed`/`timeout`; car refusal → `car_refused`. If the car
+  does not accept the impermanent add through the tap flow, `key-temporary` stays unbuilt (E.3).
+- **B5. Speed** (`carlink/read.rs` `DriveSnap::from_proto`). (Q70) `speed: Option<f64>` = max(|field 102|,
+  |field 106|) over the fields present (today field 102 alone wins, so `speed:0, speed_float:0.4` reads still);
+  delete `speed_from_float`'s rounding.
+- **B6. Charge state names** (`carlink/read.rs` `ChargingState`). (Q71) `as_car_name()` giving the car's spelling
+  (`Disconnected`, `NoPower`, …) for `registry::cable_check`; `None` for an absent field or failed read.
+- **B7. `update_state` `none`** (`read.rs` SwUpdate). (Q79) A read with no update reports `none`; unreadable `null`.
+- **B8. Clock** (`crates/tesla_telemetry/src/clock_sync.rs` `maybe_set_clock_from_vehicle`, `run/archiveloop`
+  `set_time`). (Q53, Q61, D.4) Step the clock from the car only while not synced now (systemd's rule: `adjtimex`
+  ok and `maxerror` < 16 s; share `ntp_synced` from `crates/api/src/carlink/env.rs`); `set_time` skips its
+  `ntpdig -S`/`sntp -S` step while `NTPSynchronized=yes`.
+- **B9. Sentry hold readers** (`keep_awake.rs`, `lock.rs`, `carlink/mod.rs` `carlink_sentry_hold_active`). (Q83,
+  Q87, I.6) Unchanged rules (presence is the hold); add a test that the asleep `sentry-off` hold is honoured.
+
+## C. `crates/api/src/carlink` (executor, status, log, I.3 wiring)
+
+- **C1. Verb support** (`verbs.rs` `UNSUPPORTED_THIS_BUILD`, `supported_this_build`, `plan`). (Q72 to Q77) Remove
+  `nearby-chargers` (now reserved). Add `door-open`/`door-close` (`plan` → B3, `before`/`after` source
+  GVD.Closures `doors_open`; no D.6 target, so `already` only from the car). Add `key-add` once B4 is built and
+  field-tested (SM keeps it behind its own car flag, E.3 notes); `key-temporary` stays unsupported until its tap
+  flow is verified on a car. `auto-secure` stays
+  Model X only by the trimmed, upper-cased VIN's 4th character (Q77).
+- **C2. Cable check** (`verbs.rs` `plan`, `exec.rs` `after_wake` `Pre`). (Q71, I.5, `cable_check`) `charge-port-open`
+  gets `Pre::Cable` (today `Pre::None`): a GVD.Charge pre-read, then `registry::cable_check`; anything but
+  `Disconnected` → `refused`/`precondition` "a charge cable is plugged in; use Release cable" (or "the charge state
+  could not be read"), nothing sent. `charge-cable-unlatch`'s `Pre::PluggedIn` uses the same function.
+- **C3. Resend and cancel finals** (`exec.rs` `send_loop`). (Q66, Q68, I.5) Use `job.resolved.resend()`; a `once`
+  verb after "no usable answer" ends `failed` (`timeout` if nothing came back, else `ble_error`) with
+  "no usable reply from the car; it may have happened". Track `last_unknown`: a cancel seen after a send with no
+  usable answer (at the retry wait or the gate loop) ends `failed` with that send's code and "cancelled after a send
+  with no reply; it may have happened", not `cancelled`; `done` if a written frame was answered OK.
+- **C4. `sentry-off` while asleep** (`exec.rs` `after_wake`, `mod.rs` `job_done`). (Q34, Q83, Q91, E.1, D.6, I.6)
+  Wake `none_already_if_asleep`: BCS asleep → run `fx.before_first_send` (write the hold), then `done`/`already`,
+  `attempts:0`, `before`/`after` `{sentry_on:false}`, nothing sent, `woke:false`. Awake → infotainment send, est 5000.
+  `job_done`: undo the hold only for this command's own hold, only when the final is **not** `done` and nothing
+  was written or every written frame was "not run" or refused (today: `attempts == 0 || car_refused`, which would
+  drop the asleep `done` hold).
+- **C5. Drive re-read after a wake** (`exec.rs` `read_drive`). (Q69, E.2 step 3) Deadline check
+  `now + 1000 + est_ms(verb) ≤ exec_deadline_ms` (today `deadline_allows(WAKE_POLL_MS, 0)`), not cancelled, only
+  within 5000 ms after AWAKE following this command's own wake.
+- **C6. Gate wiring** (`exec.rs` `send_loop`). (Q37, A7) Call the split `park::gate` + `park::fresh` on monotonic read
+  times; `accepted_sent_ms` is when the `accepted` publish call returned; remove the separate `remote_start_ok`
+  call (now in the gate). Media verbs asleep stay `precondition` before any wake.
+- **C7. VIN mismatch gate** (`core.rs` `handle_req`, `status_payload`, `view`). (Q43, I.1, I.3 step 16) Pass
+  `vin_mismatch` (current BLE VIN's `vin_h` ≠ paired) into `Local`; refuse with msg "The Pi's car key is for a
+  different car; pair again"; status `control_on:false` while mismatched (keeps the paired `vin_h`). Add a test.
+- **C8. Slug check at pairing** (`core.rs` `pair_check`). (Q44, B.2) When the user name matches the B.1a login
+  format, refuse a typed slug that differs: "The car does not match the user name" (A6 `login_car`).
+- **C9. Repeat pairing = unpair then pair** (`core.rs` `pair_commit`, `state.rs` `set_pairing`). (Q42, Q63, I.1,
+  B.2) Run the full unpair wipe first (car-code slots and switch, id cache, unacked marks, `idem`, `prev_conn`,
+  watches dropped with entries, `kill unpaired`); keep the Pi key, caps, opening cap, log.
+- **C10. Unpair and master off** (`core.rs` `unpair`, `set_settings`; `mod.rs` `unpair`, `stop`). (Q81, Q90, I.1,
+  I.6, D.8, G.5) Unpair: `kill` `what:"unpaired"` with the ended ids (not `master_off`), then one `relock` entry per
+  dropped watch `failed`, `dropped:"unpaired"`, code = last lock try's or `internal`, written **before** the
+  `pair`/`unpaired` entry. Master off: `kill master_off`, then per watch `relock` `dropped:"master_off"` right after.
+  `kill.ids` lists commands stopped, queued Pi-only edits dropped and SM test runs ended, never watches; > 32 ids →
+  `more`. The page shows "auto-relock dropped; the car may be unlocked".
+- **C11. Cancel never ends a watch** (`core.rs` `cancel`, `stop_flags`, `stoppable`). (Q81, Q96, I.5, I.6) `cancel`
+  stops only the running command (and, in piece 4, queued Pi-only edits and SM test runs); `stop_flags` for a cancel
+  leaves watches alone; only master off and unpair stop watches. The D.3 stop flag (storage failure) does not end a
+  watch (Q62).
+- **C12. Relock start and outcome** (`mod.rs` `job_done`, `start_watch`; `sidefx.rs` `watch`). (Q81, Q82, Q90, Q92,
+  Q96, Q97, I.6) Start the unlock watch after `done` (`ok` or `already`) **also when a cancel arrived first** (today
+  `done && !cancelled`). Remote-start watch: end on R, N or D (not only D), ignore `user_present`. `sidefx::watch`
+  returns `(status, code, attempts)` and the entry carries `why` (`no_door`/`remote_start`) and `attempts`; "locked
+  before any lock was written" writes no entry; the car's "already locked" → `done`/`already`. Window, polls and
+  retries on the monotonic clock (today `end_wall`).
+- **C13. Relock across a restart** (`mod.rs` `resume_watches`, `sidefx.rs` records). (Q98, I.6) Record
+  `{id, why, saved_ms}` (wall) before the send, `window_end` as monotonic remaining + wall for display. At start:
+  resume only with master on and paired, and only after NTP sync; the age check `now − saved_ms ≤ 15 min` on the
+  synced clock right before resuming; wait for sync at most 15 min of monotonic time after service start. Dropped
+  record → `relock` `failed`/`internal`, `dropped:"restart"` (today: a warning only).
+- **C14. Status** (`core.rs` `status_payload`). (Q36, Q48, Q57, Q81, D.7) Add `relock_s`; omit empty `busy`/`gear`;
+  `access_used_hour` = accepted opening envelopes (A8); `prev_conn` as today. Warm-up states (A5) are used by piece 4
+  (`warmup` stays absent while schedules are not shared).
+- **C15. Log entries** (`core.rs` `note_reset`, `flush_drops`, `relock_log`, `cancel`). (Q28, Q50, Q64, D.8)
+  `note_reset` writes `pair` `what:"reset"` (today `unpaired`), as entry 1 of a replaced log; `dropped` reasons with
+  the A9 words, at most one per 60 s; `relock` per C12/C13; `kill` per C10; `cmd.cc_slot` only when the car-code
+  step ran.
+- **C16. `log-sync`** (`core.rs` `answer` → `Out::LogSync`, `mod.rs` `log_sync_step`). (Q29, Q51, D.8) `upto_n` =
+  min(max(`from_n`, oldest kept) + 199, `log_n` at request); batches by A11 (≤ 24576 bytes), 1 per second; a newer
+  `log-sync` replaces the owed range; each gets its own `done`/`ok` at once.
+- **C17. Re-publish on every connection** (`core.rs` `begin_connection`/`subscribed`, `unacked_finals`; `link.rs`).
+  (Q46, Q59, I.2) On every new connection (not only at start) queue, in order, the latest cached result of every
+  marked id (the final, else `accepted`; today only `Final` marks are kept) then the unacked `log` messages, as new
+  PUBLISHes. Marks are dropped when the id leaves the D.5 cache, at unpair, pairing, New Pi key and reset.
+- **C18. Restart answer** (`core.rs` `open_with`). (Q58, D.3) Clamp `took_ms ≥ 0` (receipt from a clock that later
+  stepped back).
+- **C19. Reset** (`core.rs` `reset_state`, `RESET_FILES`). (Q64, I.1) Check it also removes `conn`/`prev_conn` and
+  the I.4 counters; a renamed-aside log is replaced by a new one starting at `n` = 1 (C15).
+- **C20. Storage failure** (`core.rs` `handle_req` fatal path, `mod.rs`). (Q47, Q62, D.3) Under the stop flag the
+  running relock lock still goes out (C11); nothing else is sent except E.2 heating stops (piece 4).
+- **C21. Tests** (`tests.rs`, `tests_exec.rs`, `sim.rs`). (I.8) Add: `charge-port-open` plugged or unreadable →
+  `precondition`, nothing sent; asleep `sentry-off` keeps its hold, `attempts:0`; `cancel {all}` during a relock
+  watch leaves it running and it locks; master off/unpair drop watches with `dropped` entries; a relock record
+  restored before NTP sync is age-checked after sync; a clock step between the gear read and the send does not make
+  it fresh; a `once` motion with a TIMEOUT fault is not resent; cancel after an unknown send → `failed`; VIN mismatch
+  → `control_off`; repeat pairing wipes slots; `log-sync` stops at 200.
+
+## D. Web UI (`web/src/components/settings/areas/carlink/`)
+
+- **D1. `PiLogCard.tsx`.** (Q28, Q64, Q90, D.8, H.5) Readable lines per kind: `relock` with `dropped` in red
+  ("Auto-relock dropped; the car may be unlocked", with the reason), `why`, `attempts`; `kill` `unpaired`; `pair`
+  `reset`; `dropped` with the new reason words; never a raw `null`.
+- **D2. `ControlCard.tsx`.** (Q81, I.6, I.7) Master-off and Unpair confirmations say a running auto-relock is
+  dropped and the car may stay unlocked; show the "auto-relock dropped" notice from the view after either. Relock
+  window text unchanged (30..=300, now also in status).
+- **D3. `PairingCard.tsx` / `api.ts`.** (Q42, Q43, Q44, Q45, B.2, I.1) Repeat pairing warns that car-code slots are
+  wiped and everyone enrols again; refuse Save when the typed slug differs from the login name's ("The car does not
+  match the user name"); VIN mismatch callout uses "The Pi's car key is for a different car; pair again" and shows
+  control as off; the pin field accepts `:`/spaces/either case (A6 rule).
+- **D4. `CarCodesCard.tsx`.** (Q38, B.5, H.2) "Wait for a new code" after a code was used by a refused command.
+- **D5. Tests** (`CarlinkArea.test.tsx`): the D1 to D3 texts.
+
+## E. Piece 4 (listed only; the crate helpers above come first)
+
+- `bh` id high-water mark (persisted, rebuilt from the store at load, kept at unpair) and the in-use skip (Q2).
+- Battery-heat store migration: `start`/`max_minutes`/`one_time`/`times`, `_F` → dc one-time migration (re-run while
+  only `_F` keys exist), name cleanup, load-time `times` re-normalisation (Q3 to Q8, Q10).
+- Warm-up: `mode`, dc fields, defaults, `on:true`/`start_below_dc` need the broker URL (`precondition`), Pi page dc
+  checks (`high_dc ≥ low_dc + 27`, not `high_f ≥ low_f + 5.0`) (Q9, Q10, Q12, `web/src/lib/schedules.ts` and the
+  warm-up page).
+- Status `warmup` with the 11 states (hyphens → underscores), only while sharing (Q13, S.5).
+- Tracked test runs (`warmup-test-start`/`-stop`), joins, 30-min end, ends on unplug/leaving P/master off/unpair/
+  cancel/stop flag (Q14, Q17); all S verbs listed in `verbs` only once shipped.
+- Heating gate for every automation start with the no-wake-loop rule (one wake per 10 min per occurrence), and
+  `park::heat_stop` for every stop (`climate`/`max` released out of P) in `winter_precondition.rs` and
+  `battery_heat.rs` (Q16; safety-relevant, worth doing as soon as piece 4 starts).
+- Edits that end a battery-heat run (not a rename) (Q15); data/snapshot write order (Q18); car-name normalisation
+  and `unaddressable` in the read path (Q19); internal add rows' name write rule (Q20); `sched` `n`/`ver` resets
+  (Q31); `tz` required, no IANA name → sharing off (Q32); sharing needs master **and** `schedules` (Q54); queue in
+  memory, dropped entries `cancelled` (Q30).
+
+## Groups B to D: what was built (v1.2)
+
+Behaviour that changed in `tesla_ble`, `tesla_telemetry`, `crates/api/src/carlink` and the web page. Tests named in
+brackets.
+
+**BLE (`crates/tesla_ble`).**
+- Resend class: `CarCmd::repeat()` marks every powered motion `Once` (closures other than frunk and stops, windows,
+  sunroof, `charge-port-close`, key adds); the executor takes the registry's `Resolved::resend` as well, and a test
+  checks the two never disagree over every `registry.json` args case
+  [`the_registry_resend_class_matches_the_commands_own`].
+- MessageFault `TIMEOUT` (2) and `INTERNAL` (11) are "no usable answer" (`Unknown{Unreadable}`), never "not run".
+- Doors: `ClosurePart::{Driver,Passenger}{Front,Rear}Door`, OPEN and CLOSE only (`BuildError::DoorMove` for anything
+  else).
+- `key-add` / `key-temporary`: `CarCmd::KeyAdd`/`KeyTemporary` with `role` and `form`; `build()` refuses them
+  (`TapOnly`), `tap_request()` gives the unsigned VCSEC whitelist request, sent by `PersistentSession::send_tap_once`
+  (one write, `SendOutcome::WaitingForTap`, trust untouched). The executor then polls `Whitelist` every 5 s until the
+  key shows (done/ok), shows with another role (failed/internal) or the deadline (failed/timeout).
+- `DriveSnap.speed` is `Option<f64>` = `park::drive_speed` (max of `|speed|` and `|speed_float|`), so `speed 0` with
+  `speed_float 0.4` is moving. `ChargingState::as_car_name()` feeds `registry::cable_check`.
+- Clock: `clock_sync::maybe_set_clock_from_vehicle` and `run/archiveloop` `set_time` step the clock only while it is
+  not NTP-synced [`test/archiveloop-set-time.test.sh`].
+
+**Executor and service (`crates/api/src/carlink`).**
+- Verbs: `door-open`/`door-close` supported (BCS read, no target); `nearby-chargers` gone (reserved);
+  `key-add`/`key-temporary` built but still refused `unknown_verb` until field-tested (`UNSUPPORTED_THIS_BUILD`);
+  `auto-secure` only for a Model X VIN.
+- `charge-port-open` and `charge-cable-unlatch` read GVD.Charge first and run `registry::cable_check`; anything but its
+  answer is `precondition` with nothing sent [`charge_port_open_needs_a_disconnected_cable`].
+- A `once` verb is never resent after a send with no usable answer; a cancel after such a send ends `failed`
+  ("…it may have happened"), not `cancelled` [`a_powered_motion_with_no_usable_answer_is_never_resent`,
+  `a_cancel_after_a_send_with_no_answer_is_failed`].
+- `sentry-off` while asleep: `done`/`already`, `before`/`after` `{sentry_on:false}`, nothing sent, hold kept; the hold
+  is removed only when the command ended not done **and** nothing may have run
+  [`sentry_off_while_asleep_is_already_with_nothing_sent`, `sentry_hold_set_kept_cleared`].
+- Gate: freshness on the monotonic clock; the drive read must start after the `accepted` publish returned
+  (`SentMark` set by the link when the PUBLISH was written); the post-wake re-read checks `est_ms` against the
+  deadline [`a_wall_clock_step_does_not_make_a_stale_read_fresh`,
+  `the_drive_read_must_start_after_accepted_was_published`].
+- VIN mismatch: while the BLE key's VIN (none counts) gives another `vin_h`, `Local.control_on` is false: every verb
+  but ping/cancel/log-sync is `control_off` with "The Pi's car key is for a different car; pair again", and status
+  says `control_on:false` (the page keeps the switch as set and shows the mismatch)
+  [`a_ble_key_for_another_car_turns_control_off`].
+- Pairing: a login name in Sentry Mate's format must name the typed car ("The car does not match the user name"); a
+  repeat pairing runs the whole unpair wipe first (car-code slots included); the SPKI pin is 64 hex digits, `:` and
+  spaces ignored, either case, base64 refused [`a_slug_that_differs_from_the_login_name_is_refused`,
+  `a_repeat_pairing_runs_the_full_unpair_wipe`, `pins_parse_as_hex_with_colons_spaces_and_either_case`].
+- Watches: a cancel never ends a watch, and an unlock that ends done after a cancel still starts one; master off
+  writes the `kill` entry then one `relock` `failed` `dropped:"master_off"` per watch; unpair writes `kill`
+  `unpaired` (if a command ran), the `dropped:"unpaired"` entries, then `pair` `unpaired`; `kill` lists only the
+  running command (at most 32 ids, the rest in `more`); the remote-start watch ends on R, N or D and ignores
+  `user_present`; "already locked" is `done`/`already`; a restored record waits for NTP sync (at most 15 min of
+  monotonic time) and is age-checked on the synced clock, else dropped with `dropped:"restart"`; a running relock
+  still locks after a storage failure [`a_cancel_never_ends_a_relock_watch`,
+  `master_off_and_unpair_drop_the_watches_with_entries`,
+  `a_relock_record_restored_before_ntp_sync_is_age_checked_after_sync`,
+  `a_fatal_core_error_stops_the_command_but_the_relock_still_locks`,
+  `master_off_kill_entry_lists_only_the_running_command`].
+- Status: `relock_s`; `busy`/`gear` omitted when empty. The page's view adds `relock_watches`.
+- Local reset logs `pair` `what:"reset"` (with `pi_kid`) and removes the broker login, results, unacked marks, conn
+  and every switch, keeping the log and the Pi key [`the_local_reset_logs_pair_reset_and_removes_what_i1_lists`].
+- `log-sync` covers at most 200 entries from `max(from_n, oldest)` [`log_sync_covers_at_most_200_entries`].
+- Every connection re-publishes the unacknowledged results, `accepted`-only ones included (PUBACK key `<id>.a`, which
+  clears the mark only while no final exists); entries already in the outbox are not queued twice
+  [`an_unacknowledged_accepted_goes_again_on_every_connection`].
+- `took_ms` ≥ 0 on the restart answer.
+
+**Web page.** `PiLogCard` shows a dropped relock in red ("Auto-relock dropped; the car may be unlocked (<reason>)"),
+the `kill`/`pair` `what` words, `attempts` as lock tries and `more`, and never a null (helpers in `logText.ts`).
+`ControlCard` asks before master off while a relock runs and shows the VIN-mismatch callout; `PairingCard` warns that
+a repeat pairing wipes car codes and drops a running relock, blocks Save on a slug mismatch, uses the VIN-mismatch
+text, and the unpair confirm names a running relock; `CarCodesCard` says "Wait for a new code". Tests in
+`CarlinkArea.test.tsx`.
+
+New question: Q102 (`update_state` for the car's `Unknown`).
+
+### Review fixes (v1.2)
+
+- **`accepted` must be published before the drive read (E.2, Q37).** While the link has not written the `accepted`
+  PUBLISH (`SentMark` unset), the gate does not read GVD.Drive; it waits in 50 ms steps, bounded by the deadline and
+  the cancel flag, and never falls back to the hand-off time. A command whose `accepted` is never published expires
+  with nothing sent. The running command keeps its mark in the core, so a re-publish at the next connection (after
+  the first copy was lost with the outbox) marks it and the command goes on
+  [`the_drive_read_must_start_after_accepted_was_published`, `an_accepted_that_is_never_published_sends_nothing`,
+  `a_lost_accepted_is_waited_for_until_its_re_publish`]. Service tests have no broker, so there an `accepted` counts
+  as published when queued (test-only `hold_publish` turns that off).
+- **"May have run" is never cleared (I.6).** A later try's refusal no longer resets it, so a `sentry-off` whose first
+  try got no usable answer keeps its Sentry hold [`a_refusal_after_a_send_with_no_answer_keeps_the_sentry_hold`].
+- **No BLE car key.** The page's `vin_matches` now follows the gate (false with no BLE VIN), with `ble_key` telling
+  the two cases apart; the refusal and the page say "The Pi has no BLE car key; set one up for this car" (Q103).
+- **`pi-extra/` outs carry the informative keys** and are compared exactly on the Pi, as Sentry Mate compares them;
+  all 727 pass on Sentry Mate's crate at `f2ad7d8` too. `dump_pi_extra_outputs` (ignored) writes the Pi's output for
+  regenerating them.
+- **Key-card refusal** not read yet: Q104; `key-add`/`key-temporary` stay unsupported.
+
+New questions: Q103, Q104.

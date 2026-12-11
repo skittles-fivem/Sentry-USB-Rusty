@@ -173,13 +173,15 @@ impl ShiftFull {
 }
 
 /// One GVD.Drive reading for the Park gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DriveSnap {
     /// None = absent.
     pub shift: Option<ShiftFull>,
-    /// None = absent. Field 102 when present, else field 106 rounded away from
-    /// zero, so a moving car never reads 0 (SPEC-Q70).
-    pub speed: Option<i64>,
+    /// E.2 (v1.2): `max(|speed|, |speed_float|)` over the fields present (102,
+    /// 106), unrounded (`park::drive_speed`); None only when both are absent. A
+    /// NaN or infinite field reads as `f64::MAX` (moving), so the value always
+    /// survives the lease's JSON.
+    pub speed: Option<f64>,
 }
 
 impl DriveSnap {
@@ -194,26 +196,13 @@ impl DriveSnap {
             Type::Sna(_) => ShiftFull::Sna,
             Type::Invalid(_) => ShiftFull::Invalid,
         });
-        let speed = match (d.optional_speed, d.optional_speed_float) {
-            (Some(OptionalSpeed::Speed(v)), _) => Some(i64::from(v)),
-            (None, Some(OptionalSpeedFloat::SpeedFloat(f))) => Some(speed_from_float(f)),
-            (None, None) => None,
-        };
+        let speed = sentryusb_carlink::park::drive_speed(
+            d.optional_speed.map(|OptionalSpeed::Speed(v)| i64::from(v)),
+            d.optional_speed_float.map(|OptionalSpeedFloat::SpeedFloat(f)| f),
+        )
+        .map(|s| if s.is_finite() { s } else { f64::MAX });
         DriveSnap { shift, speed }
     }
-}
-
-/// SPEC-Q70: away from zero, so 0.2 mph is 1. A non-finite float is not a
-/// speed the gate could pass on: it reads as the largest speed.
-fn speed_from_float(f: f32) -> i64 {
-    if !f.is_finite() {
-        return i64::MAX;
-    }
-    if f == 0.0 {
-        return 0;
-    }
-    let mag = f.abs().ceil() as i64;
-    if f < 0.0 { -mag } else { mag }
 }
 
 /// `charging_state`.
@@ -239,7 +228,21 @@ impl ChargingState {
             _ => Some(false),
         }
     }
-    /// SPEC-Q71: plugged in = NoPower, Starting, Charging, Complete, Stopped,
+    /// The car's own spelling (`Disconnected`, `NoPower`, …), the input of
+    /// `registry::cable_check` (E.3).
+    pub fn as_car_name(self) -> &'static str {
+        match self {
+            ChargingState::Unknown => "Unknown",
+            ChargingState::Disconnected => "Disconnected",
+            ChargingState::NoPower => "NoPower",
+            ChargingState::Starting => "Starting",
+            ChargingState::Charging => "Charging",
+            ChargingState::Complete => "Complete",
+            ChargingState::Stopped => "Stopped",
+            ChargingState::Calibrating => "Calibrating",
+        }
+    }
+    /// E.3: plugged in = NoPower, Starting, Charging, Complete, Stopped,
     /// Calibrating; Disconnected = not plugged; Unknown = None.
     pub fn plugged(self) -> Option<bool> {
         match self {
@@ -732,16 +735,25 @@ mod tests {
         let mut d = DriveState::default();
         assert_eq!(DriveSnap::from_proto(&d), DriveSnap { shift: None, speed: None });
         d.shift_state = Some(cs::ShiftState { r#type: Some(cs::shift_state::Type::Sna(Void {})) });
-        d.optional_speed_float = Some(OptionalSpeedFloat::SpeedFloat(0.2));
-        assert_eq!(DriveSnap::from_proto(&d), DriveSnap { shift: Some(ShiftFull::Sna), speed: Some(1) });
-        d.optional_speed_float = Some(OptionalSpeedFloat::SpeedFloat(-2.1));
-        assert_eq!(DriveSnap::from_proto(&d).speed, Some(-3));
+        d.optional_speed_float = Some(OptionalSpeedFloat::SpeedFloat(0.25));
+        assert_eq!(DriveSnap::from_proto(&d), DriveSnap { shift: Some(ShiftFull::Sna), speed: Some(0.25) });
+        d.optional_speed_float = Some(OptionalSpeedFloat::SpeedFloat(-2.5));
+        assert_eq!(DriveSnap::from_proto(&d).speed, Some(2.5));
         d.optional_speed_float = Some(OptionalSpeedFloat::SpeedFloat(0.0));
-        assert_eq!(DriveSnap::from_proto(&d).speed, Some(0));
+        assert_eq!(DriveSnap::from_proto(&d).speed, Some(0.0));
         d.optional_speed_float = Some(OptionalSpeedFloat::SpeedFloat(f32::NAN));
-        assert_eq!(DriveSnap::from_proto(&d).speed, Some(i64::MAX));
+        assert_eq!(DriveSnap::from_proto(&d).speed, Some(f64::MAX));
+        // v1.2 (E.2): the larger of the two fields, so `speed 0` with
+        // `speed_float 0.4` is moving.
+        d.optional_speed = Some(OptionalSpeed::Speed(0));
+        d.optional_speed_float = Some(OptionalSpeedFloat::SpeedFloat(0.5));
+        assert_eq!(DriveSnap::from_proto(&d).speed, Some(0.5));
         d.optional_speed = Some(OptionalSpeed::Speed(7));
-        assert_eq!(DriveSnap::from_proto(&d).speed, Some(7), "field 102 wins");
+        assert_eq!(DriveSnap::from_proto(&d).speed, Some(7.0));
+        d.optional_speed_float = Some(OptionalSpeedFloat::SpeedFloat(f32::INFINITY));
+        assert_eq!(DriveSnap::from_proto(&d).speed, Some(f64::MAX));
+        let j = serde_json::to_string(&DriveSnap::from_proto(&d)).unwrap();
+        assert_eq!(serde_json::from_str::<DriveSnap>(&j).unwrap().speed, Some(f64::MAX));
         d.shift_state = Some(cs::ShiftState { r#type: None });
         assert_eq!(DriveSnap::from_proto(&d).shift, None);
         d.shift_state = Some(cs::ShiftState { r#type: Some(cs::shift_state::Type::Invalid(Void {})) });
@@ -768,6 +780,12 @@ mod tests {
         c.charge_port_latch = Some(cs::ChargePortLatchState { r#type: Some(cs::charge_port_latch_state::Type::Engaged(Void {})) });
         assert_eq!(ChargeSnap::from_proto(&c).latch.and_then(LatchState::latched), Some(true));
         assert_eq!(ChargingState::Starting.charging(), Some(true));
+        // E.3 cable check on the car's spelling.
+        assert_eq!(sentryusb_carlink::registry::cable_check("charge-port-open", Some(ChargingState::Disconnected.as_car_name())), None);
+        for st in [ChargingState::NoPower, ChargingState::Charging, ChargingState::Complete, ChargingState::Unknown] {
+            assert_eq!(sentryusb_carlink::registry::cable_check("charge-port-open", Some(st.as_car_name())), Some("precondition"));
+        }
+        assert_eq!(sentryusb_carlink::registry::cable_check("charge-cable-unlatch", Some(ChargingState::Stopped.as_car_name())), None);
         assert_eq!(ChargingState::Stopped.charging(), Some(false));
     }
 

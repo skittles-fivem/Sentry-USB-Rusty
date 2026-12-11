@@ -7,6 +7,7 @@ import { Window } from "happy-dom"
 import CarlinkArea from "../../../../pages/settings/areas/CarlinkArea.tsx"
 import { rows } from "../../../../pages/settings/areas/carlink.rows.ts"
 import { carFromUser, groupFingerprint, parseView } from "./api.ts"
+import { droppedRelock, fields } from "./logText.ts"
 
 const SM_FP = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567"
 const SM2_FP = "BCDE-FGHI-JKLM-NOPQ-RSTU-VWXY-Z234-5672"
@@ -30,6 +31,7 @@ function baseView(): Record<string, unknown> {
     relock_s: 60,
     sentry_hold: null,
     busy: null,
+    relock_watches: 0,
   }
 }
 
@@ -38,7 +40,7 @@ function pairedView(over: Record<string, unknown> = {}): Record<string, unknown>
     ...baseView(),
     paired: {
       car: "c1", vin_h: "0123456789abcdef", sm_kid: "aaaaaaaaaaaaaaaa", sm_fingerprint: SM_FP,
-      pi_key: "spk1:AAAA", pi_kid: "bbbbbbbbbbbbbbbb", pi_fingerprint: SM2_FP, vin_matches: true,
+      pi_key: "spk1:AAAA", pi_kid: "bbbbbbbbbbbbbbbb", pi_fingerprint: SM2_FP, vin_matches: true, ble_key: true,
     },
     link: { broker_url: "mqtts://sm.example.com:443", user: "carlink-c1-0123abcd", spki_pin: null },
     connection: { ...(baseView().connection as object), state: "connected", detail: "sm.example.com:443", since_ms: 1 },
@@ -463,5 +465,100 @@ test("relock seconds are saved in range, and the Sentry hold can be released", a
     await dom.click(dom.button("Release the Sentry hold"))
     assert.deepEqual(dom.sent.find((call) => call.url === "/api/carlink/sentry-hold/release")?.body, { confirm: true })
     assert.match(dom.text(), /None\. A Sentry Mode off from Sentry Mate/)
+  })
+})
+
+test("Pi log: a dropped relock in red with its reason, the v1.2 words, never a raw null", async () => {
+  const line = (o: Record<string, unknown>) => JSON.stringify({ n: 1, prev: "0".repeat(64), at_ms: 1, ...o })
+  const dropped = line({ kind: "relock", id: "01J", why: "no_door", status: "failed", code: "internal", attempts: 0, dropped: "master_off" })
+  assert.equal(droppedRelock(dropped), "Auto-relock dropped; the car may be unlocked (car control was turned off)")
+  assert.equal(droppedRelock(line({ kind: "relock", dropped: "unpaired" })), "Auto-relock dropped; the car may be unlocked (the Pi was unpaired)")
+  assert.match(droppedRelock(line({ kind: "relock", dropped: "restart" }))!, /the Pi restarted/)
+  assert.equal(droppedRelock(line({ kind: "relock", status: "done", code: "ok", attempts: 1 })), null)
+  assert.equal(droppedRelock(line({ kind: "pair", dropped: "x" })), null)
+  assert.equal(fields(dropped), "id 01J · why no_door · status failed · code internal · 0 lock tries")
+  assert.equal(fields(line({ kind: "kill", what: "unpaired", ids: ["01J"], more: 0 })), "unpaired · ids [\"01J\"]")
+  assert.equal(fields(line({ kind: "kill", what: "master_off", ids: [], more: 3 })), "car control turned off · ids [] · and 3 more")
+  assert.equal(fields(line({ kind: "pair", what: "reset", pi_kid: "k1", sm_kid: null })), "local reset · pi_kid k1")
+  assert.doesNotMatch(fields(line({ kind: "cmd", msg: null, code: "ok" })), /null/)
+
+  const page = { head_n: 2, more: false, entries: [
+    { n: 2, at_ms: 1_765_390_000_000, kind: "relock", line: dropped },
+    { n: 1, at_ms: 1_765_390_000_000, kind: "pair", line: line({ kind: "pair", what: "reset" }) },
+  ] }
+  await render((method, url) => {
+    if (url === "/api/carlink" && method === "GET") return { body: pairedView({ log: { head_n: 2 } }) }
+    if (url.startsWith("/api/carlink/log")) return { body: page }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    assert.match(dom.text(), /Auto-relock dropped; the car may be unlocked \(car control was turned off\)/)
+    assert.match(dom.text(), /local reset/)
+  })
+})
+
+test("master off and unpair warn that a running auto-relock is dropped", async () => {
+  let view = pairedView({ control_on: true, relock_watches: 1 })
+  await render((method, url, body) => {
+    if (url === "/api/carlink" && method === "GET") return { body: view }
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    if (url === "/api/carlink/settings") {
+      const b = body as { master_on?: boolean }
+      if (b.master_on !== undefined) view = { ...view, control_on: b.master_on, relock_watches: 0 }
+      return { body: view }
+    }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    await dom.click(dom.button("Unpair"))
+    assert.match(dom.text(), /An auto-relock is running: unpairing drops it and the car may stay unlocked/)
+    await dom.click(dom.button("Cancel"))
+    await dom.click(dom.input("Accept commands from Sentry Mate"))
+    assert.equal(dom.sent.filter((call) => call.url === "/api/carlink/settings").length, 0, "nothing before the confirm")
+    assert.match(dom.text(), /Turning control off drops it, and the car may stay unlocked/)
+    await dom.click(dom.button("Turn off"))
+    assert.deepEqual(dom.sent.find((call) => call.url === "/api/carlink/settings")?.body, { master_on: false })
+  })
+})
+
+test("pairing: a repeat pairing warns that car codes are wiped, a slug mismatch blocks Save, the VIN mismatch text", async () => {
+  const view = pairedView({ control_on: true, paired: { ...(pairedView().paired as object), vin_matches: false } })
+  await render((method, url) => {
+    if (url === "/api/carlink" && method === "GET") return { body: view }
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    if (url === "/api/carlink/pair/preview") return { body: { fingerprint: SM2_FP, kid: "cccccccccccccccc", vin_h: null } }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    assert.match(dom.text(), /The Pi's car key is for a different car; pair again/)
+    assert.match(dom.text(), /Control is off/)
+    await dom.click(dom.button("Pair again"))
+    assert.match(dom.text(), /every car code \(and the car-code switch\)/)
+    assert.match(dom.text(), /a running auto-relock is dropped/)
+    await dom.type("Broker URL", "mqtts://sm.example.com:443")
+    await dom.type("User name", "carlink-c1-0123abcd")
+    await dom.type("Password", "pw")
+    await dom.type("Car", "c2")
+    await dom.type("Certificate pin", "AB:cd ".repeat(16))
+    await dom.type("Sentry Mate key", "smk1:new")
+    const box = (text: string) => [...dom.container.querySelectorAll("label")]
+      .find((label) => label.textContent === text)!.querySelector("input") as unknown as HTMLInputElement
+    await dom.click(box("This matches the fingerprint Sentry Mate shows"))
+    await dom.click(box("Replace the Sentry Mate this Pi trusts"))
+    assert.match(dom.text(), /The car does not match the user name/)
+    assert.equal(dom.button("Save").disabled, true)
+    await dom.type("Car", "c1")
+    assert.doesNotMatch(dom.text(), /The car does not match the user name/)
+    assert.equal(dom.button("Save").disabled, false, "any pin format is left to the Pi")
+  })
+})
+
+test("no BLE car key: the page says control is off with the no-key text, never 'a different car'", async () => {
+  const view = pairedView({ control_on: true, paired: { ...(pairedView().paired as object), vin_matches: false, ble_key: false } })
+  await render((method, url) => {
+    if (url === "/api/carlink" && method === "GET") return { body: view }
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    assert.match(dom.text(), /The Pi has no BLE car key; set one up for this car/)
+    assert.match(dom.text(), /Control is off/)
+    assert.doesNotMatch(dom.text(), /for a different car/)
   })
 })

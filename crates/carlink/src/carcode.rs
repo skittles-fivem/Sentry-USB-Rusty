@@ -102,9 +102,11 @@ pub struct SlotUse {
 }
 
 impl SlotUse {
-    fn prune(&mut self, now_ms: u64) {
-        // A time ahead of `now` (the clock went back) stays counted; one more
-        // than a window ahead counts from now (SPEC-Q41), and so does a lock.
+    /// The clock-step clamp (B.5 rule 4, I.4): a failure stamped more than its
+    /// 15-min window after `now` is re-stamped to `now`, and a lock ending after
+    /// `now + 15 min` is cut to that. `last_step` never moves back (that would
+    /// allow a replay): the slot refuses codes until the clock reaches it again.
+    fn clamp(&mut self, now_ms: u64) {
         for t in &mut self.fails {
             if *t > now_ms.saturating_add(FAIL_WINDOW_MS) {
                 *t = now_ms;
@@ -112,10 +114,6 @@ impl SlotUse {
         }
         if let Some(u) = &mut self.locked_until {
             *u = (*u).min(now_ms.saturating_add(LOCK_MS));
-        }
-        self.fails.retain(|&t| t > now_ms || now_ms - t < FAIL_WINDOW_MS);
-        if self.locked_until.is_some_and(|u| u <= now_ms) {
-            self.locked_until = None;
         }
     }
 
@@ -179,18 +177,18 @@ impl CcOutcome {
 // SPEC-Q38: a success does not clear earlier failures.
 pub fn verify(slot: Option<&Slot>, usage: &mut SlotUse, code: &str, now_ms: u64) -> (CcOutcome, bool) {
     let Some(slot) = slot else { return (CcOutcome::Wrong, false) };
-    usage.prune(now_ms);
+    usage.clamp(now_ms);
     if usage.is_locked(now_ms) {
         return (CcOutcome::Locked, false);
     }
-    let fresh = |s: u64| usage.last_step.is_none_or(|l| s > l);
+    // Every candidate is computed and compared in constant time with no early
+    // exit; the greatest matching step above `last_step` wins (B.5).
+    let well_formed = encoding::is_cc_code(code);
     let mut hit = None;
-    if encoding::is_cc_code(code) {
-        // Every candidate is computed, so the time taken does not depend on which matched.
-        for s in candidate_steps(now_ms) {
-            if ct_eq(totp(slot.secret(), s).as_bytes(), code.as_bytes()) && fresh(s) && hit.is_none() {
-                hit = Some(s);
-            }
+    for s in candidate_steps(now_ms) {
+        let matches = ct_eq(totp(slot.secret(), s).as_bytes(), code.as_bytes());
+        if matches && well_formed && usage.last_step.is_none_or(|l| s > l) {
+            hit = Some(s);
         }
     }
     match hit {
@@ -199,6 +197,8 @@ pub fn verify(slot: Option<&Slot>, usage: &mut SlotUse, code: &str, now_ms: u64)
             (CcOutcome::Ok { step }, false)
         }
         None => {
+            // A failure exactly 15 min old no longer counts.
+            usage.fails.retain(|&t| t.saturating_add(FAIL_WINDOW_MS) > now_ms);
             usage.fails.push(now_ms);
             let newly = usage.fails.len() >= FAIL_LIMIT;
             if newly {
@@ -207,6 +207,40 @@ pub fn verify(slot: Option<&Slot>, usage: &mut SlotUse, code: &str, now_ms: u64)
             }
             (CcOutcome::Wrong, newly)
         }
+    }
+}
+
+/// The D.2 `cc` presence rule (B.5): what to do about `cc` once the tier is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CcRule {
+    /// `cc` on a tier below 2: `bad_args`.
+    BadArgs,
+    /// Tier 2 with `cc`: verified, whatever the Pi's switch says.
+    Verify,
+    /// Tier 2 without `cc` while the Pi's switch is on: `car_code_needed`.
+    Needed,
+    /// No car code checked.
+    None,
+}
+
+impl CcRule {
+    pub fn word(self) -> &'static str {
+        match self {
+            CcRule::BadArgs => "bad_args",
+            CcRule::Verify => "verify",
+            CcRule::Needed => "car_code_needed",
+            CcRule::None => "none",
+        }
+    }
+}
+
+pub fn cc_rule(tier: u8, cc_present: bool, switch_on: bool) -> CcRule {
+    match (tier >= 2, cc_present, switch_on) {
+        (false, true, _) => CcRule::BadArgs,
+        (false, false, _) => CcRule::None,
+        (true, true, _) => CcRule::Verify,
+        (true, false, true) => CcRule::Needed,
+        (true, false, false) => CcRule::None,
     }
 }
 

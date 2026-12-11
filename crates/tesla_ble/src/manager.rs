@@ -254,11 +254,17 @@ impl std::fmt::Display for StatusOnlyError {
 impl std::error::Error for StatusOnlyError {}
 
 /// MessageFault codes that mean the car did not run the command and a resend
-/// can work (SPEC-Q66): BUSY 1, TIMEOUT 2, INVALID_SIGNATURE 5,
-/// INVALID_TOKEN_OR_COUNTER 6, INTERNAL 11, INCORRECT_EPOCH 15, TIME_EXPIRED 17,
+/// can work (I.5 "not run"): BUSY 1, INVALID_SIGNATURE 5,
+/// INVALID_TOKEN_OR_COUNTER 6, INCORRECT_EPOCH 15, TIME_EXPIRED 17,
 /// REPEATED_COUNTER 26.
 fn fault_not_executed(fault: u32) -> bool {
-    matches!(fault, 1 | 2 | 5 | 6 | 11 | 15 | 17 | 26)
+    matches!(fault, 1 | 5 | 6 | 15 | 17 | 26)
+}
+
+/// MessageFault codes that are "sent, no usable answer" (I.5): TIMEOUT 2 and
+/// INTERNAL 11 (the router may have handed the command on).
+fn fault_no_usable_answer(fault: u32) -> bool {
+    matches!(fault, 2 | 11)
 }
 
 /// `fault <n>: <MESSAGEFAULT_* name>`.
@@ -307,6 +313,8 @@ fn once_outcome(domain: Domain, result: &Result<QueryOutcome>) -> SendOutcome {
     if let Some(VehicleFault(f)) = e.downcast_ref::<VehicleFault>() {
         return if fault_not_executed(*f) {
             SendOutcome::NotExecuted(fault_text(*f))
+        } else if fault_no_usable_answer(*f) {
+            SendOutcome::Unknown { why: UnknownWhy::Unreadable, msg: fault_text(*f) }
         } else {
             SendOutcome::Replied(CarReply::Refused(fault_text(*f)))
         };
@@ -474,6 +482,12 @@ enum Command {
     SignedOnce {
         domain: Domain,
         inner: Vec<u8>,
+        guard: SendGuard,
+        reply: oneshot::Sender<SendOutcome>,
+    },
+    /// Car control: one key add's unsigned key-card request (E.3 `key-add`).
+    TapOnce {
+        frame: Vec<u8>,
         guard: SendGuard,
         reply: oneshot::Sender<SendOutcome>,
     },
@@ -736,6 +750,18 @@ impl PersistentSession {
             .await
             .is_err()
         {
+            return SendOutcome::NotSent(NotSent::Connect("BLE session task has stopped".into()));
+        }
+        rx.await.unwrap_or_else(|_| SendOutcome::NotSent(NotSent::Connect("BLE session task dropped the reply".into())))
+    }
+
+    /// Car control: write a key add's unsigned key-card request once (E.3
+    /// `key-add`, `key-temporary`). No session, no signature: the car shows the
+    /// request and applies it only after a key-card tap. `guard` is checked
+    /// before connecting and right before the write; nothing is resent here.
+    pub async fn send_tap_once(&self, frame: Vec<u8>, guard: SendGuard) -> SendOutcome {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(Command::TapOnce { frame, guard, reply: tx }).await.is_err() {
             return SendOutcome::NotSent(NotSent::Connect("BLE session task has stopped".into()));
         }
         rx.await.unwrap_or_else(|_| SendOutcome::NotSent(NotSent::Connect("BLE session task dropped the reply".into())))
@@ -1306,6 +1332,9 @@ async fn run_session_task(
                     note_successful_query(&mut state, started.elapsed().as_millis());
                 }
                 let _ = reply.send(outcome);
+            }
+            Command::TapOnce { frame, guard, reply } => {
+                let _ = reply.send(handle_tap_once(&mut state, &frame, &guard).await);
             }
             Command::Whitelist { reply } => {
                 let result = handle_whitelist(&mut state).await;
@@ -2251,6 +2280,36 @@ async fn handle_signed_once(
     let outcome = once_outcome(domain, &result);
     info!("PersistentSession: carlink send to {domain:?} -> {outcome:?}");
     outcome
+}
+
+/// [`Command::TapOnce`] handler: connect, check the guard, write the frame
+/// once. Unlike pairing ([`handle_add_key`]) this never touches the car-key
+/// trust or the domain sessions: the key added is someone else's.
+async fn handle_tap_once(state: &mut SessionState, frame: &[u8], guard: &SendGuard) -> SendOutcome {
+    if let Err(ns) = guard_check(crate::carlink::lease::mono_ms(), guard) {
+        return SendOutcome::NotSent(ns);
+    }
+    if let Err(e) = ensure_connected(state).await {
+        let msg = crate::carlink::lease::one_line(&format!("{e:#}"));
+        handle_transport_error_if_any::<()>(state, &Err(e)).await;
+        return SendOutcome::NotSent(NotSent::Connect(msg));
+    }
+    if let Err(ns) = guard_check(crate::carlink::lease::mono_ms(), guard) {
+        return SendOutcome::NotSent(ns);
+    }
+    let Some(conn) = state.conn.as_mut() else {
+        return SendOutcome::NotSent(NotSent::Connect("no connection".into()));
+    };
+    info!("carlink key-card request: TX {} bytes", frame.len());
+    match conn.write_frame(frame).await {
+        Ok(()) => SendOutcome::WaitingForTap,
+        Err(e) => {
+            let msg = crate::carlink::lease::one_line(&format!("{e:#}"));
+            let r: Result<()> = Err(e);
+            handle_transport_error_if_any(state, &r).await;
+            SendOutcome::Unknown { why: crate::carlink::lease::UnknownWhy::Transport, msg }
+        }
+    }
 }
 
 /// [`Command::Whitelist`] handler.
@@ -3300,9 +3359,18 @@ mod carlink_tests {
             SendOutcome::Unknown { why: UnknownWhy::Unreadable, msg: "the car's VehicleSecurity reply could not be decoded".into() }
         );
         assert!(matches!(once_outcome(d, &Ok(QueryOutcome::OperationWait)), SendOutcome::NotExecuted(_)));
-        for f in [1u32, 2, 5, 6, 11, 15, 17, 26] {
+        for f in [1u32, 5, 6, 15, 17, 26] {
             assert!(matches!(once_outcome(d, &err(anyhow::Error::new(VehicleFault(f)))), SendOutcome::NotExecuted(_)), "{f}");
         }
+        // I.5: TIMEOUT and INTERNAL are "no usable answer" (may have run).
+        assert_eq!(
+            once_outcome(d, &err(anyhow::Error::new(VehicleFault(2)))),
+            SendOutcome::Unknown { why: UnknownWhy::Unreadable, msg: "fault 2: MESSAGEFAULT_ERROR_TIMEOUT".into() }
+        );
+        assert!(matches!(
+            once_outcome(d, &err(anyhow::Error::new(VehicleFault(11)))),
+            SendOutcome::Unknown { why: UnknownWhy::Unreadable, ref msg } if msg.starts_with("fault 11:")
+        ));
         assert_eq!(
             once_outcome(d, &err(anyhow::Error::new(VehicleFault(7)).context("x"))),
             SendOutcome::Replied(CarReply::Refused("fault 7: MESSAGEFAULT_ERROR_INSUFFICIENT_PRIVILEGES".into()))

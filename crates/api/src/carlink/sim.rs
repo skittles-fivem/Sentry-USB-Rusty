@@ -41,7 +41,7 @@ pub(crate) struct CarState {
     pub lock: LockState,
     pub closures: Closures,
     pub shift: Option<ShiftFull>,
-    pub speed: Option<i64>,
+    pub speed: Option<f64>,
     pub charge: ChargeSnap,
     pub climate: ClimateSnap,
     pub closures_gvd: ClosuresSnap,
@@ -50,6 +50,8 @@ pub(crate) struct CarState {
     /// Fail the next n BCS reads / drive reads / any GVD read.
     pub bcs_fail: u32,
     pub drive_fail: u32,
+    /// Fail the next n non-drive GVD reads.
+    pub read_fail: u32,
     pub lease_fail: bool,
 }
 
@@ -73,7 +75,7 @@ impl Default for CarState {
                 tonneau: c,
             },
             shift: Some(ShiftFull::P),
-            speed: Some(0),
+            speed: Some(0.0),
             charge: ChargeSnap {
                 charging_state: Some(ChargingState::Stopped),
                 limit_soc: Some(80),
@@ -113,6 +115,7 @@ impl Default for CarState {
             whitelist: Vec::new(),
             bcs_fail: 0,
             drive_fail: 0,
+            read_fail: 0,
             lease_fail: false,
         }
     }
@@ -287,6 +290,9 @@ impl SimLease {
                 } else if what == ReadWhat::Drive && st.drive_fail > 0 {
                     st.drive_fail -= 1;
                     Reply::Err { kind: ErrKind::Unreadable, msg: "bad reply".into() }
+                } else if what != ReadWhat::Drive && st.read_fail > 0 {
+                    st.read_fail -= 1;
+                    Reply::Err { kind: ErrKind::Unreadable, msg: "bad reply".into() }
                 } else {
                     Reply::Read(match what {
                         ReadWhat::Drive => Snap::Drive(DriveSnap { shift: st.shift, speed: st.speed }),
@@ -313,7 +319,7 @@ impl SimLease {
                 ev.cmd = cmd.clone();
                 ev.not_after = Some(not_after);
                 if let Some(c) = &cmd
-                    && let Err(e) = c.check_not_own_key(&inner.own).and_then(|()| c.build().map(|_| ()))
+                    && let Err(e) = c.check_not_own_key(&inner.own).and_then(|()| c.validate())
                 {
                     return self.finish(ev, Reply::Err { kind: ErrKind::Invalid, msg: e.to_string() });
                 }

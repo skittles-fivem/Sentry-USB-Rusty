@@ -599,56 +599,87 @@ pub struct Vehicle {
     pub bcs: Option<Bcs>,
 }
 
-/// Heating method (S.3 `how`).
-// SPEC-Q11: the Pi branch's methods are manual/climate/max; the spec's names are used.
+/// The warm-up's heating method (S.3 `how`): manual battery preconditioning,
+/// cabin climate, or Max preconditioning (v1.2, Q11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
-    Battery,
+    Manual,
     Climate,
-    Defrost,
+    Max,
 }
 
 impl How {
     pub fn as_str(self) -> &'static str {
         match self {
-            How::Battery => "battery",
+            How::Manual => "manual",
             How::Climate => "climate",
-            How::Defrost => "defrost",
+            How::Max => "max",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        [How::Battery, How::Climate, How::Defrost].into_iter().find(|h| h.as_str() == s)
+        [How::Manual, How::Climate, How::Max].into_iter().find(|h| h.as_str() == s)
     }
 }
 
+/// S.5 `warmup.state` (v1.2, Q13: the Pi's 11 states).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarmupState {
     Off,
+    NotConfigured,
+    NoData,
+    Unplugged,
+    NotInPark,
+    OutsideWindow,
     Waiting,
     Heating,
+    Cooldown,
+    Done,
+    Error,
 }
 
 impl WarmupState {
+    pub const ALL: [WarmupState; 11] = [
+        WarmupState::Off,
+        WarmupState::NotConfigured,
+        WarmupState::NoData,
+        WarmupState::Unplugged,
+        WarmupState::NotInPark,
+        WarmupState::OutsideWindow,
+        WarmupState::Waiting,
+        WarmupState::Heating,
+        WarmupState::Cooldown,
+        WarmupState::Done,
+        WarmupState::Error,
+    ];
     pub fn as_str(self) -> &'static str {
         match self {
             WarmupState::Off => "off",
+            WarmupState::NotConfigured => "not_configured",
+            WarmupState::NoData => "no_data",
+            WarmupState::Unplugged => "unplugged",
+            WarmupState::NotInPark => "not_in_park",
+            WarmupState::OutsideWindow => "outside_window",
             WarmupState::Waiting => "waiting",
             WarmupState::Heating => "heating",
+            WarmupState::Cooldown => "cooldown",
+            WarmupState::Done => "done",
+            WarmupState::Error => "error",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        [WarmupState::Off, WarmupState::Waiting, WarmupState::Heating].into_iter().find(|h| h.as_str() == s)
+        Self::ALL.into_iter().find(|h| h.as_str() == s)
     }
 }
 
 /// S.5 live warm-up status.
-// SPEC-Q13: the Pi branch has 11 warm-up states; they are folded into these three.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarmupLive {
     pub state: WarmupState,
     pub test: bool,
-    /// Present only while heating.
+    /// Required while heating, absent otherwise.
     pub how: Option<How>,
+    /// The error text (≤ 200 scalar values), only with `state` `error`.
+    pub msg: Option<String>,
     pub pack_min_dc: Option<i32>,
     pub pack_max_dc: Option<i32>,
     pub in_window: bool,
@@ -694,6 +725,8 @@ pub struct Status {
     pub sched_ver: Option<u64>,
     pub version: String,
     pub log_n: u64,
+    /// The auto-relock delay in seconds (30..=300), when the Pi relocks (D.7).
+    pub relock_s: Option<u64>,
 }
 
 impl Status {
@@ -746,6 +779,18 @@ impl Status {
             if w.how.is_some() != (w.state == WarmupState::Heating) {
                 return Err(Rule("warmup.how only while heating"));
             }
+            if w.msg.is_some() && w.state != WarmupState::Error {
+                return Err(Rule("warmup.msg only with error"));
+            }
+            if w.msg.as_deref().is_some_and(|m| m.chars().count() > MSG_MAX) {
+                return Err(Range("warmup.msg"));
+            }
+        }
+        if self.relock_s.is_some_and(|r| !(30..=300).contains(&r)) {
+            return Err(Range("relock_s"));
+        }
+        if self.busy.as_ref().is_some_and(|b| b.verb.is_empty()) {
+            return Err(Field("busy.verb"));
         }
         Ok(())
     }
@@ -821,6 +866,9 @@ impl Status {
             if let Some(h) = w.how {
                 wo.push_str("how", h.as_str());
             }
+            if let Some(m) = &w.msg {
+                wo.push_str("msg", m);
+            }
             if let Some(t) = w.pack_min_dc {
                 wo.push_int("pack_min_dc", i64::from(t));
             }
@@ -842,6 +890,9 @@ impl Status {
         }
         o.push_str("version", &self.version);
         o.push_u64("log_n", self.log_n);
+        if let Some(r) = self.relock_s {
+            o.push_u64("relock_s", r);
+        }
         Ok(o)
     }
 
@@ -891,6 +942,7 @@ impl Status {
                     state: WarmupState::parse(w.str("state")?).ok_or(Field("warmup.state"))?,
                     test: w.bool("test")?,
                     how: w.opt_str("how")?.map(|h| How::parse(h).ok_or(Field("warmup.how"))).transpose()?,
+                    msg: w.opt_str("msg")?.map(str::to_string),
                     pack_min_dc: dc("pack_min_dc")?,
                     pack_max_dc: dc("pack_max_dc")?,
                     in_window: w.bool("in_window")?,
@@ -933,6 +985,7 @@ impl Status {
             sched_ver: f.opt_u64("sched_ver")?,
             version: f.str("version")?.to_string(),
             log_n: f.u64("log_n")?,
+            relock_s: f.opt_u64("relock_s")?,
         };
         s.validate()?;
         Ok(s)
@@ -1023,6 +1076,7 @@ pub enum KillWhat {
     MasterOff,
     QueueDropped,
     Cancel,
+    Unpaired,
 }
 
 impl KillWhat {
@@ -1031,18 +1085,26 @@ impl KillWhat {
             KillWhat::MasterOff => "master_off",
             KillWhat::QueueDropped => "queue_dropped",
             KillWhat::Cancel => "cancel",
+            KillWhat::Unpaired => "unpaired",
         }
     }
     fn parse(s: &str) -> Option<Self> {
-        [KillWhat::MasterOff, KillWhat::QueueDropped, KillWhat::Cancel].into_iter().find(|x| x.as_str() == s)
+        [KillWhat::MasterOff, KillWhat::QueueDropped, KillWhat::Cancel, KillWhat::Unpaired]
+            .into_iter()
+            .find(|x| x.as_str() == s)
     }
 }
+
+/// `kill` lists at most this many ids; the rest are counted in `more` (D.8).
+pub const KILL_IDS_MAX: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairWhat {
     Paired,
     Unpaired,
     PiKeyNew,
+    /// The I.1 local reset.
+    Reset,
 }
 
 impl PairWhat {
@@ -1051,10 +1113,53 @@ impl PairWhat {
             PairWhat::Paired => "paired",
             PairWhat::Unpaired => "unpaired",
             PairWhat::PiKeyNew => "pi_key_new",
+            PairWhat::Reset => "reset",
         }
     }
     fn parse(s: &str) -> Option<Self> {
-        [PairWhat::Paired, PairWhat::Unpaired, PairWhat::PiKeyNew].into_iter().find(|x| x.as_str() == s)
+        [PairWhat::Paired, PairWhat::Unpaired, PairWhat::PiKeyNew, PairWhat::Reset].into_iter().find(|x| x.as_str() == s)
+    }
+}
+
+/// Why an auto-relock watch ran (D.8 `relock` `why`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelockWhy {
+    /// After an `unlock` when no door opened.
+    NoDoor,
+    /// After a `remote-start` nobody drove.
+    RemoteStart,
+}
+
+impl RelockWhy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RelockWhy::NoDoor => "no_door",
+            RelockWhy::RemoteStart => "remote_start",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        [RelockWhy::NoDoor, RelockWhy::RemoteStart].into_iter().find(|x| x.as_str() == s)
+    }
+}
+
+/// Why a relock watch ended without locking (D.8 `relock` `dropped`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelockDropped {
+    MasterOff,
+    Unpaired,
+    Restart,
+}
+
+impl RelockDropped {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RelockDropped::MasterOff => "master_off",
+            RelockDropped::Unpaired => "unpaired",
+            RelockDropped::Restart => "restart",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        [RelockDropped::MasterOff, RelockDropped::Unpaired, RelockDropped::Restart].into_iter().find(|x| x.as_str() == s)
     }
 }
 
@@ -1106,10 +1211,12 @@ pub enum LogKind {
     // SPEC-Q28: `items_changed` lists added, changed and removed ids.
     Sched { ver: u64, origin: Origin, items_changed: Vec<String> },
     Dropped { count: u64, from_ms: u64, to_ms: u64, reasons: Vec<(String, u64)> },
-    Kill { what: KillWhat, ids: Vec<Ulid> },
+    /// `ids` at most [`KILL_IDS_MAX`]; `more` (≥ 1) counts the ones not listed.
+    Kill { what: KillWhat, ids: Vec<Ulid>, more: u64 },
     Pair { what: PairWhat, sm_kid: Option<String>, pi_kid: Option<String> },
     Rotate { old_kid: String, new_kid: String, id: Ulid },
-    Relock { id: Ulid, status: ResStatus, code: String },
+    /// `dropped` only on a `failed` entry for a watch that ended without locking.
+    Relock { id: Ulid, why: RelockWhy, status: ResStatus, code: String, attempts: u64, dropped: Option<RelockDropped> },
     CarCode { what: CarCodeWhat, slot: Option<String> },
     Boot { version: String },
 }
@@ -1161,10 +1268,13 @@ impl LogKind {
                 }
                 o.push("reasons", Value::Obj(r));
             }
-            LogKind::Kill { what, ids } => {
+            LogKind::Kill { what, ids, more } => {
                 o.push_str("what", what.as_str());
                 if !ids.is_empty() {
                     o.push("ids", Value::Arr(ids.iter().map(|i| Value::Str(i.to_string())).collect()));
+                }
+                if *more > 0 {
+                    o.push_u64("more", *more);
                 }
             }
             LogKind::Pair { what, sm_kid, pi_kid } => {
@@ -1181,10 +1291,15 @@ impl LogKind {
                 o.push_str("new_kid", new_kid);
                 o.push_str("id", id.as_str());
             }
-            LogKind::Relock { id, status, code } => {
+            LogKind::Relock { id, why, status, code, attempts, dropped } => {
                 o.push_str("id", id.as_str());
+                o.push_str("why", why.as_str());
                 o.push_str("status", status.as_str());
                 o.push_str("code", code);
+                o.push_u64("attempts", *attempts);
+                if let Some(d) = dropped {
+                    o.push_str("dropped", d.as_str());
+                }
             }
             LogKind::CarCode { what, slot } => {
                 o.push_str("what", what.as_str());
@@ -1237,6 +1352,7 @@ impl LogKind {
             "kill" => LogKind::Kill {
                 what: KillWhat::parse(f.str("what")?).ok_or(Field("what"))?,
                 ids: ids("ids")?,
+                more: f.opt_u64("more")?.unwrap_or(0),
             },
             "pair" => LogKind::Pair {
                 what: PairWhat::parse(f.str("what")?).ok_or(Field("what"))?,
@@ -1248,7 +1364,14 @@ impl LogKind {
                 new_kid: f.str("new_kid")?.to_string(),
                 id: f.ulid("id")?,
             },
-            "relock" => LogKind::Relock { id: f.ulid("id")?, status: status("status")?, code: f.str("code")?.to_string() },
+            "relock" => LogKind::Relock {
+                id: f.ulid("id")?,
+                why: RelockWhy::parse(f.str("why")?).ok_or(Field("why"))?,
+                status: status("status")?,
+                code: f.str("code")?.to_string(),
+                attempts: f.u64("attempts")?,
+                dropped: f.opt_str("dropped")?.map(|d| RelockDropped::parse(d).ok_or(Field("dropped"))).transpose()?,
+            },
             "car_code" => LogKind::CarCode {
                 what: CarCodeWhat::parse(f.str("what")?).ok_or(Field("what"))?,
                 slot: f.opt_str("slot")?.map(str::to_string),
@@ -1408,20 +1531,27 @@ pub enum ItemBody {
         off_peak: DepartureMode,
         off_peak_end: u16,
     },
-    // SPEC-Q2..Q8: battery-heat fields are the spec's v1 reading, not yet the Pi branch's.
+    /// S.3 v1.2 (Q2..Q8, the Pi's model): a start time, optionally capped by
+    /// `max_minutes`, optional per-day `times`, optional pack temperatures.
     BatteryHeat {
         name: Option<String>,
         days: u8,
         start: u16,
-        end: u16,
-        how: How,
+        max_minutes: Option<u16>,
+        one_time: bool,
+        /// Per-day start times, Sunday first; `None` = no `times` key.
+        times: Option<[Option<u16>; 7]>,
+        target_dc: Option<i32>,
+        start_below_dc: Option<i32>,
         enabled: bool,
     },
-    // SPEC-Q9..Q11: warm-up fields are the spec's v1 reading, not yet the Pi branch's.
+    /// S.3 v1.2 (Q9..Q11): all three temperatures are kept whatever the mode.
     Warmup {
         on: bool,
-        below_dc: i32,
-        stop_dc: i32,
+        mode: WarmupMode,
+        low_dc: i32,
+        high_dc: i32,
+        target_dc: i32,
         how: How,
         start: u16,
         end: u16,
@@ -1429,14 +1559,34 @@ pub enum ItemBody {
     },
 }
 
-/// Largest schedule name in scalar values.
-// SPEC-Q8: the Pi branch allows 40; the spec's 32 is enforced until answered.
-pub const NAME_MAX: usize = 32;
+/// The warm-up's mode (S.3): keep the pack in a range, or warm it once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmupMode {
+    Range,
+    Once,
+}
+
+impl WarmupMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WarmupMode::Range => "range",
+            WarmupMode::Once => "once",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        [WarmupMode::Range, WarmupMode::Once].into_iter().find(|x| x.as_str() == s)
+    }
+}
+
+/// `days` bit names, bit 0 = Sunday (S.3 `times` keys).
+pub const DAY_NAMES: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+/// Largest schedule name in scalar values (B.1a "Names", v1.2).
+pub const NAME_MAX: usize = 40;
 /// Most items in one `sched` message (S.2).
 pub const SCHED_ITEMS_MAX: usize = 64;
-/// Most `battery_heat` items (S.2).
-// SPEC-Q7: the Pi branch allows 20.
-pub const BATTERY_HEAT_MAX: usize = 16;
+/// Most `battery_heat` items (S.2, v1.2).
+pub const BATTERY_HEAT_MAX: usize = 20;
 
 const MINUTE_MAX: i64 = 1439;
 
@@ -1477,79 +1627,17 @@ impl ItemBody {
         )
     }
 
-    /// The S.3 field rules.
+    /// The S.3 rules of a body (the same rules as
+    /// [`crate::registry::validate_item_fields`], on the typed form).
     pub fn validate(&self) -> Result<(), PayloadError> {
-        let minute = |v: u16, k| in_range(i64::from(v), 0, MINUTE_MAX, k).map(|_| ());
-        // SPEC-Q19: days 0 (a one-time car schedule) is refused here as S.3 says.
-        let days = |d: u8| in_range(i64::from(d), 1, 127, "days").map(|_| ());
-        let name = |n: &Option<String>| -> Result<(), PayloadError> {
-            match n {
-                Some(n) => match encoding::check_name(n, NAME_MAX) {
-                    Ok(nfc) if nfc == *n => Ok(()),
-                    _ => Err(Field("name")),
-                },
-                None => Ok(()),
-            }
-        };
-        let latlon = |lat: i64, lon: i64| -> Result<(), PayloadError> {
-            in_range(lat, -90_000_000, 90_000_000, "lat")?;
-            in_range(lon, -180_000_000, 180_000_000, "lon")?;
-            Ok(())
-        };
-        match self {
-            ItemBody::Charge { name: n, days: d, start, end, lat, lon, .. } => {
-                name(n)?;
-                days(*d)?;
-                if start.is_none() && end.is_none() {
-                    return Err(Rule("charge needs start or end"));
-                }
-                if let Some(s) = start {
-                    minute(*s, "start")?;
-                }
-                if let Some(e) = end {
-                    minute(*e, "end")?;
-                }
-                if start.is_some() && start == end {
-                    return Err(Rule("start equals end"));
-                }
-                latlon(*lat, *lon)
-            }
-            ItemBody::Precond { name: n, days: d, precondition_time, lat, lon, .. } => {
-                name(n)?;
-                days(*d)?;
-                minute(*precondition_time, "precondition_time")?;
-                latlon(*lat, *lon)
-            }
-            ItemBody::LegacyCharge { minutes, .. } => minute(*minutes, "minutes"),
-            ItemBody::LegacyDeparture { minutes, off_peak_end, .. } => {
-                minute(*minutes, "minutes")?;
-                minute(*off_peak_end, "off_peak_end")
-            }
-            ItemBody::BatteryHeat { name: n, days: d, start, end, .. } => {
-                name(n)?;
-                days(*d)?;
-                minute(*start, "start")?;
-                minute(*end, "end")?;
-                if start == end {
-                    return Err(Rule("start equals end"));
-                }
-                Ok(())
-            }
-            ItemBody::Warmup { below_dc, stop_dc, start, end, days: d, .. } => {
-                // SPEC-Q10: ranges and the 1.0 °C gap are the spec's, in deci-°C.
-                in_range(i64::from(*below_dc), -300, 100, "below_dc")?;
-                in_range(i64::from(*stop_dc), -200, 250, "stop_dc")?;
-                if *stop_dc < below_dc + 10 {
-                    return Err(Rule("stop_dc must be at least below_dc + 10"));
-                }
-                minute(*start, "start")?;
-                minute(*end, "end")?;
-                if start == end {
-                    return Err(Rule("start equals end"));
-                }
-                days(*d)
-            }
-        }
+        crate::registry::validate_item_fields(self.type_name(), &self.to_fields(), &[]).map_err(|e| Rule(e.why()))
+    }
+
+    /// The type's fields as an object (the S.3 keys, no `id`/`type`/…).
+    pub fn to_fields(&self) -> Obj {
+        let mut o = Obj::new();
+        self.write(&mut o);
+        o
     }
 
     fn write(&self, o: &mut Obj) {
@@ -1593,18 +1681,37 @@ impl ItemBody {
                 o.push_str("off_peak", off_peak.as_str());
                 o.push_int("off_peak_end", i64::from(*off_peak_end));
             }
-            ItemBody::BatteryHeat { name: n, days, start, end, how, enabled } => {
+            ItemBody::BatteryHeat { name: n, days, start, max_minutes, one_time, times, target_dc, start_below_dc, enabled } => {
                 name(o, n);
                 o.push_int("days", i64::from(*days));
                 o.push_int("start", i64::from(*start));
-                o.push_int("end", i64::from(*end));
-                o.push_str("how", how.as_str());
+                if let Some(m) = max_minutes {
+                    o.push_int("max_minutes", i64::from(*m));
+                }
+                o.push_bool("one_time", *one_time);
+                if let Some(t) = times {
+                    let mut to = Obj::new();
+                    for (d, v) in DAY_NAMES.iter().zip(t) {
+                        if let Some(v) = v {
+                            to.push_int(d, i64::from(*v));
+                        }
+                    }
+                    o.push("times", Value::Obj(to));
+                }
+                if let Some(t) = target_dc {
+                    o.push_int("target_dc", i64::from(*t));
+                }
+                if let Some(t) = start_below_dc {
+                    o.push_int("start_below_dc", i64::from(*t));
+                }
                 o.push_bool("enabled", *enabled);
             }
-            ItemBody::Warmup { on, below_dc, stop_dc, how, start, end, days } => {
+            ItemBody::Warmup { on, mode, low_dc, high_dc, target_dc, how, start, end, days } => {
                 o.push_bool("on", *on);
-                o.push_int("below_dc", i64::from(*below_dc));
-                o.push_int("stop_dc", i64::from(*stop_dc));
+                o.push_str("mode", mode.as_str());
+                o.push_int("low_dc", i64::from(*low_dc));
+                o.push_int("high_dc", i64::from(*high_dc));
+                o.push_int("target_dc", i64::from(*target_dc));
                 o.push_str("how", how.as_str());
                 o.push_int("start", i64::from(*start));
                 o.push_int("end", i64::from(*end));
@@ -1613,7 +1720,10 @@ impl ItemBody {
         }
     }
 
-    fn read(type_name: &str, f: &F<'_>) -> Result<ItemBody, PayloadError> {
+    /// The typed body of an object whose fields passed
+    /// [`crate::registry::validate_item_fields`] for `type_name`.
+    pub(crate) fn read(type_name: &str, o: &Obj) -> Result<ItemBody, PayloadError> {
+        let f = F(o);
         let minute = |k: &'static str| -> Result<u16, PayloadError> {
             u16::try_from(in_range(f.i64(k)?, 0, MINUTE_MAX, k)?).map_err(|_| Range(k))
         };
@@ -1625,6 +1735,7 @@ impl ItemBody {
         let how = || How::parse(f.str("how")?).ok_or(Field("how"));
         let mode = |k| DepartureMode::parse(f.str(k)?).ok_or(Field(k));
         let dc = |k| -> Result<i32, PayloadError> { i32::try_from(f.i64(k)?).map_err(|_| Range(k)) };
+        let opt_dc = |k| -> Result<Option<i32>, PayloadError> { f.opt_i64(k)?.map(|v| i32::try_from(v).map_err(|_| Range(k))).transpose() };
         let body = match type_name {
             "charge" => ItemBody::Charge {
                 name: name()?,
@@ -1653,18 +1764,37 @@ impl ItemBody {
                 off_peak: mode("off_peak")?,
                 off_peak_end: minute("off_peak_end")?,
             },
-            "battery_heat" => ItemBody::BatteryHeat {
-                name: name()?,
-                days: days()?,
-                start: minute("start")?,
-                end: minute("end")?,
-                how: how()?,
-                enabled: f.bool("enabled")?,
-            },
+            "battery_heat" => {
+                let times = match f.opt_obj("times")? {
+                    None => None,
+                    Some(t) => {
+                        let mut out = [None; 7];
+                        for (k, v) in t.iter() {
+                            let d = DAY_NAMES.iter().position(|x| *x == k).ok_or(Field("times"))?;
+                            let m = v.as_int().filter(|m| (0..=MINUTE_MAX).contains(m)).ok_or(Range("times"))?;
+                            out[d] = Some(m as u16);
+                        }
+                        Some(out)
+                    }
+                };
+                ItemBody::BatteryHeat {
+                    name: name()?,
+                    days: days()?,
+                    start: minute("start")?,
+                    max_minutes: opt_minute("max_minutes")?,
+                    one_time: f.bool("one_time")?,
+                    times,
+                    target_dc: opt_dc("target_dc")?,
+                    start_below_dc: opt_dc("start_below_dc")?,
+                    enabled: f.bool("enabled")?,
+                }
+            }
             "warmup" => ItemBody::Warmup {
                 on: f.bool("on")?,
-                below_dc: dc("below_dc")?,
-                stop_dc: dc("stop_dc")?,
+                mode: WarmupMode::parse(f.str("mode")?).ok_or(Field("mode"))?,
+                low_dc: dc("low_dc")?,
+                high_dc: dc("high_dc")?,
+                target_dc: dc("target_dc")?,
                 how: how()?,
                 start: minute("start")?,
                 end: minute("end")?,
@@ -1699,8 +1829,8 @@ pub struct Sched {
     pub origin: Origin,
     pub at_ms: u64,
     pub shared: bool,
-    // SPEC-Q32: optional until the no-IANA-name case is answered.
-    pub tz: Option<String>,
+    /// Always present (v1.2, Q32).
+    pub tz: String,
     pub car_read: Option<CarRead>,
     pub items: Vec<SchedItem>,
 }
@@ -1727,7 +1857,7 @@ impl Sched {
         for (k, v) in [("n", self.n), ("ver", self.ver), ("pi_ms", self.pi_ms), ("at_ms", self.at_ms)] {
             safe_u64(v, k)?;
         }
-        if self.tz.as_deref().is_some_and(|t| !is_tz(t)) {
+        if !is_tz(&self.tz) {
             return Err(Field("tz"));
         }
         if let Some(cr) = &self.car_read {
@@ -1762,7 +1892,7 @@ impl Sched {
             safe_u64(it.at_ms, "item.at_ms")?;
             it.body.validate()?;
             let key = (it.body.type_rank(), &it.id);
-            // ItemId's derived order is numeric for car ids and byte order for bh- ids.
+            // Within a type, ItemId's derived order is numeric (ch-, pc-, bh-).
             if prev.is_some_and(|p| p >= key) {
                 return Err(Rule("items out of S.2 order"));
             }
@@ -1784,9 +1914,7 @@ impl Sched {
         o.push_str("origin", self.origin.as_str());
         o.push_u64("at_ms", self.at_ms);
         o.push_bool("shared", self.shared);
-        if let Some(tz) = &self.tz {
-            o.push_str("tz", tz);
-        }
+        o.push_str("tz", &self.tz);
         if let Some(cr) = &self.car_read {
             let mut c = Obj::new();
             c.push_str("state", cr.state.as_str());
@@ -1823,10 +1951,13 @@ impl Sched {
         Ok(self.to_obj()?.to_bytes())
     }
 
+    /// Parse a `sched` payload: the receiver's S.2 check
+    /// ([`crate::schema::check_sched`]) first, then the typed form.
     pub fn from_bytes(bytes: &[u8]) -> Result<Sched, PayloadError> {
         let o = parse_body(bytes)?;
         let f = F(&o);
         f.v1()?;
+        crate::schema::check_sched(&o).map_err(|_| Rule("sched schema"))?;
         let car_read = match f.opt_obj("car_read")? {
             None => None,
             Some(c) => {
@@ -1850,7 +1981,7 @@ impl Sched {
                     ver: i.u64("ver")?,
                     origin: Origin::parse(i.str("origin")?).ok_or(Field("origin"))?,
                     at_ms: i.u64("at_ms")?,
-                    body: ItemBody::read(i.str("type")?, &i)?,
+                    body: ItemBody::read(i.str("type")?, io)?,
                 })
             })
             .collect::<Result<Vec<_>, PayloadError>>()?;
@@ -1864,7 +1995,7 @@ impl Sched {
             origin: Origin::parse(f.str("origin")?).ok_or(Field("origin"))?,
             at_ms: f.u64("at_ms")?,
             shared: f.bool("shared")?,
-            tz: f.opt_str("tz")?.map(str::to_string),
+            tz: f.str("tz")?.to_string(),
             car_read,
             items,
         };
@@ -2093,7 +2224,8 @@ mod tests {
             warmup: Some(WarmupLive {
                 state: WarmupState::Heating,
                 test: false,
-                how: Some(How::Battery),
+                how: Some(How::Manual),
+                msg: None,
                 pack_min_dc: Some(-82),
                 pack_max_dc: Some(-40),
                 in_window: true,
@@ -2104,6 +2236,7 @@ mod tests {
             sched_ver: Some(412),
             version: "x.y.z".into(),
             log_n: 5512,
+            relock_s: Some(60),
         }
     }
 
@@ -2165,12 +2298,29 @@ mod tests {
         assert!(!std::str::from_utf8(&line).unwrap().contains("verb"));
         assert_eq!(LogEntry::from_line(&line).unwrap(), bare);
         let kinds = vec![
-            LogKind::Sched { ver: 412, origin: Origin::Pi, items_changed: vec!["bh-1a2b3c4d".into()] },
+            LogKind::Sched { ver: 412, origin: Origin::Pi, items_changed: vec!["bh-1765380000".into()] },
             LogKind::Dropped { count: 3, from_ms: 1, to_ms: 2, reasons: vec![("bad_signature".into(), 3)] },
-            LogKind::Kill { what: KillWhat::Cancel, ids: vec![Ulid::parse(ID).unwrap()] },
+            LogKind::Kill { what: KillWhat::Cancel, ids: vec![Ulid::parse(ID).unwrap()], more: 0 },
+            LogKind::Kill { what: KillWhat::Unpaired, ids: vec![Ulid::parse(ID).unwrap()], more: 3 },
+            LogKind::Pair { what: PairWhat::Reset, sm_kid: None, pi_kid: Some("0123456789abcdef".into()) },
             LogKind::Pair { what: PairWhat::Paired, sm_kid: Some("3f9a0c1d2e4b5a69".into()), pi_kid: None },
             LogKind::Rotate { old_kid: "a".repeat(16), new_kid: "b".repeat(16), id: Ulid::parse(ID).unwrap() },
-            LogKind::Relock { id: Ulid::parse(ID).unwrap(), status: ResStatus::Done, code: "ok".into() },
+            LogKind::Relock {
+                id: Ulid::parse(ID).unwrap(),
+                why: RelockWhy::NoDoor,
+                status: ResStatus::Done,
+                code: "ok".into(),
+                attempts: 1,
+                dropped: None,
+            },
+            LogKind::Relock {
+                id: Ulid::parse(ID).unwrap(),
+                why: RelockWhy::RemoteStart,
+                status: ResStatus::Failed,
+                code: "internal".into(),
+                attempts: 0,
+                dropped: Some(RelockDropped::Restart),
+            },
             LogKind::CarCode { what: CarCodeWhat::Locked, slot: Some("cc-1a2b3c4d".into()) },
             LogKind::Boot { version: "1.2.3".into() },
         ];
@@ -2196,7 +2346,7 @@ mod tests {
             origin: Origin::Car,
             at_ms: 1_765_389_990_000,
             shared: true,
-            tz: Some("Europe/Amsterdam".into()),
+            tz: "Europe/Amsterdam".into(),
             car_read: Some(CarRead { state: CarReadState::Asleep, ok_ms: Some(1_765_386_400_000), unaddressable: 0, truncated: false }),
             items: vec![
                 it("ch-1765300000", 410, Origin::Car, ItemBody::Charge {
@@ -2209,13 +2359,27 @@ mod tests {
                 it("ld", 12, Origin::Car, ItemBody::LegacyDeparture {
                     enabled: false, minutes: 420, precond: DepartureMode::Off, off_peak: DepartureMode::Off, off_peak_end: 360,
                 }),
-                it("bh-1a2b3c4d", 405, Origin::Pi, ItemBody::BatteryHeat {
-                    name: None, days: 127, start: 300, end: 360, how: How::Battery, enabled: true,
+                it("bh-1765380000", 405, Origin::Pi, ItemBody::BatteryHeat {
+                    name: Some("Night".into()), days: 127, start: 1380, max_minutes: Some(60), one_time: false,
+                    times: Some([Some(420), None, None, None, None, None, Some(420)]), target_dc: Some(100),
+                    start_below_dc: Some(0), enabled: true,
                 }),
-                it("wu", 412, Origin::Pi, ItemBody::Warmup {
-                    on: true, below_dc: -50, stop_dc: 50, how: How::Battery, start: 240, end: 420, days: 127,
-                }),
+                it("wu", 412, Origin::Pi, warmup(-50, 50)),
             ],
+        }
+    }
+
+    fn warmup(low_dc: i32, high_dc: i32) -> ItemBody {
+        ItemBody::Warmup {
+            on: true,
+            mode: WarmupMode::Range,
+            low_dc,
+            high_dc,
+            target_dc: 156,
+            how: How::Manual,
+            start: 240,
+            end: 420,
+            days: 127,
         }
     }
 
@@ -2243,9 +2407,9 @@ mod tests {
         assert!(off_items.to_bytes().is_err());
 
         let mut gap = s.clone();
-        gap.items[4].body = ItemBody::Warmup { on: true, below_dc: -50, stop_dc: -41, how: How::Battery, start: 240, end: 420, days: 127 };
+        gap.items[4].body = warmup(-50, -24);
         assert!(gap.to_bytes().is_err());
-        gap.items[4].body = ItemBody::Warmup { on: true, below_dc: -50, stop_dc: -40, how: How::Battery, start: 240, end: 420, days: 127 };
+        gap.items[4].body = warmup(-50, -23);
         assert!(gap.to_bytes().is_ok());
 
         let mut nm = s.clone();

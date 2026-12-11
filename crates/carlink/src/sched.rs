@@ -27,6 +27,13 @@ pub fn in_window(start: u16, end: u16, days: u8, weekday: u8, minute: u16) -> bo
     }
 }
 
+/// A car schedule's `name` as the Pi publishes it (S.2 "Car field values"):
+/// every Cc, Cf, U+2028 and U+2029 removed, then cut to 40 scalar values;
+/// `None` ("Unnamed", no `name` key) when nothing or only White_Space is left.
+pub fn car_name(name: &str) -> Option<String> {
+    crate::encoding::sanitise_name(name, crate::payload::NAME_MAX)
+}
+
 /// S.2: the car's float degrees × 10^6, rounded half away from zero.
 // SPEC-Q40: the product is taken in f64 from the exact f32 value.
 pub fn micro_degrees(deg: f32) -> i64 {

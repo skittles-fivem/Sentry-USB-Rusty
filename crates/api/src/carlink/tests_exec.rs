@@ -16,7 +16,7 @@ use sentryusb_tesla_ble::carlink::cmd::{
     VehicleName, WindowMove,
 };
 use sentryusb_tesla_ble::carlink::lease::{CarReply, NotSent, SendOutcome, UnknownWhy};
-use sentryusb_tesla_ble::carlink::read::{ClosureState, LockState, ShiftFull, Sleep, WhitelistEntry};
+use sentryusb_tesla_ble::carlink::read::{ChargingState, ClosureState, LockState, ShiftFull, Sleep, WhitelistEntry};
 
 use super::core::Out;
 use super::env::{Env as _, FakeEnv};
@@ -48,6 +48,9 @@ impl T {
         let args = obj(args);
         let resolved = row.resolve(&args).unwrap_or_else(|e| panic!("{verb}: {e:?}"));
         let now = self.env.now_ms();
+        // Published at once (the tests that need it late use a fresh mark).
+        let sent = super::link::SentMark::new();
+        sent.mark(self.env.mono_ms());
         Job {
             head: sentryusb_carlink::check::Head {
                 id: Ulid::new(now, [1; 10]),
@@ -61,6 +64,7 @@ impl T {
             receipt_ms: now,
             deadline_ms: now + window_ms,
             accepted_mono: self.env.mono_ms(),
+            accepted_sent: sent,
             cancel: std::sync::Arc::clone(&self.cancel),
         }
     }
@@ -126,17 +130,19 @@ async fn asleep_climate_wakes_polls_reads_drive_then_sends() {
 #[tokio::test(start_paused = true)]
 async fn park_gate_cases() {
     // (shift, speed, user_present, expected)
-    type Case = (Option<ShiftFull>, Option<i64>, Option<bool>, (ResStatus, &'static str));
+    type Case = (Option<ShiftFull>, Option<f64>, Option<bool>, (ResStatus, &'static str));
     let cases: &[Case] = &[
-        (Some(ShiftFull::P), Some(0), Some(true), (ResStatus::Done, "ok")),
-        (Some(ShiftFull::D), Some(0), Some(false), (ResStatus::Refused, "not_in_park")),
-        (Some(ShiftFull::R), Some(0), Some(false), (ResStatus::Refused, "not_in_park")),
+        (Some(ShiftFull::P), Some(0.0), Some(true), (ResStatus::Done, "ok")),
+        (Some(ShiftFull::D), Some(0.0), Some(false), (ResStatus::Refused, "not_in_park")),
+        (Some(ShiftFull::R), Some(0.0), Some(false), (ResStatus::Refused, "not_in_park")),
         (Some(ShiftFull::N), None, Some(false), (ResStatus::Refused, "not_in_park")),
-        (Some(ShiftFull::Sna), Some(0), Some(false), (ResStatus::Done, "ok")),
-        (Some(ShiftFull::Sna), Some(3), Some(false), (ResStatus::Refused, "gear_unknown")),
+        (Some(ShiftFull::Sna), Some(0.0), Some(false), (ResStatus::Done, "ok")),
+        // E.2 (answer Q70): 0.4 mph from speed_float is moving.
+        (Some(ShiftFull::Sna), Some(0.4), Some(false), (ResStatus::Refused, "gear_unknown")),
+        (Some(ShiftFull::Sna), Some(3.0), Some(false), (ResStatus::Refused, "gear_unknown")),
         (Some(ShiftFull::Invalid), None, Some(true), (ResStatus::Refused, "gear_unknown")),
         (None, None, Some(false), (ResStatus::Done, "ok")),
-        (None, Some(0), None, (ResStatus::Refused, "gear_unknown")),
+        (None, Some(0.0), None, (ResStatus::Refused, "gear_unknown")),
     ];
     for (shift, speed, up, want) in cases {
         let t = t();
@@ -486,6 +492,11 @@ async fn each_verb_sends_its_command() {
         ("trunk-close", "{}", CarCmd::Closure { part: ClosurePart::Trunk, mv: ClosureMove::Close }),
         ("trunk-stop", "{}", CarCmd::Closure { part: ClosurePart::Trunk, mv: ClosureMove::Stop }),
         ("tonneau", r#"{"action":"stop"}"#, CarCmd::Closure { part: ClosurePart::Tonneau, mv: ClosureMove::Stop }),
+        // E.3 v1.2 door names, OPEN/CLOSE only.
+        ("door-open", r#"{"door":"driver_front"}"#, CarCmd::Closure { part: ClosurePart::DriverFrontDoor, mv: ClosureMove::Open }),
+        ("door-open", r#"{"door":"passenger_rear"}"#, CarCmd::Closure { part: ClosurePart::PassengerRearDoor, mv: ClosureMove::Open }),
+        ("door-close", r#"{"door":"passenger_front"}"#, CarCmd::Closure { part: ClosurePart::PassengerFrontDoor, mv: ClosureMove::Close }),
+        ("door-close", r#"{"door":"driver_rear"}"#, CarCmd::Closure { part: ClosurePart::DriverRearDoor, mv: ClosureMove::Close }),
         ("charge-port-open", "{}", CarCmd::ChargePortOpen),
         ("charge-port-close", "{}", CarCmd::ChargePortClose),
         ("charge-start", "{}", CarCmd::ChargeStart),
@@ -536,6 +547,9 @@ async fn each_verb_sends_its_command() {
         if verb != "remote-start" {
             t.car.set(|s| s.lock = LockState::Unlocked);
         }
+        if verb == "charge-port-open" {
+            t.car.set(|s| s.charge.charging_state = Some(ChargingState::Disconnected));
+        }
         let r = t.run(verb, args).await;
         assert_eq!(r.status, ResStatus::Done, "{verb} {args}: {r:?}");
         let sends = t.car.sends();
@@ -551,6 +565,232 @@ async fn each_verb_sends_its_command() {
     let r = t.run("key-remove", &format!(r#"{{"pub":"{}"}}"#, b64url_encode(&k))).await;
     assert_eq!(sc(&r), (ResStatus::Done, "ok"));
     assert_eq!(t.car.sends()[0].cmd, Some(CarCmd::KeyRemove { pub65: Pub65::new(&k).unwrap() }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn charge_port_open_needs_a_disconnected_cable() {
+    // E.3 cable check, answer Q71: the same car message releases a plugged-in
+    // cable, so anything but `Disconnected` refuses with nothing sent.
+    for (st, fail, want_msg) in [
+        (Some(ChargingState::Charging), 0, "a charge cable is plugged in; use Release cable"),
+        (Some(ChargingState::Complete), 0, "a charge cable is plugged in; use Release cable"),
+        (Some(ChargingState::Unknown), 0, "the car does not know whether a charge cable is plugged in"),
+        (None, 0, "the charge state could not be read"),
+        (Some(ChargingState::Disconnected), 1, "the charge state could not be read"),
+    ] {
+        let t = t();
+        t.car.set(|s| {
+            s.charge.charging_state = st;
+            s.read_fail = fail;
+        });
+        let r = t.run("charge-port-open", "{}").await;
+        assert_eq!((sc(&r), r.msg.as_deref()), ((ResStatus::Refused, "precondition"), Some(want_msg)), "{st:?}");
+        assert!(t.car.sends().is_empty(), "{st:?}");
+        assert_eq!(r.attempts, 0);
+    }
+    let t = t();
+    t.car.set(|s| s.charge.charging_state = Some(ChargingState::Disconnected));
+    assert_eq!(sc(&t.run("charge-port-open", "{}").await), (ResStatus::Done, "ok"));
+    // charge-cable-unlatch: only a plugged-in state.
+    let t = super::tests_exec::t();
+    t.car.set(|s| s.charge.charging_state = None);
+    assert_eq!(sc(&t.run("charge-cable-unlatch", "{}").await), (ResStatus::Refused, "precondition"));
+    assert!(t.car.sends().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_powered_motion_with_no_usable_answer_is_never_resent() {
+    // I.5, answer Q66: every powered motion is `once`.
+    for (verb, args) in [
+        ("trunk-open", "{}"),
+        ("trunk-close", "{}"),
+        ("door-close", r#"{"door":"driver_front"}"#),
+        ("tonneau", r#"{"action":"open"}"#),
+        ("sunroof", r#"{"action":"close"}"#),
+        ("windows-close", "{}"),
+        ("charge-port-close", "{}"),
+    ] {
+        let t = t();
+        t.car.outcomes([SendOutcome::Unknown { why: UnknownWhy::Unreadable, msg: "fault 2: MESSAGEFAULT_ERROR_TIMEOUT".into() }]);
+        let r = t.run(verb, args).await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Failed, "ble_error"), 1), "{verb}");
+        assert_eq!(r.msg.as_deref(), Some("no usable reply from the car; it may have happened"));
+        assert_eq!(t.car.sends().len(), 1, "{verb} resent");
+    }
+    // A stop and a latch release are `safe`: resent.
+    for (verb, args) in [("trunk-stop", "{}"), ("frunk-open", "{}")] {
+        let t = t();
+        t.car.outcomes([SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no reply".into() }]);
+        let r = t.run(verb, args).await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Done, "ok"), 2), "{verb}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_after_a_send_with_no_answer_is_failed() {
+    // I.5, answer Q68: the last frame got no usable answer, so it may have
+    // run: `failed`, not `cancelled`.
+    let t = t();
+    t.car.outcomes([SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no reply".into() }]);
+    let c = Arc::clone(&t.cancel);
+    *t.car.0.on_send.lock().unwrap() = Some(Box::new(move |_| c.set()));
+    let r = t.run("climate-on", "{}").await;
+    assert_eq!((sc(&r), r.attempts), ((ResStatus::Failed, "timeout"), 1));
+    assert_eq!(r.msg.as_deref(), Some("cancelled after a send with no reply; it may have happened"));
+    assert_eq!(t.car.sends().len(), 1);
+    // After a "not run" answer the cancel is `cancelled` (nothing ran).
+    let t = super::tests_exec::t();
+    t.car.outcomes([
+        SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no reply".into() },
+        SendOutcome::NotExecuted("BUSY".into()),
+    ]);
+    let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let c = Arc::clone(&t.cancel);
+    let n2 = Arc::clone(&n);
+    *t.car.0.on_send.lock().unwrap() = Some(Box::new(move |_| {
+        if n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            c.set();
+        }
+    }));
+    let r = t.run("climate-on", "{}").await;
+    assert_eq!((sc(&r), r.attempts), ((ResStatus::Cancelled, "cancelled"), 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sentry_off_while_asleep_is_already_with_nothing_sent() {
+    // E.1, E.3, answer Q34: wake `none_already_if_asleep`.
+    let t = t();
+    t.car.set(|s| s.sleep = Sleep::Asleep);
+    let r = t.run("sentry-off", "{}").await;
+    assert_eq!((sc(&r), r.attempts, r.woke), ((ResStatus::Done, "already"), 0, false));
+    assert_eq!(r.before, o(&[("sentry_on", Value::Bool(false))]));
+    assert_eq!(r.after, o(&[("sentry_on", Value::Bool(false))]));
+    assert!(!t.car.ops().contains(&"wake") && t.car.sends().is_empty(), "{:?}", t.car.ops());
+    // Awake: an infotainment send.
+    let t = super::tests_exec::t();
+    let r = t.run("sentry-off", "{}").await;
+    assert_eq!((sc(&r), r.attempts), ((ResStatus::Done, "ok"), 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_step_does_not_make_a_stale_read_fresh() {
+    // E.2, answer Q37: every gate time is monotonic. The wall clock steps
+    // back 30 s between the gear read and the send; the slow reads still
+    // force fresh ones (assert_rules checks each send on the monotonic clock).
+    let t = t();
+    *t.car.0.read_ms.lock().unwrap() = 1500;
+    let env = t.env.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        let wall = env.now.load(std::sync::atomic::Ordering::SeqCst);
+        env.step_wall(wall - 30_000);
+    });
+    let job = t.job("climate-on", "{}", 60_000);
+    let r = t.run_job(&job).await;
+    assert_eq!(sc(&r), (ResStatus::Done, "ok"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_drive_read_must_start_after_accepted_was_published() {
+    // E.2, answer Q37: GVD.Drive starts strictly after `accepted` was
+    // published. The PUBLISH is written 450 ms late: no drive read starts
+    // before it (the executor waits for the mark, never the hand-off time).
+    let t = t();
+    let mut job = t.job("climate-on", "{}", 20_000);
+    job.accepted_sent = super::link::SentMark::new();
+    let sent = Arc::clone(&job.accepted_sent);
+    let env = t.env.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        sent.mark(env.mono_ms());
+    });
+    let r = t.run_job(&job).await;
+    assert_eq!(sc(&r), (ResStatus::Done, "ok"));
+    let published = job.accepted_sent.get().unwrap();
+    let send = t.car.sends()[0].written.unwrap();
+    let drives: Vec<_> = t.car.events().into_iter().filter(|e| e.op == "drive").collect();
+    assert!(!drives.is_empty() && drives.iter().all(|e| e.t0 > published), "{drives:?} vs {published}");
+    assert!(drives.iter().any(|e| e.t0 > published && e.t1 <= send));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_that_is_never_published_sends_nothing() {
+    // E.2: with `accepted` still unpublished at the deadline, no drive read is
+    // made and nothing is sent; the command expires.
+    let t = t();
+    let mut job = t.job("climate-on", "{}", 20_000);
+    job.accepted_sent = super::link::SentMark::new();
+    let r = t.run_job(&job).await;
+    assert_eq!(sc(&r), (ResStatus::Expired, "expired"));
+    assert!(t.car.sends().is_empty());
+    assert!(!t.car.ops().contains(&"drive"), "{:?}", t.car.ops());
+    assert_eq!(r.attempts, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn key_add_waits_for_the_key_card_tap() {
+    // E.3 `key-add` (built, not in this build's `verbs`): the unsigned
+    // key-card request, then the whitelist every 5 s until the deadline.
+    let k = pub65(11);
+    let args = format!(r#"{{"pub":"{}","role":"driver","form":"cloud_key"}}"#, b64url_encode(&k));
+    // Tapped after ~12 s with the asked role: done/ok.
+    let t = t();
+    t.car.outcomes([SendOutcome::WaitingForTap]);
+    let kk = k.clone();
+    let car = t.car.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(12_000)).await;
+        car.set(|s| s.whitelist.push(WhitelistEntry { pub65: kk, role: 3, slot: 4 }));
+    });
+    let r = t.run_job(&t.job("key-add", &args, 60_000)).await;
+    assert_eq!((sc(&r), r.attempts), ((ResStatus::Done, "ok"), 1));
+    assert_eq!(t.car.sends().len(), 1, "one request, never resent");
+    assert!(matches!(t.car.sends()[0].cmd, Some(CarCmd::KeyAdd { .. })));
+    let polls = t.car.ops().iter().filter(|o| **o == "whitelist").count();
+    assert!((2..=4).contains(&polls), "{polls}");
+    // Another role: failed/internal.
+    let t = super::tests_exec::t();
+    t.car.outcomes([SendOutcome::WaitingForTap]);
+    t.car.set(|s| s.whitelist.push(WhitelistEntry { pub65: k.clone(), role: 5, slot: 4 }));
+    let r = t.run_job(&t.job("key-add", &args, 60_000)).await;
+    assert_eq!(sc(&r), (ResStatus::Failed, "internal"));
+    assert!(r.msg.as_deref().is_some_and(|m| m.contains("VEHICLE_MONITOR")), "{:?}", r.msg);
+    // Never tapped: failed/timeout at the deadline.
+    let t = super::tests_exec::t();
+    t.car.outcomes([SendOutcome::WaitingForTap]);
+    let job = t.job("key-add", &args, 30_000);
+    let r = t.run_job(&job).await;
+    assert_eq!(sc(&r), (ResStatus::Failed, "timeout"));
+    assert!(t.env.now_ms() <= job.deadline_ms);
+    // The car refuses the request: car_refused.
+    let t = super::tests_exec::t();
+    t.car.outcomes([SendOutcome::Replied(CarReply::Refused("no".into()))]);
+    assert_eq!(sc(&t.run_job(&t.job("key-add", &args, 30_000)).await), (ResStatus::Refused, "car_refused"));
+}
+
+#[test]
+fn the_registry_resend_class_matches_the_commands_own() {
+    // B1: for every shared `args` case the planner accepts, the command's own
+    // class is never `safe` where the registry says `once`.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../carlink/vectors/registry.json");
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut checked = 0;
+    for c in file["cases"].as_array().unwrap() {
+        if c["op"] != "args" || c["out"]["result"] != "ok" {
+            continue;
+        }
+        let verb = c["in"]["verb"].as_str().unwrap();
+        let Lookup::Row(row) = lookup(verb) else { continue };
+        let args = obj(&c["in"]["args"].to_string());
+        let Ok(r) = row.resolve(&args) else { continue };
+        let Ok(plan) = super::verbs::plan(&r, &args) else { continue };
+        let super::verbs::CmdPlan::Ready(cmd) = plan.cmd else { continue };
+        let want = c["out"]["resend"].as_str().unwrap();
+        assert_eq!(r.resend.as_str(), want, "{verb} {}", c["in"]["args"]);
+        assert_eq!(cmd.repeat() == sentryusb_tesla_ble::carlink::cmd::Repeat::Once, want == "once", "{verb} {}", c["in"]["args"]);
+        checked += 1;
+    }
+    assert!(checked > 50, "{checked}");
 }
 
 // ------------------------------------------------------------------ the service
@@ -634,7 +874,7 @@ impl Rig {
         self.log_kinds()
             .into_iter()
             .filter_map(|e| match e.kind {
-                LogKind::Relock { id, status, code } => Some((id, status, code)),
+                LogKind::Relock { id, status, code, .. } => Some((id, status, code)),
                 _ => None,
             })
             .collect()
@@ -741,7 +981,7 @@ async fn auto_relock_locks_when_no_door_opens_without_the_gate() {
     // The gate would refuse now (gear absent, moving): the relock sends anyway.
     r.car.set(|s| {
         s.shift = None;
-        s.speed = Some(5);
+        s.speed = Some(5.0);
     });
     let t0 = r.env.mono_ms();
     r.watches_end().await;
@@ -763,12 +1003,6 @@ async fn auto_relock_ends_without_a_send() {
         ("drive D", Box::new(|r: &mut Rig| r.car.set(|s| s.shift = Some(ShiftFull::R)))),
         ("gate file N", Box::new(|r: &mut Rig| r.car.gate_file(Some(Gear::N), 2000))),
         ("locked by someone", Box::new(|r: &mut Rig| r.car.set(|s| s.lock = LockState::Locked))),
-        ("master off", Box::new(|r: &mut Rig| {
-            r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
-        })),
-        ("cancel all", Box::new(|r: &mut Rig| {
-            r.send("cancel", r#"{"all":true}"#, 0);
-        })),
         ("a lock accepted", Box::new(|r: &mut Rig| {
             r.send("lock", "{}", 0);
         })),
@@ -816,15 +1050,99 @@ async fn auto_relock_window_failed_final_read_and_refusal() {
     assert_eq!(r.relocks().len(), 1);
     assert_eq!(r.relocks()[0].1, ResStatus::Done);
 
-    // A refused relock is logged refused.
+    // A refused relock is logged failed/car_refused (D.8: done or failed).
     let mut r = rig();
     r.car.set(|s| s.lock = LockState::Unlocked);
     r.send("unlock", "{}", 2);
     r.settle().await;
     r.car.outcomes([SendOutcome::Replied(CarReply::Refused("no".into()))]);
     r.watches_end().await;
-    assert_eq!(r.relocks()[0].1, ResStatus::Refused);
+    assert_eq!(r.relocks()[0].1, ResStatus::Failed);
     assert_eq!(r.relocks()[0].2, "car_refused");
+
+    // The car's "already locked" is done/already (I.6).
+    let mut r = rig();
+    r.car.set(|s| s.lock = LockState::Unlocked);
+    r.send("unlock", "{}", 2);
+    r.settle().await;
+    r.car.outcomes([SendOutcome::Replied(CarReply::Already("already locked".into()))]);
+    r.watches_end().await;
+    assert_eq!(r.relocks().len(), 1);
+    assert_eq!((r.relocks()[0].1, r.relocks()[0].2.as_str()), (ResStatus::Done, "already"));
+}
+
+/// The `relock` entries with their `dropped` reason and attempts.
+fn dropped_relocks(r: &Rig) -> Vec<(Ulid, String, String, u64)> {
+    r.log_kinds()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            LogKind::Relock { id, status, code, attempts, dropped: Some(d), .. } => {
+                assert_eq!(status, ResStatus::Failed);
+                Some((id, code, d.as_str().to_string(), attempts))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_never_ends_a_relock_watch() {
+    // I.6, answer Q81: SM's kill switch sends `cancel {all:true}`; the car
+    // must not be left unlocked.
+    let mut r = rig();
+    r.car.set(|s| s.lock = LockState::Unlocked);
+    let id = r.send("unlock", "{}", 2);
+    r.settle().await;
+    tokio::time::sleep(Duration::from_millis(10_000)).await;
+    let c = r.send("cancel", r#"{"all":true}"#, 0);
+    assert_eq!(r.fin(c).status, ResStatus::Done);
+    let c2 = r.send("cancel", &format!(r#"{{"ids":["{}"]}}"#, id.as_str()), 0);
+    assert_eq!(r.fin(c2).status, ResStatus::Done);
+    assert_eq!(r.svc.watch_count(), 1, "the watch runs on");
+    // No kill entry names the watch.
+    assert!(!r.log_kinds().iter().any(|e| matches!(&e.kind, LogKind::Kill { ids, .. } if ids.contains(&id))));
+    r.watches_end().await;
+    assert_eq!(r.relocks(), vec![(id, ResStatus::Done, "ok".to_string())]);
+    assert_eq!(r.car.state().lock, LockState::Locked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn master_off_and_unpair_drop_the_watches_with_entries() {
+    // Master off: kill master_off, then a relock entry dropped:"master_off",
+    // no lock sent.
+    let mut r = rig();
+    r.car.set(|s| s.lock = LockState::Unlocked);
+    let id = r.send("unlock", "{}", 2);
+    r.settle().await;
+    tokio::time::sleep(Duration::from_millis(10_000)).await;
+    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.watches_end().await;
+    assert_eq!(dropped_relocks(&r), vec![(id, "internal".to_string(), "master_off".to_string(), 0)]);
+    assert!(r.relocks().iter().all(|x| x.1 == ResStatus::Failed));
+    let kinds: Vec<&'static str> = r.log_kinds().iter().rev().map(|e| e.kind.name()).collect();
+    let k = kinds.iter().rposition(|k| *k == "kill").unwrap();
+    assert_eq!(kinds[k + 1], "relock", "the relock entry right after the kill: {kinds:?}");
+    assert_eq!(r.car.sends().iter().filter(|e| e.cmd == Some(CarCmd::Lock)).count(), 0);
+    assert!(r.log_kinds().iter().all(|e| !matches!(&e.kind, LogKind::Kill { ids, .. } if ids.contains(&id))));
+    assert!(super::sidefx::read_watch_record(&r.root, super::sidefx::WatchKind::Unlock).is_none());
+
+    // Unpair after a lock try that got no answer: the last try's code, and the
+    // relock entry before pair/unpaired.
+    let mut r = rig();
+    r.svc.set_settings(SettingsUpdate { relock_s: Some(30), ..Default::default() }).unwrap();
+    r.car.set(|s| s.lock = LockState::Unlocked);
+    let id = r.send("unlock", "{}", 2);
+    r.settle().await;
+    r.car.outcomes((0..5).map(|_| SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no reply".into() }));
+    tokio::time::sleep(Duration::from_millis(33_000)).await;
+    r.svc.unpair().unwrap();
+    r.watches_end().await;
+    let d = dropped_relocks(&r);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!((d[0].0, d[0].1.as_str(), d[0].2.as_str()), (id, "timeout", "unpaired"));
+    assert!(d[0].3 >= 1);
+    let kinds: Vec<&'static str> = r.log_kinds().iter().rev().map(|e| e.kind.name()).collect();
+    assert_eq!(&kinds[kinds.len() - 2..], &["relock", "pair"], "{kinds:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -913,6 +1231,20 @@ async fn sentry_hold_set_kept_cleared() {
     r.car.gate_file(Some(Gear::R), 5000);
     r.svc.hold_tick();
     assert!(!r.hold());
+
+    // Asleep (B9, answer Q34): done/already with nothing sent, and the hold
+    // stays, so keep-awake cannot wake the car and turn Sentry back on.
+    let mut r = rig();
+    std::fs::write(&r.flag, b"").unwrap();
+    r.car.set(|s| s.sleep = Sleep::Asleep);
+    let id = r.send("sentry-off", "{}", 2);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((f.status, f.code.as_str()), (ResStatus::Done, "already"));
+    assert!(r.car.sends().is_empty());
+    assert!(r.hold(), "the asleep answer keeps its hold");
+    assert!(!r.flag.exists());
+    assert_eq!(r.hold_id().as_deref(), Some(id.as_str()));
 
     // The page's release.
     let mut r = rig();
@@ -1089,12 +1421,12 @@ async fn no_watch_starts_while_the_master_switch_is_off() {
     let r = rig();
     r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     let id = Ulid::new(T0, [9; 10]);
-    assert!(!r.svc.start_watch(id, super::sidefx::WatchKind::Unlock, 60_000, None));
+    assert!(!r.svc.start_watch(id, super::sidefx::WatchKind::Unlock, 60_000, None, r.env.now_ms()));
     assert_eq!(r.svc.watch_count(), 0);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fatal_core_error_stops_the_command_and_the_watches() {
+async fn a_fatal_core_error_stops_the_command_but_the_relock_still_locks() {
     let mut r = rig();
     r.car.set(|s| {
         s.sleep = Sleep::Asleep;
@@ -1114,7 +1446,9 @@ async fn a_fatal_core_error_stops_the_command_and_the_watches() {
     assert_eq!(r.svc.watch_count(), 1);
     let _ = r.svc.with_core(|_, _| Err::<(), _>(super::core::CoreError { fatal: true, msg: "test".into() }));
     r.watches_end().await;
-    assert_eq!(r.locks(), 0, "the watch sent no lock");
+    // D.3 stop flag, answers Q62/Q81: a running relock watch still locks.
+    assert_eq!(r.locks(), 1, "the watch locked");
+    assert_eq!(r.car.state().lock, LockState::Locked);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1276,8 +1610,8 @@ async fn a_restart_resumes_the_relock_watch() {
     tokio::time::sleep(Duration::from_millis(20_000)).await;
     let svc2 = Service::for_tests_with(&r.root, r.env.clone(), Arc::new(r.car.clone()), Some(r.flag.clone()));
     // Silence the old process.
-    r.svc.stop(&super::core::StopScope::All);
-    assert_eq!(svc2.watch_count(), 1);
+    r.svc.drop_watch_handles();
+    wait_until(|| svc2.watch_count() == 1).await;
     let t0 = r.env.mono_ms();
     for _ in 0..2000 {
         if svc2.watch_count() == 0 {
@@ -1297,9 +1631,9 @@ async fn a_watch_record_from_a_command_cut_off_mid_send_is_resumed() {
     let r = rig();
     r.car.set(|s| s.lock = LockState::Unlocked);
     let id = Ulid::new(T0, [5; 10]);
-    super::sidefx::write_watch_record(&r.root, super::sidefx::WatchKind::Unlock, id.as_str(), None).unwrap();
+    super::sidefx::write_watch_record(&r.root, super::sidefx::WatchKind::Unlock, id.as_str(), r.env.now_ms(), None).unwrap();
     let svc2 = Service::for_tests_with(&r.root, r.env.clone(), Arc::new(r.car.clone()), Some(r.flag.clone()));
-    assert_eq!(svc2.watch_count(), 1);
+    wait_until(|| svc2.watch_count() == 1).await;
     for _ in 0..2000 {
         if svc2.watch_count() == 0 {
             break;
@@ -1310,8 +1644,116 @@ async fn a_watch_record_from_a_command_cut_off_mid_send_is_resumed() {
     // Unpaired, or the master switch off: nothing resumes.
     let r = rig();
     r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
-    super::sidefx::write_watch_record(&r.root, super::sidefx::WatchKind::Unlock, id.as_str(), None).unwrap();
+    super::sidefx::write_watch_record(&r.root, super::sidefx::WatchKind::Unlock, id.as_str(), r.env.now_ms(), None).unwrap();
     let svc3 = Service::for_tests_with(&r.root, r.env.clone(), Arc::new(r.car.clone()), Some(r.flag.clone()));
+    wait_until(|| super::sidefx::read_watch_record(&r.root, super::sidefx::WatchKind::Unlock).is_none()).await;
     assert_eq!(svc3.watch_count(), 0);
-    assert!(super::sidefx::read_watch_record(&r.root, super::sidefx::WatchKind::Unlock).is_none());
+    // I.6, answer Q98: the dropped record is logged `dropped:"restart"`.
+    let entries: Vec<LogEntry> = svc3
+        .log_page(None, 200)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|l| LogEntry::from_line(l.line.as_bytes()).unwrap())
+        .collect();
+    assert!(entries.iter().any(|e| matches!(
+        &e.kind,
+        LogKind::Relock { id: x, status: ResStatus::Failed, code, dropped: Some(sentryusb_carlink::payload::RelockDropped::Restart), .. }
+            if *x == id && code == "internal"
+    )));
+}
+
+/// Poll (on tokio's paused clock) until `f` holds.
+async fn wait_until(f: impl Fn() -> bool) {
+    for _ in 0..2000 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the condition never held");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relock_record_restored_before_ntp_sync_is_age_checked_after_sync() {
+    // The record is 10 min old when the Pi restarts with an unsynced clock;
+    // sync comes 6 min later: on the synced clock it is 16 min old, so it is
+    // dropped (never aged on the unsynced clock at start).
+    let r = rig();
+    r.car.set(|s| s.lock = LockState::Unlocked);
+    let id = Ulid::new(T0, [6; 10]);
+    let saved = r.env.now_ms() - 10 * 60_000;
+    super::sidefx::write_watch_record(&r.root, super::sidefx::WatchKind::Unlock, id.as_str(), saved, None).unwrap();
+    r.env.set_synced(false);
+    let svc2 = Service::for_tests_with(&r.root, r.env.clone(), Arc::new(r.car.clone()), Some(r.flag.clone()));
+    tokio::time::sleep(Duration::from_millis(6 * 60_000)).await;
+    assert!(super::sidefx::read_watch_record(&r.root, super::sidefx::WatchKind::Unlock).is_some(), "waits for sync");
+    assert_eq!(svc2.watch_count(), 0);
+    r.env.set_synced(true);
+    wait_until(|| super::sidefx::read_watch_record(&r.root, super::sidefx::WatchKind::Unlock).is_none()).await;
+    assert_eq!(svc2.watch_count(), 0);
+    assert!(r.car.sends().is_empty(), "no surprise lock long after the unlock");
+
+    // A young record waits for sync, then resumes.
+    let r = rig();
+    r.car.set(|s| s.lock = LockState::Unlocked);
+    let id = Ulid::new(T0, [7; 10]);
+    super::sidefx::write_watch_record(&r.root, super::sidefx::WatchKind::Unlock, id.as_str(), r.env.now_ms(), None)
+        .unwrap();
+    r.env.set_synced(false);
+    let svc2 = Service::for_tests_with(&r.root, r.env.clone(), Arc::new(r.car.clone()), Some(r.flag.clone()));
+    tokio::time::sleep(Duration::from_millis(30_000)).await;
+    assert_eq!(svc2.watch_count(), 0, "not before sync");
+    r.env.set_synced(true);
+    wait_until(|| svc2.watch_count() == 1).await;
+
+    // Never synced within 15 min: dropped.
+    let r = rig();
+    let id = Ulid::new(T0, [8; 10]);
+    super::sidefx::write_watch_record(&r.root, super::sidefx::WatchKind::Unlock, id.as_str(), r.env.now_ms(), None)
+        .unwrap();
+    r.env.set_synced(false);
+    let svc2 = Service::for_tests_with(&r.root, r.env.clone(), Arc::new(r.car.clone()), Some(r.flag.clone()));
+    tokio::time::sleep(Duration::from_millis(16 * 60_000)).await;
+    wait_until(|| super::sidefx::read_watch_record(&r.root, super::sidefx::WatchKind::Unlock).is_none()).await;
+    assert_eq!(svc2.watch_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_accepted_is_waited_for_until_its_re_publish() {
+    // E.2 / I.2: the first `accepted` is lost with the outbox (link off); the
+    // command waits. The re-publish at the next connection carries the
+    // running command's own mark, so the command then goes on.
+    let mut r = rig();
+    r.svc.hold_publish.store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = r.send("climate-on", "{}", 0);
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert!(r.svc.is_running());
+    assert!(r.car.sends().is_empty() && !r.car.ops().contains(&"drive"), "{:?}", r.car.ops());
+    r.svc.outbox().clear();
+    r.svc.hold_publish.store(false, std::sync::atomic::Ordering::SeqCst);
+    let outs = r.svc.with_core(|c, _| c.republish()).unwrap();
+    assert!(outs.iter().any(|o| matches!(o, Out::Accepted { .. })));
+    r.svc.dispatch(outs);
+    r.settle().await;
+    assert_eq!(r.fin(id).status, ResStatus::Done);
+    assert_eq!(r.car.sends().len(), 1);
+    assert_fresh_reads(&r.car);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_send_with_no_answer_keeps_the_sentry_hold() {
+    // I.6 Undo: try 1 got no usable answer (it may have run), try 2 was
+    // refused. The command may have run, so the hold stays.
+    let mut r = rig();
+    r.car.outcomes([
+        SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "x".into() },
+        SendOutcome::Replied(CarReply::Refused("no".into())),
+    ]);
+    let id = r.send("sentry-off", "{}", 2);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((f.status, f.code.as_str()), (ResStatus::Refused, "car_refused"));
+    assert_eq!(f.fin.unwrap().attempts, 2);
+    assert!(r.hold(), "the first try may have switched Sentry off");
 }

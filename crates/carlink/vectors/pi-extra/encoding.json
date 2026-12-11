@@ -1,0 +1,850 @@
+{
+ "file": "pi-extra/encoding.json",
+ "contract": "docs/car-control.md v1.2 2026-12-11",
+ "sections": "B.1a, D.1",
+ "about": "The Pi's own encoding and strict-JSON edges (from its v1.1 tests, rewritten for v1.2: negatives are no longer a parser rule, depth 127, bh- ids are decimal). Same ops and output as ../encoding.json.",
+ "fixtures": {},
+ "cases": [
+  {
+   "name": "b64url_encode empty",
+   "op": "b64url_encode",
+   "in": {
+    "hex": ""
+   },
+   "out": {
+    "text": ""
+   }
+  },
+  {
+   "name": "b64url_encode fb",
+   "op": "b64url_encode",
+   "in": {
+    "hex": "fb"
+   },
+   "out": {
+    "text": "-w"
+   }
+  },
+  {
+   "name": "b64url_decode -w",
+   "op": "b64url_decode",
+   "in": {
+    "text": "-w"
+   },
+   "out": {
+    "result": "ok",
+    "hex": "fb"
+   }
+  },
+  {
+   "name": "b64url_encode fbff",
+   "op": "b64url_encode",
+   "in": {
+    "hex": "fbff"
+   },
+   "out": {
+    "text": "-_8"
+   }
+  },
+  {
+   "name": "b64url_decode -_8",
+   "op": "b64url_decode",
+   "in": {
+    "text": "-_8"
+   },
+   "out": {
+    "result": "ok",
+    "hex": "fbff"
+   }
+  },
+  {
+   "name": "b64url_encode 000102",
+   "op": "b64url_encode",
+   "in": {
+    "hex": "000102"
+   },
+   "out": {
+    "text": "AAEC"
+   }
+  },
+  {
+   "name": "b64url_decode AAEC",
+   "op": "b64url_decode",
+   "in": {
+    "text": "AAEC"
+   },
+   "out": {
+    "result": "ok",
+    "hex": "000102"
+   }
+  },
+  {
+   "name": "b64url_encode ffffffffffffffffffffffff",
+   "op": "b64url_encode",
+   "in": {
+    "hex": "ffffffffffffffffffffffff"
+   },
+   "out": {
+    "text": "________________"
+   }
+  },
+  {
+   "name": "b64url_decode ________________",
+   "op": "b64url_decode",
+   "in": {
+    "text": "________________"
+   },
+   "out": {
+    "result": "ok",
+    "hex": "ffffffffffffffffffffffff"
+   }
+  },
+  {
+   "name": "b64url_decode '-w==' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": "-w=="
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "b64url_decode '-_8=' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": "-_8="
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "b64url_decode '-x' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": "-x"
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "b64url_decode '-_9' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": "-_9"
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "b64url_decode '+/8' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": "+/8"
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "b64url_decode '-_ 8' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": "-_ 8"
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "b64url_decode ' AAEC' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": " AAEC"
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "b64url_decode 'AAEC\\n' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": "AAEC\n"
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "b64url_decode 'A' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": "A"
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "b64url_decode 'AA*C' refused",
+   "op": "b64url_decode",
+   "in": {
+    "text": "AA*C"
+   },
+   "out": {
+    "result": "bad_base64"
+   }
+  },
+  {
+   "name": "hex_decode '00abff'",
+   "op": "hex_decode",
+   "in": {
+    "text": "00abff"
+   },
+   "out": {
+    "result": "ok",
+    "len": 3
+   }
+  },
+  {
+   "name": "hex_decode '00ABff'",
+   "op": "hex_decode",
+   "in": {
+    "text": "00ABff"
+   },
+   "out": {
+    "result": "bad_hex"
+   }
+  },
+  {
+   "name": "hex_decode '00abf'",
+   "op": "hex_decode",
+   "in": {
+    "text": "00abf"
+   },
+   "out": {
+    "result": "bad_hex"
+   }
+  },
+  {
+   "name": "hex_decode '00abfg'",
+   "op": "hex_decode",
+   "in": {
+    "text": "00abfg"
+   },
+   "out": {
+    "result": "bad_hex"
+   }
+  },
+  {
+   "name": "ulid '7ZZZZZZZZZZZZZZZZZZZZZZZZZ'",
+   "op": "ulid",
+   "in": {
+    "text": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "ulid '01JF3Q8V7Y5K2M9N4P6R8T0W2XX'",
+   "op": "ulid",
+   "in": {
+    "text": "01JF3Q8V7Y5K2M9N4P6R8T0W2XX"
+   },
+   "out": {
+    "result": "bad_ulid"
+   }
+  },
+  {
+   "name": "car_slug 'c9'",
+   "op": "car_slug",
+   "in": {
+    "text": "c9"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "car_slug 'c1234567890'",
+   "op": "car_slug",
+   "in": {
+    "text": "c1234567890"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "car_slug 'c12345678901'",
+   "op": "car_slug",
+   "in": {
+    "text": "c12345678901"
+   },
+   "out": {
+    "result": "bad_slug"
+   }
+  },
+  {
+   "name": "car_slug 'd1'",
+   "op": "car_slug",
+   "in": {
+    "text": "d1"
+   },
+   "out": {
+    "result": "bad_slug"
+   }
+  },
+  {
+   "name": "item_id 'pc-9007199254740993'",
+   "op": "item_id",
+   "in": {
+    "text": "pc-9007199254740993"
+   },
+   "out": {
+    "result": "ok",
+    "type": "precond",
+    "pi_only": false
+   }
+  },
+  {
+   "name": "sched_id '1' zero ok",
+   "op": "sched_id",
+   "in": {
+    "text": "1",
+    "zero_ok": true
+   },
+   "out": {
+    "result": "ok",
+    "value": "1",
+    "above_2_53": false
+   }
+  },
+  {
+   "name": "sched_id '9007199254740993' zero ok",
+   "op": "sched_id",
+   "in": {
+    "text": "9007199254740993",
+    "zero_ok": true
+   },
+   "out": {
+    "result": "ok",
+    "value": "9007199254740993",
+    "above_2_53": true
+   }
+  },
+  {
+   "name": "sched_id '18446744073709551615' zero ok",
+   "op": "sched_id",
+   "in": {
+    "text": "18446744073709551615",
+    "zero_ok": true
+   },
+   "out": {
+    "result": "ok",
+    "value": "18446744073709551615",
+    "above_2_53": true
+   }
+  },
+  {
+   "name": "sched_id '18446744073709551616' zero ok",
+   "op": "sched_id",
+   "in": {
+    "text": "18446744073709551616",
+    "zero_ok": true
+   },
+   "out": {
+    "result": "bad_sched_id"
+   }
+  },
+  {
+   "name": "sched_id '1e3' zero ok",
+   "op": "sched_id",
+   "in": {
+    "text": "1e3",
+    "zero_ok": true
+   },
+   "out": {
+    "result": "bad_sched_id"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":80.0}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":80.0}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_number"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":8e1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":8e1}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_number"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":8E1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":8E1}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_number"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":080}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":080}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_number"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":00}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":00}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_number"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"rssi\":-0}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"rssi\":-0}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_number"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":+1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":+1}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_json"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":9007199254740991}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":9007199254740991}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":9007199254740992}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":9007199254740992}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "number_out_of_range"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"lat\":-9007199254740991}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"lat\":-9007199254740991}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"lat\":-9007199254740992}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"lat\":-9007199254740992}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "number_out_of_range"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":0}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":0}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"rssi\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"rssi\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"lat\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"lat\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"lon\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"lon\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"delta\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"delta\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"below_dc\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"below_dc\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"stop_dc\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"stop_dc\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"pack_min_dc\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"pack_min_dc\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"pack_max_dc\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"pack_max_dc\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"a\":{\"b\":{\"below_dc\":-300}}}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"a\":{\"b\":{\"below_dc\":-300}}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"seq\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"seq\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"pct\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"pct\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"unknown_key\":-1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"unknown_key\":-1}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"lat\":[-1]}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"lat\":[-1]}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":[{\"lat\":-1}]}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":[{\"lat\":-1}]}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":1,\"x\":1}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":1,\"x\":1}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "duplicate_key"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"x\":1,\"\\\\u0078\":2}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"x\":1,\"\\u0078\":2}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "duplicate_key"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"o\":{\"a\":1,\"a\":2}}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"o\":{\"a\":1,\"a\":2}}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "duplicate_key"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"o\":[{\"a\":1,\"a\":2}]}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"o\":[{\"a\":1,\"a\":2}]}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "duplicate_key"
+   }
+  },
+  {
+   "name": "json 'efbbbf7b2276223a317d'",
+   "op": "json",
+   "in": {
+    "hex": "efbbbf7b2276223a317d"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bom"
+   }
+  },
+  {
+   "name": "json '7b2276223a312c2273223a22ff227d'",
+   "op": "json",
+   "in": {
+    "hex": "7b2276223a312c2273223a22ff227d"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_utf8"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"s\":\"\\\\ud800\"}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"s\":\"\\ud800\"}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "lone_surrogate"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"s\":\"\\\\udc00\"}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"s\":\"\\udc00\"}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "lone_surrogate"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"s\":\"\\\\ud800\\\\u0041\"}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"s\":\"\\ud800\\u0041\"}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "lone_surrogate"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"s\":\"\\\\ud83d\\\\ude00\"}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"s\":\"\\ud83d\\ude00\"}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"s\":\"\\n\"}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"s\":\"\n\"}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_json"
+   }
+  },
+  {
+   "name": "json '{\"v\":1} x'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1} x"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_json"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_json"
+   }
+  },
+  {
+   "name": "json '{\"v\":1'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1"
+   },
+   "out": {
+    "result": "refused",
+    "code": "bad_json"
+   }
+  },
+  {
+   "name": "json ' \\t\\r\\n{\"v\":1} \\n'",
+   "op": "json",
+   "in": {
+    "text": " \t\r\n{\"v\":1} \n"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"a\":[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"a\":[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json '{\"v\":1,\"a\":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]}'",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"a\":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json depth 127 (v1.2)",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "json depth 128 refused (v1.2)",
+   "op": "json",
+   "in": {
+    "text": "{\"v\":1,\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+   },
+   "out": {
+    "result": "refused",
+    "code": "too_deep"
+   }
+  }
+ ]
+}

@@ -25,15 +25,17 @@ use sentryusb_carlink::json::Value;
 use sentryusb_carlink::keys::{self, KeyError, KeyRole, PiKey, PublicKey};
 use sentryusb_carlink::log::{CmdLog, LogError};
 use sentryusb_carlink::payload::{
-    CarCodeWhat, FinalInfo, KillWhat, LogBatch, LogEntry, LogKind, PairWhat, Res, ResStatus, Status, Will,
+    CarCodeWhat, FinalInfo, KillWhat, LogBatch, LogEntry, LogKind, PairWhat, RelockDropped, RelockWhy, Res, ResStatus,
+    Status, Will,
 };
 use sentryusb_carlink::registry::{self, Group, Row};
 use sentryusb_carlink::state::{Pairing, PendingCmd, Settings, StateDir, StateError, Store};
 
 use super::env::Env;
 use super::exec::{CarResult, Job};
+use super::link::SentMark;
 use super::port::Cancel;
-use super::sidefx::CarCache;
+use super::sidefx::{CarCache, WatchProgress};
 use super::ui::*;
 use super::verbs::CarFacts;
 use crate::mqtt_wire::{BrokerUrl, parse_broker_url};
@@ -67,7 +69,18 @@ pub(crate) fn supported_verbs(car: &CarFacts) -> Vec<String> {
     registry::wire_verbs().filter(|r| supported_this_build(r, car)).map(|r| r.verb.to_string()).collect()
 }
 
-/// What the service stops (`cancel`, master off, unpair).
+/// The `refused`/`control_off` message while the BLE key's VIN is not the
+/// paired car's (I.1, I.3 step 16, answer Q43).
+pub(crate) const VIN_MISMATCH_MSG: &str = "The Pi's car key is for a different car; pair again";
+/// The same gate with no BLE car key at all (no VIN): a distinct text, so
+/// nobody is told the key is for another car (Q103).
+pub(crate) const NO_BLE_KEY_MSG: &str = "The Pi has no BLE car key; set one up for this car";
+/// The `ack` suffix of a re-publishable `accepted` (I.2, answer Q59).
+pub(crate) const ACK_ACCEPTED: &str = ".a";
+
+/// What the service stops (`cancel`, master off, unpair): the running
+/// command. Relock watches are never stopped by a cancel (I.6); master off
+/// and unpair drop them with [`Out::DropWatches`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopScope {
     Ids(Vec<encoding::Ulid>),
@@ -83,6 +96,10 @@ struct Running {
     id: encoding::Ulid,
     verb: String,
     cancel: Arc<Cancel>,
+    /// Its `accepted`'s publish mark: a re-publish after the first was lost
+    /// (link off, outbox cleared) marks it, so the executor waiting for it
+    /// can go on (E.2, answer Q37).
+    sent: Arc<SentMark>,
 }
 
 /// A failure inside the core. `fatal` stops the service (the log and the
@@ -117,9 +134,12 @@ impl From<CoreError> for UiError {
 /// What the core asks the link to publish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Out {
-    /// Sealed `t:"res"`: an `accepted`, or a cached result sent again for a
-    /// duplicate id.
+    /// Sealed `t:"res"`: a cached result sent again for a duplicate id.
     Res(Vec<u8>),
+    /// A sealed `accepted`, marked unacknowledged until its PUBACK (re-published
+    /// at every new connection until then, I.2); `sent` is set when its PUBLISH
+    /// was written (E.2: the gate's GVD.Drive read must start after it).
+    Accepted { id: encoding::Ulid, bytes: Vec<u8>, dup: bool, sent: Arc<SentMark> },
     /// A sealed final, cached for `id` and not yet acknowledged by the broker
     /// (`dup`: published before, re-sent after a restart).
     Final { id: encoding::Ulid, bytes: Vec<u8>, dup: bool },
@@ -131,8 +151,11 @@ pub(crate) enum Out {
     LogSync { from_n: u64, upto_n: u64 },
     /// An accepted car verb for the executor (its `accepted` is already out).
     Run(Box<Job>),
-    /// Stop the running command and the relock watches in scope.
+    /// Stop the running command in scope (before its next BLE send).
     Stop(StopScope),
+    /// Master off or unpair: every relock watch ends with no send (its
+    /// `relock` `dropped` entry is already written).
+    DropWatches,
 }
 
 /// What one connection to the broker needs.
@@ -257,21 +280,12 @@ fn remove_if_present(p: &Path) -> io::Result<()> {
     }
 }
 
-/// SPEC-Q45: 64 hex digits (colons and spaces ignored) or standard base64 of
-/// 32 bytes.
+/// A pasted SPKI pin (answer Q45, v1.2 B.2).
 pub(crate) fn parse_pin(text: &str) -> Result<[u8; 32], String> {
-    const BAD: &str = "The certificate pin must be the SHA-256 of the broker's public key: 64 hex digits or base64";
-    let t = text.trim();
-    let hex: String = t.chars().filter(|c| *c != ':' && !c.is_whitespace()).collect();
-    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return hex::decode(hex).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| BAD.into());
-    }
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD
-        .decode(t)
-        .ok()
-        .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| BAD.into())
+    // B.2, I.2 (`encoding.json` `spki_pin`): 64 hex digits after removing
+    // `:` and spaces, either case. Base64 and other lengths are refused.
+    sentryusb_carlink::encoding::parse_spki_pin(text.trim())
+        .ok_or_else(|| "The certificate pin must be the SHA-256 of the broker's public key: 64 hex digits (colons and spaces are fine)".into())
 }
 
 /// The broker login fields of B.2 step 2 (mqtts only).
@@ -360,6 +374,8 @@ pub(crate) struct EnrolDraft {
 /// The status timing (C.1): on connect, on change at most one per 2 s, and
 /// every 30 s.
 pub(crate) const STATUS_MIN_GAP_MS: u64 = 2_000;
+/// D.8: the entries one `log-sync` sends at most.
+const LOG_SYNC_MAX: u64 = 200;
 pub(crate) const STATUS_EVERY_MS: u64 = 30_000;
 
 pub(crate) struct Core {
@@ -375,11 +391,20 @@ pub(crate) struct Core {
     last_req_ms: Option<u64>,
     facts: CarFacts,
     running: Option<Running>,
-    /// Relock and remote-start watches running now (their command ids and
-    /// stop flags, set under the core's lock like `running`'s).
-    watches: Vec<(encoding::Ulid, Arc<Cancel>)>,
+    /// Relock and remote-start watches running now (their command ids, stop
+    /// flags set under the core's lock like `running`'s, and what they did so
+    /// far for a `dropped` entry).
+    watches: Vec<WatchSlot>,
     /// The newest readings any lease made (status, P3.6).
     cache: Arc<Mutex<CarCache>>,
+}
+
+/// One running relock watch, as the core knows it.
+pub(crate) struct WatchSlot {
+    pub id: encoding::Ulid,
+    pub stop: Arc<Cancel>,
+    pub why: RelockWhy,
+    pub progress: Arc<WatchProgress>,
 }
 
 fn lock_cache(m: &Mutex<CarCache>) -> std::sync::MutexGuard<'_, CarCache> {
@@ -431,7 +456,7 @@ impl Core {
             out.extend(core.append(now, LogKind::Boot { version: env.version() })?);
             // SPEC-Q59: finals the broker never acknowledged go out again
             // (SM never re-publishes a req, so no duplicate would fetch them).
-            out.extend(core.unacked_finals()?);
+            out.extend(core.unacked_results()?);
             // SPEC-Q58: every id received before the restart with no final gets
             // its D.3 restart answer now, with its `cmd` entry.
             for id in core.store.orphaned_ids() {
@@ -452,9 +477,10 @@ impl Core {
         Ok((core, out))
     }
 
-    /// The cached finals still marked unacknowledged, oldest first, as
-    /// re-sends (DUP). Marks without a cached final are removed.
-    fn unacked_finals(&mut self) -> Result<Vec<Out>, CoreError> {
+    /// The cached results still marked unacknowledged, oldest first, as
+    /// re-sends (DUP): the final, else the `accepted` (I.2, answer Q59). Marks
+    /// without a cached result are removed.
+    fn unacked_results(&mut self) -> Result<Vec<Out>, CoreError> {
         let dir = self.root.join(UNACKED_DIR);
         let mut ids = Vec::new();
         match std::fs::read_dir(&dir) {
@@ -462,8 +488,9 @@ impl Core {
                 for ent in rd {
                     let ent = ent?;
                     let name = ent.file_name().to_string_lossy().into_owned();
+                    use sentryusb_carlink::state::IdState;
                     match encoding::Ulid::parse(&name) {
-                        Ok(id) if self.store.id_state(&id) == Some(sentryusb_carlink::state::IdState::Final) => ids.push(id),
+                        Ok(id) if matches!(self.store.id_state(&id), Some(IdState::Final | IdState::Accepted)) => ids.push(id),
                         _ => remove_if_present(&ent.path())?,
                     }
                 }
@@ -474,11 +501,28 @@ impl Core {
         ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         let mut out = Vec::new();
         for id in ids {
+            let fin = self.store.id_state(&id) == Some(sentryusb_carlink::state::IdState::Final);
             if let Some(bytes) = self.store.cached_latest(&id)? {
-                out.push(Out::Final { id, bytes, dup: true });
+                out.push(if fin {
+                    Out::Final { id, bytes, dup: true }
+                } else {
+                    // The running command's own mark, so its executor sees
+                    // the re-publish (E.2: it waits for one).
+                    let sent = self.running.as_ref().filter(|r| r.id == id).map_or_else(SentMark::new, |r| Arc::clone(&r.sent));
+                    Out::Accepted { id, bytes, dup: true, sent }
+                });
             }
         }
         Ok(out)
+    }
+
+    /// I.2, answer Q46/Q59: every new connection re-publishes the unacked
+    /// results (the service skips any that still wait in the outbox).
+    pub(crate) fn republish(&mut self) -> Result<Vec<Out>, CoreError> {
+        if self.pairing().is_none() || self.key.is_none() {
+            return Ok(Vec::new());
+        }
+        self.unacked_results()
     }
 
     /// Mark a cached final as not yet acknowledged. A failure only costs the
@@ -495,9 +539,16 @@ impl Core {
         }
     }
 
-    /// The broker acknowledged the final for `id`.
-    pub(crate) fn res_acked(&mut self, id: &str) {
-        if encoding::Ulid::parse(id).is_err() {
+    /// The broker acknowledged the result `ack` (a final's id, or an
+    /// `accepted`'s id with [`ACK_ACCEPTED`]: that one clears the mark only
+    /// while no final is cached, so a late PUBACK cannot drop the final's).
+    pub(crate) fn res_acked(&mut self, ack: &str) {
+        let (id, accepted) = match ack.strip_suffix(ACK_ACCEPTED) {
+            Some(id) => (id, true),
+            None => (ack, false),
+        };
+        let Ok(ulid) = encoding::Ulid::parse(id) else { return };
+        if accepted && self.store.id_state(&ulid) != Some(sentryusb_carlink::state::IdState::Accepted) {
             return;
         }
         if let Err(e) = remove_if_present(&self.root.join(UNACKED_DIR).join(id)) {
@@ -534,6 +585,19 @@ impl Core {
         let (Some(p), Some(key)) = (self.pairing(), self.key.as_ref()) else { return Ok(None) };
         let b = LogBatch { car: p.car.clone(), first_n: n, entries: vec![line] };
         Ok(Some(Out::Log(envelope::seal(key, Topic::Log, &b.to_bytes()?)?)))
+    }
+
+    /// D.8 `log-sync` (answer Q29): at most 200 entries per request, from
+    /// `from_n` (or the oldest kept entry) up to the `log_n` at the request.
+    pub(crate) fn log_sync_range(&self, from_n: u64) -> (u64, u64) {
+        let oldest = self
+            .log
+            .lines()
+            .ok()
+            .and_then(|l| l.first().and_then(|f| LogEntry::from_line(f).ok()).map(|e| e.n))
+            .unwrap_or(1);
+        let start = from_n.max(oldest);
+        (start, start.saturating_add(LOG_SYNC_MAX - 1).min(self.log.head().n))
     }
 
     /// One `log-sync` batch from `from_n` up to `upto_n`, and the `n` to
@@ -574,7 +638,10 @@ impl Core {
         let clock = Clock { now_ms: receipt, synced: env.clock_synced() };
         let facts = self.facts;
         let supported = move |r: &Row| supported_this_build(r, &facts);
-        let local = Local { busy: self.running.is_some(), sched_queue_full: false, supported: &supported };
+        // I.1, answer Q43: every verb but the switch-exempt system verbs is
+        // `control_off` while the BLE key's VIN is not the paired car's.
+        let vin_mismatch = self.vin_mismatch(env);
+        let local = Local { busy: self.running.is_some(), sched_queue_full: false, control_on: !vin_mismatch, supported: &supported };
         let mut out = Vec::new();
         // SPEC-Q62: once the receipt is saved, a final is owed. Any failure from
         // there on stops the service, so the next start owes the D.3 restart
@@ -595,14 +662,21 @@ impl Core {
                 out.push(Out::Res(envelope));
                 Ok(())
             }
-            o => self.answer(o, receipt, env, &mut out),
+            o => self.answer(o, receipt, vin_mismatch, env, &mut out),
         };
         answered.map_err(|e| CoreError::fatal(format!("could not finish a command: {}", e.msg)))?;
         Ok(out)
     }
 
     /// The signed answer to an envelope whose receipt is saved.
-    fn answer(&mut self, outcome: Outcome, receipt: u64, env: &dyn Env, out: &mut Vec<Out>) -> Result<(), CoreError> {
+    fn answer(
+        &mut self,
+        outcome: Outcome,
+        receipt: u64,
+        vin_mismatch: bool,
+        env: &dyn Env,
+        out: &mut Vec<Out>,
+    ) -> Result<(), CoreError> {
         match outcome {
             Outcome::Drop(_) | Outcome::Cached { .. } => {}
             Outcome::RestartAnswer { head } => {
@@ -613,7 +687,9 @@ impl Core {
                     let kind = LogKind::CarCode { what: CarCodeWhat::Locked, slot: Some(slot) };
                     out.extend(self.append(env.now_ms(), kind)?);
                 }
-                self.finish(&head, status, &code, None, receipt, env, out)?;
+                let msg = (code == "control_off" && vin_mismatch && self.store.settings().master_on)
+                    .then(|| if env.vin().is_none() { NO_BLE_KEY_MSG } else { VIN_MISMATCH_MSG });
+                self.finish(&head, status, &code, msg, receipt, env, out)?;
             }
             Outcome::Accept(a) => {
                 let req = a.req;
@@ -633,7 +709,10 @@ impl Core {
                 };
                 let sealed = envelope::seal(key, Topic::Res, &accepted.to_bytes()?)?;
                 self.store.put_accepted(&req.id, &sealed)?;
-                out.push(Out::Res(sealed));
+                let sent = SentMark::new();
+                // I.2: re-published at every new connection until its PUBACK.
+                self.mark_unacked(&req.id);
+                out.push(Out::Accepted { id: req.id, bytes: sealed, dup: false, sent: Arc::clone(&sent) });
                 let head = Head {
                     id: req.id,
                     seq: req.seq,
@@ -644,7 +723,8 @@ impl Core {
                 if a.resolved.touches_car() {
                     // I.5: one car verb at a time; its final comes from the executor.
                     let cancel = Cancel::new();
-                    self.running = Some(Running { id: req.id, verb: req.verb.clone(), cancel: Arc::clone(&cancel) });
+                    self.running =
+                        Some(Running { id: req.id, verb: req.verb.clone(), cancel: Arc::clone(&cancel), sent: Arc::clone(&sent) });
                     out.push(Out::Run(Box::new(Job {
                         head,
                         resolved: a.resolved,
@@ -652,6 +732,7 @@ impl Core {
                         receipt_ms: receipt,
                         deadline_ms: req.exec_deadline_ms,
                         accepted_mono: env.mono_ms(),
+                        accepted_sent: sent,
                         cancel,
                     })));
                     return Ok(());
@@ -676,7 +757,8 @@ impl Core {
                 };
                 self.finish(&head, status, code, None, receipt, env, out)?;
                 for from_n in after {
-                    out.push(Out::LogSync { from_n, upto_n: self.log.head().n });
+                    let (from_n, upto_n) = self.log_sync_range(from_n);
+                    out.push(Out::LogSync { from_n, upto_n });
                 }
             }
         }
@@ -704,8 +786,8 @@ impl Core {
         Ok((ResStatus::Done, "ok"))
     }
 
-    /// `cancel {ids}|{all}`: stop what it names (the running car verb, the
-    /// relock watches) and log `kill {cancel}` when something was stopped.
+    /// `cancel {ids}|{all}`: stop what it names (the running car verb; never a
+    /// relock watch, I.6) and log `kill {cancel}` when something was stopped.
     fn cancel(&mut self, args: &sentryusb_carlink::json::Obj, env: &dyn Env, out: &mut Vec<Out>) -> Result<(), CoreError> {
         let all = args.get_opt("all").and_then(Value::as_bool) == Some(true);
         let named: Vec<encoding::Ulid> = args
@@ -721,13 +803,63 @@ impl Core {
         }
         let scope = if all { StopScope::All } else { StopScope::Ids(stopped.clone()) };
         self.stop_flags(&scope);
-        out.extend(self.append(env.now_ms(), LogKind::Kill { what: KillWhat::Cancel, ids: stopped })?);
+        out.extend(self.append(env.now_ms(), kill(KillWhat::Cancel, stopped))?);
         out.push(Out::Stop(scope));
         Ok(())
     }
 
-    /// Set the cancel flag of the running command and the stop flag of every
-    /// watch in `scope`, under the core's lock (G.5).
+    /// Master off and unpair (I.6, G.5): every relock watch ends with no
+    /// send; each gets a `relock` `failed` entry with `dropped` (the last
+    /// lock try's code, or `internal` when no lock was written).
+    fn drop_watches(&mut self, why: RelockDropped, env: &dyn Env) -> Result<Vec<Out>, CoreError> {
+        let watches = std::mem::take(&mut self.watches);
+        let mut out = Vec::new();
+        for w in &watches {
+            w.stop.set();
+        }
+        for w in watches {
+            let (attempts, code) = w.progress.get();
+            let kind = LogKind::Relock {
+                id: w.id,
+                why: w.why,
+                status: ResStatus::Failed,
+                code: code.unwrap_or("internal").to_string(),
+                attempts,
+                dropped: Some(why),
+            };
+            out.extend(self.append(env.now_ms(), kind)?);
+        }
+        Ok(out)
+    }
+
+    /// A relock record found at start that will not resume (I.6, answer Q98):
+    /// `relock` `failed`/`internal` with `dropped:"restart"`.
+    pub(crate) fn relock_dropped_at_restart(
+        &mut self,
+        id: encoding::Ulid,
+        why: RelockWhy,
+        env: &dyn Env,
+    ) -> Result<Vec<Out>, CoreError> {
+        let kind = LogKind::Relock {
+            id,
+            why,
+            status: ResStatus::Failed,
+            code: "internal".into(),
+            attempts: 0,
+            dropped: Some(RelockDropped::Restart),
+        };
+        Ok(self.append(env.now_ms(), kind)?.into_iter().collect())
+    }
+
+    /// The BLE key's VIN is not the paired car's (answer Q43). No VIN counts
+    /// as a mismatch (fail closed).
+    pub(crate) fn vin_mismatch(&self, env: &dyn Env) -> bool {
+        let Some(p) = self.pairing() else { return false };
+        env.vin().and_then(|v| keys::vin_h(&v).ok()).as_deref() != Some(p.vin_h.as_str())
+    }
+
+    /// Set the cancel flag of the running command in `scope`, under the
+    /// core's lock (G.5). Watches are not touched (I.6).
     pub(crate) fn stop_flags(&self, scope: &StopScope) {
         let named = |id: &encoding::Ulid| match scope {
             StopScope::All => true,
@@ -736,22 +868,12 @@ impl Core {
         if let Some(r) = self.running.as_ref().filter(|r| named(&r.id)) {
             r.cancel.set();
         }
-        for (id, stop) in &self.watches {
-            if named(id) {
-                stop.set();
-            }
-        }
     }
 
-    /// The running command and the watches, in that order.
+    /// What a kill ends: the running command (piece 4 adds queued Pi-only
+    /// edits and SM test runs). Never a watch (D.8).
     fn stoppable(&self) -> Vec<encoding::Ulid> {
-        let mut ids: Vec<encoding::Ulid> = self.running.iter().map(|r| r.id).collect();
-        for (w, _) in &self.watches {
-            if !ids.contains(w) {
-                ids.push(*w);
-            }
-        }
-        ids
+        self.running.iter().map(|r| r.id).collect()
     }
 
     /// The executor's result for `job` (P3.6): piece 2's final sequence with
@@ -779,21 +901,34 @@ impl Core {
     /// `kill` entries). False, and nothing registered, while the master switch
     /// is off or the Pi is unpaired: a watch's lock is a BLE send, and G.5
     /// stops every action then.
-    pub(crate) fn watch_started(&mut self, id: encoding::Ulid, stop: Arc<Cancel>) -> bool {
+    pub(crate) fn watch_started(&mut self, w: WatchSlot) -> bool {
         if !self.store.settings().master_on || self.pairing().is_none() || self.key.is_none() {
             return false;
         }
-        self.watches.retain(|(w, _)| *w != id);
-        self.watches.push((id, stop));
+        self.watches.retain(|x| x.id != w.id);
+        self.watches.push(w);
         true
     }
-    pub(crate) fn watch_ended(&mut self, id: encoding::Ulid, stop: &Arc<Cancel>) {
-        self.watches.retain(|(w, s)| !(*w == id && Arc::ptr_eq(s, stop)));
+    /// The watch ended by itself; false when the core no longer had it (a
+    /// master off or unpair dropped it and wrote its entry already).
+    pub(crate) fn watch_ended(&mut self, id: encoding::Ulid, stop: &Arc<Cancel>) -> bool {
+        let before = self.watches.len();
+        self.watches.retain(|w| !(w.id == id && Arc::ptr_eq(&w.stop, stop)));
+        self.watches.len() != before
     }
 
     /// I.6: one `relock` entry for a lock a watch sent.
-    pub(crate) fn relock_log(&mut self, id: encoding::Ulid, status: ResStatus, code: &str, env: &dyn Env) -> Result<Vec<Out>, CoreError> {
-        Ok(self.append(env.now_ms(), LogKind::Relock { id, status, code: code.to_string() })?.into_iter().collect())
+    pub(crate) fn relock_log(
+        &mut self,
+        id: encoding::Ulid,
+        why: RelockWhy,
+        status: ResStatus,
+        code: &str,
+        attempts: u64,
+        env: &dyn Env,
+    ) -> Result<Vec<Out>, CoreError> {
+        let kind = LogKind::Relock { id, why, status, code: code.to_string(), attempts, dropped: None };
+        Ok(self.append(env.now_ms(), kind)?.into_iter().collect())
     }
 
     /// The status cache the executor and the watches fill.
@@ -969,7 +1104,8 @@ impl Core {
             n,
             pi_ms: now,
             clock_synced: env.clock_synced(),
-            control_on: settings.master_on,
+            // I.1, answer Q43: off while the BLE key's VIN is not the paired car's.
+            control_on: settings.master_on && !self.vin_mismatch(env),
             // SPEC-Q48: only the switched-on groups, in I.7 order.
             allow: Group::SWITCHABLE.iter().filter(|g| settings.groups.contains(g)).map(|g| g.as_str().to_string()).collect(),
             ble: car.ble,
@@ -988,6 +1124,7 @@ impl Core {
             sched_ver: None,
             version: env.version(),
             log_n: self.log.head().n,
+            relock_s: Some(u64::from(settings.relock_s)),
         })
     }
 
@@ -1052,7 +1189,9 @@ impl Core {
                 pi_key: pk.map(|k| k.to_text(KeyRole::Pi)).unwrap_or_default(),
                 pi_kid: pk.map(|k| k.kid()).unwrap_or_default(),
                 pi_fingerprint: pk.map(|k| k.fingerprint()).unwrap_or_default(),
-                vin_matches: vin_h_now.as_ref().map(|v| *v == p.vin_h),
+                // The same rule as the gate (`vin_mismatch`): no VIN is no match.
+                vin_matches: vin_h_now.as_ref().is_some_and(|v| *v == p.vin_h),
+                ble_key: vin_h_now.is_some(),
             }
         });
         let link = self.pairing().and(self.link.as_ref()).map(|l| LinkView {
@@ -1099,6 +1238,7 @@ impl Core {
             relock_s: settings.relock_s,
             sentry_hold: super::sidefx::hold_state(&self.root).map(|since_ms| SentryHoldView { since_ms }),
             busy: self.running.as_ref().map(|r| BusyView { id: r.id.as_str().to_string(), verb: r.verb.clone() }),
+            relock_watches: self.watches.len() as u32,
         }
     }
 
@@ -1127,6 +1267,10 @@ impl Core {
         if !encoding::is_car_slug(car) {
             return Err(UiError::bad("The car must be the slug Sentry Mate shows, such as c1"));
         }
+        // B.1a, answer Q44: a login name in the normative format names the car.
+        if encoding::login_car(req.user.trim()).is_some_and(|c| c != car) {
+            return Err(UiError::bad("The car does not match the user name"));
+        }
         let sm = PublicKey::parse_pasted(&req.sm_key, KeyRole::SentryMate).map_err(key_text_error)?;
         if !req.confirm {
             return Err(UiError::bad("Tick the box once the fingerprint matches the one Sentry Mate shows"));
@@ -1148,8 +1292,15 @@ impl Core {
         Ok(PairPlan { link, car: car.to_string(), sm, vin_h })
     }
 
-    /// B.2 step 2's writes, for a plan [`Core::pair_check`] passed.
+    /// B.2 step 2's writes, for a plan [`Core::pair_check`] passed. A repeat
+    /// pairing is unpair then pair (I.1, answer Q42): the whole unpair wipe
+    /// first, car-code slots included.
     pub(crate) fn pair_commit(&mut self, plan: PairPlan, env: &dyn Env) -> Result<(Vec<Out>, LinkConfig), UiError> {
+        let mut pre = Vec::new();
+        if self.pairing().is_some() {
+            pre = self.unpair_wipe(env)?;
+            self.key = None;
+        }
         let PairPlan { link, car, sm, vin_h } = plan;
         // SPEC-Q55: an existing Pi key is kept; New Pi key replaces it.
         let key = PiKey::load_or_create(&self.root.join(PI_KEY)).map_err(|e| UiError::internal(format!("Pi key: {e}")))?;
@@ -1183,41 +1334,59 @@ impl Core {
         self.facts = CarFacts::from_vin(env.vin().as_deref());
         let now = env.now_ms();
         let kind = LogKind::Pair { what: PairWhat::Paired, sm_kid: Some(sm.kid()), pi_kid: Some(pi_kid) };
-        let out = self.append(now, kind)?.into_iter().collect();
+        let mut out = pre;
+        out.extend(self.append(now, kind)?);
         let cfg = self.link_config().ok_or_else(|| UiError::internal("pairing saved without a link"))?;
         Ok((out, cfg))
     }
 
     /// I.1 unpair. Nothing is published afterwards; the Pi key and the log stay.
     pub(crate) fn unpair(&mut self, env: &dyn Env) -> Result<(), UiError> {
-        let Some(sm_kid) = self.pairing().map(|p| p.sm_kid()) else { return Err(UiError::not_paired()) };
-        // G.5: whatever runs stops before its next BLE send, whatever fails below.
-        self.stop_flags(&StopScope::All);
-        // Nothing may be published for the old pairing, whatever fails below.
-        self.link = None;
-        self.conn = None;
-        self.store.unpair().map_err(CoreError::from)?;
-        self.forget_unacked()?;
-        remove_if_present(&self.root.join(LINK_FILE)).map_err(CoreError::from)?;
-        remove_if_present(&self.root.join(CONN_FILE)).map_err(CoreError::from)?;
-        fsutil::fsync_dir(&self.root).map_err(CoreError::from)?;
-        self.link = None;
-        self.conn = None;
-        self.key = None;
-        // Logged like the master switch going off.
-        let ids = self.stoppable();
-        if !ids.is_empty() {
-            self.append(env.now_ms(), LogKind::Kill { what: KillWhat::MasterOff, ids })?;
+        if self.pairing().is_none() {
+            return Err(UiError::not_paired());
         }
-        let kind = LogKind::Pair { what: PairWhat::Unpaired, sm_kid: Some(sm_kid), pi_kid: None };
-        self.append(env.now_ms(), kind)?;
+        self.unpair_wipe(env)?;
+        self.key = None;
         Ok(())
     }
 
-    /// After the local reset (SPEC-Q64): log it (the Pi is unpaired, so the
-    /// entry is not published).
+    /// The I.1 unpair wipe (unpair, and the first half of a repeat pairing):
+    /// the running command stops; `kill` `unpaired` lists it; every relock
+    /// watch is dropped with its `relock` entry; then `pair`/`unpaired`. The
+    /// entries are not published (the pairing is gone first).
+    fn unpair_wipe(&mut self, env: &dyn Env) -> Result<Vec<Out>, CoreError> {
+        let Some(sm_kid) = self.pairing().map(|p| p.sm_kid()) else { return Ok(Vec::new()) };
+        // G.5: whatever runs stops before its next BLE send, whatever fails below.
+        self.stop_flags(&StopScope::All);
+        for w in &self.watches {
+            w.stop.set();
+        }
+        // Nothing may be published for the old pairing, whatever fails below.
+        self.link = None;
+        self.conn = None;
+        self.store.unpair()?;
+        self.forget_unacked()?;
+        remove_if_present(&self.root.join(LINK_FILE))?;
+        remove_if_present(&self.root.join(CONN_FILE))?;
+        fsutil::fsync_dir(&self.root)?;
+        self.link = None;
+        self.conn = None;
+        let ids = self.stoppable();
+        if !ids.is_empty() {
+            self.append(env.now_ms(), kill(KillWhat::Unpaired, ids))?;
+        }
+        self.drop_watches(RelockDropped::Unpaired, env)?;
+        let kind = LogKind::Pair { what: PairWhat::Unpaired, sm_kid: Some(sm_kid), pi_kid: None };
+        self.append(env.now_ms(), kind)?;
+        Ok(Vec::new())
+    }
+
+    /// After the local reset (I.1, answer Q64): `pair` `reset` (the Pi is
+    /// unpaired, so the entry is not published). A log renamed aside by the
+    /// reset was replaced by a new one, so this is its entry 1.
     pub(crate) fn note_reset(&mut self, env: &dyn Env) -> Result<(), CoreError> {
-        self.append(env.now_ms(), LogKind::Pair { what: PairWhat::Unpaired, sm_kid: None, pi_kid: None })?;
+        let pi_kid = PiKey::load(&self.root.join(PI_KEY)).ok().map(|k| k.public().kid());
+        self.append(env.now_ms(), LogKind::Pair { what: PairWhat::Reset, sm_kid: None, pi_kid })?;
         Ok(())
     }
 
@@ -1303,11 +1472,14 @@ impl Core {
         self.store.set_settings(s).map_err(CoreError::from)?;
         let mut out = Vec::new();
         if was_on && !self.store.settings().master_on {
-            // G.5: the current action stops before its next BLE send.
+            // G.5: the current action stops before its next BLE send; every
+            // relock watch ends with no send, its entry right after the kill.
             self.stop_flags(&StopScope::All);
             let ids = self.stoppable();
-            out.extend(self.append(env.now_ms(), LogKind::Kill { what: KillWhat::MasterOff, ids })?);
+            out.extend(self.append(env.now_ms(), kill(KillWhat::MasterOff, ids))?);
+            out.extend(self.drop_watches(RelockDropped::MasterOff, env)?);
             out.push(Out::Stop(StopScope::All));
+            out.push(Out::DropWatches);
         }
         Ok(out)
     }
@@ -1419,6 +1591,14 @@ impl Core {
     pub(crate) fn pi_public(&self) -> Option<PublicKey> {
         self.key.as_ref().map(|k| k.public())
     }
+}
+
+/// A `kill` entry: at most 32 ids, the rest counted in `more` (D.8).
+fn kill(what: KillWhat, mut ids: Vec<encoding::Ulid>) -> LogKind {
+    let max = sentryusb_carlink::payload::KILL_IDS_MAX;
+    let more = ids.len().saturating_sub(max) as u64;
+    ids.truncate(max);
+    LogKind::Kill { what, ids, more }
 }
 
 /// The D.6 fields a car verb's final adds.

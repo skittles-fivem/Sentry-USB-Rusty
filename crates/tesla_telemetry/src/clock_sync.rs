@@ -12,11 +12,40 @@ const ADJUSTMENT_THRESHOLD_MS: i64 = 300_000;
 /// Empirical one-way delay from vehicle timestamping to receipt.
 const RESPONSE_LATENCY_COMPENSATION_MS: i64 = 50;
 
+/// systemd's `NTPSynchronized` rule (systemd 239 and later): `adjtimex`
+/// worked and the kernel's maximum error is below 16 s. The same rule Sentry
+/// Mate car control uses for "synced" (contract D.4); any step of the clock
+/// sets the maximum error to 16 s, so a stepped clock reads unsynced until an
+/// NTP daemon disciplines it again.
+pub fn ntp_synced(ret: i32, maxerror_us: i64) -> bool {
+    const NTP_PHASE_LIMIT_US: i64 = 16_000_000;
+    ret >= 0 && maxerror_us < NTP_PHASE_LIMIT_US
+}
+
+#[cfg(target_os = "linux")]
+fn kernel_clock_synced() -> bool {
+    // SAFETY: a zeroed `timex` with `modes = 0` only reads the kernel state.
+    let mut tx: libc::timex = unsafe { std::mem::zeroed() };
+    tx.modes = 0;
+    let ret = unsafe { libc::adjtimex(&mut tx) };
+    ntp_synced(ret, tx.maxerror as i64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kernel_clock_synced() -> bool {
+    false
+}
+
 /// Adjusts drift over five minutes and returns whether the clock changed.
+/// Never while the clock is NTP-synced now (contract D.4, answers Q53/Q61):
+/// stepping from the car's clock is allowed exactly while it is unsynced.
 pub fn maybe_set_clock_from_vehicle(
     vehicle_ts_ms: i64,
     request_started_at: Instant,
 ) -> bool {
+    if kernel_clock_synced() {
+        return false;
+    }
     let local_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -71,4 +100,17 @@ pub fn maybe_set_clock_from_vehicle(
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ntp_synced;
+
+    #[test]
+    fn synced_is_systemds_rule() {
+        assert!(ntp_synced(0, 0));
+        assert!(ntp_synced(5, 15_999_999), "STA_UNSYNC (TIME_ERROR) is not read");
+        assert!(!ntp_synced(0, 16_000_000));
+        assert!(!ntp_synced(-1, 0));
+    }
 }

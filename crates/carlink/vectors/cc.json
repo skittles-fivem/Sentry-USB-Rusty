@@ -1,383 +1,724 @@
 {
- "source": "pi-provisional",
- "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
- "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
- "totp": [
-  {
-   "secret": "3132333435363738393031323334353637383930",
-   "now_ms": 59000,
-   "step": 1,
-   "code": "287082"
-  },
-  {
-   "secret": "3132333435363738393031323334353637383930",
-   "now_ms": 1111111109000,
-   "step": 37037036,
-   "code": "081804"
-  },
-  {
-   "secret": "3132333435363738393031323334353637383930",
-   "now_ms": 1111111111000,
-   "step": 37037037,
-   "code": "050471"
-  },
-  {
-   "secret": "3132333435363738393031323334353637383930",
-   "now_ms": 1234567890000,
-   "step": 41152263,
-   "code": "005924"
-  },
-  {
-   "secret": "3132333435363738393031323334353637383930",
-   "now_ms": 2000000000000,
-   "step": 66666666,
-   "code": "279037"
-  },
-  {
-   "secret": "3132333435363738393031323334353637383930",
-   "now_ms": 20000000000000,
-   "step": 666666666,
-   "code": "353130"
-  }
- ],
- "slot": {
-  "id": "cc-0a0b0c0d",
-  "secret": "0102030405060708090a0b0c0d0e0f1011121314"
- },
- "scenarios": [
-  {
-   "name": "current, previous and next step",
-   "steps": [
+  "about": "totp: RFC 6238 (HMAC-SHA-1, 6 digits, 30 s) codes for the RFC's own SHA-1 secret, cut to 6 digits. car_code: one check of a slot at Pi time now_ms (slot null: an unknown slot) and the slot after it: locked first; else the greatest of the steps now+1, now, now-1 above last_step whose code matches is accepted; else a failure, kept with the failures of the last 15 min (a failure at t counts while t + 900000 > now), and the fifth locks the slot until now + 900000 (that answer is still car_code_wrong; the failures are cleared). A slot is locked while now < locked_until_ms. Before all that, the clock-step clamp (B.5 rule 4): a failure stamped more than 900000 ms after now is re-stamped to now, and locked_until_ms is cut to at most now + 900000; last_step is never moved back. A verified step is used up at once (it stays in last_step even when a later I.3 step refuses the envelope). cc_rule: the D.2 presence rule.",
+  "cases": [
     {
-     "now_ms": 1765390000000,
-     "code": "034851",
-     "expect": "ok",
-     "step": 58846332
+      "in": {
+        "secret": "3132333435363738393031323334353637383930",
+        "unix_s": 59
+      },
+      "name": "totp at 59 s",
+      "op": "totp",
+      "out": {
+        "code": "287082",
+        "step": 1
+      }
     },
     {
-     "now_ms": 1765390030000,
-     "code": "289563",
-     "expect": "ok",
-     "step": 58846335
+      "in": {
+        "secret": "3132333435363738393031323334353637383930",
+        "unix_s": 1111111109
+      },
+      "name": "totp at 1111111109 s",
+      "op": "totp",
+      "out": {
+        "code": "081804",
+        "step": 37037036
+      }
+    },
+    {
+      "in": {
+        "secret": "3132333435363738393031323334353637383930",
+        "unix_s": 1111111111
+      },
+      "name": "totp at 1111111111 s",
+      "op": "totp",
+      "out": {
+        "code": "050471",
+        "step": 37037037
+      }
+    },
+    {
+      "in": {
+        "secret": "3132333435363738393031323334353637383930",
+        "unix_s": 1234567890
+      },
+      "name": "totp at 1234567890 s",
+      "op": "totp",
+      "out": {
+        "code": "005924",
+        "step": 41152263
+      }
+    },
+    {
+      "in": {
+        "secret": "3132333435363738393031323334353637383930",
+        "unix_s": 2000000000
+      },
+      "name": "totp at 2000000000 s",
+      "op": "totp",
+      "out": {
+        "code": "279037",
+        "step": 66666666
+      }
+    },
+    {
+      "in": {
+        "secret": "3132333435363738393031323334353637383930",
+        "unix_s": 20000000000
+      },
+      "name": "totp at 20000000000 s",
+      "op": "totp",
+      "out": {
+        "code": "353130",
+        "step": 666666666
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "the current step",
+      "op": "car_code",
+      "out": {
+        "result": "ok",
+        "slot_after": {
+          "failures": [],
+          "last_step": 58846333,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "850544",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "the step before",
+      "op": "car_code",
+      "out": {
+        "result": "ok",
+        "slot_after": {
+          "failures": [],
+          "last_step": 58846332,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "753717",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "the step after",
+      "op": "car_code",
+      "out": {
+        "result": "ok",
+        "slot_after": {
+          "failures": [],
+          "last_step": 58846334,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "900393",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "two steps before",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390000000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "570172",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "two steps after",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390000000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": 58846333,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "a step already used (reused code)",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390000000
+          ],
+          "last_step": 58846333,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "850544",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": 58846333,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "a step older than the last used",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390000000
+          ],
+          "last_step": 58846333,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "753717",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": 58846333,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "the next step after the last used",
+      "op": "car_code",
+      "out": {
+        "result": "ok",
+        "slot_after": {
+          "failures": [],
+          "last_step": 58846334,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": null
+      },
+      "name": "an unknown slot",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": null
+      }
+    },
+    {
+      "in": {
+        "code": "000000",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "a wrong code, first failure",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390000000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "000000",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [
+            1765389400000,
+            1765389700000,
+            1765389880000,
+            1765389999000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "the fifth failure in 15 min locks the slot",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765390900000,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "000000",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [
+            1765389100000,
+            1765389700000,
+            1765389880000,
+            1765389999000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "a failure exactly 15 min old no longer counts",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765389700000,
+            1765389880000,
+            1765389999000,
+            1765390000000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765390000001,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "the right code while locked",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_locked",
+        "slot_after": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765390000001,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "000000",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765390600000,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "a wrong code while locked (not counted)",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_locked",
+        "slot_after": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765390600000,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765390000000,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "the lock has just ended",
+      "op": "car_code",
+      "out": {
+        "result": "ok",
+        "slot_after": {
+          "failures": [],
+          "last_step": 58846333,
+          "locked_until_ms": 1765390000000,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [
+            1765389400000,
+            1765389700000,
+            1765389880000,
+            1765389999000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "the right code after four failures (failures kept)",
+      "op": "car_code",
+      "out": {
+        "result": "ok",
+        "slot_after": {
+          "failures": [
+            1765389400000,
+            1765389700000,
+            1765389880000,
+            1765389999000
+          ],
+          "last_step": 58846333,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "000000",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [
+            1765393600000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "clock stepped back: a failure stamped now + 1 h is re-stamped to now",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390000000,
+            1765390000000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "000000",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [
+            1765390600000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "clock stepped back: a failure 10 min ahead is kept as stamped",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390600000,
+            1765390000000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765393600000,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "clock stepped back: a lock until now + 1 h is cut to now + 900000",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_locked",
+        "slot_after": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765390900000,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": 58846433,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "clock stepped back: last_step 100 steps ahead is kept (the current code is refused)",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390000000
+          ],
+          "last_step": 58846433,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "cc": false,
+        "pi_switch": false,
+        "tier": 0
+      },
+      "name": "cc_rule tier 0, cc false, Pi switch false",
+      "op": "cc_rule",
+      "out": {
+        "rule": "none"
+      }
+    },
+    {
+      "in": {
+        "cc": false,
+        "pi_switch": true,
+        "tier": 0
+      },
+      "name": "cc_rule tier 0, cc false, Pi switch true",
+      "op": "cc_rule",
+      "out": {
+        "rule": "none"
+      }
+    },
+    {
+      "in": {
+        "cc": true,
+        "pi_switch": false,
+        "tier": 0
+      },
+      "name": "cc_rule tier 0, cc true, Pi switch false",
+      "op": "cc_rule",
+      "out": {
+        "rule": "bad_args"
+      }
+    },
+    {
+      "in": {
+        "cc": true,
+        "pi_switch": true,
+        "tier": 0
+      },
+      "name": "cc_rule tier 0, cc true, Pi switch true",
+      "op": "cc_rule",
+      "out": {
+        "rule": "bad_args"
+      }
+    },
+    {
+      "in": {
+        "cc": false,
+        "pi_switch": false,
+        "tier": 1
+      },
+      "name": "cc_rule tier 1, cc false, Pi switch false",
+      "op": "cc_rule",
+      "out": {
+        "rule": "none"
+      }
+    },
+    {
+      "in": {
+        "cc": false,
+        "pi_switch": true,
+        "tier": 1
+      },
+      "name": "cc_rule tier 1, cc false, Pi switch true",
+      "op": "cc_rule",
+      "out": {
+        "rule": "none"
+      }
+    },
+    {
+      "in": {
+        "cc": true,
+        "pi_switch": false,
+        "tier": 1
+      },
+      "name": "cc_rule tier 1, cc true, Pi switch false",
+      "op": "cc_rule",
+      "out": {
+        "rule": "bad_args"
+      }
+    },
+    {
+      "in": {
+        "cc": true,
+        "pi_switch": true,
+        "tier": 1
+      },
+      "name": "cc_rule tier 1, cc true, Pi switch true",
+      "op": "cc_rule",
+      "out": {
+        "rule": "bad_args"
+      }
+    },
+    {
+      "in": {
+        "cc": false,
+        "pi_switch": false,
+        "tier": 2
+      },
+      "name": "cc_rule tier 2, cc false, Pi switch false",
+      "op": "cc_rule",
+      "out": {
+        "rule": "none"
+      }
+    },
+    {
+      "in": {
+        "cc": false,
+        "pi_switch": true,
+        "tier": 2
+      },
+      "name": "cc_rule tier 2, cc false, Pi switch true",
+      "op": "cc_rule",
+      "out": {
+        "rule": "car_code_needed"
+      }
+    },
+    {
+      "in": {
+        "cc": true,
+        "pi_switch": false,
+        "tier": 2
+      },
+      "name": "cc_rule tier 2, cc true, Pi switch false",
+      "op": "cc_rule",
+      "out": {
+        "rule": "verify"
+      }
+    },
+    {
+      "in": {
+        "cc": true,
+        "pi_switch": true,
+        "tier": 2
+      },
+      "name": "cc_rule tier 2, cc true, Pi switch true",
+      "op": "cc_rule",
+      "out": {
+        "rule": "verify"
+      }
     }
-   ]
+  ],
+  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "file": "cc.json",
+  "fixtures": {
+    "secret": "3132333435363738393031323334353637383930"
   },
-  {
-   "name": "reused step",
-   "steps": [
-    {
-     "now_ms": 1765390000000,
-     "code": "977330",
-     "expect": "ok",
-     "step": 58846333
-    },
-    {
-     "now_ms": 1765390005000,
-     "code": "977330",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    }
-   ]
-  },
-  {
-   "name": "older step after a newer one",
-   "steps": [
-    {
-     "now_ms": 1765390000000,
-     "code": "447928",
-     "expect": "ok",
-     "step": 58846334
-    },
-    {
-     "now_ms": 1765390001000,
-     "code": "977330",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    }
-   ]
-  },
-  {
-   "name": "two steps away",
-   "steps": [
-    {
-     "now_ms": 1765390000000,
-     "code": "289563",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390000000,
-     "code": "817657",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    }
-   ]
-  },
-  {
-   "name": "lockout and release",
-   "steps": [
-    {
-     "now_ms": 1765390000000,
-     "code": "000000",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390001000,
-     "code": "000000",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390002000,
-     "code": "000000",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390003000,
-     "code": "000000",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390004000,
-     "code": "000000",
-     "expect": "car_code_wrong",
-     "newly_locked": true
-    },
-    {
-     "now_ms": 1765390060000,
-     "code": "289563",
-     "expect": "car_code_locked"
-    },
-    {
-     "now_ms": 1765390904000,
-     "code": "708910",
-     "expect": "ok",
-     "step": 58846363
-    }
-   ]
-  },
-  {
-   "name": "failures slide out of 15 min",
-   "steps": [
-    {
-     "now_ms": 1765390000000,
-     "code": "999999",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390000001,
-     "code": "999999",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390000002,
-     "code": "999999",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390000003,
-     "code": "999999",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390900000,
-     "code": "999999",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390901000,
-     "code": "708910",
-     "expect": "ok",
-     "step": 58846363
-    }
-   ]
-  },
-  {
-   "name": "malformed code counts",
-   "steps": [
-    {
-     "now_ms": 1765390000000,
-     "code": "12345",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    },
-    {
-     "now_ms": 1765390000000,
-     "code": "12345a",
-     "expect": "car_code_wrong",
-     "newly_locked": false
-    }
-   ]
-  },
-  {
-   "name": "unknown slot",
-   "slot_known": false,
-   "steps": [
-    {
-     "now_ms": 1765390000000,
-     "code": "977330",
-     "expect": "car_code_wrong"
-    }
-   ]
-  }
- ],
- "presence": [
-  {
-   "tier": 0,
-   "cc": "absent",
-   "switch": false,
-   "outcome": "accept"
-  },
-  {
-   "tier": 0,
-   "cc": "absent",
-   "switch": true,
-   "outcome": "accept"
-  },
-  {
-   "tier": 0,
-   "cc": "good",
-   "switch": false,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 0,
-   "cc": "good",
-   "switch": true,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 0,
-   "cc": "wrong",
-   "switch": false,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 0,
-   "cc": "wrong",
-   "switch": true,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 0,
-   "cc": "unknown_slot",
-   "switch": false,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 0,
-   "cc": "unknown_slot",
-   "switch": true,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 1,
-   "cc": "absent",
-   "switch": false,
-   "outcome": "accept"
-  },
-  {
-   "tier": 1,
-   "cc": "absent",
-   "switch": true,
-   "outcome": "accept"
-  },
-  {
-   "tier": 1,
-   "cc": "good",
-   "switch": false,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 1,
-   "cc": "good",
-   "switch": true,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 1,
-   "cc": "wrong",
-   "switch": false,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 1,
-   "cc": "wrong",
-   "switch": true,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 1,
-   "cc": "unknown_slot",
-   "switch": false,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 1,
-   "cc": "unknown_slot",
-   "switch": true,
-   "outcome": "bad_args"
-  },
-  {
-   "tier": 2,
-   "cc": "absent",
-   "switch": false,
-   "outcome": "accept"
-  },
-  {
-   "tier": 2,
-   "cc": "absent",
-   "switch": true,
-   "outcome": "car_code_needed"
-  },
-  {
-   "tier": 2,
-   "cc": "good",
-   "switch": false,
-   "outcome": "accept"
-  },
-  {
-   "tier": 2,
-   "cc": "good",
-   "switch": true,
-   "outcome": "accept"
-  },
-  {
-   "tier": 2,
-   "cc": "wrong",
-   "switch": false,
-   "outcome": "car_code_wrong"
-  },
-  {
-   "tier": 2,
-   "cc": "wrong",
-   "switch": true,
-   "outcome": "car_code_wrong"
-  },
-  {
-   "tier": 2,
-   "cc": "unknown_slot",
-   "switch": false,
-   "outcome": "car_code_wrong"
-  },
-  {
-   "tier": 2,
-   "cc": "unknown_slot",
-   "switch": true,
-   "outcome": "car_code_wrong"
-  }
- ],
- "presence_verbs": {
-  "0": "lock",
-  "1": "honk",
-  "2": "unlock"
- }
+  "sections": "B.5, D.2, I.3"
 }

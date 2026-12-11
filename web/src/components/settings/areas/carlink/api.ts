@@ -36,8 +36,10 @@ export interface PairedView {
   pi_key: string
   pi_kid: string
   pi_fingerprint: string
-  /** null without a configured VIN; false when it changed since pairing. */
-  vin_matches: boolean | null
+  /** false while control is held off: the BLE car key is for another car, or there is none (answer Q43). */
+  vin_matches: boolean
+  /** The Pi has a BLE car key (a VIN) at all. */
+  ble_key: boolean
 }
 
 export interface View {
@@ -69,6 +71,8 @@ export interface View {
   relock_s: number
   /** A remote sentry-off holds Sentry Mode off (keep-awake respects it). */
   sentry_hold: { since_ms: number | null } | null
+  /** I.6 relock watches running now; master off and unpair drop them. */
+  relock_watches: number
   /** The car command running now. */
   busy: { id: string; verb: string } | null
 }
@@ -165,7 +169,7 @@ export function parseView(value: unknown): View {
     return {
       car: str(p.car), vin_h: str(p.vin_h), sm_kid: str(p.sm_kid), sm_fingerprint: str(p.sm_fingerprint),
       pi_key: str(p.pi_key), pi_kid: str(p.pi_kid), pi_fingerprint: str(p.pi_fingerprint),
-      vin_matches: p.vin_matches === null || p.vin_matches === undefined ? null : bool(p.vin_matches),
+      vin_matches: bool(p.vin_matches), ble_key: bool(p.ble_key),
     }
   })()
   const link = v.link === null || v.link === undefined ? null : (() => {
@@ -229,6 +233,7 @@ export function parseView(value: unknown): View {
     relock_s: relock,
     sentry_hold: hold,
     busy,
+    relock_watches: v.relock_watches === undefined ? 0 : num(v.relock_watches),
   }
 }
 
@@ -340,4 +345,10 @@ export async function copyText(text: string): Promise<boolean> {
 /** An SVG as a data URL for an `<img>` (never inner HTML). */
 export function svgDataUrl(svg: string): string {
   return `data:image/svg+xml;base64,${btoa(svg)}`
+}
+
+/** Why control is held off by the car key (I.1, answer Q43), or null. Same words as the Pi's refusal msg. */
+export function vinOffText(p: Pick<PairedView, "vin_matches" | "ble_key">): string | null {
+  if (p.vin_matches) return null
+  return p.ble_key ? "The Pi's car key is for a different car; pair again" : "The Pi has no BLE car key; set one up for this car"
 }

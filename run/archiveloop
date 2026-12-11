@@ -5076,6 +5076,15 @@ function restore_clock_from_checkpoint () {
 }
 
 function set_time () {
+  # Never step a clock an NTP daemon disciplines right now (systemd's
+  # NTPSynchronized: adjtimex ok and maxerror < 16 s). Sentry Mate car control
+  # relies on that clock (car-control contract D.4); stepping it is allowed
+  # only while it is not synced.
+  if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
+  then
+    save_clock_checkpoint || true
+    return
+  fi
   log "Trying to set time..."
   local -r uptime_start=$(awk '{print $1}' /proc/uptime)
   local -r clocktime_start=$(date +%s.%N)

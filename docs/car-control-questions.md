@@ -1208,3 +1208,93 @@ Entries Q91 to Q98 come from the review of piece 3.
   only while the master switch is on and the Pi is paired (otherwise the record is dropped and a warning logged). A
   record that cannot be saved ends the command `failed`/`internal` with nothing sent.
 - **Proposal:** I.6: "watches survive a restart of the Pi's service".
+
+---
+
+# Questions on v1.2 (2026-12-11)
+
+## Q99. Checking the copied vectors without fetching Sentry Mate
+
+- **Section:** I.8, B.1a "Vector files", `vectors/README.md` ("the Pi's CI fails when a copied file differs from
+  that commit"), answer Q1.
+- **Issue:** the Sentry Mate repository is private and the Pi's CI has no credentials for it, so CI cannot fetch the
+  commit named in `vectors/SOURCE` and compare. A check made only against files in the Pi repo proves the files were
+  not edited after the copy, not that the copy was right.
+- **What the Pi does:** a committed manifest outside the copied folder (`crates/carlink/tests/vectors.sha256`: the
+  `SOURCE` commit, then the SHA-256 of `README.md` and of each of the 10 `.json` files) and a test that fails when
+  `SOURCE` differs from the manifest's commit, when a hash differs, or when a file is added to or missing from the
+  folder (`SOURCE` and `pi-extra/` excepted). The manifest is written only by an ignored test run while re-copying,
+  so a hand edit of a vector file fails CI.
+- **Proposal:** Sentry Mate publishes the same list as a copied file, `vectors/SHA256SUMS` (written by its
+  regenerate step, `sha256sum` format, every file but itself, `SOURCE` and `pi-extra/`), so the Pi checks against
+  Sentry Mate's own hashes instead of hashes it computed itself. Until then the Pi's manifest for
+  `f2ad7d84729e936c21b9257deb70628d840d5ca1` is the record; Sentry Mate is asked to confirm these hashes once.
+
+## Q100. `registry.json` `verb` keys that only describe Sentry Mate
+
+- **Section:** `vectors/README.md` "Ops" (`verb`), "compare at least `result`/`code`/…", E.3, H.3.
+- **Issue:** the `verb` op's `out` has `can` and `evidence` (SM's confirm engine, H.3), `was` (SM's own history of
+  the row), and per arg a `rule` string in Sentry Mate's Rust `Debug` format (`Int(60, 604800)`,
+  `Enum(["driver", …])`). The Pi has no confirm engine, and copying a Rust `Debug` spelling would tie the Pi to
+  Sentry Mate's internal types.
+- **What the Pi does:** compares `tier` (the row's highest, E.3), `group`, `wake`, `window_s`, `state_keys`, `phase`,
+  `internal`, `backend`, `s_verb`, `admin_only_verb`, and each arg's `name` and `required`; it checks the arg rules
+  through the `args` cases. It does not compare `can`, `evidence`, `was` or `rule`.
+- **Proposal:** README: mark `can`, `evidence`, `was` and `args[].rule` as informative (like `message` and
+  `field`/`why`).
+
+## Q101. Copying the Pi's `pi-extra/` cases into Sentry Mate
+
+- **Section:** I.8, `vectors/pi-extra/README.md`, answer Q1.
+- **Issue:** the Pi's own cases now sit in `crates/carlink/vectors/pi-extra/` in the shared case format (727 cases in
+  `registry.json`, `park.json`, `sched.json`, `encoding.json`, `hash.json`, `fp.json` and `log.json`, rewritten from
+  the Pi's v1.1 stand-ins for v1.2 and with every case that repeats a shared case dropped). Each `out` carries the
+  informative keys as well (`field`/`why`, `message`), since Sentry Mate's `pi_extra_vectors_pass` compares whole
+  objects; the Pi compares these files exactly too. All 727 pass on the Pi, and they were also run unchanged on a
+  scratch copy of Sentry Mate's crate at `f2ad7d84729e936c21b9257deb70628d840d5ca1`, where its
+  `pi_extra_vectors_pass` passes.
+- **What the Pi does:** keeps them outside the copy check and runs them in `pi_extra_vectors_pass`. Where a case's
+  `out` differs from what Sentry Mate computes, the Pi changes nothing until the difference is answered here.
+- **Proposal:** once the Pi commit that adds them lands, Sentry Mate opens the PR that copies `pi-extra/*.json` (and
+  the README section listing them) into its `vectors/pi-extra/` and reports any case its implementation answers
+  differently.
+
+## Q102. `update_state` when the car answers `Unknown`
+
+- **Section:** E.3 "State key values" (`update_state`: `none` (no update), `available`, `scheduled`, `wifi_wait`,
+  `downloading`, `installing`; null when unreadable).
+- **Issue:** GVD.SwUpdate has two "nothing to report" shapes: no status field at all, and the car's own
+  `Unknown` status value. The table names `none` for "no update" and null for "unreadable", but not which one the
+  car's `Unknown` is.
+- **What the Pi does:** no status field → `none`; the car's `Unknown` → null (the Pi read the car but cannot say
+  what the state is, so it does not claim "no update").
+- **Proposal:** E.3: "the car's `Unknown` status is null".
+
+## Q103. The `control_off` text when the Pi has no BLE car key at all
+
+- **Section:** I.1 (checklist "Pairing needs the car key"), answer Q43.
+- **Issue:** I.1 gives the text "The Pi's car key is for a different car; pair again" for a BLE VIN whose `vin_h`
+  differs from the paired one. It does not say what the Pi answers when it has no BLE VIN at all after pairing (the
+  key or `TESLA_BLE_VIN` was removed). The Pi fails closed and treats that as a mismatch, but "for a different car"
+  is then untrue.
+- **What the Pi does:** the same gate (`refused`/`control_off` for every verb but `ping`/`cancel`/`log-sync`,
+  `control_on:false` in the status), with msg "The Pi has no BLE car key; set one up for this car". The Pi's page
+  shows the same text.
+- **Proposal:** I.1: "With no BLE VIN at all the same gate applies, msg 'The Pi has no BLE car key; set one up for
+  this car'".
+
+## Q104. Reading the car's answer to the unsigned key-card request
+
+- **Section:** E.3 `key-add`/`key-temporary` ("the car's refusal → `car_refused`"; "a car answer WAIT means waiting
+  for the tap").
+- **Issue:** the request is a bare `ToVCSECMessage` with no routing address or request uuid, so the car's answer
+  cannot be matched to it the way a routed reply is (a late or unrelated VCSEC frame could be read as the answer).
+  Tesla's own `tesla-control` writes this request and does not read an answer. So the Pi cannot yet tell a refusal
+  (whitelist full, bad request) from a WAIT; a refused request would end `failed`/`timeout` after the whole window.
+- **What the Pi does:** writes the request once and polls the whitelist every 5 s (E.3). Both verbs stay unsupported
+  in this build (`unknown_verb`), so this cannot happen yet; they will not be enabled before this is settled and
+  field-tested.
+- **Proposal:** either (a) E.3: "the Pi reads the first VCSEC `FromVCSECMessage` within 5 s of the write: a
+  `CommandStatus` ERROR or a `NominalError` → `refused`/`car_refused`; WAIT, OK or nothing → keep polling", which
+  the Pi would verify on a car before enabling the verbs, or (b) drop "the car's refusal → `car_refused`" for these
+  two verbs.

@@ -5,7 +5,7 @@ import { Callout, RowButton, RowError, SettingRow, SettingsGroup } from "@/compo
 import { useAppDialog } from "@/components/ui/useAppDialog"
 import { settingsHref } from "@/lib/settings/areas"
 import {
-  ago, carFromUser, carlink, copyText, groupFingerprint, parsePreview, parseView, piTime, type KeyPreview, type View,
+  ago, carFromUser, carlink, copyText, groupFingerprint, parsePreview, parseView, piTime, vinOffText, type KeyPreview, type View,
 } from "./api"
 
 const MONO = "font-mono text-[11.5px] tracking-tight text-slate-200 break-all"
@@ -142,7 +142,11 @@ export function PairForm({ view, onView, onCancel }: {
   }
 
   const filled = url.trim() && user.trim() && pass && car.trim() && key.trim()
-  const ready = !!filled && !!preview && confirm && (!replacing || replaceConfirm) && !saving
+  // B.1a: a login name in Sentry Mate's format names the car; a typed car
+  // that differs is refused by the Pi, so Save waits.
+  const userCar = carFromUser(user)
+  const carMismatch = !!userCar && !!car.trim() && car.trim() !== userCar
+  const ready = !!filled && !carMismatch && !!preview && confirm && (!replacing || replaceConfirm) && !saving
 
   async function save() {
     if (!ready || !preview) return
@@ -182,14 +186,15 @@ export function PairForm({ view, onView, onCancel }: {
         <RowInput aria-label="Password" type="password" autoComplete="new-password" value={pass} onChange={(event) => setPass(event.target.value)} />
       </SettingRow>
       <SettingRow id="carlink-pairing" label="Car" hint="The car Sentry Mate shows, such as c1">
-        <RowInput aria-label="Car" small value={car} spellCheck={false}
+        <RowInput aria-label="Car" small value={car} spellCheck={false} bad={carMismatch}
           onChange={(event) => { setCarTyped(true); setCar(event.target.value) }} />
       </SettingRow>
       <SettingRow id="carlink-pairing" label="Sentry Mate key" hint="The smk1: text from Sentry Mate's pairing dialog">
         <RowInput aria-label="Sentry Mate key" value={key} placeholder="smk1:…" spellCheck={false} bad={!!previewError}
           onChange={(event) => setKey(event.target.value)} />
       </SettingRow>
-      <SettingRow id="carlink-pairing" label="Certificate pin" hint="Optional: the TLS SPKI SHA-256 Sentry Mate's dialog shows">
+      {carMismatch && <SettingRow id="carlink-pairing"><RowError>The car does not match the user name</RowError></SettingRow>}
+      <SettingRow id="carlink-pairing" label="Certificate pin" hint="Optional: the TLS SPKI SHA-256 Sentry Mate's dialog shows (64 hex digits; colons, spaces and either case are fine)">
         <RowInput aria-label="Certificate pin" value={pin} spellCheck={false} onChange={(event) => setPin(event.target.value)} />
       </SettingRow>
       <SettingRow id="carlink-pairing" below={<div className="space-y-2.5">
@@ -207,6 +212,10 @@ export function PairForm({ view, onView, onCancel }: {
           <div className="space-y-1.5 rounded-[10px] border border-red-400/30 px-3 py-2.5">
             <div className="t-xs">The Sentry Mate this Pi trusts now</div>
             <Fingerprint label="Current Sentry Mate fingerprint" value={replacing.sm_fingerprint} />
+            <div className="t-xs text-amber-300">
+              Pairing again unpairs first: every car code (and the car-code switch), the command records and every
+              switch are wiped, and a running auto-relock is dropped, so the car may stay unlocked.
+            </div>
             <Tick checked={replaceConfirm} onChange={setReplaceConfirm}>Replace the Sentry Mate this Pi trusts</Tick>
           </div>
         )}
@@ -331,7 +340,9 @@ export function PairingCard({ view, now, onView }: { view: View; now: number; on
   async function unpair() {
     const ok = await confirm({
       title: "Unpair from Sentry Mate",
-      message: "Removes the pairing, the command records and every car code, and turns the master switch and every group off. The opening limit, the Pi's key and the Pi's log stay.",
+      message: view.relock_watches > 0
+        ? "An auto-relock is running: unpairing drops it and the car may stay unlocked. Unpairing also removes the pairing, the command records and every car code, and turns the master switch and every group off. The opening limit, the Pi's key and the Pi's log stay."
+        : "Removes the pairing, the command records and every car code, and turns the master switch and every group off. A running auto-relock would be dropped (the car may stay unlocked). The opening limit, the Pi's key and the Pi's log stay.",
       confirmLabel: "Unpair",
       danger: true,
     })
@@ -355,7 +366,9 @@ export function PairingCard({ view, now, onView }: { view: View; now: number; on
         <span className="text-xs text-slate-200">{paired.car}</span>
       </SettingRow>
       <SettingRow id="carlink-pairing" label="Car VIN check" hint="must match Sentry Mate"
-        below={paired.vin_matches === false && <Callout tone="red">The car's VIN changed since pairing. Pair again.</Callout>}>
+        below={vinOffText(paired) && (
+          <Callout tone="red" title="Control is off">{vinOffText(paired)}</Callout>
+        )}>
         <code className={MONO}>{paired.vin_h}</code>
       </SettingRow>
       <SettingRow id="carlink-pairing" label="Sentry Mate fingerprint"

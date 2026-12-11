@@ -1,2758 +1,3589 @@
 {
- "source": "pi-provisional",
- "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
- "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
- "message": "{\"v\":1,\"car\":\"c1\",\"vin_h\":\"9be1c2d3a4f50617\",\"pi_kid\":\"6a3803d5f059902a\",\"n\":231,\"ver\":412,\"pi_ms\":1765390000000,\"origin\":\"car\",\"at_ms\":1765389990000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"car_read\":{\"state\":\"asleep\",\"ok_ms\":1765386400000},\"items\":[{\"id\":\"ch-1765300000\",\"type\":\"charge\",\"ver\":410,\"origin\":\"car\",\"at_ms\":1765300000000,\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":4895168},{\"id\":\"pc-1765300500\",\"type\":\"precond\",\"ver\":398,\"origin\":\"sm\",\"at_ms\":1765300500000,\"days\":62,\"precondition_time\":450,\"one_time\":false,\"enabled\":true,\"lat\":-33868820,\"lon\":151209296},{\"id\":\"ld\",\"type\":\"legacy_departure\",\"ver\":12,\"origin\":\"car\",\"at_ms\":1765000000000,\"enabled\":false,\"minutes\":420,\"precond\":\"off\",\"off_peak\":\"off\",\"off_peak_end\":360},{\"id\":\"bh-1a2b3c4d\",\"type\":\"battery_heat\",\"ver\":405,\"origin\":\"pi\",\"at_ms\":1765380000000,\"days\":127,\"start\":300,\"end\":360,\"how\":\"battery\",\"enabled\":true},{\"id\":\"wu\",\"type\":\"warmup\",\"ver\":412,\"origin\":\"pi\",\"at_ms\":1765389990000,\"on\":true,\"below_dc\":-50,\"stop_dc\":50,\"how\":\"battery\",\"start\":240,\"end\":420,\"days\":127}]}",
- "days": [
-  {
-   "days": 1,
-   "protocol": 1
-  },
-  {
-   "days": 2,
-   "protocol": 2
-  },
-  {
-   "days": 62,
-   "protocol": 62
-  },
-  {
-   "days": 64,
-   "protocol": 64
-  },
-  {
-   "days": 65,
-   "protocol": 65
-  },
-  {
-   "days": 127,
-   "protocol": 127
-  },
-  {
-   "days": 0,
-   "protocol": null
-  },
-  {
-   "days": 128,
-   "protocol": null
-  }
- ],
- "windows": [
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 0,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 1320,
-   "in": true
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 1,
-   "minute": 1439,
-   "in": true
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 0,
-   "in": true
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 119,
-   "in": true
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 2,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 3,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 4,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 5,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 2,
-   "weekday": 6,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 0,
-   "in": true
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 119,
-   "in": true
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 0,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 1,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 2,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 3,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 4,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 5,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 1320,
-   "in": true
-  },
-  {
-   "start": 1320,
-   "end": 120,
-   "days": 64,
-   "weekday": 6,
-   "minute": 1439,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 240,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 419,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 0,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 240,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 419,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 1,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 240,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 419,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 2,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 240,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 419,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 3,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 240,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 419,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 4,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 240,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 419,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 5,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 240,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 419,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 127,
-   "weekday": 6,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 240,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 419,
-   "in": true
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 0,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 1,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 2,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 3,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 4,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 5,
-   "minute": 1439,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 0,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 119,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 120,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 239,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 240,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 419,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 420,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 1319,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 1320,
-   "in": false
-  },
-  {
-   "start": 240,
-   "end": 420,
-   "days": 1,
-   "weekday": 6,
-   "minute": 1439,
-   "in": false
-  }
- ],
- "dc_to_f": [
-  {
-   "dc": -400,
-   "f": -40
-  },
-  {
-   "dc": -300,
-   "f": -22
-  },
-  {
-   "dc": -225,
-   "f": -9
-  },
-  {
-   "dc": -200,
-   "f": -4
-  },
-  {
-   "dc": -50,
-   "f": 23
-  },
-  {
-   "dc": 0,
-   "f": 32
-  },
-  {
-   "dc": 50,
-   "f": 41
-  },
-  {
-   "dc": 100,
-   "f": 50
-  },
-  {
-   "dc": 250,
-   "f": 77
-  }
- ],
- "f_to_dc": [
-  {
-   "f": -40,
-   "dc": -400
-  },
-  {
-   "f": -22,
-   "dc": -300
-  },
-  {
-   "f": -9,
-   "dc": -228
-  },
-  {
-   "f": -8,
-   "dc": -222
-  },
-  {
-   "f": 0,
-   "dc": -178
-  },
-  {
-   "f": 14,
-   "dc": -100
-  },
-  {
-   "f": 32,
-   "dc": 0
-  },
-  {
-   "f": 50,
-   "dc": 100
-  },
-  {
-   "f": 77,
-   "dc": 250
-  }
- ],
- "latlon": [
-  {
-   "f32_bits": "42517b1a",
-   "deg": 52.370216369628906,
-   "micro": 52370216
-  },
-  {
-   "f32_bits": "409ca537",
-   "deg": 4.895167827606201,
-   "micro": 4895168
-  },
-  {
-   "f32_bits": "c20779ac",
-   "deg": -33.86882019042969,
-   "micro": -33868820
-  },
-  {
-   "f32_bits": "43173594",
-   "deg": 151.20928955078125,
-   "micro": 151209290
-  },
-  {
-   "f32_bits": "00000000",
-   "deg": 0.0,
-   "micro": 0
-  },
-  {
-   "f32_bits": "b50637bd",
-   "deg": -4.999999987376214e-07,
-   "micro": 0
-  },
-  {
-   "f32_bits": "42b40000",
-   "deg": 90.0,
-   "micro": 90000000
-  },
-  {
-   "f32_bits": "c3340000",
-   "deg": -180.0,
-   "micro": -180000000
-  },
-  {
-   "f32_bits": "42171987",
-   "deg": 37.77492904663086,
-   "micro": 37774929
-  }
- ],
- "latlon_tolerance": [
-  {
-   "a": 52370216,
-   "b": 52370236,
-   "equal": true
-  },
-  {
-   "a": 52370216,
-   "b": 52370237,
-   "equal": false
-  },
-  {
-   "a": 52370216,
-   "b": 52370196,
-   "equal": true
-  },
-  {
-   "a": 52370216,
-   "b": 52370195,
-   "equal": false
-  },
-  {
-   "a": -5,
-   "b": 15,
-   "equal": true
-  }
- ],
- "mirror": [
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 9,
-   "same_content": true,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 9,
-   "same_content": false,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 10,
-   "same_content": true,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 10,
-   "same_content": false,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 11,
-   "same_content": true,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 11,
-   "same_content": false,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 9,
-   "same_content": true,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 9,
-   "same_content": false,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 10,
-   "same_content": true,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 10,
-   "same_content": false,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 11,
-   "same_content": true,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 11,
-   "same_content": false,
-   "decision": "drop"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 9,
-   "same_content": true,
-   "decision": "conflict"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 9,
-   "same_content": false,
-   "decision": "conflict"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 10,
-   "same_content": true,
-   "decision": "accept"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 10,
-   "same_content": false,
-   "decision": "conflict"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 11,
-   "same_content": true,
-   "decision": "accept"
-  },
-  {
-   "stored": true,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 11,
-   "same_content": false,
-   "decision": "accept"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 9,
-   "same_content": true,
-   "decision": "drop"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 9,
-   "same_content": false,
-   "decision": "drop"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 10,
-   "same_content": true,
-   "decision": "drop"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 10,
-   "same_content": false,
-   "decision": "drop"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 11,
-   "same_content": true,
-   "decision": "drop"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 4,
-   "ver": 11,
-   "same_content": false,
-   "decision": "drop"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 9,
-   "same_content": true,
-   "decision": "conflict"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 9,
-   "same_content": false,
-   "decision": "conflict"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 10,
-   "same_content": true,
-   "decision": "accept"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 10,
-   "same_content": false,
-   "decision": "accept"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 11,
-   "same_content": true,
-   "decision": "accept"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 5,
-   "ver": 11,
-   "same_content": false,
-   "decision": "accept"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 9,
-   "same_content": true,
-   "decision": "conflict"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 9,
-   "same_content": false,
-   "decision": "conflict"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 10,
-   "same_content": true,
-   "decision": "accept"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 10,
-   "same_content": false,
-   "decision": "accept"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 11,
-   "same_content": true,
-   "decision": "accept"
-  },
-  {
-   "stored": false,
-   "last_n": 5,
-   "last_ver": 10,
-   "n": 6,
-   "ver": 11,
-   "same_content": false,
-   "decision": "accept"
-  }
- ]
+  "about": "sched_message: the S.2 schema of a sched payload (after D.1); any invalid item drops the whole message. days_active: whether a window is active at a weekday (0 = Sunday) and minute in the item's zone; the day bit names the day the window starts, start is inside, end is not. days_to_protocol: the protocol's days_of_week. f_from_dc / dc_from_f: round half away from zero (JS: Math.sign(x) * Math.round(Math.abs(x))). micro_degrees: the car's f32 (given by its bits) widened to f64, x 1e6, rounded half away. latlon_equal: within 20 micro-degrees (inclusive). mirror: SM's S.4 action. car_name: the Pi's normalisation of a car schedule name (S.2): Cc, Cf, U+2028, U+2029 removed, cut to 40, null (no name key) when nothing or only White_Space is left.",
+  "cases": [
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a full sched",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"items\":[],\"n\":231,\"origin\":\"pi\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":false,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "sharing off",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":false,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "sharing off with items",
+      "op": "sched_message",
+      "out": {
+        "field": "items",
+        "result": "refused",
+        "why": "not_empty_while_not_shared"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"state\":\"never\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "car_read never, no ok_ms",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1,\"state\":\"never\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "car_read never with ok_ms",
+      "op": "sched_message",
+      "out": {
+        "field": "car_read.ok_ms",
+        "result": "refused",
+        "why": "present_when_never"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"state\":\"ok\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "car_read ok without ok_ms",
+      "op": "sched_message",
+      "out": {
+        "field": "car_read.ok_ms",
+        "result": "refused",
+        "why": "missing"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"ok\",\"truncated\":true,\"unaddressable\":2},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "car_read unaddressable 2, truncated",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1,\"state\":\"ok\",\"unaddressable\":0},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "car_read unaddressable 0 (must be absent)",
+      "op": "sched_message",
+      "out": {
+        "field": "car_read.unaddressable",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amster dam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "tz with a space",
+      "op": "sched_message",
+      "out": {
+        "field": "tz",
+        "result": "refused",
+        "why": "bad_tz"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"user\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "origin unknown",
+      "op": "sched_message",
+      "out": {
+        "field": "origin",
+        "result": "refused",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":413},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "an item ver above the list ver",
+      "op": "sched_message",
+      "out": {
+        "field": "items[4]",
+        "result": "refused",
+        "why": "item_ver_out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "items out of order (precond before charge)",
+      "op": "sched_message",
+      "out": {
+        "field": "items[1]",
+        "result": "refused",
+        "why": "out_of_order"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "charge ids not ascending numerically",
+      "op": "sched_message",
+      "out": {
+        "field": "items[1]",
+        "result": "refused",
+        "why": "out_of_order"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a duplicate id",
+      "op": "sched_message",
+      "out": {
+        "field": "items[1]",
+        "result": "refused",
+        "why": "out_of_order"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1A2B3C4D\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "an upper-case bh- id",
+      "op": "sched_message",
+      "out": {
+        "field": "items[4]",
+        "result": "refused",
+        "why": "bad_id"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"precond\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a type that does not match the id",
+      "op": "sched_message",
+      "out": {
+        "field": "items[0]",
+        "result": "refused",
+        "why": "type_does_not_match_id"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "wu missing",
+      "op": "sched_message",
+      "out": {
+        "field": "items",
+        "result": "refused",
+        "why": "wu_missing"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a charge item with neither start nor end",
+      "op": "sched_message",
+      "out": {
+        "field": "items[0].",
+        "result": "refused",
+        "why": "start_or_end_needed"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"color\":\"red\",\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "an item with an unknown key",
+      "op": "sched_message",
+      "out": {
+        "field": "items[0].color",
+        "result": "refused",
+        "why": "unknown_field"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "an item name of 41",
+      "op": "sched_message",
+      "out": {
+        "field": "items[0].name",
+        "result": "refused",
+        "why": "bad_name"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"below_dc\":-50,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "wu with below_dc (v1.1 field) refused",
+      "op": "sched_message",
+      "out": {
+        "field": "items[5].below_dc",
+        "result": "refused",
+        "why": "unknown_field"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":-24,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "wu high_dc = low_dc + 26 refused",
+      "op": "sched_message",
+      "out": {
+        "field": "items[5].high_dc",
+        "result": "refused",
+        "why": "below_plus_27"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-289,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "wu with a negative low_dc",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899.0,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a float lat",
+      "op": "sched_message",
+      "out": {
+        "field": "",
+        "result": "refused",
+        "why": "bad_number"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-1\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-2\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-3\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-4\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-5\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-6\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-7\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-8\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-9\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-10\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-11\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-12\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-13\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-14\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-15\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-16\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-17\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-18\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-19\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-20\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-21\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "21 battery_heat items",
+      "op": "sched_message",
+      "out": {
+        "field": "items",
+        "result": "refused",
+        "why": "more_than_20_battery_heat"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-1\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-2\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-3\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-4\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-5\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-6\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-7\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-8\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-9\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-10\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-11\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-12\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-13\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-14\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-15\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-16\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-17\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-18\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-19\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-20\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "20 battery_heat items",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-9\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-10\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "bh-9 before bh-10 (numeric order)",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-10\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1,\"days\":1,\"enabled\":true,\"id\":\"bh-9\",\"one_time\":false,\"origin\":\"pi\",\"start\":0,\"type\":\"battery_heat\",\"ver\":1},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "bh-10 before bh-9 refused",
+      "op": "sched_message",
+      "out": {
+        "field": "items[1]",
+        "result": "refused",
+        "why": "out_of_order"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-01765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a bh- id with a leading zero",
+      "op": "sched_message",
+      "out": {
+        "field": "items[4]",
+        "result": "refused",
+        "why": "bad_id"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"end\":60,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a battery_heat item with end refused",
+      "op": "sched_message",
+      "out": {
+        "field": "items[4].end",
+        "result": "refused",
+        "why": "unknown_field"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"how\":\"manual\",\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a battery_heat item with how refused",
+      "op": "sched_message",
+      "out": {
+        "field": "items[4].how",
+        "result": "refused",
+        "why": "unknown_field"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":1,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"mon\":1380,\"tue\":300},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a battery_heat item with times not in canonical form (accepted; only keys and values are checked)",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"monday\":300},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a battery_heat item with an unknown day in times refused",
+      "op": "sched_message",
+      "out": {
+        "field": "items[4].times",
+        "result": "refused",
+        "why": "unknown_day"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a battery_heat item name of 40",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":0,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a one-time charge item with days 0",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":0,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "a weekly charge item with days 0 refused",
+      "op": "sched_message",
+      "out": {
+        "field": "items[0].days",
+        "result": "refused",
+        "why": "zero_needs_one_time"
+      }
+    },
+    {
+      "in": {
+        "name": "Home"
+      },
+      "name": "car name: plain",
+      "op": "car_name",
+      "out": {
+        "name": "Home"
+      }
+    },
+    {
+      "in": {
+        "name": "Home‮"
+      },
+      "name": "car name: U+202E removed",
+      "op": "car_name",
+      "out": {
+        "name": "Home"
+      }
+    },
+    {
+      "in": {
+        "name": "a​b"
+      },
+      "name": "car name: a zero-width space removed",
+      "op": "car_name",
+      "out": {
+        "name": "ab"
+      }
+    },
+    {
+      "in": {
+        "name": "👨‍👩"
+      },
+      "name": "car name: a ZWJ emoji sequence loses the ZWJ",
+      "op": "car_name",
+      "out": {
+        "name": "👨👩"
+      }
+    },
+    {
+      "in": {
+        "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+      },
+      "name": "car name: 41 characters cut to 40",
+      "op": "car_name",
+      "out": {
+        "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+      }
+    },
+    {
+      "in": {
+        "name": "­"
+      },
+      "name": "car name: a soft hyphen only (absent)",
+      "op": "car_name",
+      "out": {
+        "name": null
+      }
+    },
+    {
+      "in": {
+        "name": "   "
+      },
+      "name": "car name: spaces only (absent)",
+      "op": "car_name",
+      "out": {
+        "name": null
+      }
+    },
+    {
+      "in": {
+        "name": ""
+      },
+      "name": "car name: empty (absent)",
+      "op": "car_name",
+      "out": {
+        "name": null
+      }
+    },
+    {
+      "in": {
+        "name": "NNNNNNNNNNNNNNNNNNNN​NNNNNNNNNNNNNNNNNNNN"
+      },
+      "name": "car name: 41 characters with one Cf inside: 40 after stripping",
+      "op": "car_name",
+      "out": {
+        "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+      }
+    },
+    {
+      "in": {
+        "name": "NNNNNNNNNNNNNNNNNNNN​NNNNNNNNNNNNNNNNNNNNN"
+      },
+      "name": "car name: 42 characters with one Cf inside: cut to 40",
+      "op": "car_name",
+      "out": {
+        "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+      }
+    },
+    {
+      "in": {
+        "name": "Ho\nme "
+      },
+      "name": "car name: a newline and a line separator removed",
+      "op": "car_name",
+      "out": {
+        "name": "Home"
+      }
+    },
+    {
+      "in": {
+        "name": " Home "
+      },
+      "name": "car name: leading and trailing spaces kept",
+      "op": "car_name",
+      "out": {
+        "name": " Home "
+      }
+    },
+    {
+      "in": {
+        "days": 62,
+        "end": 360,
+        "minute": 180,
+        "start": 120,
+        "weekday": 1
+      },
+      "name": "weekdays 02:00-06:00, Monday 03:00",
+      "op": "days_active",
+      "out": {
+        "active": true
+      }
+    },
+    {
+      "in": {
+        "days": 62,
+        "end": 360,
+        "minute": 180,
+        "start": 120,
+        "weekday": 0
+      },
+      "name": "weekdays 02:00-06:00, Sunday 03:00",
+      "op": "days_active",
+      "out": {
+        "active": false
+      }
+    },
+    {
+      "in": {
+        "days": 62,
+        "end": 360,
+        "minute": 360,
+        "start": 120,
+        "weekday": 1
+      },
+      "name": "weekdays 02:00-06:00, Monday 06:00 (end excluded)",
+      "op": "days_active",
+      "out": {
+        "active": false
+      }
+    },
+    {
+      "in": {
+        "days": 62,
+        "end": 360,
+        "minute": 120,
+        "start": 120,
+        "weekday": 1
+      },
+      "name": "weekdays 02:00-06:00, Monday 02:00 (start included)",
+      "op": "days_active",
+      "out": {
+        "active": true
+      }
+    },
+    {
+      "in": {
+        "days": 32,
+        "end": 60,
+        "minute": 1410,
+        "start": 1380,
+        "weekday": 5
+      },
+      "name": "Friday 23:00-01:00, Friday 23:30",
+      "op": "days_active",
+      "out": {
+        "active": true
+      }
+    },
+    {
+      "in": {
+        "days": 32,
+        "end": 60,
+        "minute": 30,
+        "start": 1380,
+        "weekday": 6
+      },
+      "name": "Friday 23:00-01:00, Saturday 00:30 (the window started Friday)",
+      "op": "days_active",
+      "out": {
+        "active": true
+      }
+    },
+    {
+      "in": {
+        "days": 32,
+        "end": 60,
+        "minute": 1410,
+        "start": 1380,
+        "weekday": 6
+      },
+      "name": "Friday 23:00-01:00, Saturday 23:30 (Saturday not set)",
+      "op": "days_active",
+      "out": {
+        "active": false
+      }
+    },
+    {
+      "in": {
+        "days": 32,
+        "end": 60,
+        "minute": 30,
+        "start": 1380,
+        "weekday": 5
+      },
+      "name": "Friday 23:00-01:00, Friday 00:30 (that belongs to Thursday)",
+      "op": "days_active",
+      "out": {
+        "active": false
+      }
+    },
+    {
+      "in": {
+        "days": 64,
+        "end": 60,
+        "minute": 30,
+        "start": 1380,
+        "weekday": 0
+      },
+      "name": "Saturday 23:00-01:00, Sunday 00:30 (wraps the week)",
+      "op": "days_active",
+      "out": {
+        "active": true
+      }
+    },
+    {
+      "in": {
+        "days": 1,
+        "end": 60,
+        "minute": 59,
+        "start": 1380,
+        "weekday": 1
+      },
+      "name": "Sunday 23:00-01:00, Monday 00:59",
+      "op": "days_active",
+      "out": {
+        "active": true
+      }
+    },
+    {
+      "in": {
+        "days": 1,
+        "end": 60,
+        "minute": 60,
+        "start": 1380,
+        "weekday": 1
+      },
+      "name": "Sunday 23:00-01:00, Monday 01:00",
+      "op": "days_active",
+      "out": {
+        "active": false
+      }
+    },
+    {
+      "in": {
+        "days": 1
+      },
+      "name": "days 1 to days_of_week",
+      "op": "days_to_protocol",
+      "out": {
+        "days_of_week": 1
+      }
+    },
+    {
+      "in": {
+        "days": 2
+      },
+      "name": "days 2 to days_of_week",
+      "op": "days_to_protocol",
+      "out": {
+        "days_of_week": 2
+      }
+    },
+    {
+      "in": {
+        "days": 62
+      },
+      "name": "days 62 to days_of_week",
+      "op": "days_to_protocol",
+      "out": {
+        "days_of_week": 62
+      }
+    },
+    {
+      "in": {
+        "days": 64
+      },
+      "name": "days 64 to days_of_week",
+      "op": "days_to_protocol",
+      "out": {
+        "days_of_week": 64
+      }
+    },
+    {
+      "in": {
+        "days": 65
+      },
+      "name": "days 65 to days_of_week",
+      "op": "days_to_protocol",
+      "out": {
+        "days_of_week": 65
+      }
+    },
+    {
+      "in": {
+        "days": 127
+      },
+      "name": "days 127 to days_of_week",
+      "op": "days_to_protocol",
+      "out": {
+        "days_of_week": 127
+      }
+    },
+    {
+      "in": {
+        "dc": -225
+      },
+      "name": "f_from_dc -225",
+      "op": "f_from_dc",
+      "out": {
+        "f": -9
+      }
+    },
+    {
+      "in": {
+        "dc": -175
+      },
+      "name": "f_from_dc -175",
+      "op": "f_from_dc",
+      "out": {
+        "f": 1
+      }
+    },
+    {
+      "in": {
+        "dc": -275
+      },
+      "name": "f_from_dc -275",
+      "op": "f_from_dc",
+      "out": {
+        "f": -18
+      }
+    },
+    {
+      "in": {
+        "dc": 25
+      },
+      "name": "f_from_dc 25",
+      "op": "f_from_dc",
+      "out": {
+        "f": 37
+      }
+    },
+    {
+      "in": {
+        "dc": -25
+      },
+      "name": "f_from_dc -25",
+      "op": "f_from_dc",
+      "out": {
+        "f": 28
+      }
+    },
+    {
+      "in": {
+        "dc": -400
+      },
+      "name": "f_from_dc -400",
+      "op": "f_from_dc",
+      "out": {
+        "f": -40
+      }
+    },
+    {
+      "in": {
+        "dc": -178
+      },
+      "name": "f_from_dc -178",
+      "op": "f_from_dc",
+      "out": {
+        "f": 0
+      }
+    },
+    {
+      "in": {
+        "dc": -300
+      },
+      "name": "f_from_dc -300",
+      "op": "f_from_dc",
+      "out": {
+        "f": -22
+      }
+    },
+    {
+      "in": {
+        "dc": 100
+      },
+      "name": "f_from_dc 100",
+      "op": "f_from_dc",
+      "out": {
+        "f": 50
+      }
+    },
+    {
+      "in": {
+        "dc": -200
+      },
+      "name": "f_from_dc -200",
+      "op": "f_from_dc",
+      "out": {
+        "f": -4
+      }
+    },
+    {
+      "in": {
+        "dc": 250
+      },
+      "name": "f_from_dc 250",
+      "op": "f_from_dc",
+      "out": {
+        "f": 77
+      }
+    },
+    {
+      "in": {
+        "dc": 0
+      },
+      "name": "f_from_dc 0",
+      "op": "f_from_dc",
+      "out": {
+        "f": 32
+      }
+    },
+    {
+      "in": {
+        "dc": -50
+      },
+      "name": "f_from_dc -50",
+      "op": "f_from_dc",
+      "out": {
+        "f": 23
+      }
+    },
+    {
+      "in": {
+        "dc": 50
+      },
+      "name": "f_from_dc 50",
+      "op": "f_from_dc",
+      "out": {
+        "f": 41
+      }
+    },
+    {
+      "in": {
+        "f": -40
+      },
+      "name": "dc_from_f -40",
+      "op": "dc_from_f",
+      "out": {
+        "dc": -400
+      }
+    },
+    {
+      "in": {
+        "f": 0
+      },
+      "name": "dc_from_f 0",
+      "op": "dc_from_f",
+      "out": {
+        "dc": -178
+      }
+    },
+    {
+      "in": {
+        "f": 32
+      },
+      "name": "dc_from_f 32",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 0
+      }
+    },
+    {
+      "in": {
+        "f": -22
+      },
+      "name": "dc_from_f -22",
+      "op": "dc_from_f",
+      "out": {
+        "dc": -300
+      }
+    },
+    {
+      "in": {
+        "f": 50
+      },
+      "name": "dc_from_f 50",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 100
+      }
+    },
+    {
+      "in": {
+        "f": -4
+      },
+      "name": "dc_from_f -4",
+      "op": "dc_from_f",
+      "out": {
+        "dc": -200
+      }
+    },
+    {
+      "in": {
+        "f": 77
+      },
+      "name": "dc_from_f 77",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 250
+      }
+    },
+    {
+      "in": {
+        "f": -9
+      },
+      "name": "dc_from_f -9",
+      "op": "dc_from_f",
+      "out": {
+        "dc": -228
+      }
+    },
+    {
+      "in": {
+        "f": 1
+      },
+      "name": "dc_from_f 1",
+      "op": "dc_from_f",
+      "out": {
+        "dc": -172
+      }
+    },
+    {
+      "in": {
+        "f": 212
+      },
+      "name": "dc_from_f 212",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 1000
+      }
+    },
+    {
+      "in": {
+        "f": 33
+      },
+      "name": "dc_from_f 33",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 6
+      }
+    },
+    {
+      "in": {
+        "f": 31
+      },
+      "name": "dc_from_f 31",
+      "op": "dc_from_f",
+      "out": {
+        "dc": -6
+      }
+    },
+    {
+      "in": {
+        "f": 38
+      },
+      "name": "dc_from_f 38",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 33
+      }
+    },
+    {
+      "in": {
+        "f": 40
+      },
+      "name": "dc_from_f 40",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 44
+      }
+    },
+    {
+      "in": {
+        "f": 70
+      },
+      "name": "dc_from_f 70",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 211
+      }
+    },
+    {
+      "in": {
+        "f": 60
+      },
+      "name": "dc_from_f 60",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 156
+      }
+    },
+    {
+      "in": {
+        "f": 100
+      },
+      "name": "dc_from_f 100",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 378
+      }
+    },
+    {
+      "in": {
+        "f": -20
+      },
+      "name": "dc_from_f -20",
+      "op": "dc_from_f",
+      "out": {
+        "dc": -289
+      }
+    },
+    {
+      "in": {
+        "f": 80
+      },
+      "name": "dc_from_f 80",
+      "op": "dc_from_f",
+      "out": {
+        "dc": 267
+      }
+    },
+    {
+      "in": {
+        "f": -9
+      },
+      "name": "round trip drift: dc_from_f(f_from_dc(-225))",
+      "op": "dc_from_f",
+      "out": {
+        "dc": -228
+      }
+    },
+    {
+      "in": {
+        "f32_bits": "4217197f"
+      },
+      "name": "micro_degrees 37.7749",
+      "op": "micro_degrees",
+      "out": {
+        "f32_exact_as_f64": "3.77748985290527344e1",
+        "micro": 37774899
+      }
+    },
+    {
+      "in": {
+        "f32_bits": "c2f4d6bc"
+      },
+      "name": "micro_degrees -122.4194",
+      "op": "micro_degrees",
+      "out": {
+        "f32_exact_as_f64": "-1.22419403076171875e2",
+        "micro": -122419403
+      }
+    },
+    {
+      "in": {
+        "f32_bits": "3c000000"
+      },
+      "name": "micro_degrees 1/128 (an exact half after x 1e6)",
+      "op": "micro_degrees",
+      "out": {
+        "f32_exact_as_f64": "7.81250000000000000e-3",
+        "micro": 7813
+      }
+    },
+    {
+      "in": {
+        "f32_bits": "bc000000"
+      },
+      "name": "micro_degrees -1/128 (a negative exact half)",
+      "op": "micro_degrees",
+      "out": {
+        "f32_exact_as_f64": "-7.81250000000000000e-3",
+        "micro": -7813
+      }
+    },
+    {
+      "in": {
+        "f32_bits": "42b40000"
+      },
+      "name": "micro_degrees 90",
+      "op": "micro_degrees",
+      "out": {
+        "f32_exact_as_f64": "9.00000000000000000e1",
+        "micro": 90000000
+      }
+    },
+    {
+      "in": {
+        "f32_bits": "c3340000"
+      },
+      "name": "micro_degrees -180",
+      "op": "micro_degrees",
+      "out": {
+        "f32_exact_as_f64": "-1.80000000000000000e2",
+        "micro": -180000000
+      }
+    },
+    {
+      "in": {
+        "f32_bits": "00000000"
+      },
+      "name": "micro_degrees 0",
+      "op": "micro_degrees",
+      "out": {
+        "f32_exact_as_f64": "0.00000000000000000e0",
+        "micro": 0
+      }
+    },
+    {
+      "in": {
+        "a": 37774899,
+        "b": 37774919
+      },
+      "name": "latlon_equal 37774899 37774919",
+      "op": "latlon_equal",
+      "out": {
+        "equal": true
+      }
+    },
+    {
+      "in": {
+        "a": 37774899,
+        "b": 37774920
+      },
+      "name": "latlon_equal 37774899 37774920",
+      "op": "latlon_equal",
+      "out": {
+        "equal": false
+      }
+    },
+    {
+      "in": {
+        "a": 37774899,
+        "b": 37774884
+      },
+      "name": "latlon_equal 37774899 37774884",
+      "op": "latlon_equal",
+      "out": {
+        "equal": true
+      }
+    },
+    {
+      "in": {
+        "a": -122419403,
+        "b": -122419423
+      },
+      "name": "latlon_equal -122419403 -122419423",
+      "op": "latlon_equal",
+      "out": {
+        "equal": true
+      }
+    },
+    {
+      "in": {
+        "a": -122419403,
+        "b": -122419424
+      },
+      "name": "latlon_equal -122419403 -122419424",
+      "op": "latlon_equal",
+      "out": {
+        "equal": false
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": {
+            "items": [
+              {
+                "at_ms": 1765380000000,
+                "days": 62,
+                "enabled": true,
+                "end": 360,
+                "id": "ch-1765300000",
+                "lat": 37774899,
+                "lon": -122419403,
+                "name": "Home",
+                "one_time": false,
+                "origin": "car",
+                "start": 120,
+                "type": "charge",
+                "ver": 410
+              },
+              {
+                "at_ms": 1765381000000,
+                "days": 1,
+                "enabled": false,
+                "end": 300,
+                "id": "ch-18446744073709551615",
+                "lat": -33868800,
+                "lon": 151209300,
+                "one_time": true,
+                "origin": "app",
+                "type": "charge",
+                "ver": 411
+              },
+              {
+                "at_ms": 1765370000000,
+                "days": 62,
+                "enabled": true,
+                "id": "pc-1765300500",
+                "lat": 37774899,
+                "lon": -122419403,
+                "one_time": false,
+                "origin": "sm",
+                "precondition_time": 450,
+                "type": "precond",
+                "ver": 398
+              },
+              {
+                "at_ms": 1765000000000,
+                "enabled": false,
+                "id": "ld",
+                "minutes": 420,
+                "off_peak": "off",
+                "off_peak_end": 360,
+                "origin": "car",
+                "precond": "off",
+                "type": "legacy_departure",
+                "ver": 12
+              },
+              {
+                "at_ms": 1765375000000,
+                "days": 127,
+                "enabled": true,
+                "id": "bh-1765380000",
+                "max_minutes": 60,
+                "name": "Night",
+                "one_time": false,
+                "origin": "pi",
+                "start": 1380,
+                "start_below_dc": 0,
+                "target_dc": 100,
+                "times": {
+                  "sat": 420,
+                  "sun": 420
+                },
+                "type": "battery_heat",
+                "ver": 405
+              },
+              {
+                "at_ms": 1765389990000,
+                "days": 127,
+                "end": 420,
+                "high_dc": 50,
+                "how": "manual",
+                "id": "wu",
+                "low_dc": -50,
+                "mode": "range",
+                "on": true,
+                "origin": "pi",
+                "start": 240,
+                "target_dc": 156,
+                "type": "warmup",
+                "ver": 412
+              }
+            ],
+            "shared": true,
+            "tz": "Europe/Amsterdam"
+          }
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 150,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 232,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 413
+        }
+      },
+      "name": "a higher ver replaces",
+      "op": "mirror",
+      "out": {
+        "action": "accept"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": {
+            "items": [
+              {
+                "at_ms": 1765380000000,
+                "days": 62,
+                "enabled": true,
+                "end": 360,
+                "id": "ch-1765300000",
+                "lat": 37774899,
+                "lon": -122419403,
+                "name": "Home",
+                "one_time": false,
+                "origin": "car",
+                "start": 120,
+                "type": "charge",
+                "ver": 410
+              },
+              {
+                "at_ms": 1765381000000,
+                "days": 1,
+                "enabled": false,
+                "end": 300,
+                "id": "ch-18446744073709551615",
+                "lat": -33868800,
+                "lon": 151209300,
+                "one_time": true,
+                "origin": "app",
+                "type": "charge",
+                "ver": 411
+              },
+              {
+                "at_ms": 1765370000000,
+                "days": 62,
+                "enabled": true,
+                "id": "pc-1765300500",
+                "lat": 37774899,
+                "lon": -122419403,
+                "one_time": false,
+                "origin": "sm",
+                "precondition_time": 450,
+                "type": "precond",
+                "ver": 398
+              },
+              {
+                "at_ms": 1765000000000,
+                "enabled": false,
+                "id": "ld",
+                "minutes": 420,
+                "off_peak": "off",
+                "off_peak_end": 360,
+                "origin": "car",
+                "precond": "off",
+                "type": "legacy_departure",
+                "ver": 12
+              },
+              {
+                "at_ms": 1765375000000,
+                "days": 127,
+                "enabled": true,
+                "id": "bh-1765380000",
+                "max_minutes": 60,
+                "name": "Night",
+                "one_time": false,
+                "origin": "pi",
+                "start": 1380,
+                "start_below_dc": 0,
+                "target_dc": 100,
+                "times": {
+                  "sat": 420,
+                  "sun": 420
+                },
+                "type": "battery_heat",
+                "ver": 405
+              },
+              {
+                "at_ms": 1765389990000,
+                "days": 127,
+                "end": 420,
+                "high_dc": 50,
+                "how": "manual",
+                "id": "wu",
+                "low_dc": -50,
+                "mode": "range",
+                "on": true,
+                "origin": "pi",
+                "start": 240,
+                "target_dc": 156,
+                "type": "warmup",
+                "ver": 412
+              }
+            ],
+            "shared": true,
+            "tz": "Europe/Amsterdam"
+          }
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 232,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 413
+        }
+      },
+      "name": "a higher ver with an item gone replaces (the deletion propagates)",
+      "op": "mirror",
+      "out": {
+        "action": "accept"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": {
+            "items": [
+              {
+                "at_ms": 1765380000000,
+                "days": 62,
+                "enabled": true,
+                "end": 360,
+                "id": "ch-1765300000",
+                "lat": 37774899,
+                "lon": -122419403,
+                "name": "Home",
+                "one_time": false,
+                "origin": "car",
+                "start": 120,
+                "type": "charge",
+                "ver": 410
+              },
+              {
+                "at_ms": 1765381000000,
+                "days": 1,
+                "enabled": false,
+                "end": 300,
+                "id": "ch-18446744073709551615",
+                "lat": -33868800,
+                "lon": 151209300,
+                "one_time": true,
+                "origin": "app",
+                "type": "charge",
+                "ver": 411
+              },
+              {
+                "at_ms": 1765370000000,
+                "days": 62,
+                "enabled": true,
+                "id": "pc-1765300500",
+                "lat": 37774899,
+                "lon": -122419403,
+                "one_time": false,
+                "origin": "sm",
+                "precondition_time": 450,
+                "type": "precond",
+                "ver": 398
+              },
+              {
+                "at_ms": 1765000000000,
+                "enabled": false,
+                "id": "ld",
+                "minutes": 420,
+                "off_peak": "off",
+                "off_peak_end": 360,
+                "origin": "car",
+                "precond": "off",
+                "type": "legacy_departure",
+                "ver": 12
+              },
+              {
+                "at_ms": 1765375000000,
+                "days": 127,
+                "enabled": true,
+                "id": "bh-1765380000",
+                "max_minutes": 60,
+                "name": "Night",
+                "one_time": false,
+                "origin": "pi",
+                "start": 1380,
+                "start_below_dc": 0,
+                "target_dc": 100,
+                "times": {
+                  "sat": 420,
+                  "sun": 420
+                },
+                "type": "battery_heat",
+                "ver": 405
+              },
+              {
+                "at_ms": 1765389990000,
+                "days": 127,
+                "end": 420,
+                "high_dc": 50,
+                "how": "manual",
+                "id": "wu",
+                "low_dc": -50,
+                "mode": "range",
+                "on": true,
+                "origin": "pi",
+                "start": 240,
+                "target_dc": 156,
+                "type": "warmup",
+                "ver": 412
+              }
+            ],
+            "shared": true,
+            "tz": "Europe/Amsterdam"
+          }
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 232,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 412
+        }
+      },
+      "name": "the same ver, same content, new n (heartbeat)",
+      "op": "mirror",
+      "out": {
+        "action": "accept"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": {
+            "items": [
+              {
+                "at_ms": 1765380000000,
+                "days": 62,
+                "enabled": true,
+                "end": 360,
+                "id": "ch-1765300000",
+                "lat": 37774899,
+                "lon": -122419403,
+                "name": "Home",
+                "one_time": false,
+                "origin": "car",
+                "start": 120,
+                "type": "charge",
+                "ver": 410
+              },
+              {
+                "at_ms": 1765381000000,
+                "days": 1,
+                "enabled": false,
+                "end": 300,
+                "id": "ch-18446744073709551615",
+                "lat": -33868800,
+                "lon": 151209300,
+                "one_time": true,
+                "origin": "app",
+                "type": "charge",
+                "ver": 411
+              },
+              {
+                "at_ms": 1765370000000,
+                "days": 62,
+                "enabled": true,
+                "id": "pc-1765300500",
+                "lat": 37774899,
+                "lon": -122419403,
+                "one_time": false,
+                "origin": "sm",
+                "precondition_time": 450,
+                "type": "precond",
+                "ver": 398
+              },
+              {
+                "at_ms": 1765000000000,
+                "enabled": false,
+                "id": "ld",
+                "minutes": 420,
+                "off_peak": "off",
+                "off_peak_end": 360,
+                "origin": "car",
+                "precond": "off",
+                "type": "legacy_departure",
+                "ver": 12
+              },
+              {
+                "at_ms": 1765375000000,
+                "days": 127,
+                "enabled": true,
+                "id": "bh-1765380000",
+                "max_minutes": 60,
+                "name": "Night",
+                "one_time": false,
+                "origin": "pi",
+                "start": 1380,
+                "start_below_dc": 0,
+                "target_dc": 100,
+                "times": {
+                  "sat": 420,
+                  "sun": 420
+                },
+                "type": "battery_heat",
+                "ver": 405
+              },
+              {
+                "at_ms": 1765389990000,
+                "days": 127,
+                "end": 420,
+                "high_dc": 50,
+                "how": "manual",
+                "id": "wu",
+                "low_dc": -50,
+                "mode": "range",
+                "on": true,
+                "origin": "pi",
+                "start": 240,
+                "target_dc": 156,
+                "type": "warmup",
+                "ver": 412
+              }
+            ],
+            "shared": true,
+            "tz": "Europe/Amsterdam"
+          }
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 150,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 232,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 412
+        }
+      },
+      "name": "the same ver with different items",
+      "op": "mirror",
+      "out": {
+        "action": "conflict"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": {
+            "items": [
+              {
+                "at_ms": 1765380000000,
+                "days": 62,
+                "enabled": true,
+                "end": 360,
+                "id": "ch-1765300000",
+                "lat": 37774899,
+                "lon": -122419403,
+                "name": "Home",
+                "one_time": false,
+                "origin": "car",
+                "start": 120,
+                "type": "charge",
+                "ver": 410
+              },
+              {
+                "at_ms": 1765381000000,
+                "days": 1,
+                "enabled": false,
+                "end": 300,
+                "id": "ch-18446744073709551615",
+                "lat": -33868800,
+                "lon": 151209300,
+                "one_time": true,
+                "origin": "app",
+                "type": "charge",
+                "ver": 411
+              },
+              {
+                "at_ms": 1765370000000,
+                "days": 62,
+                "enabled": true,
+                "id": "pc-1765300500",
+                "lat": 37774899,
+                "lon": -122419403,
+                "one_time": false,
+                "origin": "sm",
+                "precondition_time": 450,
+                "type": "precond",
+                "ver": 398
+              },
+              {
+                "at_ms": 1765000000000,
+                "enabled": false,
+                "id": "ld",
+                "minutes": 420,
+                "off_peak": "off",
+                "off_peak_end": 360,
+                "origin": "car",
+                "precond": "off",
+                "type": "legacy_departure",
+                "ver": 12
+              },
+              {
+                "at_ms": 1765375000000,
+                "days": 127,
+                "enabled": true,
+                "id": "bh-1765380000",
+                "max_minutes": 60,
+                "name": "Night",
+                "one_time": false,
+                "origin": "pi",
+                "start": 1380,
+                "start_below_dc": 0,
+                "target_dc": 100,
+                "times": {
+                  "sat": 420,
+                  "sun": 420
+                },
+                "type": "battery_heat",
+                "ver": 405
+              },
+              {
+                "at_ms": 1765389990000,
+                "days": 127,
+                "end": 420,
+                "high_dc": 50,
+                "how": "manual",
+                "id": "wu",
+                "low_dc": -50,
+                "mode": "range",
+                "on": true,
+                "origin": "pi",
+                "start": 240,
+                "target_dc": 156,
+                "type": "warmup",
+                "ver": 412
+              }
+            ],
+            "shared": true,
+            "tz": "Europe/Amsterdam"
+          }
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 232,
+          "shared": true,
+          "tz": "Europe/Berlin",
+          "ver": 412
+        }
+      },
+      "name": "the same ver with another tz",
+      "op": "mirror",
+      "out": {
+        "action": "conflict"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": {
+            "items": [
+              {
+                "at_ms": 1765380000000,
+                "days": 62,
+                "enabled": true,
+                "end": 360,
+                "id": "ch-1765300000",
+                "lat": 37774899,
+                "lon": -122419403,
+                "name": "Home",
+                "one_time": false,
+                "origin": "car",
+                "start": 120,
+                "type": "charge",
+                "ver": 410
+              },
+              {
+                "at_ms": 1765381000000,
+                "days": 1,
+                "enabled": false,
+                "end": 300,
+                "id": "ch-18446744073709551615",
+                "lat": -33868800,
+                "lon": 151209300,
+                "one_time": true,
+                "origin": "app",
+                "type": "charge",
+                "ver": 411
+              },
+              {
+                "at_ms": 1765370000000,
+                "days": 62,
+                "enabled": true,
+                "id": "pc-1765300500",
+                "lat": 37774899,
+                "lon": -122419403,
+                "one_time": false,
+                "origin": "sm",
+                "precondition_time": 450,
+                "type": "precond",
+                "ver": 398
+              },
+              {
+                "at_ms": 1765000000000,
+                "enabled": false,
+                "id": "ld",
+                "minutes": 420,
+                "off_peak": "off",
+                "off_peak_end": 360,
+                "origin": "car",
+                "precond": "off",
+                "type": "legacy_departure",
+                "ver": 12
+              },
+              {
+                "at_ms": 1765375000000,
+                "days": 127,
+                "enabled": true,
+                "id": "bh-1765380000",
+                "max_minutes": 60,
+                "name": "Night",
+                "one_time": false,
+                "origin": "pi",
+                "start": 1380,
+                "start_below_dc": 0,
+                "target_dc": 100,
+                "times": {
+                  "sat": 420,
+                  "sun": 420
+                },
+                "type": "battery_heat",
+                "ver": 405
+              },
+              {
+                "at_ms": 1765389990000,
+                "days": 127,
+                "end": 420,
+                "high_dc": 50,
+                "how": "manual",
+                "id": "wu",
+                "low_dc": -50,
+                "mode": "range",
+                "on": true,
+                "origin": "pi",
+                "start": 240,
+                "target_dc": 156,
+                "type": "warmup",
+                "ver": 412
+              }
+            ],
+            "shared": true,
+            "tz": "Europe/Amsterdam"
+          }
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 232,
+          "shared": false,
+          "tz": "Europe/Amsterdam",
+          "ver": 412
+        }
+      },
+      "name": "the same ver with shared false",
+      "op": "mirror",
+      "out": {
+        "action": "conflict"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": {
+            "items": [
+              {
+                "at_ms": 1765380000000,
+                "days": 62,
+                "enabled": true,
+                "end": 360,
+                "id": "ch-1765300000",
+                "lat": 37774899,
+                "lon": -122419403,
+                "name": "Home",
+                "one_time": false,
+                "origin": "car",
+                "start": 120,
+                "type": "charge",
+                "ver": 410
+              },
+              {
+                "at_ms": 1765381000000,
+                "days": 1,
+                "enabled": false,
+                "end": 300,
+                "id": "ch-18446744073709551615",
+                "lat": -33868800,
+                "lon": 151209300,
+                "one_time": true,
+                "origin": "app",
+                "type": "charge",
+                "ver": 411
+              },
+              {
+                "at_ms": 1765370000000,
+                "days": 62,
+                "enabled": true,
+                "id": "pc-1765300500",
+                "lat": 37774899,
+                "lon": -122419403,
+                "one_time": false,
+                "origin": "sm",
+                "precondition_time": 450,
+                "type": "precond",
+                "ver": 398
+              },
+              {
+                "at_ms": 1765000000000,
+                "enabled": false,
+                "id": "ld",
+                "minutes": 420,
+                "off_peak": "off",
+                "off_peak_end": 360,
+                "origin": "car",
+                "precond": "off",
+                "type": "legacy_departure",
+                "ver": 12
+              },
+              {
+                "at_ms": 1765375000000,
+                "days": 127,
+                "enabled": true,
+                "id": "bh-1765380000",
+                "max_minutes": 60,
+                "name": "Night",
+                "one_time": false,
+                "origin": "pi",
+                "start": 1380,
+                "start_below_dc": 0,
+                "target_dc": 100,
+                "times": {
+                  "sat": 420,
+                  "sun": 420
+                },
+                "type": "battery_heat",
+                "ver": 405
+              },
+              {
+                "at_ms": 1765389990000,
+                "days": 127,
+                "end": 420,
+                "high_dc": 50,
+                "how": "manual",
+                "id": "wu",
+                "low_dc": -50,
+                "mode": "range",
+                "on": true,
+                "origin": "pi",
+                "start": 240,
+                "target_dc": 156,
+                "type": "warmup",
+                "ver": 412
+              }
+            ],
+            "shared": true,
+            "tz": "Europe/Amsterdam"
+          }
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 232,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 411
+        }
+      },
+      "name": "a lower ver",
+      "op": "mirror",
+      "out": {
+        "action": "conflict"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": {
+            "items": [
+              {
+                "at_ms": 1765380000000,
+                "days": 62,
+                "enabled": true,
+                "end": 360,
+                "id": "ch-1765300000",
+                "lat": 37774899,
+                "lon": -122419403,
+                "name": "Home",
+                "one_time": false,
+                "origin": "car",
+                "start": 120,
+                "type": "charge",
+                "ver": 410
+              },
+              {
+                "at_ms": 1765381000000,
+                "days": 1,
+                "enabled": false,
+                "end": 300,
+                "id": "ch-18446744073709551615",
+                "lat": -33868800,
+                "lon": 151209300,
+                "one_time": true,
+                "origin": "app",
+                "type": "charge",
+                "ver": 411
+              },
+              {
+                "at_ms": 1765370000000,
+                "days": 62,
+                "enabled": true,
+                "id": "pc-1765300500",
+                "lat": 37774899,
+                "lon": -122419403,
+                "one_time": false,
+                "origin": "sm",
+                "precondition_time": 450,
+                "type": "precond",
+                "ver": 398
+              },
+              {
+                "at_ms": 1765000000000,
+                "enabled": false,
+                "id": "ld",
+                "minutes": 420,
+                "off_peak": "off",
+                "off_peak_end": 360,
+                "origin": "car",
+                "precond": "off",
+                "type": "legacy_departure",
+                "ver": 12
+              },
+              {
+                "at_ms": 1765375000000,
+                "days": 127,
+                "enabled": true,
+                "id": "bh-1765380000",
+                "max_minutes": 60,
+                "name": "Night",
+                "one_time": false,
+                "origin": "pi",
+                "start": 1380,
+                "start_below_dc": 0,
+                "target_dc": 100,
+                "times": {
+                  "sat": 420,
+                  "sun": 420
+                },
+                "type": "battery_heat",
+                "ver": 405
+              },
+              {
+                "at_ms": 1765389990000,
+                "days": 127,
+                "end": 420,
+                "high_dc": 50,
+                "how": "manual",
+                "id": "wu",
+                "low_dc": -50,
+                "mode": "range",
+                "on": true,
+                "origin": "pi",
+                "start": 240,
+                "target_dc": 156,
+                "type": "warmup",
+                "ver": 412
+              }
+            ],
+            "shared": true,
+            "tz": "Europe/Amsterdam"
+          }
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 150,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 231,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 413
+        }
+      },
+      "name": "n not greater (an old retained copy)",
+      "op": "mirror",
+      "out": {
+        "action": "drop"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": {
+            "items": [
+              {
+                "at_ms": 1765380000000,
+                "days": 62,
+                "enabled": true,
+                "end": 360,
+                "id": "ch-1765300000",
+                "lat": 37774899,
+                "lon": -122419403,
+                "name": "Home",
+                "one_time": false,
+                "origin": "car",
+                "start": 120,
+                "type": "charge",
+                "ver": 410
+              },
+              {
+                "at_ms": 1765381000000,
+                "days": 1,
+                "enabled": false,
+                "end": 300,
+                "id": "ch-18446744073709551615",
+                "lat": -33868800,
+                "lon": 151209300,
+                "one_time": true,
+                "origin": "app",
+                "type": "charge",
+                "ver": 411
+              },
+              {
+                "at_ms": 1765370000000,
+                "days": 62,
+                "enabled": true,
+                "id": "pc-1765300500",
+                "lat": 37774899,
+                "lon": -122419403,
+                "one_time": false,
+                "origin": "sm",
+                "precondition_time": 450,
+                "type": "precond",
+                "ver": 398
+              },
+              {
+                "at_ms": 1765000000000,
+                "enabled": false,
+                "id": "ld",
+                "minutes": 420,
+                "off_peak": "off",
+                "off_peak_end": 360,
+                "origin": "car",
+                "precond": "off",
+                "type": "legacy_departure",
+                "ver": 12
+              },
+              {
+                "at_ms": 1765375000000,
+                "days": 127,
+                "enabled": true,
+                "id": "bh-1765380000",
+                "max_minutes": 60,
+                "name": "Night",
+                "one_time": false,
+                "origin": "pi",
+                "start": 1380,
+                "start_below_dc": 0,
+                "target_dc": 100,
+                "times": {
+                  "sat": 420,
+                  "sun": 420
+                },
+                "type": "battery_heat",
+                "ver": 405
+              },
+              {
+                "at_ms": 1765389990000,
+                "days": 127,
+                "end": 420,
+                "high_dc": 50,
+                "how": "manual",
+                "id": "wu",
+                "low_dc": -50,
+                "mode": "range",
+                "on": true,
+                "origin": "pi",
+                "start": 240,
+                "target_dc": 156,
+                "type": "warmup",
+                "ver": 412
+              }
+            ],
+            "shared": true,
+            "tz": "Europe/Amsterdam"
+          }
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 230,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 412
+        }
+      },
+      "name": "n lower",
+      "op": "mirror",
+      "out": {
+        "action": "drop"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": null
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 231,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 412
+        }
+      },
+      "name": "no mirror: the retained copy already counted rebuilds it (n and ver equal)",
+      "op": "mirror",
+      "out": {
+        "action": "accept"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": null
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 240,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 420
+        }
+      },
+      "name": "no mirror: higher",
+      "op": "mirror",
+      "out": {
+        "action": "accept"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": null
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 230,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 412
+        }
+      },
+      "name": "no mirror: n lower",
+      "op": "mirror",
+      "out": {
+        "action": "drop"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 231,
+          "last_ver": 412,
+          "stored": null
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 231,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 411
+        }
+      },
+      "name": "no mirror: ver lower",
+      "op": "mirror",
+      "out": {
+        "action": "conflict"
+      }
+    },
+    {
+      "in": {
+        "mirror": {
+          "last_n": 0,
+          "last_ver": 0,
+          "stored": null
+        },
+        "msg": {
+          "items": [
+            {
+              "at_ms": 1765380000000,
+              "days": 62,
+              "enabled": true,
+              "end": 360,
+              "id": "ch-1765300000",
+              "lat": 37774899,
+              "lon": -122419403,
+              "name": "Home",
+              "one_time": false,
+              "origin": "car",
+              "start": 120,
+              "type": "charge",
+              "ver": 410
+            },
+            {
+              "at_ms": 1765381000000,
+              "days": 1,
+              "enabled": false,
+              "end": 300,
+              "id": "ch-18446744073709551615",
+              "lat": -33868800,
+              "lon": 151209300,
+              "one_time": true,
+              "origin": "app",
+              "type": "charge",
+              "ver": 411
+            },
+            {
+              "at_ms": 1765370000000,
+              "days": 62,
+              "enabled": true,
+              "id": "pc-1765300500",
+              "lat": 37774899,
+              "lon": -122419403,
+              "one_time": false,
+              "origin": "sm",
+              "precondition_time": 450,
+              "type": "precond",
+              "ver": 398
+            },
+            {
+              "at_ms": 1765000000000,
+              "enabled": false,
+              "id": "ld",
+              "minutes": 420,
+              "off_peak": "off",
+              "off_peak_end": 360,
+              "origin": "car",
+              "precond": "off",
+              "type": "legacy_departure",
+              "ver": 12
+            },
+            {
+              "at_ms": 1765375000000,
+              "days": 127,
+              "enabled": true,
+              "id": "bh-1765380000",
+              "max_minutes": 60,
+              "name": "Night",
+              "one_time": false,
+              "origin": "pi",
+              "start": 1380,
+              "start_below_dc": 0,
+              "target_dc": 100,
+              "times": {
+                "sat": 420,
+                "sun": 420
+              },
+              "type": "battery_heat",
+              "ver": 405
+            },
+            {
+              "at_ms": 1765389990000,
+              "days": 127,
+              "end": 420,
+              "high_dc": 50,
+              "how": "manual",
+              "id": "wu",
+              "low_dc": -50,
+              "mode": "range",
+              "on": true,
+              "origin": "pi",
+              "start": 240,
+              "target_dc": 156,
+              "type": "warmup",
+              "ver": 412
+            }
+          ],
+          "n": 1,
+          "shared": true,
+          "tz": "Europe/Amsterdam",
+          "ver": 1
+        }
+      },
+      "name": "never received (marks 0)",
+      "op": "mirror",
+      "out": {
+        "action": "accept"
+      }
+    }
+  ],
+  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "file": "sched.json",
+  "fixtures": {},
+  "sections": "S.2 to S.4, B.1a"
 }

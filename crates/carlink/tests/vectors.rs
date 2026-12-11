@@ -1,571 +1,252 @@
-//! Checks the crate against every vector in `crates/carlink/vectors/`.
+//! Runs the crate against the shared, normative vectors of the contract
+//! (`crates/carlink/vectors/*.json`, copied unchanged from the Sentry Mate commit
+//! in `vectors/SOURCE`, I.8) and the Pi's own extra cases (`vectors/pi-extra/`).
 //!
-//! SPEC-Q1: these vectors are the Pi's own (`"source":"pi-provisional"`), made
-//! by `vectors/tools/generate.py` from the spec text with an independent
-//! Python implementation. They must be diffed against Sentry Mate's normative
-//! vectors once those are published.
+//! Every case is `{name, op, in, out}` (`vectors/README.md` "Format"): the op is
+//! run here on the Pi's implementation with `in` and the whole result is compared
+//! with `out`. The only keys left out are the informative ones the README names
+//! (`message`, `field`/`why`, `hashed_hex`, `legacy_verify_accepts`) when the
+//! case or this runner does not have them, and the `verb` keys of SPEC-Q100 (`can`,
+//! `evidence`, `was`, `args[].rule`). Every op of every file is run; there is no
+//! skipped case.
+//!
+//! The `pi-extra/` cases are compared exactly, informative keys included,
+//! as Sentry Mate's runner compares them.
+//!
+//! `vectors_match_source` checks the copied files against the committed
+//! manifest `tests/vectors.sha256` (SPEC-Q99).
 
-use sentryusb_carlink::encoding::{self, ItemId, Ulid};
-use sentryusb_carlink::envelope::{self, EnvelopeError, Topic};
-use sentryusb_carlink::json::{self, JsonError, ParseOptions};
-use sentryusb_carlink::keys::{self, KeyError, KeyRole, PiKey, PublicKey};
-use sentryusb_carlink::log::{self, LogError};
-use sentryusb_carlink::payload::{LogBatch, Req, Res, Sched, Status, Will};
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+
+#[path = "vectors_ops/mod.rs"]
+mod ops;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use serde_json::Value as J;
 
-fn load(name: &str, text: &str) -> J {
-    let v: J = serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
-    assert_eq!(v["source"], "pi-provisional", "{name}: every vector file is marked provisional (SPEC-Q1)");
-    v
+fn dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors")
 }
 
-fn s(v: &J) -> &str {
-    v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
-}
+/// The 10 shared files and their case counts (1,369 in all, `vectors/README.md`).
+const FILES: &[(&str, usize)] = &[
+    ("fp.json", 74),
+    ("hash.json", 16),
+    ("encoding.json", 228),
+    ("envelope.json", 89),
+    ("registry.json", 584),
+    ("park.json", 79),
+    ("cc.json", 38),
+    ("sched.json", 125),
+    ("log.json", 25),
+    ("checks.json", 111),
+];
 
-fn arr(v: &J) -> &Vec<J> {
-    v.as_array().unwrap_or_else(|| panic!("not an array: {v}"))
-}
+/// Keys the README calls informative: compared only when both the case and the op have them.
+const INFORMATIVE: &[&str] = &["message", "field", "why", "hashed_hex", "legacy_verify_accepts"];
 
-fn hex(s: &str) -> Vec<u8> {
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-}
+/// The `verb` op's keys that only describe Sentry Mate (SPEC-Q100).
+const SM_ONLY_VERB_KEYS: &[&str] = &["can", "evidence", "was"];
 
-fn seed(v: &J) -> [u8; 32] {
-    hex(s(v)).try_into().unwrap()
-}
-
-fn key_err(e: &KeyError) -> &'static str {
-    match e {
-        KeyError::IsSentryMateKey => "is_sentry_mate_key",
-        KeyError::IsPiKey => "is_pi_key",
-        KeyError::Prefix => "prefix",
-        KeyError::Encoding => "encoding",
-        KeyError::BadPoint => "bad_point",
-        _ => "other",
+/// `exact` (the `pi-extra/` cases): nothing is left out, since Sentry Mate
+/// runs those cases with a whole-object compare (`pi_extra_vectors_pass`), so
+/// each `out` must carry every key both implementations produce.
+fn comparable(op: &str, got: &J, want: &J, exact: bool) -> (J, J) {
+    let (mut g, mut w) = (got.clone(), want.clone());
+    if exact {
+        return (g, w);
     }
-}
-
-fn json_err(e: &JsonError) -> &'static str {
-    match e {
-        JsonError::Utf8 => "utf8",
-        JsonError::Bom => "bom",
-        JsonError::Eof => "eof",
-        JsonError::Unexpected(_) => "unexpected",
-        JsonError::Trailing(_) => "trailing",
-        JsonError::DuplicateKey(_) => "duplicate_key",
-        JsonError::NotInteger(_) => "not_integer",
-        JsonError::LeadingZero(_) => "leading_zero",
-        JsonError::NegativeZero(_) => "negative_zero",
-        JsonError::OutOfRange(_) => "out_of_range",
-        JsonError::Negative(_) => "negative",
-        JsonError::ControlInString(_) => "control_in_string",
-        JsonError::BadEscape(_) => "bad_escape",
-        JsonError::Surrogate(_) => "surrogate",
-        JsonError::TooDeep => "too_deep",
-        JsonError::NotObject => "not_object",
-    }
-}
-
-fn env_err(e: &EnvelopeError) -> &'static str {
-    match e {
-        EnvelopeError::TooLarge(_) => "too_large",
-        EnvelopeError::OuterJson(_) => "outer_json",
-        EnvelopeError::OuterKeys => "outer_keys",
-        EnvelopeError::OuterType => "outer_type",
-        EnvelopeError::Version => "version",
-        EnvelopeError::UnknownTopic => "unknown_topic",
-        EnvelopeError::TopicMismatch => "topic_mismatch",
-        EnvelopeError::KidMismatch => "kid_mismatch",
-        EnvelopeError::PayloadEncoding => "payload_encoding",
-        EnvelopeError::SigEncoding => "sig_encoding",
-        EnvelopeError::BadSignature => "bad_signature",
-        EnvelopeError::PayloadJson(_) => "payload_json",
-        EnvelopeError::PayloadVersion => "payload_version",
-    }
-}
-
-// ---------------------------------------------------------------- fp.json
-
-#[test]
-fn fp_vectors() {
-    let v = load("fp.json", include_str!("../vectors/fp.json"));
-    for c in arr(&v["cases"]) {
-        let k = PiKey::from_seed(&seed(&c["seed_hex"]));
-        let p = k.public();
-        assert_eq!(encoding::hex_lower(p.as_bytes()), s(&c["pub_hex"]));
-        assert_eq!(p.to_text(KeyRole::SentryMate), s(&c["smk1"]));
-        assert_eq!(p.to_text(KeyRole::Pi), s(&c["spk1"]));
-        assert_eq!(p.kid(), s(&c["kid"]));
-        assert_eq!(p.fingerprint(), s(&c["fingerprint"]));
-        assert_eq!(PublicKey::parse_text(s(&c["smk1"]), KeyRole::SentryMate).unwrap(), p);
-        assert_eq!(PublicKey::parse_text(s(&c["spk1"]), KeyRole::Pi).unwrap(), p);
-    }
-    for r in arr(&v["refusals"]) {
-        let want = match s(&r["want"]) {
-            "smk1" => KeyRole::SentryMate,
-            _ => KeyRole::Pi,
-        };
-        let e = PublicKey::parse_text(s(&r["text"]), want).expect_err(s(&r["text"]));
-        assert_eq!(key_err(&e), s(&r["error"]), "{}", s(&r["text"]));
-    }
-}
-
-// ---------------------------------------------------------------- hash.json
-
-#[test]
-fn hash_vectors() {
-    let v = load("hash.json", include_str!("../vectors/hash.json"));
-    for c in arr(&v["vin_h"]) {
-        assert_eq!(keys::vin_h(s(&c["vin"])).unwrap(), s(&c["vin_h"]));
-    }
-    for c in arr(&v["vin_refusals"]) {
-        assert!(keys::vin_h(s(c)).is_err(), "{c}");
-    }
-    for c in arr(&v["actor"]) {
-        let secret: [u8; 32] = hex(s(&c["secret_hex"])).try_into().unwrap();
-        let acct: u64 = s(&c["account_id"]).parse().unwrap();
-        let a = keys::actor(&secret, acct);
-        assert_eq!(a, s(&c["actor"]));
-        assert!(encoding::is_actor(&a));
-    }
-    for c in arr(&v["idem"]) {
-        let acct: u64 = s(&c["account_id"]).parse().unwrap();
-        let i = keys::idem(acct, s(&c["car"]), s(&c["key"])).unwrap();
-        assert_eq!(i, s(&c["idem"]));
-        assert!(encoding::is_idem(&i));
-    }
-}
-
-// ---------------------------------------------------------------- encoding.json
-
-fn json_case(c: &J) {
-    let bytes = match c.get("json") {
-        Some(t) => s(t).as_bytes().to_vec(),
-        None => hex(s(&c["json_hex"])),
-    };
-    let r = json::parse(&bytes, &ParseOptions::PAYLOAD);
-    match c.get("error") {
-        None => {
-            assert_eq!(c["ok"], true);
-            r.unwrap_or_else(|e| panic!("{c}: {e}"));
-        }
-        Some(e) => {
-            let got = r.expect_err(&c.to_string());
-            assert_eq!(json_err(&got), s(e), "{c}");
-        }
-    }
-}
-
-#[test]
-fn encoding_vectors() {
-    let v = load("encoding.json", include_str!("../vectors/encoding.json"));
-    for c in arr(&v["base64url"]) {
-        let raw = hex(s(&c["hex"]));
-        assert_eq!(encoding::b64url_encode(&raw), s(&c["text"]));
-        assert_eq!(encoding::b64url_decode(s(&c["text"])).unwrap(), raw);
-    }
-    for c in arr(&v["base64url_refusals"]) {
-        assert!(encoding::b64url_decode(s(c)).is_err(), "{c}");
-    }
-    for c in arr(&v["hex"]) {
-        let n = c["len"].as_u64().unwrap() as usize;
-        let ok = c["ok"] == true;
-        assert_eq!(encoding::parse_hex_lower(s(&c["text"]), n).is_ok(), ok, "{c}");
-        assert_eq!(encoding::is_hex_lower(s(&c["text"]), 2 * n), ok, "{c}");
-    }
-    for c in arr(&v["ulid"]) {
-        assert_eq!(Ulid::parse(s(&c["text"])).is_ok(), c["ok"] == true, "{c}");
-    }
-    for c in arr(&v["ulid_new"]) {
-        let rand: [u8; 10] = hex(s(&c["rand_hex"])).try_into().unwrap();
-        let u = Ulid::new(c["now_ms"].as_u64().unwrap(), rand);
-        assert_eq!(u.as_str(), s(&c["text"]));
-        assert_eq!(Ulid::parse(s(&c["text"])).unwrap(), u);
-    }
-    for c in arr(&v["car_slug"]) {
-        assert_eq!(encoding::is_car_slug(s(&c["text"])), c["ok"] == true, "{c}");
-    }
-    for c in arr(&v["item_id"]) {
-        let r = ItemId::parse(s(&c["text"]));
-        assert_eq!(r.is_ok(), c["ok"] == true, "{c}");
-        if let Ok(id) = r {
-            assert_eq!(id.to_string(), s(&c["text"]));
-        }
-    }
-    for c in arr(&v["sched_id"]) {
-        let r = encoding::parse_sched_id(s(&c["text"]));
-        match c["value"].as_str() {
-            Some(want) => assert_eq!(r.unwrap().to_string(), want),
-            None => assert!(r.is_err(), "{c}"),
-        }
-    }
-    for c in arr(&v["actor"]) {
-        assert_eq!(encoding::is_actor(s(&c["text"])), c["ok"] == true, "{c}");
-    }
-    for c in arr(&v["idem"]) {
-        assert_eq!(encoding::is_idem(s(&c["text"])), c["ok"] == true, "{c}");
-    }
-    for c in arr(&v["f_to_dc"]) {
-        let f = c["f"].as_i64().unwrap() as i32;
-        assert_eq!(i64::from(encoding::dc_from_f(f)), c["dc"].as_i64().unwrap(), "{c}");
-    }
-    for c in arr(&v["dc_to_f"]) {
-        let dc = c["dc"].as_i64().unwrap() as i32;
-        assert_eq!(i64::from(encoding::f_from_dc(dc)), c["f"].as_i64().unwrap(), "{c}");
-    }
-    for c in arr(&v["name"]) {
-        let max = c["max"].as_u64().unwrap() as usize;
-        let r = encoding::check_name(s(&c["text"]), max);
-        assert_eq!(r.is_ok(), c["ok"] == true, "{c}");
-        if let Ok(n) = r {
-            assert_eq!(n, s(&c["nfc"]));
-        }
-    }
-    for c in arr(&v["json_numbers"]) {
-        json_case(c);
-    }
-    for c in arr(&v["json_structure"]) {
-        json_case(c);
-    }
-}
-
-// ---------------------------------------------------------------- log.json
-
-#[test]
-fn log_vectors() {
-    let v = load("log.json", include_str!("../vectors/log.json"));
-    let lines: Vec<Vec<u8>> = arr(&v["lines"]).iter().map(|l| s(l).as_bytes().to_vec()).collect();
-    for (l, h) in lines.iter().zip(arr(&v["hashes"])) {
-        assert_eq!(log::entry_hash(l), s(h));
-        // Our writer reproduces each line byte for byte.
-        let e = sentryusb_carlink::payload::LogEntry::from_line(l).unwrap();
-        assert_eq!(e.to_line().unwrap(), *l);
-    }
-    assert_eq!(log::verify_lines(&lines).unwrap(), lines.len() as u64);
-
-    let batch = LogBatch::from_bytes(s(&v["batch_payload"]).as_bytes()).unwrap();
-    assert_eq!(batch.first_n, 1);
-    assert_eq!(batch.entries, lines);
-    assert_eq!(batch.to_bytes().unwrap(), s(&v["batch_payload"]).as_bytes());
-
-    for case in ["broken", "gap"] {
-        let c = &v[case];
-        let ls: Vec<Vec<u8>> = arr(&c["lines"]).iter().map(|l| s(l).as_bytes().to_vec()).collect();
-        match log::verify_lines(&ls) {
-            Err(LogError::ChainBreak(n)) => assert_eq!(n, c["break_at"].as_u64().unwrap(), "{case}"),
-            other => panic!("{case}: {other:?}"),
-        }
-    }
-
-    // The same entries appended through CmdLog give the same chain.
-    let dir = tempfile::tempdir().unwrap();
-    let mut log = log::CmdLog::open(dir.path()).unwrap();
-    for l in &lines {
-        let e = sentryusb_carlink::payload::LogEntry::from_line(l).unwrap();
-        let (_, written) = log.append(e.at_ms, e.kind).unwrap();
-        assert_eq!(written, *l);
-    }
-    assert_eq!(log.head().hash, s(arr(&v["hashes"]).last().unwrap()));
-}
-
-// ---------------------------------------------------------------- envelope.json
-
-fn topic(t: &str) -> Topic {
-    Topic::parse(t).unwrap()
-}
-
-/// The typed payload parser for `t` accepts the bytes and writes them back
-/// byte for byte.
-fn typed_roundtrip(t: Topic, p: &[u8]) {
-    let back = match t {
-        Topic::Req => Req::from_bytes(p).unwrap_or_else(|e| panic!("req: {e}")).to_bytes(),
-        Topic::Res => Res::from_bytes(p).unwrap().to_bytes().unwrap(),
-        Topic::Status => Status::from_bytes(p).unwrap().to_bytes().unwrap(),
-        Topic::Log => LogBatch::from_bytes(p).unwrap().to_bytes().unwrap(),
-        Topic::Sched => Sched::from_bytes(p).unwrap().to_bytes().unwrap(),
-        Topic::Will => Will::from_bytes(p).unwrap().to_bytes().unwrap(),
-    };
-    assert_eq!(String::from_utf8(back).unwrap(), String::from_utf8(p.to_vec()).unwrap(), "{}", t.as_str());
-}
-
-#[test]
-fn envelope_vectors() {
-    let v = load("envelope.json", include_str!("../vectors/envelope.json"));
-    let sm = PiKey::from_seed(&seed(&v["keys"]["sm"]));
-    let pi = PiKey::from_seed(&seed(&v["keys"]["pi"]));
-    let key_of = |name: &str| if name == "sm" { sm.public() } else { pi.public() };
-
-    let mut seen = Vec::new();
-    for c in arr(&v["ok"]) {
-        let t = topic(s(&c["t"]));
-        seen.push(t);
-        let k = PiKey::from_seed(&seed(&c["seed_hex"]));
-        let p = s(&c["payload"]).as_bytes();
-        assert_eq!(k.public().kid(), s(&c["kid"]));
-        assert_eq!(t.size_cap() as u64, c["cap"].as_u64().unwrap());
-        assert_eq!(encoding::hex_lower(&envelope::signed_message(t, p)), s(&c["signed_message_hex"]));
-        let sig = k.sign(&envelope::signed_message(t, p));
-        assert_eq!(encoding::b64url_encode(&sig), s(&c["sig_b64"]));
-        assert_eq!(envelope::outer(t, &k.public().kid(), p, &sig), s(&c["envelope"]).as_bytes());
-        assert_eq!(envelope::seal(&k, t, p).unwrap(), s(&c["envelope"]).as_bytes());
-        assert!(envelope::outer_len(t, p.len()) == s(&c["envelope"]).len());
-
-        let o = envelope::open(s(&c["envelope"]).as_bytes(), t, s(&c["kid"]), &k.public()).unwrap();
-        assert_eq!(o.payload, p);
-        typed_roundtrip(t, p);
-    }
-    seen.sort_by_key(|t| t.as_str());
-    assert_eq!(seen.len(), Topic::ALL.len(), "one ok vector per t");
-
-    for c in arr(&v["refusals"]) {
-        let e = envelope::open(
-            s(&c["envelope"]).as_bytes(),
-            topic(s(&c["expect_t"])),
-            s(&c["kid"]),
-            &key_of(s(&c["key"])),
-        )
-        .expect_err(s(&c["name"]));
-        assert_eq!(env_err(&e), s(&c["error"]), "{}", s(&c["name"]));
-    }
-
-    // The small-order-R case must separate strict from loose verification: the
-    // cofactorless (non-strict) check accepts it, so only `verify_strict`
-    // refuses it (D.1). Otherwise the vector would prove nothing.
-    let c = arr(&v["refusals"]).iter().find(|c| s(&c["name"]) == "small-order R").unwrap();
-    let outer: J = serde_json::from_str(s(&c["envelope"])).unwrap();
-    let p = encoding::b64url_decode(s(&outer["p"])).unwrap();
-    let sig: [u8; 64] = encoding::b64url_decode(s(&outer["sig"])).unwrap().try_into().unwrap();
-    let msg = envelope::signed_message(Topic::Req, &p);
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(sm.public().as_bytes()).unwrap();
-    let sig = ed25519_dalek::Signature::from_bytes(&sig);
-    assert!(ed25519_dalek::Verifier::verify(&vk, &msg, &sig).is_ok(), "loose verify must accept the small-order-R vector");
-    assert!(vk.verify_strict(&msg, &sig).is_err());
-    assert!(!sm.public().verify_strict(&msg, &sig.to_bytes()));
-
-    for c in arr(&v["size_caps"]) {
-        let t = topic(s(&c["t"]));
-        let cap = c["cap"].as_u64().unwrap() as usize;
-        let base = s(&c["base"]);
-        let k = if t == Topic::Req { &sm } else { &pi };
-        let pad = |n: usize| format!("{}{}", " ".repeat(n), base).into_bytes();
-        let at = pad(cap - base.len());
-        assert_eq!(at.len(), cap);
-        envelope::open(&at, t, &k.public().kid(), &k.public()).unwrap();
-        let over = pad(cap + 1 - base.len());
-        let e = envelope::open(&over, t, &k.public().kid(), &k.public()).unwrap_err();
-        assert_eq!(env_err(&e), "too_large");
-    }
-}
-
-// ------------------------------------------------------------------ step 2
-
-use sentryusb_carlink::carcode::{self, CcOutcome, Slot, SlotUse};
-use sentryusb_carlink::park::{self, BcsRead, DriveRead, Gate, GateInput, NeedRead, Read, Shift};
-use sentryusb_carlink::registry::{self, Lookup, Resolved};
-use sentryusb_carlink::sched::{self, Mirror};
-
-fn row(verb: &str) -> &'static registry::Row {
-    match registry::lookup(verb) {
-        Lookup::Row(r) => r,
-        other => panic!("{verb}: not a wire verb: {other:?}"),
-    }
-}
-
-fn resolved(verb: &str, args: &str) -> Resolved {
-    let o = json::parse_object(args.as_bytes(), &ParseOptions::PAYLOAD).unwrap_or_else(|e| panic!("{verb} {args}: {e}"));
-    row(verb).resolve(&o).unwrap_or_else(|e| panic!("{verb} {args}: {e}"))
-}
-
-#[test]
-fn registry_vectors() {
-    let v = load("registry.json", include_str!("../vectors/registry.json"));
-    let verbs = arr(&v["verbs"]);
-    let names: Vec<&str> = verbs.iter().map(|x| s(&x["verb"])).collect();
-    let ours: Vec<&str> = registry::wire_verbs().map(|r| r.verb).collect();
-    assert_eq!(names, ours, "the wire verbs, in E.3 order");
-    for x in verbs {
-        let r = row(s(&x["verb"]));
-        assert_eq!(u64::from(r.window_s), x["window_s"].as_u64().unwrap(), "{}", r.verb);
-        assert_eq!(registry::admin_only_verb(r.verb), x["admin_only"].as_bool().unwrap(), "{}", r.verb);
-    }
-    let mut n = 0;
-    for c in arr(&v["cases"]) {
-        let verb = s(&c["verb"]);
-        let args = s(&c["args"]);
-        let o = match json::parse_object(args.as_bytes(), &ParseOptions::PAYLOAD) {
-            Ok(o) => o,
-            Err(e) => {
-                assert!(!c["ok"].as_bool().unwrap(), "{verb} {args}: parse {e}");
-                continue;
+    if let (Some(go), Some(wo)) = (g.as_object_mut(), w.as_object_mut()) {
+        for k in INFORMATIVE {
+            if !go.contains_key(*k) || !wo.contains_key(*k) {
+                wo.remove(*k);
+                go.remove(*k);
             }
-        };
-        let got = row(verb).resolve(&o);
-        match (got, c["ok"].as_bool().unwrap()) {
-            (Ok(r), true) => {
-                assert_eq!(r.group.as_str(), s(&c["group"]), "{verb} {args}");
-                assert_eq!(u64::from(r.tier), c["tier"].as_u64().unwrap(), "{verb} {args}");
-                assert_eq!(r.wake.as_str(), s(&c["wake"]), "{verb} {args}");
-                assert_eq!(r.pi_only, c["pi_only"].as_bool().unwrap(), "{verb} {args}");
-                assert_eq!(r.opening, c["opening"].as_bool().unwrap(), "{verb} {args}");
-            }
-            (Err(_), false) => {}
-            (got, want) => panic!("{verb} {args}: want ok={want}, got {got:?}"),
         }
-        n += 1;
-    }
-    assert!(n > 300, "{n} arg cases");
-    for x in arr(&v["blocked"]) {
-        assert!(matches!(registry::lookup(s(&x["verb"])), Lookup::Blocked), "{x}");
-    }
-    for x in arr(&v["unknown"]) {
-        assert!(
-            matches!(registry::lookup(s(&x["verb"])), Lookup::Reserved | Lookup::Internal(_) | Lookup::Unknown),
-            "{x}"
-        );
-    }
-}
-
-fn opt_bool(v: &J) -> Option<bool> {
-    v.as_bool()
-}
-
-#[test]
-fn park_vectors() {
-    let v = load("park.json", include_str!("../vectors/park.json"));
-    for c in arr(&v["cases"]) {
-        let r = resolved(s(&c["verb"]), s(&c["args"]));
-        let bcs = match &c["bcs"] {
-            J::Null => Read::NotRead,
-            J::String(x) if x == "failed" => Read::Failed,
-            b => Read::Ok(BcsRead {
-                finished_ms: b["finished_ms"].as_u64().unwrap(),
-                asleep: b["asleep"].as_bool().unwrap(),
-                user_present: opt_bool(&b["user_present"]),
-                locked: None,
-            }),
-        };
-        let drive = match &c["drive"] {
-            J::Null => Read::NotRead,
-            J::String(x) if x == "failed" => Read::Failed,
-            d => Read::Ok(DriveRead {
-                started_ms: d["started_ms"].as_u64().unwrap(),
-                finished_ms: d["finished_ms"].as_u64().unwrap(),
-                shift: d["shift"].as_str().map(|x| Shift::parse(x).unwrap()),
-                speed: d["speed"].as_i64(),
-            }),
-        };
-        let inp = GateInput {
-            accepted_ms: c["accepted_ms"].as_u64().unwrap(),
-            send_ms: c["send_ms"].as_u64().unwrap(),
-            bcs,
-            drive,
-        };
-        let got = match park::gate(&r, &inp) {
-            Gate::Exempt => "exempt",
-            Gate::PassAsleep => "pass_asleep",
-            Gate::Pass => "pass",
-            Gate::Refuse(x) => x.code(),
-            Gate::Need(NeedRead::Bcs) => "need_bcs",
-            Gate::Need(NeedRead::Drive) => "need_drive",
-        };
-        assert_eq!(got, s(&c["outcome"]), "{} / {}", s(&c["verb"]), s(&c["name"]));
-    }
-    for c in arr(&v["remote_start"]) {
-        let b = BcsRead { finished_ms: 0, asleep: false, user_present: opt_bool(&c["user_present"]), locked: opt_bool(&c["locked"]) };
-        assert_eq!(park::remote_start_ok(&b), c["ok"].as_bool().unwrap(), "{c}");
-    }
-}
-
-#[test]
-fn cc_vectors() {
-    let v = load("cc.json", include_str!("../vectors/cc.json"));
-    for c in arr(&v["totp"]) {
-        let step = carcode::step_of(c["now_ms"].as_u64().unwrap());
-        assert_eq!(step, c["step"].as_u64().unwrap());
-        assert_eq!(carcode::totp(&hex(s(&c["secret"])), step), s(&c["code"]));
-    }
-    let secret: [u8; 20] = hex(s(&v["slot"]["secret"])).try_into().unwrap();
-    let slot = Slot::new(s(&v["slot"]["id"]), secret, "v").unwrap();
-    for sc in arr(&v["scenarios"]) {
-        let known = sc["slot_known"].as_bool().unwrap_or(true);
-        let mut usage = SlotUse::default();
-        for st in arr(&sc["steps"]) {
-            let (out, newly) = carcode::verify(
-                known.then_some(&slot),
-                &mut usage,
-                s(&st["code"]),
-                st["now_ms"].as_u64().unwrap(),
-            );
-            let name = s(&sc["name"]);
-            match out {
-                CcOutcome::Ok { step } => {
-                    assert_eq!(s(&st["expect"]), "ok", "{name}");
-                    assert_eq!(step, st["step"].as_u64().unwrap(), "{name}");
+        if op == "verb" {
+            for k in SM_ONLY_VERB_KEYS {
+                wo.remove(*k);
+                go.remove(*k);
+            }
+            if let Some(args) = wo.get_mut("args").and_then(J::as_array_mut) {
+                for a in args {
+                    if let Some(a) = a.as_object_mut() {
+                        a.remove("rule");
+                    }
                 }
-                other => assert_eq!(other.code().unwrap(), s(&st["expect"]), "{name}"),
-            }
-            if let Some(n) = st["newly_locked"].as_bool() {
-                assert_eq!(newly, n, "{name}");
             }
         }
     }
-    // The presence rules are driven through `check` in src/check/tests.rs.
-    assert_eq!(arr(&v["presence"]).len(), 24);
+    (g, w)
+}
+
+/// Runs every case of one file; returns (passed, failures).
+fn run_file(path: &Path, exact: bool) -> (usize, usize, Vec<String>) {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let v: J = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let cases = v["cases"].as_array().unwrap_or_else(|| panic!("{}: no cases", path.display()));
+    let mut names = std::collections::BTreeSet::new();
+    let (mut pass, mut fails) = (0, Vec::new());
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        assert!(names.insert(name.to_string()), "{}: case name {name} twice", path.display());
+        let op = c["op"].as_str().unwrap();
+        let got = std::panic::catch_unwind(|| ops::run(op, &c["in"]))
+            .unwrap_or_else(|_| serde_json::json!({"panicked": true}));
+        let (g, w) = comparable(op, &got, &c["out"], exact);
+        if g == w {
+            pass += 1;
+        } else {
+            let cut = |v: &J| {
+                let t = v.to_string();
+                if t.len() > 400 { format!("{}…", &t[..t.char_indices().nth(400).map_or(t.len(), |x| x.0)]) } else { t }
+            };
+            let file = path.file_name().unwrap().to_string_lossy();
+            fails.push(format!("{file} / {name} [{op}]\n    in:   {}\n    want: {}\n    got:  {}", cut(&c["in"]), cut(&w), cut(&g)));
+        }
+    }
+    (cases.len(), pass, fails)
+}
+
+fn report(results: &[(String, usize, usize, Vec<String>)]) -> bool {
+    let mut ok = true;
+    for (name, total, pass, fails) in results {
+        eprintln!("{name}: {pass}/{total} passed");
+        for f in fails.iter().take(40) {
+            eprintln!("  FAIL {f}");
+        }
+        if fails.len() > 40 {
+            eprintln!("  ... and {} more", fails.len() - 40);
+        }
+        ok &= fails.is_empty();
+    }
+    ok
 }
 
 #[test]
-fn sched_vectors() {
-    let v = load("sched.json", include_str!("../vectors/sched.json"));
-    let m = s(&v["message"]);
-    let parsed = Sched::from_bytes(m.as_bytes()).unwrap();
-    assert_eq!(parsed.to_bytes().unwrap(), m.as_bytes());
-    for c in arr(&v["days"]) {
-        let d = c["days"].as_u64().unwrap();
-        let want = c["protocol"].as_i64();
-        assert_eq!(sched::days_to_protocol(u8::try_from(d).unwrap()).map(i64::from), want, "{c}");
-        if let Some(p) = want {
-            assert_eq!(sched::days_from_protocol(i32::try_from(p).unwrap()).map(u64::from), Some(d));
-        } else {
-            assert_eq!(sched::days_from_protocol(i32::try_from(d).unwrap()), None);
+fn shared_vectors_pass() {
+    let mut results = Vec::new();
+    let mut total = 0;
+    for (name, count) in FILES {
+        let (n, pass, fails) = run_file(&dir().join(name), false);
+        assert_eq!(n, *count, "{name}: case count");
+        total += n;
+        results.push((name.to_string(), n, pass, fails));
+    }
+    assert_eq!(total, 1369);
+    assert!(report(&results), "some shared vectors fail (see above)");
+}
+
+#[test]
+fn pi_extra_vectors_pass() {
+    let paths = pi_extra_paths();
+    assert!(!paths.is_empty(), "pi-extra has no case files");
+    let mut results = Vec::new();
+    for p in paths {
+        let (n, pass, fails) = run_file(&p, true);
+        assert!(n > 0, "{}: no cases", p.display());
+        let v: J = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        for k in ["file", "contract", "sections", "about", "fixtures", "cases"] {
+            assert!(v.get(k).is_some(), "{}: no `{k}`", p.display());
+        }
+        results.push((p.file_name().unwrap().to_string_lossy().into_owned(), n, pass, fails));
+    }
+    assert!(report(&results), "some pi-extra vectors fail (see above)");
+}
+
+/// The Pi's own output for every `pi-extra/` case, written to the file named by
+/// `CARLINK_PI_EXTRA_DUMP` (a helper for regenerating the cases' `out`; run
+/// with `--ignored`). Writes nothing without the variable.
+#[test]
+#[ignore = "writes only with CARLINK_PI_EXTRA_DUMP=<file>"]
+fn dump_pi_extra_outputs() {
+    let Some(target) = std::env::var_os("CARLINK_PI_EXTRA_DUMP") else { return };
+    let mut all = Vec::new();
+    for p in pi_extra_paths() {
+        let v: J = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let file = p.file_name().unwrap().to_string_lossy().into_owned();
+        for c in v["cases"].as_array().unwrap() {
+            let got = ops::run(c["op"].as_str().unwrap(), &c["in"]);
+            all.push(serde_json::json!({"file": file, "name": c["name"], "got": got}));
         }
     }
-    for c in arr(&v["windows"]) {
-        let g = |k: &str| c[k].as_u64().unwrap();
-        let got = sched::in_window(
-            u16::try_from(g("start")).unwrap(),
-            u16::try_from(g("end")).unwrap(),
-            u8::try_from(g("days")).unwrap(),
-            u8::try_from(g("weekday")).unwrap(),
-            u16::try_from(g("minute")).unwrap(),
-        );
-        assert_eq!(got, c["in"].as_bool().unwrap(), "{c}");
+    std::fs::write(target, serde_json::to_vec_pretty(&all).unwrap()).unwrap();
+}
+
+fn pi_extra_paths() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir().join("pi-extra"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+// ------------------------------------------------------------ copy check (SPEC-Q99)
+
+const MANIFEST: &str = "tests/vectors.sha256";
+
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::Digest as _;
+    sentryusb_carlink::encoding::hex_lower(&sha2::Sha256::digest(b))
+}
+
+/// The copied files: everything in `vectors/` except `SOURCE` and `pi-extra/`.
+fn copied_files() -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for e in std::fs::read_dir(dir()).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name == "SOURCE" || name == "pi-extra" {
+            continue;
+        }
+        assert!(e.file_type().unwrap().is_file(), "vectors/{name}: not a file (only SOURCE and pi-extra/ may be added)");
+        out.insert(name, sha256_hex(&std::fs::read(e.path()).unwrap()));
     }
-    for c in arr(&v["dc_to_f"]) {
-        let dc = i32::try_from(c["dc"].as_i64().unwrap()).unwrap();
-        assert_eq!(i64::from(encoding::f_from_dc(dc)), c["f"].as_i64().unwrap(), "{c}");
+    out
+}
+
+fn source_commit() -> String {
+    let s = std::fs::read_to_string(dir().join("SOURCE")).unwrap();
+    let s = s.trim_end_matches('\n');
+    assert!(s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "SOURCE: {s:?}");
+    s.to_string()
+}
+
+fn manifest_text() -> String {
+    let mut t = format!("source {}\n", source_commit());
+    for (name, h) in copied_files() {
+        t.push_str(&format!("{h}  {name}\n"));
     }
-    for c in arr(&v["f_to_dc"]) {
-        let f = i32::try_from(c["f"].as_i64().unwrap()).unwrap();
-        assert_eq!(i64::from(encoding::dc_from_f(f)), c["dc"].as_i64().unwrap(), "{c}");
+    t
+}
+
+/// The copied vector files equal the copy recorded in `tests/vectors.sha256`:
+/// the same `SOURCE` commit, the same files (none added, none missing), the same
+/// bytes. `SOURCE` and `pi-extra/` are not checked (I.8).
+#[test]
+fn vectors_match_source() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(MANIFEST);
+    let want = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{MANIFEST}: {e}"));
+    let got = manifest_text();
+    assert_eq!(
+        got, want,
+        "vectors/ differs from the copy recorded in {MANIFEST}. The copied files must never be edited; after \
+         re-copying from Sentry Mate, run CARLINK_VECTORS_MANIFEST=1 cargo test -p sentryusb-carlink --test vectors \
+         -- --ignored write_manifest"
+    );
+}
+
+/// Writes `tests/vectors.sha256` (only with `CARLINK_VECTORS_MANIFEST=1`, after a re-copy).
+#[test]
+#[ignore]
+fn write_manifest() {
+    if std::env::var("CARLINK_VECTORS_MANIFEST").as_deref() != Ok("1") {
+        return;
     }
-    for c in arr(&v["latlon"]) {
-        let bits = u32::from_str_radix(s(&c["f32_bits"]), 16).unwrap();
-        assert_eq!(sched::micro_degrees(f32::from_bits(bits)), c["micro"].as_i64().unwrap(), "{c}");
-    }
-    for c in arr(&v["latlon_tolerance"]) {
-        assert_eq!(sched::latlon_equal(c["a"].as_i64().unwrap(), c["b"].as_i64().unwrap()), c["equal"].as_bool().unwrap());
-    }
-    for c in arr(&v["mirror"]) {
-        let g = |k: &str| c[k].as_u64().unwrap();
-        let got: Mirror = sched::mirror_decision(
-            c["stored"].as_bool().unwrap(),
-            g("last_n"),
-            g("last_ver"),
-            g("n"),
-            g("ver"),
-            c["same_content"].as_bool().unwrap(),
-        );
-        assert_eq!(got.as_str(), s(&c["decision"]), "{c}");
-    }
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(MANIFEST);
+    std::fs::write(path, manifest_text()).unwrap();
 }

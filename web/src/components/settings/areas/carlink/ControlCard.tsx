@@ -1,7 +1,8 @@
 import { useState } from "react"
 import { RowInput, RowSegmented } from "@/components/settings/rows/RowControls"
-import { RowButton, RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
-import { GROUPS, RELOCK_MAX_S, RELOCK_MIN_S, carlink, parseView, piTime, type GroupName, type View } from "./api"
+import { Callout, RowButton, RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
+import { useAppDialog } from "@/components/ui/useAppDialog"
+import { GROUPS, RELOCK_MAX_S, RELOCK_MIN_S, carlink, parseView, piTime, vinOffText, type GroupName, type View } from "./api"
 
 const OPENING = ["0", "1", "2", "3"] as const
 
@@ -13,6 +14,7 @@ const OPENING = ["0", "1", "2", "3"] as const
 export function ControlCard({ view, onView }: { view: View; onView: (view: View) => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const { confirm, dialog } = useAppDialog()
 
   // The text being typed; null shows the saved value.
   const [draft, setDraft] = useState<string | null>(null)
@@ -46,15 +48,35 @@ export function ControlCard({ view, onView }: { view: View; onView: (view: View)
     }
   }
 
+  // I.1: a BLE key for another car keeps control off whatever the switch says.
+  const vinMismatch = view.paired ? vinOffText(view.paired) : null
   const master = view.control_on
+
+  /** Master off drops every running auto-relock (I.6): say so first. */
+  async function setMaster(next: boolean) {
+    if (!next && view.relock_watches > 0) {
+      const ok = await confirm({
+        title: "Turn car control off",
+        message: "An auto-relock is running. Turning control off drops it, and the car may stay unlocked.",
+        confirmLabel: "Turn off",
+        danger: true,
+      })
+      if (!ok) return
+    }
+    await save({ master_on: next })
+  }
   const holdSince = view.sentry_hold ? piTime(view.sentry_hold.since_ms) : null
   return (
     <SettingsGroup title="Control">
+      {dialog}
       <SettingRow id="carlink-master" label="Accept commands from Sentry Mate"
-        hint="Off stops any command at once. No code is needed to turn it off."
-        below={error && <RowError>{error}</RowError>}>
+        hint="Off stops any command at once and drops a running auto-relock. No code is needed to turn it off."
+        below={<>
+          {vinMismatch && <Callout tone="red" title="Control is off">{vinMismatch}</Callout>}
+          {error && <RowError>{error}</RowError>}
+        </>}>
         <RowSwitch label="Accept commands from Sentry Mate" checked={master} disabled={busy}
-          onChange={(next) => { void save({ master_on: next }) }} />
+          onChange={(next) => { void setMaster(next) }} />
       </SettingRow>
       {view.groups.map((group) => {
         const meta = GROUPS[group.name]

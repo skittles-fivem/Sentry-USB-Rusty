@@ -1,62 +1,210 @@
 {
- "source": "pi-provisional",
- "spec": "docs/spec/car-control.md v1 (Sentry Mate 15f9e1f)",
- "note": "Written by the Pi from the spec text; must be diffed against Sentry Mate's normative vectors once published (SPEC-Q1).",
- "vin_h": [
-  {
-   "vin": "5YJ3E1EA7KF000001",
-   "vin_h": "fd8a73dd8722dcb3"
+  "about": "vin_h, actor and idem. hashed_hex / hmac_msg_hex are the exact bytes hashed (or HMAC'd), for debugging. vin_h takes the VIN trimmed of ASCII whitespace and upper-cased; anything but 17 ASCII letters and digits then is refused (bad_vin).",
+  "cases": [
+    {
+      "in": {
+        "vin": "XP7YGCEK0RB000042"
+      },
+      "name": "vin_h",
+      "op": "vin_h",
+      "out": {
+        "hashed_hex": "73656e7472796d6174652d76696e00585037594743454b305242303030303432",
+        "result": "ok",
+        "vin": "XP7YGCEK0RB000042",
+        "vin_h": "79f68468e28241b9"
+      }
+    },
+    {
+      "in": {
+        "vin": " xp7ygcek0rb000042\n"
+      },
+      "name": "vin_h of a lower-case VIN with whitespace",
+      "op": "vin_h",
+      "out": {
+        "hashed_hex": "73656e7472796d6174652d76696e00585037594743454b305242303030303432",
+        "result": "ok",
+        "vin": "XP7YGCEK0RB000042",
+        "vin_h": "79f68468e28241b9"
+      }
+    },
+    {
+      "in": {
+        "vin": "XP7YGCEK0RB00004"
+      },
+      "name": "a 16-character VIN",
+      "op": "vin_h",
+      "out": {
+        "result": "bad_vin"
+      }
+    },
+    {
+      "in": {
+        "vin": "XP7YGCEK0RB0000421"
+      },
+      "name": "an 18-character VIN",
+      "op": "vin_h",
+      "out": {
+        "result": "bad_vin"
+      }
+    },
+    {
+      "in": {
+        "vin": "XP7YGCEK0RB00004!"
+      },
+      "name": "a VIN with punctuation",
+      "op": "vin_h",
+      "out": {
+        "result": "bad_vin"
+      }
+    },
+    {
+      "in": {
+        "vin": "XP7YGCEK RB000042"
+      },
+      "name": "a VIN with an inner space",
+      "op": "vin_h",
+      "out": {
+        "result": "bad_vin"
+      }
+    },
+    {
+      "in": {
+        "account": 1,
+        "secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+      },
+      "name": "actor of account 1",
+      "op": "actor",
+      "out": {
+        "actor": "u-fd9d0bd7c8aa",
+        "hmac_msg_hex": "73656e7472796d6174652d6163746f720031"
+      }
+    },
+    {
+      "in": {
+        "account": 42,
+        "secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+      },
+      "name": "actor of account 42",
+      "op": "actor",
+      "out": {
+        "actor": "u-bda5fae0233a",
+        "hmac_msg_hex": "73656e7472796d6174652d6163746f72003432"
+      }
+    },
+    {
+      "in": {
+        "account": 1000,
+        "secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+      },
+      "name": "actor of account 1000",
+      "op": "actor",
+      "out": {
+        "actor": "u-1b7501695830",
+        "hmac_msg_hex": "73656e7472796d6174652d6163746f720031303030"
+      }
+    },
+    {
+      "in": {
+        "account": 18446744073709551615,
+        "secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+      },
+      "name": "actor of account 18446744073709551615",
+      "op": "actor",
+      "out": {
+        "actor": "u-a05fd265ec3a",
+        "hmac_msg_hex": "73656e7472796d6174652d6163746f72003138343436373434303733373039353531363135"
+      }
+    },
+    {
+      "in": {
+        "account": 1,
+        "car": "c1",
+        "key": "k3VgV0bM9yq2T8wZ"
+      },
+      "name": "idem of account 1, c1, key k3VgV0bM9yq2T8wZ",
+      "op": "idem",
+      "out": {
+        "hashed_hex": "73656e7472796d6174652d6964656d0031006331006b3356675630624d397971325438775a",
+        "idem": "adc78f6a7fbc85ec768f89002c03ccbc",
+        "key_format_ok": true
+      }
+    },
+    {
+      "in": {
+        "account": 42,
+        "car": "c7",
+        "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "name": "idem of account 42, c7, key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "op": "idem",
+      "out": {
+        "hashed_hex": "73656e7472796d6174652d6964656d0034320063370041414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141",
+        "idem": "c3aea934abb8bd47cef09a3786c3c8e3",
+        "key_format_ok": true
+      }
+    },
+    {
+      "in": {
+        "account": 42,
+        "car": "c7",
+        "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"
+      },
+      "name": "idem of account 42, c7, key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
+      "op": "idem",
+      "out": {
+        "hashed_hex": "73656e7472796d6174652d6964656d0034320063370041414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414142",
+        "idem": "fae5631bcd821ead8a4d4a3275f8a485",
+        "key_format_ok": true
+      }
+    },
+    {
+      "in": {
+        "account": 7,
+        "car": "c1",
+        "key": "sched-12-1765390000000"
+      },
+      "name": "idem of account 7, c1, key sched-12-1765390000000",
+      "op": "idem",
+      "out": {
+        "hashed_hex": "73656e7472796d6174652d6964656d00370063310073636865642d31322d31373635333930303030303030",
+        "idem": "0e76b35262f426b05ee541e4ce881502",
+        "key_format_ok": true
+      }
+    },
+    {
+      "in": {
+        "account": 1,
+        "car": "c1",
+        "key": "k3VgV0bM9yq2T8w"
+      },
+      "name": "an Idempotency-Key of 15 characters (refused by SM's HTTP check)",
+      "op": "idem",
+      "out": {
+        "hashed_hex": "73656e7472796d6174652d6964656d0031006331006b3356675630624d39797132543877",
+        "idem": "90b83220d112eb572659e841ddce5845",
+        "key_format_ok": false
+      }
+    },
+    {
+      "in": {
+        "account": 1,
+        "car": "c1",
+        "key": "k3VgV0bM9yq2T8w.z"
+      },
+      "name": "an Idempotency-Key with a dot",
+      "op": "idem",
+      "out": {
+        "hashed_hex": "73656e7472796d6174652d6964656d0031006331006b3356675630624d397971325438772e7a",
+        "idem": "bec6f9b69977e251121cf0816052a287",
+        "key_format_ok": false
+      }
+    }
+  ],
+  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "file": "hash.json",
+  "fixtures": {
+    "actor_secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "vin": "XP7YGCEK0RB000042"
   },
-  {
-   "vin": " 5yj3e1ea7kf000001\n",
-   "vin_h": "fd8a73dd8722dcb3"
-  },
-  {
-   "vin": "7SAYGDEE0PF000002",
-   "vin_h": "8bfaba36a250b124"
-  }
- ],
- "vin_refusals": [
-  "5YJ3E1EA7KF00000",
-  "5YJ3E1EA7KF0000011",
-  "5YJ3E1EA7KF00000-",
-  ""
- ],
- "actor": [
-  {
-   "secret_hex": "0707070707070707070707070707070707070707070707070707070707070707",
-   "account_id": "1",
-   "actor": "u-8c1415b79075"
-  },
-  {
-   "secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-   "account_id": "42",
-   "actor": "u-5a192ebc53ee"
-  },
-  {
-   "secret_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-   "account_id": "18446744073709551615",
-   "actor": "u-6ebf3fd0be6e"
-  }
- ],
- "idem": [
-  {
-   "account_id": "1",
-   "car": "c1",
-   "key": "abcdefghijklmnop",
-   "idem": "9ed11f4c9e0b42fd0d9f9fa6d7ee1d85"
-  },
-  {
-   "account_id": "42",
-   "car": "c1234567890",
-   "key": "A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-",
-   "idem": "32e96e35991965c481b93093145f66df"
-  },
-  {
-   "account_id": "7",
-   "car": "c9",
-   "key": "0123456789ABCDEF",
-   "idem": "1f6d2a54b3f2bc0f1ae31427a79016fb"
-  }
- ]
+  "sections": "B.1, B.1a"
 }

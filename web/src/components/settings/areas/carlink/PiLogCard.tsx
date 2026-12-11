@@ -1,21 +1,9 @@
 import { useEffect, useState } from "react"
 import { RowButton, RowError, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { carlink, parseLogPage, parseLogVerify, piTime, type LogEntryView, type LogVerify } from "./api"
+import { droppedRelock, fields } from "./logText"
 
 const PAGE = 50
-
-/** An entry's own fields, without the ones every entry has. */
-function fields(line: string): string {
-  try {
-    const entry = JSON.parse(line) as Record<string, unknown>
-    return Object.entries(entry)
-      .filter(([key, value]) => !["n", "prev", "at_ms", "kind"].includes(key) && value !== null)
-      .map(([key, value]) => `${key} ${typeof value === "string" ? value : JSON.stringify(value)}`)
-      .join(" · ")
-  } catch {
-    return ""
-  }
-}
 
 /** The Pi's append-only command log (D.8), newest first, and its chain check. */
 export function PiLogCard({ headN }: { headN: number }) {
@@ -85,6 +73,7 @@ export function PiLogCard({ headN }: { headN: number }) {
                     </summary>
                     <code className="mt-1 block break-all font-mono text-[11px] text-slate-400">{entry.line}</code>
                   </details>
+                  {droppedRelock(entry.line) && <RowError>{droppedRelock(entry.line)}</RowError>}
                 </li>
               ))}
             </ul>

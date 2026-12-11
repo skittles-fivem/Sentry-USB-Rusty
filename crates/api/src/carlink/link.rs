@@ -82,6 +82,32 @@ impl Default for Timing {
     }
 }
 
+/// When a message's PUBLISH was written, on the service's monotonic clock
+/// (`Env::mono_ms`): the `accepted` of a car verb, whose GVD.Drive read must
+/// start strictly after it was published (E.2, answer Q37).
+#[derive(Debug, Default)]
+pub(crate) struct SentMark(std::sync::atomic::AtomicU64);
+
+impl SentMark {
+    pub(crate) fn new() -> Arc<SentMark> {
+        Arc::new(SentMark::default())
+    }
+    /// The first write counts (a re-send after a reconnect does not move it).
+    pub(crate) fn mark(&self, mono_ms: u64) {
+        let _ = self.0.compare_exchange(0, mono_ms.max(1), std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub(crate) fn get(&self) -> Option<u64> {
+        Some(self.0.load(std::sync::atomic::Ordering::SeqCst)).filter(|v| *v != 0)
+    }
+}
+
+impl PartialEq for SentMark {
+    fn eq(&self, o: &SentMark) -> bool {
+        self.get() == o.get()
+    }
+}
+impl Eq for SentMark {}
+
 /// One message for the broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Msg {
@@ -94,11 +120,13 @@ pub(crate) struct Msg {
     /// Handed back to the host on PUBACK (the id of a cached final, so its
     /// "not yet acknowledged" mark can go).
     pub ack: Option<String>,
+    /// Marked once the PUBLISH was written.
+    pub sent: Option<Arc<SentMark>>,
 }
 
 impl Msg {
     pub(crate) fn new(t: Topic, bytes: Vec<u8>) -> Msg {
-        Msg { t, bytes, epoch: None, dup: false, ack: None }
+        Msg { t, bytes, epoch: None, dup: false, ack: None, sent: None }
     }
 }
 
@@ -144,6 +172,15 @@ pub(crate) struct Outbox {
 impl Outbox {
     fn lock(&self) -> std::sync::MutexGuard<'_, OutboxInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue `m` unless a message with the same `ack` waits already (the
+    /// re-publish of unacknowledged results at a new connection, I.2).
+    pub(crate) fn push_unless_queued(&self, m: Msg) {
+        if m.ack.is_some() && self.lock().q.iter().any(|(q, _)| q.ack == m.ack) {
+            return;
+        }
+        self.push(m);
     }
 
     pub(crate) fn push(&self, m: Msg) {
@@ -244,6 +281,10 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn res_acked(&self, ack: String);
     /// Not blocking.
     fn event(&self, ev: LinkEvent);
+    /// The service's monotonic clock, for [`SentMark`] (None: not marked).
+    fn mono_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 struct InFlight {
@@ -592,7 +633,11 @@ async fn drain(
                 continue;
             }
         }
+        let mark = msg.sent.clone();
         send_msg(cfg, stream, in_flight, last_id, msg, generation, false, limit).await?;
+        if let (Some(m), Some(now)) = (mark, host.mono_ms()) {
+            m.mark(now);
+        }
     }
     Ok(())
 }

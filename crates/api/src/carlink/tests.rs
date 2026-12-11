@@ -68,6 +68,10 @@ pub(super) fn req(n: u64, seq: u64, verb: &'static str, args: Obj, tier: u64) ->
     Req1 { id: Ulid::new(T0 + n, [n as u8; 10]), seq, verb, args, tier, car: "c1".into(), cc: None }
 }
 
+pub(super) fn sys_verb(verb: &str) -> bool {
+    sentryusb_carlink::check::SWITCH_EXEMPT.contains(&verb)
+}
+
 pub(super) fn seal_req(r: &Req1, key: &PiKey, now: u64) -> Vec<u8> {
     let body = Req {
         car: r.car.clone(),
@@ -79,9 +83,11 @@ pub(super) fn seal_req(r: &Req1, key: &PiKey, now: u64) -> Vec<u8> {
         tier: r.tier,
         issued_ms: now,
         exec_deadline_ms: now + 20_000,
-        actor: "u-0123456789ab".into(),
+        // I.3 step 14a: ping, cancel and log-sync are sent as `sys` (no idem).
+        actor: if sys_verb(r.verb) { "sys".into() } else { "u-0123456789ab".into() },
         // One idempotency key per id (D.5 refuses a reused one as duplicate_of).
-        idem: Some(format!("{:032x}", u128::from_be_bytes(r.id.as_str().as_bytes()[10..26].try_into().unwrap()))),
+        idem: (!sys_verb(r.verb))
+            .then(|| format!("{:032x}", u128::from_be_bytes(r.id.as_str().as_bytes()[10..26].try_into().unwrap()))),
         cc: r.cc.clone(),
         late_error: None,
     };
@@ -167,7 +173,7 @@ impl Pi {
 pub(super) fn results(outs: &[Out], pi: &PublicKey) -> Vec<Res> {
     outs.iter()
         .filter_map(|o| match o {
-            Out::Res(b) | Out::Final { bytes: b, .. } => Some(open_res(b, pi)),
+            Out::Res(b) | Out::Final { bytes: b, .. } | Out::Accepted { bytes: b, .. } => Some(open_res(b, pi)),
             _ => None,
         })
         .collect()
@@ -189,7 +195,10 @@ pub(super) fn check_verbs(verbs: &[String]) {
     for v in ["ping", "cancel", "log-sync", "rotate-key", "wake", "lock", "unlock", "climate-on", "key-remove"] {
         assert!(verbs.iter().any(|x| x == v), "{v}");
     }
-    for v in ["door-open", "door-close", "nearby-chargers", "key-add", "key-temporary", "auto-secure", "sched-add", "warmup-set"] {
+    for v in ["door-open", "door-close"] {
+        assert!(verbs.iter().any(|x| x == v), "{v} (E.3 door names, v1.2)");
+    }
+    for v in ["nearby-chargers", "key-add", "key-temporary", "auto-secure", "sched-add", "warmup-set"] {
         assert!(!verbs.iter().any(|x| x == v), "{v}");
     }
 }
@@ -328,7 +337,12 @@ fn unsupported_car_verbs_are_refused_unknown_verb_without_counting_caps() {
     let u = SettingsUpdate { groups: Some([("security".to_string(), true), ("access".to_string(), true)].into()), ..Default::default() };
     pi.core.set_settings(&u, &*pi.env).unwrap();
     let pk = pi.pi_pub();
-    let cases = [("door-open", r#"{"door":"fl"}"#, 2), ("nearby-chargers", r#"{"count":1,"radius_km":5}"#, 0), ("key-add", "{}", 2), ("auto-secure", "{}", 1)];
+    let cases = [
+        ("key-temporary", "{}", 2),
+        ("nearby-chargers", r#"{"count":1,"radius_km":5}"#, 0),
+        ("key-add", "{}", 2),
+        ("auto-secure", "{}", 1),
+    ];
     for (i, (verb, args, tier)) in cases.into_iter().enumerate() {
         let r = req(10 + i as u64, 10 + i as u64, verb, obj(args), tier);
         let outs = pi.handle(&seal_req(&r, &sm_key(), T0));
@@ -450,7 +464,7 @@ fn a_command_received_before_a_restart_gets_the_restart_answer() {
     {
         let dir = sentryusb_carlink::state::StateDir::new(&root, None).unwrap();
         let mut store = sentryusb_carlink::state::Store::open(dir, T0).unwrap();
-        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()) };
+        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, control_on: true, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()) };
         let out = sentryusb_carlink::check::check(&bytes, &mut store, sentryusb_carlink::check::Clock { now_ms: T0, synced: true }, &local).unwrap();
         assert!(matches!(out, sentryusb_carlink::check::Outcome::Accept(_)));
     }
@@ -523,7 +537,7 @@ fn pairing_checks_the_tick_the_fingerprint_the_vin_and_a_replace() {
     assert!(!pi.core.store().settings().master_on);
     // A changed VIN shows on the page.
     *pi.env.vin.lock().unwrap() = Some("5YJ3E1EA4JF000002".into());
-    assert_eq!(pi.core.view(&*pi.env).paired.unwrap().vin_matches, Some(false));
+    assert!(!pi.core.view(&*pi.env).paired.unwrap().vin_matches);
 }
 
 #[test]
@@ -562,13 +576,16 @@ fn the_master_switch_cannot_go_on_unpaired() {
 }
 
 #[test]
-fn pins_parse_as_hex_or_base64() {
+fn pins_parse_as_hex_with_colons_spaces_and_either_case() {
     use super::core::parse_pin;
-    assert_eq!(parse_pin(&"AB:".repeat(31).to_string().replace("AB:", "ab:").chars().chain("ab".chars()).collect::<String>()).unwrap(), [0xab; 32]);
+    let colons = format!("{}AB", "Ab:".repeat(31));
+    assert_eq!(parse_pin(&colons).unwrap(), [0xab; 32]);
+    assert_eq!(parse_pin(&"0F ".repeat(32)).unwrap(), [0x0f; 32]);
     assert_eq!(parse_pin(&"0f".repeat(32)).unwrap(), [0x0f; 32]);
+    // v1.2 (B.2, `encoding.json` `spki_pin`): base64 is refused.
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
-    assert_eq!(parse_pin(&b64).unwrap(), [7; 32]);
+    assert!(parse_pin(&b64).is_err());
     assert!(parse_pin("abcd").is_err());
 }
 
@@ -1159,7 +1176,7 @@ async fn end_to_end_ping_refusal_and_a_silent_drop() {
     assert_eq!(open_res(&got[0].payload, &pk).status, ResStatus::Accepted);
     assert_eq!(open_res(&got[1].payload, &pk).status, ResStatus::Done);
 
-    c.publish_in("sentrymate-cmd/c1/req", &seal_req(&req(2, 2, "door-open", Obj::new(), 0), &sm_key(), T0), 2).await;
+    c.publish_in("sentrymate-cmd/c1/req", &seal_req(&req(2, 2, "key-add", Obj::new(), 0), &sm_key(), T0), 2).await;
     let got = collect(&mut c, 2).await;
     let r = open_res(&got[0].payload, &pk);
     assert_eq!((r.status, r.code.as_str()), (ResStatus::Refused, "unknown_verb"));
@@ -1262,7 +1279,7 @@ fn a_command_orphaned_by_a_restart_is_answered_and_logged_at_start() {
     {
         let dir = sentryusb_carlink::state::StateDir::new(&root, None).unwrap();
         let mut store = sentryusb_carlink::state::Store::open(dir, T0).unwrap();
-        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()) };
+        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, control_on: true, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()) };
         sentryusb_carlink::check::check(&bytes, &mut store, sentryusb_carlink::check::Clock { now_ms: T0, synced: true }, &local).unwrap();
     }
     let (core, boot) = Core::open(&root, &*env).unwrap();
@@ -1393,8 +1410,14 @@ fn a_failed_replacement_pairing_never_mixes_one_sm_key_with_another_login() {
                 assert_eq!((cfg.car.as_str(), cfg.broker.host.as_str()), ("c1", "sm.example.com"));
                 assert_eq!(std::fs::read(h.pi.root.join("link.json")).unwrap(), old_link);
             }
-            // Or no link at all.
-            None => assert!(!h.pi.root.join("link.json").exists(), "fail_at {fail_at}"),
+            // Or no link at all in memory (a repeat pairing unpairs first, I.1;
+            // a failed wipe leaves the old login on disk with the old pairing,
+            // checked on reopen below).
+            None => {
+                if let Ok(l) = std::fs::read(h.pi.root.join("link.json")) {
+                    assert_eq!(l, old_link, "fail_at {fail_at}");
+                }
+            }
         }
         // Whatever is on disk opens to a consistent state.
         let Hooked { pi, .. } = h;
@@ -1450,8 +1473,8 @@ fn i3_drops_and_refusals_table() {
             tier: 0,
             issued_ms: T0,
             exec_deadline_ms: T0 + 20_000,
-            actor: "u-0123456789ab".into(),
-            idem: Some("0".repeat(32)),
+            actor: "sys".into(),
+            idem: None,
             cc: None,
             late_error: None,
         };
@@ -1460,10 +1483,10 @@ fn i3_drops_and_refusals_table() {
     }
     // Drops: (case, bytes, reason).
     let drops: Vec<(&str, Vec<u8>, &str)> = vec![
-        ("wrong vin_h", sealed(&sm_key(), |b| b.vin_h = "f".repeat(16)), "wrong_vin"),
+        ("wrong vin_h", sealed(&sm_key(), |b| b.vin_h = "f".repeat(16)), "wrong_vin_h"),
         ("wrong car", sealed(&sm_key(), |b| b.car = "c2".into()), "wrong_car"),
-        ("bad signature", sealed(&sm_key2(), |_| {}), "kid"),
-        ("garbage", b"{not json".to_vec(), "outer"),
+        ("bad signature", sealed(&sm_key2(), |_| {}), "wrong_kid"),
+        ("garbage", b"{not json".to_vec(), "bad_outer"),
         ("oversized", vec![b' '; 70_000], "too_large"),
         ("old seq", sealed(&sm_key(), |b| b.seq = 1), "old_seq"),
     ];
@@ -1487,11 +1510,20 @@ fn i3_drops_and_refusals_table() {
         (
             "duplicate idem",
             Box::new(|pi: &mut Pi| {
+                let groups = sentryusb_carlink::registry::Group::SWITCHABLE.iter().map(|g| (g.as_str().to_string(), true)).collect();
+                let u = SettingsUpdate { master_on: Some(true), groups: Some(groups), ..SettingsUpdate::default() };
+                pi.core.set_settings(&u, &*pi.env).unwrap();
+                let dup = |b: &mut Req| {
+                    b.verb = "lock".into();
+                    b.actor = "u-0123456789ab".into();
+                    b.idem = Some("0".repeat(32));
+                };
                 pi.handle(&sealed(&sm_key(), |b| {
+                    dup(b);
                     b.seq = 40;
                     b.id = Ulid::new(T0, [40; 10]);
                 }));
-                sealed(&sm_key(), |_| {})
+                sealed(&sm_key(), dup)
             }),
             ResStatus::Refused,
             "duplicate_of:",

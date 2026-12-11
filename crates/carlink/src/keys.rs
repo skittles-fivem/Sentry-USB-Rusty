@@ -27,18 +27,56 @@ pub enum KeyError {
     Unsafe,
     #[error("key file must hold exactly 32 bytes")]
     FileLength,
-    #[error("this is a Sentry Mate key; paste the Pi key here")]
+    #[error("This is a Sentry Mate key; paste the Pi key here")]
     IsSentryMateKey,
-    #[error("this is the Pi's key; paste the Sentry Mate key here")]
+    #[error("This is a Sentry USB key; paste the Sentry Mate key here")]
     IsPiKey,
-    #[error("not a public key text (expected smk1: or spk1:)")]
-    Prefix,
-    #[error("public key is not 32 bytes of base64url")]
-    Encoding,
-    #[error("public key is not a valid Ed25519 point")]
-    BadPoint,
+    #[error("This is not a valid key")]
+    BadPrefix,
+    #[error("This is not a valid key")]
+    BadBase64,
+    #[error("This is not a valid key")]
+    BadLength,
+    #[error("This is not a valid key")]
+    NotAPoint,
+    #[error("This is not a valid key")]
+    NonCanonical,
+    #[error("This is not a valid key")]
+    Weak,
     #[error(transparent)]
     Value(#[from] EncodingError),
+}
+
+impl KeyError {
+    /// The vectors' word for a refused key text or public key (`fp.json`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            KeyError::IsSentryMateKey => "is_sm_key",
+            KeyError::IsPiKey => "is_pi_key",
+            KeyError::BadPrefix => "bad_prefix",
+            KeyError::BadBase64 => "bad_base64",
+            KeyError::BadLength => "bad_length",
+            KeyError::NotAPoint => "not_a_point",
+            KeyError::NonCanonical => "non_canonical_key",
+            KeyError::Weak => "weak_key",
+            _ => "other",
+        }
+    }
+}
+
+/// B.1: a public key both sides may pin. Checked in this order: it decodes to a
+/// point (`not_a_point`), its encoding is the one the point recompresses to
+/// (`non_canonical_key`: y ≥ p, or x = 0 with the sign bit set), and it is not of
+/// small order (`weak_key`). The decoding is `curve25519-dalek`'s.
+pub fn check_public(b: &[u8; 32]) -> Result<VerifyingKey, KeyError> {
+    let vk = VerifyingKey::from_bytes(b).map_err(|_| KeyError::NotAPoint)?;
+    if vk.to_edwards().compress().to_bytes() != *b {
+        return Err(KeyError::NonCanonical);
+    }
+    if vk.is_weak() {
+        return Err(KeyError::Weak);
+    }
+    Ok(vk)
 }
 
 /// Which side a public key text belongs to.
@@ -120,13 +158,9 @@ impl std::fmt::Debug for PublicKey {
 }
 
 impl PublicKey {
-    /// From raw bytes. Refuses a point that does not decompress or is of small
-    /// order (such a key could never pass `verify_strict`).
+    /// From raw bytes, through [`check_public`].
     pub fn from_bytes(b: [u8; 32]) -> Result<Self, KeyError> {
-        let vk = VerifyingKey::from_bytes(&b).map_err(|_| KeyError::BadPoint)?;
-        if vk.is_weak() {
-            return Err(KeyError::BadPoint);
-        }
+        check_public(&b)?;
         Ok(PublicKey(b))
     }
 
@@ -138,21 +172,17 @@ impl PublicKey {
     /// prefix is its own error (B.1). Strict (B.1a): no whitespace anywhere, so
     /// the stored `sm_pub` and the signed `rotate-key` `new_pub` have one form.
     pub fn parse_text(s: &str, want: KeyRole) -> Result<Self, KeyError> {
-        let (role, rest) = if let Some(r) = s.strip_prefix("smk1:") {
-            (KeyRole::SentryMate, r)
-        } else if let Some(r) = s.strip_prefix("spk1:") {
-            (KeyRole::Pi, r)
-        } else {
-            return Err(KeyError::Prefix);
-        };
-        if role != want {
-            return Err(match role {
-                KeyRole::SentryMate => KeyError::IsSentryMateKey,
-                KeyRole::Pi => KeyError::IsPiKey,
+        let Some(rest) = s.strip_prefix(want.prefix()) else {
+            return Err(if s.starts_with(KeyRole::SentryMate.prefix()) {
+                KeyError::IsSentryMateKey
+            } else if s.starts_with(KeyRole::Pi.prefix()) {
+                KeyError::IsPiKey
+            } else {
+                KeyError::BadPrefix
             });
-        }
-        let raw = b64url_decode(rest).map_err(|_| KeyError::Encoding)?;
-        let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| KeyError::Encoding)?;
+        };
+        let raw = b64url_decode(rest).map_err(|_| KeyError::BadBase64)?;
+        let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| KeyError::BadLength)?;
         PublicKey::from_bytes(arr)
     }
 
@@ -315,6 +345,12 @@ pub fn idem(account_id: u64, car: &str, idempotency_key: &str) -> Result<String,
     if !encoding::is_idempotency_key(idempotency_key) {
         return Err(KeyError::Value(EncodingError::IdempotencyKey));
     }
+    Ok(idem_hash(account_id, car, idempotency_key))
+}
+
+/// The `idem` hash without the shape checks (the vectors hash a key SM's HTTP
+/// layer would refuse too, with `key_format_ok: false`).
+pub fn idem_hash(account_id: u64, car: &str, idempotency_key: &str) -> String {
     let acct = account_id.to_string();
     let h = sha256(&[
         b"sentrymate-idem",
@@ -325,7 +361,7 @@ pub fn idem(account_id: u64, car: &str, idempotency_key: &str) -> Result<String,
         &[0],
         idempotency_key.as_bytes(),
     ]);
-    Ok(hex_lower(&h[..16]))
+    hex_lower(&h[..16])
 }
 
 #[cfg(test)]
@@ -403,18 +439,18 @@ mod tests {
         assert!(matches!(PublicKey::parse_text(&t, KeyRole::SentryMate), Err(KeyError::IsPiKey)));
         let s = k.to_text(KeyRole::SentryMate);
         assert!(matches!(PublicKey::parse_text(&s, KeyRole::Pi), Err(KeyError::IsSentryMateKey)));
-        assert!(matches!(PublicKey::parse_text("xyz1:AAAA", KeyRole::Pi), Err(KeyError::Prefix)));
-        assert!(matches!(PublicKey::parse_text("spk1:AAAA", KeyRole::Pi), Err(KeyError::Encoding)));
-        assert!(matches!(PublicKey::parse_text(&format!("{t}="), KeyRole::Pi), Err(KeyError::Encoding)));
+        assert!(matches!(PublicKey::parse_text("xyz1:AAAA", KeyRole::Pi), Err(KeyError::BadPrefix)));
+        assert!(matches!(PublicKey::parse_text("spk1:AAAA", KeyRole::Pi), Err(KeyError::BadLength)));
+        assert!(matches!(PublicKey::parse_text(&format!("{t}="), KeyRole::Pi), Err(KeyError::BadBase64)));
         // B.1a: no whitespace, not even around the text; only the paste field trims (ASCII only).
-        assert!(matches!(PublicKey::parse_text(&format!("{t}\n"), KeyRole::Pi), Err(KeyError::Encoding)));
-        assert!(matches!(PublicKey::parse_text(&format!(" {t}"), KeyRole::Pi), Err(KeyError::Prefix)));
+        assert!(matches!(PublicKey::parse_text(&format!("{t}\n"), KeyRole::Pi), Err(KeyError::BadBase64)));
+        assert!(matches!(PublicKey::parse_text(&format!(" {t}"), KeyRole::Pi), Err(KeyError::BadPrefix)));
         assert_eq!(PublicKey::parse_pasted(&format!(" {t}\r\n"), KeyRole::Pi).unwrap(), k);
         assert!(PublicKey::parse_pasted(&format!("\u{a0}{t}"), KeyRole::Pi).is_err());
         // The identity point is of small order.
         let mut id = [0u8; 32];
         id[0] = 1;
-        assert!(matches!(PublicKey::from_bytes(id), Err(KeyError::BadPoint)));
+        assert!(matches!(PublicKey::from_bytes(id), Err(KeyError::Weak)));
     }
 
     #[test]

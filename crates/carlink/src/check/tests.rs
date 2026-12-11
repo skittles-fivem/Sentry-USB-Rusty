@@ -58,7 +58,7 @@ impl Fx {
             seq: 0,
             now: T0,
             synced: true,
-            local: Local { busy: false, sched_queue_full: false, supported: &supported_all },
+            local: Local { busy: false, sched_queue_full: false, control_on: true, supported: &supported_all },
         }
     }
 
@@ -78,6 +78,7 @@ impl Fx {
         };
         let mut rnd = [0u8; 10];
         rnd[..8].copy_from_slice(&self.seq.to_be_bytes());
+        let sys = SWITCH_EXEMPT.contains(&verb);
         Req {
             car: CAR.into(),
             vin_h: VIN_H.into(),
@@ -88,12 +89,15 @@ impl Fx {
             tier: u64::from(tier),
             issued_ms: self.now,
             exec_deadline_ms: self.now + 20_000,
-            actor: "u-0123456789ab".into(),
-            idem: Some(hex_lower(&{
-                let mut b = [0u8; 16];
-                b[..8].copy_from_slice(&self.seq.to_be_bytes());
-                b
-            })),
+            // I.3 step 14a: the switch-exempt system verbs need `sys` (and no idem).
+            actor: if sys { "sys".into() } else { "u-0123456789ab".into() },
+            idem: (!sys).then(|| {
+                hex_lower(&{
+                    let mut b = [0u8; 16];
+                    b[..8].copy_from_slice(&self.seq.to_be_bytes());
+                    b
+                })
+            }),
             cc: None,
             late_error: None,
         }
@@ -218,7 +222,7 @@ fn bad_signature_is_silent_and_persists_nothing() {
     assert_eq!(dropped(&f.run_bytes(&env)), &DropReason::Envelope(EnvelopeError::BadSignature));
     // Signed by another key under its own kid.
     let env = envelope::seal(&other, Topic::Req, &payload).unwrap();
-    assert_eq!(dropped(&f.run_bytes(&env)), &DropReason::Envelope(EnvelopeError::KidMismatch));
+    assert_eq!(dropped(&f.run_bytes(&env)), &DropReason::Envelope(EnvelopeError::WrongKid));
     // Signed as another t.
     let sig = f.sm.sign(&envelope::signed_message(Topic::Res, &payload));
     let env = envelope::outer(Topic::Req, &f.sm.public().kid(), &payload, &sig);
@@ -258,14 +262,14 @@ fn unanswerable_body_drops_malformed_answerable_is_bad_args_first() {
     // No id: drop.
     let no_id = s.replace(&format!(r#""id":"{}","#, r.id), "");
     let env = f.seal(no_id.as_bytes());
-    assert_eq!(dropped(&f.run_bytes(&env)), &DropReason::Unanswerable);
+    assert_eq!(dropped(&f.run_bytes(&env)), &DropReason::BadId);
     // seq 0: drop.
     let env = f.seal(s.replace(r#""seq":1,"#, r#""seq":0,"#).as_bytes());
-    assert_eq!(dropped(&f.run_bytes(&env)), &DropReason::Unanswerable);
-    // No verb: bad_args after the persist step, before the clock checks (SPEC-Q22).
+    assert_eq!(dropped(&f.run_bytes(&env)), &DropReason::BadSeq);
+    // No verb: after the persist step, but the clock check comes first (v1.2).
     f.synced = false;
     let env = f.seal(s.replace(r#""verb":"lock","#, "").as_bytes());
-    refused(&f.run_bytes(&env), "bad_args");
+    refused(&f.run_bytes(&env), "clock_unsynced");
     assert_eq!(f.store.last_seq(&f.sm.public().kid()), 1);
     // tier as a string, args as an array: bad_args.
     f.synced = true;
@@ -437,7 +441,7 @@ fn actor_idem_args() {
     r.idem = Some("0123".into());
     refused(&f.run(&r), "bad_args");
     let mut r = f.req("ping", "{}");
-    r.actor = "sys".into();
+    r.idem = Some("0123456789abcdef0123456789abcdef".into());
     refused(&f.run(&r), "bad_args");
     r.idem = None;
     r.seq = {
@@ -449,6 +453,16 @@ fn actor_idem_args() {
     let mut r = f.req("lock", "{}");
     r.actor = "sched-42".into();
     accepted(&f.run(&r));
+    // Step 14a (v1.2): ping needs sys; sys only with the switch-exempt verbs;
+    // rotate-key needs a u- actor; a sched- actor never runs a system verb.
+    let mut r = f.req("ping", "{}");
+    r.actor = "u-0123456789ab".into();
+    r.idem = Some("0123456789abcdef0123456789abcdef".into());
+    refused(&f.run(&r), "bad_args");
+    let mut r = f.req("lock", "{}");
+    r.actor = "sys".into();
+    r.idem = None;
+    refused(&f.run(&r), "bad_args");
     refused(&f.send("lock", r#"{"extra":1}"#), "bad_args");
     refused(&f.send("set-charge-limit", r#"{"pct":101}"#), "bad_args");
     refused(&f.send("set-charge-limit", r#"{"pct":"80"}"#), "bad_args");
@@ -669,7 +683,7 @@ fn caps_s_edits_and_warmup_test() {
         f.now += 61_000;
     }
     refused(&f.send("warmup-test-start", "{}"), "rate_limited");
-    let w = r#"{"base_version":0,"on":true,"below_dc":-50,"stop_dc":50,"how":"battery","start":240,"end":420,"days":127}"#;
+    let w = r#"{"base_version":0,"on":true,"mode":"range","low_dc":-50,"high_dc":50,"target_dc":156,"how":"manual","start":240,"end":420,"days":127}"#;
     for _ in 0..30 {
         accepted(&f.send("warmup-set", w));
         f.now += 7000;
@@ -733,9 +747,9 @@ fn busy_rules() {
     accepted(&f.send("cancel", r#"{"all":true}"#));
     accepted(&f.send("log-sync", r#"{"from_n":1}"#));
     // Pi-only edits go to the schedule-store queue: busy only when it is full.
-    let w = r#"{"base_version":0,"on":true,"below_dc":-50,"stop_dc":50,"how":"battery","start":240,"end":420,"days":127}"#;
+    let w = r#"{"base_version":0,"on":true,"mode":"range","low_dc":-50,"high_dc":50,"target_dc":156,"how":"manual","start":240,"end":420,"days":127}"#;
     assert!(accepted(&f.send("warmup-set", w)).resolved.pi_only);
-    let bh = r#"{"base_version":0,"type":"battery_heat","days":1,"start":5,"end":6,"how":"battery","enabled":true}"#;
+    let bh = r#"{"base_version":0,"type":"battery_heat","days":1,"start":5,"one_time":false,"enabled":true}"#;
     assert!(accepted(&f.send("sched-add", bh)).resolved.pi_only);
     f.local.sched_queue_full = true;
     refused(&f.send("warmup-set", w), "busy");
@@ -776,46 +790,6 @@ fn not_paired_drops() {
     assert_eq!(dropped(&f.run_bytes(&env)), &DropReason::NotPaired);
 }
 
-/// `cc.json` "presence": tier × cc × switch, driven through `check`.
-#[test]
-fn cc_presence_vectors() {
-    let v: serde_json::Value = serde_json::from_str(include_str!("../../vectors/cc.json")).unwrap();
-    for c in v["presence"].as_array().unwrap() {
-        let mut f = Fx::new();
-        f.enrol();
-        let tier = c["tier"].as_u64().unwrap().to_string();
-        let verb = v["presence_verbs"][&tier].as_str().unwrap();
-        if c["switch"].as_bool().unwrap() {
-            f.store.set_car_code_required(true).unwrap();
-        }
-        let o = match c["cc"].as_str().unwrap() {
-            "absent" => f.send(verb, "{}"),
-            "good" => {
-                let code = f.good_code();
-                f.with_cc(verb, &code, SLOT)
-            }
-            "wrong" => {
-                let code = f.wrong_code();
-                f.with_cc(verb, &code, SLOT)
-            }
-            "unknown_slot" => {
-                let code = f.good_code();
-                f.with_cc(verb, &code, "cc-ffffffff")
-            }
-            other => panic!("{other}"),
-        };
-        match c["outcome"].as_str().unwrap() {
-            "accept" => {
-                accepted(&o);
-            }
-            want => refused(&o, want),
-        }
-    }
-}
-
-// ------------------------------------------------------------ review fixes
-
-/// I.3 order: a mistyped field that is checked late does not jump the queue (SPEC-Q22).
 #[test]
 fn late_fields_keep_their_i3_position() {
     let mut f = Fx::new();

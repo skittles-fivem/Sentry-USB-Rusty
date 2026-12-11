@@ -62,6 +62,8 @@ pub(crate) struct View {
     pub sentry_hold: Option<SentryHoldView>,
     /// The car command running now.
     pub busy: Option<BusyView>,
+    /// I.6 relock watches running now (master off and unpair drop them).
+    pub relock_watches: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -85,8 +87,11 @@ pub(crate) struct PairedView {
     pub pi_key: String,
     pub pi_kid: String,
     pub pi_fingerprint: String,
-    /// None without a configured VIN; false when it no longer gives the paired `vin_h`.
-    pub vin_matches: Option<bool>,
+    /// False while the gate keeps control off (answer Q43): the BLE car
+    /// key's VIN gives another `vin_h`, or there is no BLE VIN at all.
+    pub vin_matches: bool,
+    /// The Pi has a BLE car key (a VIN) at all.
+    pub ble_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

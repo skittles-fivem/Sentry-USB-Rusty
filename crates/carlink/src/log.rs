@@ -317,6 +317,80 @@ pub fn verify_lines(lines: &[Vec<u8>]) -> Result<u64, LogError> {
     Ok(last.map_or(0, |x| x.0))
 }
 
+/// What is wrong with a received `log` batch (D.8), as the vectors word it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchIssue {
+    /// An entry is not strict base64url.
+    BadBase64(u64),
+    /// An entry's bytes are not a strict JSON object (its `json` code).
+    BadJson(u64, &'static str),
+    /// Over 2048 bytes, or `n`/`prev`/`at_ms`/`kind` missing, mistyped or unknown.
+    BadEntry(u64),
+    /// Entry `n` is not `first_n` + its index.
+    WrongN(u64),
+    /// Entry `n`'s `prev` is not the hash of entry `n − 1`.
+    Break(u64),
+    /// No entries, more than 20, or `first_n` 0.
+    BadBatch,
+}
+
+impl BatchIssue {
+    pub fn word(&self) -> String {
+        match self {
+            BatchIssue::BadBase64(n) => format!("bad_base64@{n}"),
+            BatchIssue::BadJson(n, c) => format!("{c}@{n}"),
+            BatchIssue::BadEntry(n) => format!("bad_entry@{n}"),
+            BatchIssue::WrongN(n) => format!("wrong_n@{n}"),
+            BatchIssue::Break(n) => format!("break@{n}"),
+            BatchIssue::BadBatch => "bad_batch".into(),
+        }
+    }
+}
+
+/// The D.8 kinds.
+pub const KINDS: [&str; 9] = ["cmd", "dropped", "kill", "pair", "rotate", "relock", "car_code", "boot", "sched"];
+
+/// The receiver's D.8 check of a batch (`first_n`, `entries` as base64url
+/// text): every entry in order, then the chain. `prev_hash` is the hash of entry
+/// `first_n − 1` when known (64 zeros for `first_n` 1); with `None` the first
+/// entry's `prev` is taken as given. Returns the hash of the last entry.
+/// Sentry Mate's side of `log`; on the Pi it backs the vectors and self-checks.
+pub fn check_batch(first_n: u64, entries: &[String], prev_hash: Option<&str>) -> Result<String, BatchIssue> {
+    use crate::json::{ParseOptions, Value};
+    if entries.is_empty() || entries.len() > LOG_BATCH_MAX || first_n == 0 {
+        return Err(BatchIssue::BadBatch);
+    }
+    let mut expect: Option<String> = if first_n == 1 { Some(ZERO_HASH.to_string()) } else { prev_hash.map(str::to_string) };
+    let mut last = String::new();
+    for (i, e) in entries.iter().enumerate() {
+        let n = first_n + i as u64;
+        let line = crate::encoding::b64url_decode(e).map_err(|_| BatchIssue::BadBase64(n))?;
+        if line.len() > crate::payload::LOG_ENTRY_MAX {
+            return Err(BatchIssue::BadEntry(n));
+        }
+        let o = crate::json::parse_object(&line, &ParseOptions::PAYLOAD).map_err(|j| BatchIssue::BadJson(n, j.code()))?;
+        let got_n = o.get("n").and_then(Value::as_u64);
+        let prev = o.get("prev").and_then(Value::as_str);
+        let kind = o.get("kind").and_then(Value::as_str);
+        if got_n.is_none()
+            || !prev.is_some_and(|p| crate::encoding::is_hex_lower(p, 64))
+            || o.get("at_ms").and_then(Value::as_u64).is_none()
+            || !kind.is_some_and(|k| KINDS.contains(&k))
+        {
+            return Err(BatchIssue::BadEntry(n));
+        }
+        if got_n != Some(n) {
+            return Err(BatchIssue::WrongN(n));
+        }
+        if expect.as_deref().is_some_and(|w| prev != Some(w)) {
+            return Err(BatchIssue::Break(n));
+        }
+        last = entry_hash(&line);
+        expect = Some(last.clone());
+    }
+    Ok(last)
+}
+
 fn fsync_dir(dir: &Path) -> io::Result<()> {
     fsutil::fsync_dir(dir)
 }

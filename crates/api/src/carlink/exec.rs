@@ -11,16 +11,18 @@ use std::sync::Arc;
 
 use sentryusb_carlink::check::Head;
 use sentryusb_carlink::json::Obj;
+use sentryusb_carlink::json::Value;
 use sentryusb_carlink::park::{self, BcsRead, DriveRead, Gate, GateInput, NeedRead, Read};
 use sentryusb_carlink::payload::{BleState, ResStatus};
-use sentryusb_carlink::registry::{Resolved, Wake};
-use sentryusb_tesla_ble::carlink::cmd::{CarCmd, EST_MS_VCSEC, Repeat};
+use sentryusb_carlink::registry::{self, Resolved, Wake};
+use sentryusb_tesla_ble::carlink::cmd::{CarCmd, EST_MS_VCSEC};
 use sentryusb_tesla_ble::carlink::lease::{CarReply, ErrKind, NotSent, Op, OpReply, Reply, SendOutcome, UnknownWhy};
 use sentryusb_tesla_ble::carlink::read::{Bcs, DriveSnap, ReadWhat, ShiftFull, Sleep, Snap, WhitelistEntry};
 
 use super::env::Env;
+use super::link::SentMark;
 use super::port::{CarPort, Cancel, Lease, PortError};
-use super::verbs::{self, CmdPlan, Pre, Reading, Src, VerbPlan};
+use super::verbs::{self, CmdPlan, Confirm, Pre, Reading, Src, VerbPlan};
 
 /// The allowance for an op to reach the session task (P3.4 step 5).
 const SEND_ALLOWANCE_MS: u64 = 300;
@@ -38,6 +40,13 @@ const WAKE_SETTLE_MS: u64 = 5000;
 /// D.6 `msg` length.
 const MSG_MAX: usize = 200;
 const MAYBE_DONE: &str = "no usable reply from the car; it may have happened";
+/// I.5, answer Q68: a cancel after a send that got no usable answer.
+const CANCEL_MAYBE: &str = "cancelled after a send with no reply; it may have happened";
+/// E.3 `key-add`: the whitelist poll while the car waits for a key-card tap.
+const TAP_POLL_MS: u64 = 5000;
+/// E.2: how often the gate looks whether `accepted` has been published yet.
+const ACCEPTED_POLL_MS: u64 = 50;
+const TAP_TIMEOUT: &str = "no key card tap in time; the car may still add it if the card is tapped while it shows the request";
 
 /// One accepted car verb.
 #[derive(Debug, Clone)]
@@ -49,8 +58,12 @@ pub(crate) struct Job {
     pub receipt_ms: u64,
     /// D.3 `exec_deadline_ms` (wall).
     pub deadline_ms: u64,
-    /// `Env::mono_ms` when `accepted` was signed (the GVD read must start after it).
+    /// `Env::mono_ms` when `accepted` was handed to the link (the GVD read
+    /// must start after it).
     pub accepted_mono: u64,
+    /// Set by the link to `Env::mono_ms` when the `accepted` PUBLISH was
+    /// written (E.2: GVD.Drive starts strictly after `accepted` was published).
+    pub accepted_sent: Arc<SentMark>,
     /// The command's cancel flag, made by the core when it accepted the
     /// command (cancel, master off and unpair set it under the core's lock).
     pub cancel: Arc<Cancel>,
@@ -75,6 +88,10 @@ pub(crate) struct CarResult {
     pub attempts: u64,
     pub before: Obj,
     pub after: Obj,
+    /// A written frame may have run: answered OK, or with no usable answer
+    /// (I.6 Undo: false when nothing was written or every written frame was
+    /// answered "not run" or refused).
+    pub may_have_run: bool,
 }
 
 /// One reading, for the status cache and the Sentry hold.
@@ -138,6 +155,8 @@ struct Exec<'a> {
     attempts: u64,
     /// A send was written (the after read is owed).
     sent: bool,
+    /// See [`CarResult::may_have_run`].
+    ran: bool,
     hold_called: bool,
     last_bcs: Option<Timed<Bcs>>,
     before: Obj,
@@ -159,6 +178,7 @@ pub(crate) async fn run(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &A
         woke_at: None,
         attempts: 0,
         sent: false,
+        ran: false,
         hold_called: false,
         last_bcs: None,
         before: Obj::new(),
@@ -166,7 +186,7 @@ pub(crate) async fn run(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &A
         plan: None,
     };
     let e = x.go().await;
-    let after = if x.sent { x.after().await } else { Obj::new() };
+    let after = if x.sent || x.after_fixed.is_some() { x.after().await } else { Obj::new() };
     if let Some(l) = x.lease.take() {
         l.bye().await;
     }
@@ -184,6 +204,7 @@ pub(crate) async fn run(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &A
         attempts: x.attempts,
         before: only_keys(&x.before, keys),
         after: only_keys(&after, keys),
+        may_have_run: x.ran,
     }
 }
 
@@ -224,6 +245,17 @@ impl Exec<'_> {
     }
     fn deadline_allows(&self, wait_ms: u64, est_ms: u64) -> bool {
         self.now().saturating_add(wait_ms).saturating_add(est_ms) <= self.job.deadline_ms
+    }
+    /// D.3 `est_ms` of this verb (the registry's; the command's own as a floor).
+    fn est(&self, cmd: Option<&CarCmd>) -> u64 {
+        let c = cmd.map_or(EST_MS_VCSEC, CarCmd::est_ms);
+        self.job.resolved.est_ms().map_or(c, |r| r.max(c))
+    }
+    /// When `accepted` was published (monotonic): the later of the hand-off to
+    /// the link and the written PUBLISH (E.2, answer Q37). Not yet published:
+    /// `u64::MAX`, so no GVD.Drive read counts yet (never the hand-off time).
+    fn accepted_ms(&self) -> u64 {
+        self.job.accepted_sent.get().map_or(u64::MAX, |s| s.max(self.job.accepted_mono))
     }
 
     async fn op(&mut self, op: Op) -> Result<OpReply, PortError> {
@@ -278,7 +310,12 @@ impl Exec<'_> {
                 // yet; read once more after 1 s when the deadline allows.
                 let just_woke = self.woke_at.is_some_and(|w| self.mono().saturating_sub(w) <= WAKE_SETTLE_MS);
                 let transient = matches!(kind, Some(ErrKind::Connect | ErrKind::Timeout));
-                if just_woke && transient && self.deadline_allows(WAKE_POLL_MS, 0) && !self.cancel.is_set() {
+                // E.2 step 3, answer Q69: only when the action still fits after it.
+                let est = self.est(self.plan.as_ref().and_then(|p| match &p.cmd {
+                    CmdPlan::Ready(c) => Some(c),
+                    CmdPlan::Homelink => None,
+                }));
+                if just_woke && transient && self.deadline_allows(WAKE_POLL_MS, est) && !self.cancel.is_set() {
                     self.woke_at = None;
                     tokio::time::sleep(std::time::Duration::from_millis(WAKE_POLL_MS)).await;
                     match self.read(ReadWhat::Drive).await {
@@ -387,11 +424,28 @@ impl Exec<'_> {
 
     /// Steps 2 to 6 for every verb but `wake`.
     async fn after_wake(&mut self, plan: VerbPlan, b: Timed<Bcs>, cmd: Option<CarCmd>) -> End {
-        let est = cmd.as_ref().map_or(sentryusb_tesla_ble::carlink::cmd::EST_MS_INFOTAINMENT, CarCmd::est_ms);
+        let est = self.est(cmd.as_ref());
         let asleep = b.v.sleep == Sleep::Asleep;
         match self.job.resolved.wake {
-            Wake::NoneRefuseAsleep if asleep => {
+            // E.2: a media verb never wakes the car and is refused while it sleeps.
+            Wake::NoneRefusedIfAsleep if asleep => {
                 return end(ResStatus::Refused, "precondition", Some("the car is asleep"));
+            }
+            // E.1, E.3 `sentry-off`, answer Q34: asleep, Sentry Mode is off.
+            // Nothing is sent; the hold is still written (and kept, I.6), and
+            // `before`/`after` say `sentry_on:false` from the sleep state.
+            Wake::NoneAlreadyIfAsleep if asleep => {
+                self.hold_called = true;
+                if let Err(m) = self.fx.before_first_send(self.job) {
+                    return end(ResStatus::Failed, "internal", Some(&m));
+                }
+                let mut o = Obj::new();
+                for k in self.job.resolved.row.state_keys {
+                    o.push(k, Value::Bool(false));
+                }
+                self.before = o.clone();
+                self.after_fixed = Some(o);
+                return end(ResStatus::Done, "already", Some("the car is asleep, so Sentry Mode is off"));
             }
             Wake::IfAsleep if asleep => {
                 if let Some(e) = self.auto_wake(est).await {
@@ -404,13 +458,20 @@ impl Exec<'_> {
         let mut cmd = cmd;
         match plan.pre {
             Pre::None => {}
-            Pre::PluggedIn => {
-                let plugged = match self.read(ReadWhat::Charge).await {
-                    Ok(Timed { v: Snap::Charge(c), .. }) => c.plugged,
+            Pre::Cable => {
+                // E.3 cable check, answer Q71: fail closed on an unreadable state.
+                let state = match self.read(ReadWhat::Charge).await {
+                    Ok(Timed { v: Snap::Charge(c), .. }) => c.charging_state.map(|c| c.as_car_name()),
                     _ => None,
                 };
-                if plugged != Some(true) {
-                    return end(ResStatus::Refused, "precondition", Some("no charge cable is plugged in"));
+                if let Some(code) = registry::cable_check(self.job.resolved.row.verb, state) {
+                    let msg = match (state, self.job.resolved.row.verb) {
+                        (None, _) => "the charge state could not be read",
+                        (Some("Unknown"), _) => "the car does not know whether a charge cable is plugged in",
+                        (_, "charge-port-open") => "a charge cable is plugged in; use Release cable",
+                        _ => "no charge cable is plugged in",
+                    };
+                    return end(ResStatus::Refused, code, Some(msg));
                 }
             }
             Pre::Location => {
@@ -558,8 +619,11 @@ impl Exec<'_> {
 
     /// Steps 5 and 6, with the retries.
     async fn send_loop(&mut self, cmd: &CarCmd) -> End {
-        let est = cmd.est_ms();
+        let est = self.est(Some(cmd));
         let resolved: Resolved = self.job.resolved;
+        // I.5 resend class: `once` is never resent after a send with no
+        // usable answer (every powered motion, answer Q66).
+        let once = verbs::once(&resolved, cmd);
         let mut gate_bcs: Read<BcsRead> = match self.last_bcs {
             Some(b) => Read::Ok(bcs_read(&b)),
             None => Read::NotRead,
@@ -568,17 +632,25 @@ impl Exec<'_> {
         let mut sends: u32 = 0;
         let mut guard_loops: u32 = 0;
         let mut last: (&'static str, String);
+        // The code of the last written send when it got no usable answer
+        // (I.5, answer Q68: a cancel after it ends `failed`, not `cancelled`).
+        let mut last_unknown: Option<&'static str> = None;
+        let cancelled = |u: Option<&'static str>| match u {
+            Some(code) => end(ResStatus::Failed, code, Some(CANCEL_MAYBE)),
+            None => end(ResStatus::Cancelled, "cancelled", None),
+        };
         loop {
-            // Step 5: the gate, on reads made for this send.
+            // Step 5: the gate, on reads made for this send (E.2: the pure
+            // decision on reads that are fresh on the monotonic clock).
             let pass = loop {
                 if self.cancel.is_set() {
-                    return end(ResStatus::Cancelled, "cancelled", None);
+                    return cancelled(last_unknown);
                 }
                 if !self.deadline_allows(0, est) {
                     return end(ResStatus::Expired, "expired", None);
                 }
                 let inp = GateInput {
-                    accepted_ms: self.job.accepted_mono,
+                    accepted_ms: self.accepted_ms(),
                     send_ms: self.mono() + SEND_ALLOWANCE_MS,
                     bcs: gate_bcs,
                     drive: gate_drive,
@@ -587,18 +659,30 @@ impl Exec<'_> {
                     Gate::Need(NeedRead::Bcs) => {
                         gate_bcs = self.read_bcs().await.as_ref().map_or(Read::Failed, |b| Read::Ok(bcs_read(b)));
                     }
+                    // E.2, answer Q37: GVD.Drive starts strictly after
+                    // `accepted` was published; until the link has written it,
+                    // wait (the loop's cancel and deadline checks bound this).
+                    Gate::Need(NeedRead::Drive) if self.job.accepted_sent.get().is_none() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(ACCEPTED_POLL_MS)).await;
+                    }
                     Gate::Need(NeedRead::Drive) => gate_drive = self.read_drive().await,
-                    Gate::Refuse(r) => return end(ResStatus::Refused, r.code(), None),
+                    Gate::Refuse(r) => {
+                        let msg = match (r, resolved.row.verb) {
+                            (park::ParkRefusal::Precondition, "remote-start") => {
+                                Some("the car must be locked with nobody in it")
+                            }
+                            (park::ParkRefusal::Precondition, _) => Some("the car is asleep"),
+                            _ => None,
+                        };
+                        return end(ResStatus::Refused, r.code(), msg);
+                    }
                     g @ (Gate::Exempt | Gate::PassAsleep | Gate::Pass) => break g,
                 }
             };
             let Read::Ok(b) = gate_bcs else { return end(ResStatus::Failed, "internal", Some("gate passed without BCS")) };
-            if resolved.row.verb == "remote-start" && !park::remote_start_ok(&b) {
-                return end(ResStatus::Refused, "precondition", Some("the car must be locked with nobody in it"));
-            }
             // Step 6.
             if self.cancel.is_set() {
-                return end(ResStatus::Cancelled, "cancelled", None);
+                return cancelled(last_unknown);
             }
             if !self.deadline_allows(0, est) {
                 return end(ResStatus::Expired, "expired", None);
@@ -631,6 +715,8 @@ impl Exec<'_> {
                 SendOutcome::Replied(r) => {
                     self.attempts += 1;
                     self.sent = true;
+                    // I.6 Undo: never cleared once an earlier try may have run.
+                    self.ran |= matches!(&r, CarReply::Ok) || matches!(&r, CarReply::Already(m) if already_fits(cmd, m));
                     return match r {
                         CarReply::Ok => end(ResStatus::Done, "ok", None),
                         // SPEC-Q67, SPEC-Q95: an "already" reason counts only for the verb it
@@ -638,6 +724,12 @@ impl Exec<'_> {
                         CarReply::Already(m) if already_fits(cmd, &m) => end(ResStatus::Done, "already", Some(&m)),
                         CarReply::Already(m) | CarReply::Refused(m) => end(ResStatus::Refused, "car_refused", Some(&m)),
                     };
+                }
+                SendOutcome::WaitingForTap if verbs::confirm(cmd) == Confirm::Whitelist => {
+                    self.attempts += 1;
+                    self.sent = true;
+                    self.ran = true;
+                    return self.wait_for_tap(cmd).await;
                 }
                 SendOutcome::NotSent(NotSent::Guard) => {
                     // Nothing written: the reads are too old or the deadline is
@@ -652,26 +744,34 @@ impl Exec<'_> {
                     continue;
                 }
                 // SPEC-Q68: a cancel before the frame was written.
-                SendOutcome::NotSent(NotSent::Cancelled) => return end(ResStatus::Cancelled, "cancelled", None),
+                SendOutcome::NotSent(NotSent::Cancelled) => return cancelled(last_unknown),
                 SendOutcome::NotSent(NotSent::Connect(m)) => last = ("ble_down", m),
                 SendOutcome::NotSent(NotSent::Handshake(m)) => last = ("no_session", m),
                 SendOutcome::NotExecuted(m) => {
                     self.attempts += 1;
                     self.sent = true;
+                    last_unknown = None;
                     if m.to_ascii_lowercase().contains("wait") {
                         wait = RETRY_AFTER_WAIT_MS;
                     }
                     last = ("ble_error", m);
                 }
-                SendOutcome::Unknown { why, msg } => {
+                // A WAIT for anything but a key add is "no usable answer" (I.5).
+                SendOutcome::WaitingForTap | SendOutcome::Unknown { .. } => {
                     self.attempts += 1;
                     self.sent = true;
-                    let code = if why == UnknownWhy::Timeout { "timeout" } else { "ble_error" };
-                    // SPEC-Q66: a verb that must not run twice is never resent
+                    self.ran = true;
+                    let (code, msg) = match outcome {
+                        SendOutcome::Unknown { why: UnknownWhy::Timeout, msg } => ("timeout", msg),
+                        SendOutcome::Unknown { msg, .. } => ("ble_error", msg),
+                        _ => ("ble_error", "the car answered WAIT and gave no final answer".to_string()),
+                    };
+                    // I.5: a verb that must not run twice is never resent
                     // after an ambiguous outcome.
-                    if cmd.repeat() == Repeat::Once {
+                    if once {
                         return end(ResStatus::Failed, code, Some(MAYBE_DONE));
                     }
+                    last_unknown = Some(code);
                     last = (code, msg);
                 }
             }
@@ -680,7 +780,7 @@ impl Exec<'_> {
                 return end(ResStatus::Failed, last.0, Some(&last.1));
             }
             if self.cancel.is_set() {
-                return end(ResStatus::Cancelled, "cancelled", None);
+                return cancelled(last_unknown);
             }
             if !self.deadline_allows(RETRY_WAIT_MS, est) {
                 return end(ResStatus::Expired, "expired", None);
@@ -689,6 +789,39 @@ impl Exec<'_> {
             // Back to the gate with fresh reads.
             gate_bcs = Read::NotRead;
             gate_drive = Read::NotRead;
+        }
+    }
+
+    /// E.3 `key-add`/`key-temporary` after the key-card request was written:
+    /// read the whitelist every 5 s until the deadline. Listed with the asked
+    /// role → `done`/`ok`; with another role → `failed`/`internal`; never
+    /// listed → `failed`/`timeout`.
+    async fn wait_for_tap(&mut self, cmd: &CarCmd) -> End {
+        let (key, role) = match cmd {
+            CarCmd::KeyAdd { pub65, role, .. } | CarCmd::KeyTemporary { pub65, role, .. } => {
+                (pub65.as_bytes().to_vec(), role.proto() as i32)
+            }
+            _ => return end(ResStatus::Failed, "internal", Some("not a key add")),
+        };
+        loop {
+            if self.cancel.is_set() {
+                return end(ResStatus::Failed, "timeout", Some("cancelled while the car waited for a key card tap; the car may still add the key"));
+            }
+            if !self.deadline_allows(TAP_POLL_MS, 0) {
+                return end(ResStatus::Failed, "timeout", Some(TAP_TIMEOUT));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(TAP_POLL_MS)).await;
+            if let Ok(OpReply { r: Reply::Whitelist(list), .. }) = self.op(Op::Whitelist).await
+                && let Some(e) = list.iter().find(|e| e.pub65 == key)
+            {
+                return if e.role == role {
+                    end(ResStatus::Done, "ok", None)
+                } else {
+                    let name = sentryusb_tesla_ble::proto::keys::Role::try_from(e.role)
+                        .map_or_else(|_| format!("role {}", e.role), |r| r.as_str_name().to_string());
+                    end(ResStatus::Failed, "internal", Some(&format!("the car added the key with another role: {name}")))
+                };
+            }
         }
     }
 }

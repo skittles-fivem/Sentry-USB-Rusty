@@ -1,5 +1,6 @@
 //! The Pi's implementation of the Sentry Mate car-control contract
-//! (`docs/spec/car-control.md`, Sentry Mate commit `15f9e1f`).
+//! (`docs/spec/car-control.md` v1.2; shared vectors from Sentry Mate commit
+//! `f2ad7d8`, see `vectors/SOURCE`).
 //!
 //! A pure library plus persisted state: it never opens a socket, never talks to
 //! the car and never reads the clock (time is always passed in). Provisional
@@ -18,4 +19,5 @@ pub mod park;
 pub mod payload;
 pub mod registry;
 pub mod sched;
+pub mod schema;
 pub mod state;

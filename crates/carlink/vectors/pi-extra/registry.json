@@ -1,0 +1,2880 @@
+{
+ "file": "pi-extra/registry.json",
+ "contract": "docs/car-control.md v1.2 2026-12-11",
+ "sections": "E.1, E.3, S.3",
+ "about": "args: the Pi's own E.3/S.3 validator edges (from the Pi's v1.1 tests, rewritten for v1.2). name: blocked and unknown names. Same ops and output as ../registry.json.",
+ "fixtures": {},
+ "cases": [
+  {
+   "name": "wake {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "wake",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "lock {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "lock",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "unlock {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "unlock",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "auto-secure {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "auto-secure",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "remote-start {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "remote-start",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "frunk-open {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "frunk-open",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "trunk-open {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "trunk-open",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "trunk-close {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "trunk-close",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "trunk-stop {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "trunk-stop",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "charge-port-open {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "charge-port-open",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "charge-port-close {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "charge-port-close",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "charge-cable-unlatch {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "charge-cable-unlatch",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "charge-start {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "charge-start",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "charge-stop {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "charge-stop",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "climate-on {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "climate-on",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "climate-off {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "climate-off",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "windows-vent {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "windows-vent",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "windows-close {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "windows-close",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "sentry-on {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "sentry-on",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "sentry-off {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "sentry-off",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "honk {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "honk",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "flash {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "flash",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "homelink {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "homelink",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "media-toggle {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "media-toggle",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "media-next {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "media-next",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "media-prev {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "media-prev",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "media-fav-next {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "media-fav-next",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "media-fav-prev {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "media-fav-prev",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "valet-reset-pin {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "valet-reset-pin",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "pin-to-drive-reset {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "pin-to-drive-reset",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "sw-update-cancel {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "sw-update-cancel",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "warmup-test-start {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-test-start",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "warmup-test-stop {\"x\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-test-stop",
+    "args": {
+     "x": 1
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "door-open {\"door\":\"passenger_front\"}",
+   "op": "args",
+   "in": {
+    "verb": "door-open",
+    "args": {
+     "door": "passenger_front"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "access",
+    "wake": "none",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": true,
+    "est_ms": 3000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "door-open {\"door\":\"driver_rear\"}",
+   "op": "args",
+   "in": {
+    "verb": "door-open",
+    "args": {
+     "door": "driver_rear"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "access",
+    "wake": "none",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": true,
+    "est_ms": 3000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "door-open {\"door\":\"passenger_rear\"}",
+   "op": "args",
+   "in": {
+    "verb": "door-open",
+    "args": {
+     "door": "passenger_rear"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "access",
+    "wake": "none",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": true,
+    "est_ms": 3000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "door-open {\"door\":\"FL\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "door-open",
+    "args": {
+     "door": "FL"
+    }
+   },
+   "out": {
+    "field": "door",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "door-open {} refused",
+   "op": "args",
+   "in": {
+    "verb": "door-open",
+    "args": {}
+   },
+   "out": {
+    "field": "door",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "door-open {\"door\":\"driver_front\",\"x\":true} refused",
+   "op": "args",
+   "in": {
+    "verb": "door-open",
+    "args": {
+     "door": "driver_front",
+     "x": true
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "door-close {\"door\":\"FL\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "door-close",
+    "args": {
+     "door": "FL"
+    }
+   },
+   "out": {
+    "field": "door",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "door-close {} refused",
+   "op": "args",
+   "in": {
+    "verb": "door-close",
+    "args": {}
+   },
+   "out": {
+    "field": "door",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "door-close {\"door\":\"driver_front\",\"x\":true} refused",
+   "op": "args",
+   "in": {
+    "verb": "door-close",
+    "args": {
+     "door": "driver_front",
+     "x": true
+    }
+   },
+   "out": {
+    "field": "x",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "tonneau {\"action\":\"move\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "tonneau",
+    "args": {
+     "action": "move"
+    }
+   },
+   "out": {
+    "field": "action",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "sunroof {\"action\":\"stop\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "sunroof",
+    "args": {
+     "action": "stop"
+    }
+   },
+   "out": {
+    "field": "action",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "set-charge-limit {} refused",
+   "op": "args",
+   "in": {
+    "verb": "set-charge-limit",
+    "args": {}
+   },
+   "out": {
+    "field": "pct",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "climate-set-temp {\"driver_dc\":200,\"passenger_dc\":150}",
+   "op": "args",
+   "in": {
+    "verb": "climate-set-temp",
+    "args": {
+     "driver_dc": 200,
+     "passenger_dc": 150
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "climate-set-temp {\"passenger_dc\":200} refused",
+   "op": "args",
+   "in": {
+    "verb": "climate-set-temp",
+    "args": {
+     "passenger_dc": 200
+    }
+   },
+   "out": {
+    "field": "driver_dc",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "defrost-max {\"on\":false}",
+   "op": "args",
+   "in": {
+    "verb": "defrost-max",
+    "args": {
+     "on": false
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "defrost-max {\"on\":\"true\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "defrost-max",
+    "args": {
+     "on": "true"
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "battery-precondition {\"on\":false}",
+   "op": "args",
+   "in": {
+    "verb": "battery-precondition",
+    "args": {
+     "on": false
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "battery-precondition {\"on\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "battery-precondition",
+    "args": {
+     "on": 1
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "battery-precondition {\"on\":\"true\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "battery-precondition",
+    "args": {
+     "on": "true"
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "battery-precondition {} refused",
+   "op": "args",
+   "in": {
+    "verb": "battery-precondition",
+    "args": {}
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "steering-heater {\"on\":false}",
+   "op": "args",
+   "in": {
+    "verb": "steering-heater",
+    "args": {
+     "on": false
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "steering-heater {\"on\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "steering-heater",
+    "args": {
+     "on": 1
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "steering-heater {\"on\":\"true\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "steering-heater",
+    "args": {
+     "on": "true"
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "steering-heater {} refused",
+   "op": "args",
+   "in": {
+    "verb": "steering-heater",
+    "args": {}
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "bioweapon-mode {\"on\":false}",
+   "op": "args",
+   "in": {
+    "verb": "bioweapon-mode",
+    "args": {
+     "on": false
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "bioweapon-mode {\"on\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "bioweapon-mode",
+    "args": {
+     "on": 1
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "bioweapon-mode {\"on\":\"true\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "bioweapon-mode",
+    "args": {
+     "on": "true"
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "bioweapon-mode {} refused",
+   "op": "args",
+   "in": {
+    "verb": "bioweapon-mode",
+    "args": {}
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "guest-mode {\"on\":false}",
+   "op": "args",
+   "in": {
+    "verb": "guest-mode",
+    "args": {
+     "on": false
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "security",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "guest-mode {\"on\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "guest-mode",
+    "args": {
+     "on": 1
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "guest-mode {\"on\":\"true\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "guest-mode",
+    "args": {
+     "on": "true"
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "guest-mode {} refused",
+   "op": "args",
+   "in": {
+    "verb": "guest-mode",
+    "args": {}
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "keep-accessory {\"on\":false}",
+   "op": "args",
+   "in": {
+    "verb": "keep-accessory",
+    "args": {
+     "on": false
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "keep-accessory {\"on\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "keep-accessory",
+    "args": {
+     "on": 1
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "keep-accessory {\"on\":\"true\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "keep-accessory",
+    "args": {
+     "on": "true"
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "keep-accessory {} refused",
+   "op": "args",
+   "in": {
+    "verb": "keep-accessory",
+    "args": {}
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "low-power-mode {\"on\":false}",
+   "op": "args",
+   "in": {
+    "verb": "low-power-mode",
+    "args": {
+     "on": false
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "low-power-mode {\"on\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "low-power-mode",
+    "args": {
+     "on": 1
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "low-power-mode {\"on\":\"true\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "low-power-mode",
+    "args": {
+     "on": "true"
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "low-power-mode {} refused",
+   "op": "args",
+   "in": {
+    "verb": "low-power-mode",
+    "args": {}
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "seat-heater {\"seat\":\"fl\",\"level\":0}",
+   "op": "args",
+   "in": {
+    "verb": "seat-heater",
+    "args": {
+     "seat": "fl",
+     "level": 0
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-heater {\"seat\":\"fr\",\"level\":0}",
+   "op": "args",
+   "in": {
+    "verb": "seat-heater",
+    "args": {
+     "seat": "fr",
+     "level": 0
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-heater {\"seat\":\"rl\",\"level\":0}",
+   "op": "args",
+   "in": {
+    "verb": "seat-heater",
+    "args": {
+     "seat": "rl",
+     "level": 0
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-heater {\"seat\":\"rr\",\"level\":0}",
+   "op": "args",
+   "in": {
+    "verb": "seat-heater",
+    "args": {
+     "seat": "rr",
+     "level": 0
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-heater {\"seat\":\"3l\",\"level\":0}",
+   "op": "args",
+   "in": {
+    "verb": "seat-heater",
+    "args": {
+     "seat": "3l",
+     "level": 0
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-heater {\"seat\":\"3r\",\"level\":0}",
+   "op": "args",
+   "in": {
+    "verb": "seat-heater",
+    "args": {
+     "seat": "3r",
+     "level": 0
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-heater {\"seat\":\"fl\",\"level\":3}",
+   "op": "args",
+   "in": {
+    "verb": "seat-heater",
+    "args": {
+     "seat": "fl",
+     "level": 3
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-heater {\"seat\":\"x\",\"level\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "seat-heater",
+    "args": {
+     "seat": "x",
+     "level": 1
+    }
+   },
+   "out": {
+    "field": "seat",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "seat-cooler {\"seat\":\"fl\",\"level\":2}",
+   "op": "args",
+   "in": {
+    "verb": "seat-cooler",
+    "args": {
+     "seat": "fl",
+     "level": 2
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-cooler {\"seat\":\"fr\",\"level\":2}",
+   "op": "args",
+   "in": {
+    "verb": "seat-cooler",
+    "args": {
+     "seat": "fr",
+     "level": 2
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-cooler {\"seat\":\"rl\",\"level\":2} refused",
+   "op": "args",
+   "in": {
+    "verb": "seat-cooler",
+    "args": {
+     "seat": "rl",
+     "level": 2
+    }
+   },
+   "out": {
+    "field": "seat",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "seat-cooler {\"seat\":\"fl\",\"level\":3}",
+   "op": "args",
+   "in": {
+    "verb": "seat-cooler",
+    "args": {
+     "seat": "fl",
+     "level": 3
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "seat-cooler {\"seat\":\"fl\",\"level\":4} refused",
+   "op": "args",
+   "in": {
+    "verb": "seat-cooler",
+    "args": {
+     "seat": "fl",
+     "level": 4
+    }
+   },
+   "out": {
+    "field": "level",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "auto-seat-climate {\"seat\":\"fr\",\"on\":true}",
+   "op": "args",
+   "in": {
+    "verb": "auto-seat-climate",
+    "args": {
+     "seat": "fr",
+     "on": true
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "auto-seat-climate {\"seat\":\"rl\",\"on\":true} refused",
+   "op": "args",
+   "in": {
+    "verb": "auto-seat-climate",
+    "args": {
+     "seat": "rl",
+     "on": true
+    }
+   },
+   "out": {
+    "field": "seat",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "auto-seat-climate {\"seat\":\"fl\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "auto-seat-climate",
+    "args": {
+     "seat": "fl"
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "climate-keeper {\"mode\":\"pet\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "climate-keeper",
+    "args": {
+     "mode": "pet"
+    }
+   },
+   "out": {
+    "field": "mode",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "cop-temp {\"level\":\"low\"}",
+   "op": "args",
+   "in": {
+    "verb": "cop-temp",
+    "args": {
+     "level": "low"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "cop-temp {\"level\":\"high\"}",
+   "op": "args",
+   "in": {
+    "verb": "cop-temp",
+    "args": {
+     "level": "high"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "comfort",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "volume {\"abs_x10\":5,\"delta\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "volume",
+    "args": {
+     "abs_x10": 5,
+     "delta": 1
+    }
+   },
+   "out": {
+    "field": "",
+    "result": "bad_args",
+    "why": "exactly_one_of_abs_x10_delta"
+   }
+  },
+  {
+   "name": "speed-limit-activate {\"pin\":\"0123\"}",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-activate",
+    "args": {
+     "pin": "0123"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "speed-limit-activate {} refused",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-activate",
+    "args": {}
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "speed-limit-deactivate {\"pin\":\"0123\"}",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-deactivate",
+    "args": {
+     "pin": "0123"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "speed-limit-deactivate {\"pin\":\"123\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-deactivate",
+    "args": {
+     "pin": "123"
+    }
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "bad_pin"
+   }
+  },
+  {
+   "name": "speed-limit-deactivate {\"pin\":1234} refused",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-deactivate",
+    "args": {
+     "pin": 1234
+    }
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "bad_pin"
+   }
+  },
+  {
+   "name": "speed-limit-deactivate {\"pin\":\"12a4\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-deactivate",
+    "args": {
+     "pin": "12a4"
+    }
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "bad_pin"
+   }
+  },
+  {
+   "name": "speed-limit-deactivate {} refused",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-deactivate",
+    "args": {}
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "speed-limit-clear-pin {\"pin\":\"0123\"}",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-clear-pin",
+    "args": {
+     "pin": "0123"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "speed-limit-clear-pin {\"pin\":\"123\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-clear-pin",
+    "args": {
+     "pin": "123"
+    }
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "bad_pin"
+   }
+  },
+  {
+   "name": "speed-limit-clear-pin {\"pin\":1234} refused",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-clear-pin",
+    "args": {
+     "pin": 1234
+    }
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "bad_pin"
+   }
+  },
+  {
+   "name": "speed-limit-clear-pin {\"pin\":\"12a4\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-clear-pin",
+    "args": {
+     "pin": "12a4"
+    }
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "bad_pin"
+   }
+  },
+  {
+   "name": "speed-limit-clear-pin {} refused",
+   "op": "args",
+   "in": {
+    "verb": "speed-limit-clear-pin",
+    "args": {}
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "valet-mode {\"on\":true,\"pin\":\"1234\"}",
+   "op": "args",
+   "in": {
+    "verb": "valet-mode",
+    "args": {
+     "on": true,
+     "pin": "1234"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "valet-mode {\"on\":false,\"pin\":\"1234\"}",
+   "op": "args",
+   "in": {
+    "verb": "valet-mode",
+    "args": {
+     "on": false,
+     "pin": "1234"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "valet-mode {\"on\":false,\"pin\":\"12\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "valet-mode",
+    "args": {
+     "on": false,
+     "pin": "12"
+    }
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "bad_pin"
+   }
+  },
+  {
+   "name": "pin-to-drive {\"on\":true,\"pin\":\"1234\"}",
+   "op": "args",
+   "in": {
+    "verb": "pin-to-drive",
+    "args": {
+     "on": true,
+     "pin": "1234"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "security",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "pin-to-drive {\"on\":true} refused",
+   "op": "args",
+   "in": {
+    "verb": "pin-to-drive",
+    "args": {
+     "on": true
+    }
+   },
+   "out": {
+    "field": "pin",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "set-vehicle-name {\"name\":\"aaaaaaaaaaaaaaaaaaaa\"}",
+   "op": "args",
+   "in": {
+    "verb": "set-vehicle-name",
+    "args": {
+     "name": "aaaaaaaaaaaaaaaaaaaa"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "set-vehicle-name {\"name\":\"aaaaaaaaaaaaaaaaaaaaa\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "set-vehicle-name",
+    "args": {
+     "name": "aaaaaaaaaaaaaaaaaaaaa"
+    }
+   },
+   "out": {
+    "field": "name",
+    "result": "bad_args",
+    "why": "bad_name"
+   }
+  },
+  {
+   "name": "set-vehicle-name {\"name\":\"Car\\u202e\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "set-vehicle-name",
+    "args": {
+     "name": "Car‮"
+    }
+   },
+   "out": {
+    "field": "name",
+    "result": "bad_args",
+    "why": "bad_name"
+   }
+  },
+  {
+   "name": "set-vehicle-name {\"name\":\"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\"}",
+   "op": "args",
+   "in": {
+    "verb": "set-vehicle-name",
+    "args": {
+     "name": "éééééééééééééééééééé"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "set-vehicle-name {\"name\":\"tab\\tcar\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "set-vehicle-name",
+    "args": {
+     "name": "tab\tcar"
+    }
+   },
+   "out": {
+    "field": "name",
+    "result": "bad_args",
+    "why": "bad_name"
+   }
+  },
+  {
+   "name": "set-vehicle-name {\"name\":\"line\\u2028x\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "set-vehicle-name",
+    "args": {
+     "name": "line x"
+    }
+   },
+   "out": {
+    "field": "name",
+    "result": "bad_args",
+    "why": "bad_name"
+   }
+  },
+  {
+   "name": "set-vehicle-name {\"name\":\"M\\u00ff Tesla \\ud83d\\ude97\"}",
+   "op": "args",
+   "in": {
+    "verb": "set-vehicle-name",
+    "args": {
+     "name": "Mÿ Tesla 🚗"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "admin",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "key-add {\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"driver\",\"form\":\"ios_device\"}",
+   "op": "args",
+   "in": {
+    "verb": "key-add",
+    "args": {
+     "pub": "BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY",
+     "role": "driver",
+     "form": "ios_device"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "admin",
+    "wake": "none",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 3000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "key-add {\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"charging_manager\",\"form\":\"ios_device\"}",
+   "op": "args",
+   "in": {
+    "verb": "key-add",
+    "args": {
+     "pub": "BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY",
+     "role": "charging_manager",
+     "form": "ios_device"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "admin",
+    "wake": "none",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 3000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "key-add {\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"vehicle_monitor\",\"form\":\"ios_device\"}",
+   "op": "args",
+   "in": {
+    "verb": "key-add",
+    "args": {
+     "pub": "BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY",
+     "role": "vehicle_monitor",
+     "form": "ios_device"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "admin",
+    "wake": "none",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 3000,
+    "resend": "once"
+   }
+  },
+  {
+   "name": "key-add {\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"owner\",\"form\":\"ios_device\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "key-add",
+    "args": {
+     "pub": "BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY",
+     "role": "owner",
+     "form": "ios_device"
+    }
+   },
+   "out": {
+    "field": "role",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "key-add {\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\",\"role\":\"fm\",\"form\":\"ios_device\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "key-add",
+    "args": {
+     "pub": "BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY",
+     "role": "fm",
+     "form": "ios_device"
+    }
+   },
+   "out": {
+    "field": "role",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "key-add {\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEc\",\"role\":\"driver\",\"form\":\"ios_device\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "key-add",
+    "args": {
+     "pub": "BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEc",
+     "role": "driver",
+     "form": "ios_device"
+    }
+   },
+   "out": {
+    "field": "pub",
+    "result": "bad_args",
+    "why": "bad_pub"
+   }
+  },
+  {
+   "name": "key-add {\"pub\":\"CIu5_yKrKRp0yG_Gd7qJe6re43DMYSm4LRcLo_wmQVxELamnFgZ5VtkeqgK5OtQJSQ6HzV51jqajMaHet1uoRg\",\"role\":\"driver\",\"form\":\"ios_device\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "key-add",
+    "args": {
+     "pub": "CIu5_yKrKRp0yG_Gd7qJe6re43DMYSm4LRcLo_wmQVxELamnFgZ5VtkeqgK5OtQJSQ6HzV51jqajMaHet1uoRg",
+     "role": "driver",
+     "form": "ios_device"
+    }
+   },
+   "out": {
+    "field": "pub",
+    "result": "bad_args",
+    "why": "bad_pub"
+   }
+  },
+  {
+   "name": "key-add {\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY=\",\"role\":\"driver\",\"form\":\"ios_device\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "key-add",
+    "args": {
+     "pub": "BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY=",
+     "role": "driver",
+     "form": "ios_device"
+    }
+   },
+   "out": {
+    "field": "pub",
+    "result": "bad_args",
+    "why": "bad_pub"
+   }
+  },
+  {
+   "name": "key-remove {\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY\"}",
+   "op": "args",
+   "in": {
+    "verb": "key-remove",
+    "args": {
+     "pub": "BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEY"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "admin",
+    "wake": "none",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 3000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "key-remove {\"pub\":\"BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEc\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "key-remove",
+    "args": {
+     "pub": "BAiLuf8iqykadMhvxne6iXuq3uNwzGEpuC0XC6P8JkFcRC2ppxYGeVbZHqoCuTrUCUkOh81edY6mozGh3rdbqEc"
+    }
+   },
+   "out": {
+    "field": "pub",
+    "result": "bad_args",
+    "why": "bad_pub"
+   }
+  },
+  {
+   "name": "rotate-key {\"new_pub\":\"smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\",\"new_kid\":\"c5b940ed3f65c391\"}",
+   "op": "args",
+   "in": {
+    "verb": "rotate-key",
+    "args": {
+     "new_pub": "smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw",
+     "new_kid": "c5b940ed3f65c391"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 2,
+    "group": "system",
+    "wake": "not_applicable",
+    "pi_only": false,
+    "park_exempt": true,
+    "opening": false,
+    "est_ms": null,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "rotate-key {\"new_pub\":\"smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\",\"new_kid\":\"34750f98bd59fcfc\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "rotate-key",
+    "args": {
+     "new_pub": "smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw",
+     "new_kid": "34750f98bd59fcfc"
+    }
+   },
+   "out": {
+    "field": "new_kid",
+    "result": "bad_args",
+    "why": "kid_mismatch"
+   }
+  },
+  {
+   "name": "rotate-key {\"new_pub\":\"spk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\",\"new_kid\":\"c5b940ed3f65c391\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "rotate-key",
+    "args": {
+     "new_pub": "spk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw",
+     "new_kid": "c5b940ed3f65c391"
+    }
+   },
+   "out": {
+    "field": "new_pub",
+    "result": "bad_args",
+    "why": "bad_key"
+   }
+  },
+  {
+   "name": "rotate-key {\"new_pub\":\" smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\",\"new_kid\":\"c5b940ed3f65c391\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "rotate-key",
+    "args": {
+     "new_pub": " smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw",
+     "new_kid": "c5b940ed3f65c391"
+    }
+   },
+   "out": {
+    "field": "new_pub",
+    "result": "bad_args",
+    "why": "bad_key"
+   }
+  },
+  {
+   "name": "rotate-key {\"new_pub\":\"smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\\n\",\"new_kid\":\"c5b940ed3f65c391\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "rotate-key",
+    "args": {
+     "new_pub": "smk1:ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw\n",
+     "new_kid": "c5b940ed3f65c391"
+    }
+   },
+   "out": {
+    "field": "new_pub",
+    "result": "bad_args",
+    "why": "bad_key"
+   }
+  },
+  {
+   "name": "sched-add {\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 0,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-add {\"base_version\":0,\"type\":\"precond\",\"days\":1,\"precondition_time\":1439,\"one_time\":true,\"enabled\":true,\"lat\":-90000000,\"lon\":180000000}",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 0,
+     "type": "precond",
+     "days": 1,
+     "precondition_time": 1439,
+     "one_time": true,
+     "enabled": true,
+     "lat": -90000000,
+     "lon": 180000000
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-add {\"base_version\":0,\"type\":\"legacy_charge\",\"enabled\":true,\"minutes\":1} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 0,
+     "type": "legacy_charge",
+     "enabled": true,
+     "minutes": 1
+    }
+   },
+   "out": {
+    "field": "type",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "sched-add {\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 0,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "field": "",
+    "result": "bad_args",
+    "why": "start_or_end_needed"
+   }
+  },
+  {
+   "name": "sched-add {\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":120,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 0,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 120,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "field": "end",
+    "result": "bad_args",
+    "why": "equals_start"
+   }
+  },
+  {
+   "name": "sched-add {\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 0,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-add {\"base_version\":0,\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":90000001,\"lon\":-4895168} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 0,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 90000001,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "field": "lat",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-add {\"base_version\":0,\"type\":\"charge\",\"name\":\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 0,
+     "type": "charge",
+     "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-add {\"base_version\":0,\"type\":\"charge\",\"name\":\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 0,
+     "type": "charge",
+     "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "field": "name",
+    "result": "bad_args",
+    "why": "bad_name"
+   }
+  },
+  {
+   "name": "sched-edit {\"base_version\":3,\"item\":\"ch-1765300000\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 3,
+     "item": "ch-1765300000",
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-edit {\"base_version\":3,\"item\":\"ch-1765300000\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":false,\"lat\":52370216,\"lon\":-4895168}",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 3,
+     "item": "ch-1765300000",
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": false,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-edit {\"base_version\":3,\"item\":\"lc\",\"type\":\"legacy_charge\",\"enabled\":true,\"minutes\":1439}",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 3,
+     "item": "lc",
+     "type": "legacy_charge",
+     "enabled": true,
+     "minutes": 1439
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-edit {\"base_version\":3,\"item\":\"lc\",\"type\":\"legacy_charge\",\"enabled\":true,\"minutes\":1440} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 3,
+     "item": "lc",
+     "type": "legacy_charge",
+     "enabled": true,
+     "minutes": 1440
+    }
+   },
+   "out": {
+    "field": "minutes",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-edit {\"base_version\":3,\"item\":\"ld\",\"type\":\"legacy_departure\",\"enabled\":false,\"minutes\":420,\"precond\":\"weekdays\",\"off_peak\":\"all\",\"off_peak_end\":0}",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 3,
+     "item": "ld",
+     "type": "legacy_departure",
+     "enabled": false,
+     "minutes": 420,
+     "precond": "weekdays",
+     "off_peak": "all",
+     "off_peak_end": 0
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-edit {\"base_version\":3,\"item\":\"ch-0\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 3,
+     "item": "ch-0",
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "bad_item_id"
+   }
+  },
+  {
+   "name": "sched-edit {\"base_version\":3,\"item\":\"ch-01\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 3,
+     "item": "ch-01",
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "bad_item_id"
+   }
+  },
+  {
+   "name": "sched-edit {\"base_version\":3,\"item\":\"ch-18446744073709551615\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168}",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 3,
+     "item": "ch-18446744073709551615",
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 0,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-edit {\"base_version\":3,\"item\":\"ch-18446744073709551616\",\"type\":\"charge\",\"name\":\"Home\",\"days\":62,\"start\":120,\"end\":360,\"one_time\":false,\"enabled\":true,\"lat\":52370216,\"lon\":-4895168} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 3,
+     "item": "ch-18446744073709551616",
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": -4895168
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "bad_item_id"
+   }
+  },
+  {
+   "name": "sched-delete {\"base_version\":0,\"item\":\"ch-1765300000\"}",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 0,
+     "item": "ch-1765300000"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-delete {\"base_version\":0,\"item\":\"pc-7\"}",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 0,
+     "item": "pc-7"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "schedules",
+    "wake": "if_asleep",
+    "pi_only": false,
+    "park_exempt": false,
+    "opening": false,
+    "est_ms": 5000,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-delete {\"base_version\":0,\"item\":\"bh-1765380000\"}",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 0,
+     "item": "bh-1765380000"
+    }
+   },
+   "out": {
+    "result": "ok",
+    "tier": 1,
+    "group": "schedules",
+    "wake": "none",
+    "pi_only": true,
+    "park_exempt": true,
+    "opening": false,
+    "est_ms": null,
+    "resend": "safe"
+   }
+  },
+  {
+   "name": "sched-delete {\"base_version\":0,\"item\":\"lc\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 0,
+     "item": "lc"
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "not_deletable"
+   }
+  },
+  {
+   "name": "sched-delete {\"base_version\":0,\"item\":\"ld\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 0,
+     "item": "ld"
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "not_deletable"
+   }
+  },
+  {
+   "name": "sched-delete {\"base_version\":0,\"item\":\"wu\"} refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 0,
+     "item": "wu"
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "not_deletable"
+   }
+  },
+  {
+   "name": "name 'scheduled-departure'",
+   "op": "name",
+   "in": {
+    "verb": "scheduled-departure"
+   },
+   "out": {
+    "class": "internal (unknown_verb on the wire)"
+   }
+  },
+  {
+   "name": "name 'charge-schedule-remove'",
+   "op": "name",
+   "in": {
+    "verb": "charge-schedule-remove"
+   },
+   "out": {
+    "class": "internal (unknown_verb on the wire)"
+   }
+  },
+  {
+   "name": "name 'charge-schedule-remove-batch'",
+   "op": "name",
+   "in": {
+    "verb": "charge-schedule-remove-batch"
+   },
+   "out": {
+    "class": "internal (unknown_verb on the wire)"
+   }
+  },
+  {
+   "name": "name 'precondition-schedule-add'",
+   "op": "name",
+   "in": {
+    "verb": "precondition-schedule-add"
+   },
+   "out": {
+    "class": "internal (unknown_verb on the wire)"
+   }
+  },
+  {
+   "name": "name 'precondition-schedule-remove'",
+   "op": "name",
+   "in": {
+    "verb": "precondition-schedule-remove"
+   },
+   "out": {
+    "class": "internal (unknown_verb on the wire)"
+   }
+  },
+  {
+   "name": "name 'frobnicate'",
+   "op": "name",
+   "in": {
+    "verb": "frobnicate"
+   },
+   "out": {
+    "class": "unknown_verb"
+   }
+  }
+ ]
+}

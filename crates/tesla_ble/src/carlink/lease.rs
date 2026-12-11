@@ -126,13 +126,17 @@ pub enum UnknownWhy {
 pub enum SendOutcome {
     NotSent(NotSent),
     Replied(CarReply),
-    /// The car answered that it did not run it (SPEC-Q66): a SessionInfo refresh,
-    /// OPERATIONSTATUS_WAIT, or a MessageFault BUSY, TIMEOUT, INVALID_SIGNATURE,
-    /// INVALID_TOKEN_OR_COUNTER, INTERNAL, INCORRECT_EPOCH, TIME_EXPIRED,
-    /// REPEATED_COUNTER.
+    /// The car answered that it did not run it (I.5 "not run"): a SessionInfo
+    /// refresh, OPERATIONSTATUS_WAIT, or a MessageFault BUSY, INVALID_SIGNATURE,
+    /// INVALID_TOKEN_OR_COUNTER, INCORRECT_EPOCH, TIME_EXPIRED, REPEATED_COUNTER.
     NotExecuted(String),
-    /// Written, no usable answer: the car may have run it.
+    /// Written, no usable answer: the car may have run it (no reply, an
+    /// unreadable reply, a VCSEC WAIT, MessageFault TIMEOUT or INTERNAL).
     Unknown { why: UnknownWhy, msg: String },
+    /// A key add's key-card request was written (E.3 `key-add`): the car shows
+    /// it and applies it after a key-card tap. Not a final answer; the caller
+    /// polls the whitelist.
+    WaitingForTap,
 }
 
 /// The class of an op that failed.
@@ -205,6 +209,13 @@ pub trait LeaseCar: Sync {
     fn read(&self, what: ReadWhat) -> impl Future<Output = Result<Snap, OpErr>> + Send;
     fn whitelist(&self) -> impl Future<Output = Result<Vec<WhitelistEntry>, OpErr>> + Send;
     fn send_once(&self, action: ActionPayload, guard: SendGuard) -> impl Future<Output = SendOutcome> + Send;
+    /// Write a key add's unsigned key-card request (`CarCmd::tap_request`) as
+    /// one frame, `guard` checked right before the write, no session and no
+    /// signature. `WaitingForTap` once written.
+    fn send_tap(&self, frame: Vec<u8>, guard: SendGuard) -> impl Future<Output = SendOutcome> + Send {
+        let _ = (frame, guard);
+        async { SendOutcome::NotSent(NotSent::Connect("key-card requests are not supported here".into())) }
+    }
     /// Which domain sessions are established, without BLE traffic.
     fn domain_sessions(&self) -> impl Future<Output = (bool, bool)> + Send;
     /// The Pi's own BLE public key (never removable through a lease).
@@ -231,6 +242,13 @@ pub async fn serve_op<C: LeaseCar>(car: &C, op: Op, cancel: &Arc<AtomicBool>, vi
         Op::Whitelist => car.whitelist().await.map_or_else(Reply::from, Reply::Whitelist),
         Op::Wake { not_after } => Reply::Send(car.send_once(actions::wake_vehicle(), guard(not_after)).await),
         Op::Send { cmd, not_after } => {
+            // E.3: a key add is only ever the unsigned key-card request.
+            if let Some(frame) = cmd.tap_request() {
+                return match frame {
+                    Ok(f) => Reply::Send(car.send_tap(f, guard(not_after)).await),
+                    Err(e) => Reply::Err { kind: ErrKind::Invalid, msg: e.to_string() },
+                };
+            }
             let action = match cmd.check_not_own_key(&car.own_public_key()).and_then(|()| cmd.build()) {
                 Ok(a) => a,
                 Err(e) => return Reply::Err { kind: ErrKind::Invalid, msg: e.to_string() },
@@ -432,6 +450,10 @@ impl LeaseCar for PersistentSession {
         PersistentSession::send_once(self, action, guard).await
     }
 
+    async fn send_tap(&self, frame: Vec<u8>, guard: SendGuard) -> SendOutcome {
+        PersistentSession::send_tap_once(self, frame, guard).await
+    }
+
     async fn domain_sessions(&self) -> (bool, bool) {
         PersistentSession::domain_sessions(self).await
     }
@@ -468,7 +490,7 @@ mod tests {
         async fn read(&self, what: ReadWhat) -> Result<Snap, OpErr> {
             self.log.lock().unwrap().push(format!("read {what:?}"));
             match what {
-                ReadWhat::Drive => Ok(Snap::Drive(DriveSnap { shift: Some(ShiftFull::P), speed: Some(0) })),
+                ReadWhat::Drive => Ok(Snap::Drive(DriveSnap { shift: Some(ShiftFull::P), speed: Some(0.0) })),
                 _ => Err(OpErr { kind: ErrKind::Timeout, msg: "no answer".into() }),
             }
         }
@@ -522,7 +544,7 @@ mod tests {
         let replies = [
             Reply::Hello { via: "daemon".into(), vcsec: true, infotainment: false },
             Reply::Bcs(bcs()),
-            Reply::Read(Snap::Drive(DriveSnap { shift: Some(ShiftFull::D), speed: Some(far as i64) })),
+            Reply::Read(Snap::Drive(DriveSnap { shift: Some(ShiftFull::D), speed: Some(far as f64) })),
             Reply::Whitelist(vec![]),
             Reply::Send(SendOutcome::NotSent(NotSent::Guard)),
             Reply::Send(SendOutcome::NotSent(NotSent::Connect("x".into()))),
@@ -589,7 +611,7 @@ mod tests {
         assert_eq!(end, LeaseEnd::Bye);
         assert_eq!(replies.iter().map(|r| r.n).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(replies[0].r, Reply::Hello { via: "test".into(), vcsec: true, infotainment: false });
-        assert_eq!(replies[2].r, Reply::Read(Snap::Drive(DriveSnap { shift: Some(ShiftFull::P), speed: Some(0) })));
+        assert_eq!(replies[2].r, Reply::Read(Snap::Drive(DriveSnap { shift: Some(ShiftFull::P), speed: Some(0.0) })));
         assert_eq!(replies[3].r, Reply::Err { kind: ErrKind::Timeout, msg: "no answer".into() });
         assert_eq!(replies[4].r, Reply::Send(SendOutcome::Replied(CarReply::Ok)));
         assert!(replies.iter().all(|r| r.t0 <= r.t1));
@@ -699,5 +721,35 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let r = rt.block_on(serve_op(&car, Op::Send { cmd, not_after: u64::MAX }, &Arc::new(AtomicBool::new(false)), "t"));
         assert!(matches!(r, Reply::Err { kind: ErrKind::Invalid, ref msg } if msg.contains("own")), "{r:?}");
+    }
+
+    #[test]
+    fn a_key_add_is_only_ever_the_key_card_request() {
+        // E.3: never the signed send; the key-card request goes to `send_tap`.
+        let gx = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+        struct Tap(Mutex<Vec<Vec<u8>>>);
+        impl LeaseCar for Tap {
+            async fn bcs(&self) -> Result<Bcs, OpErr> { unreachable!() }
+            async fn read(&self, _: ReadWhat) -> Result<Snap, OpErr> { unreachable!() }
+            async fn whitelist(&self) -> Result<Vec<WhitelistEntry>, OpErr> { unreachable!() }
+            async fn send_once(&self, _: ActionPayload, _: SendGuard) -> SendOutcome { panic!("signed send of a key add") }
+            async fn send_tap(&self, frame: Vec<u8>, _: SendGuard) -> SendOutcome {
+                self.0.lock().unwrap().push(frame);
+                SendOutcome::WaitingForTap
+            }
+            async fn domain_sessions(&self) -> (bool, bool) { (false, false) }
+            fn own_public_key(&self) -> Vec<u8> { vec![4; 65] }
+        }
+        let car = Tap(Mutex::new(Vec::new()));
+        let cmd: CarCmd =
+            serde_json::from_str(&format!(r#"{{"c":"key_add","pub65":"{gx}","role":"driver","form":"cloud_key"}}"#)).unwrap();
+        let want = cmd.tap_request().unwrap().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let r = rt.block_on(serve_op(&car, Op::Send { cmd, not_after: u64::MAX }, &Arc::new(AtomicBool::new(false)), "t"));
+        assert_eq!(r, Reply::Send(SendOutcome::WaitingForTap));
+        assert_eq!(*car.0.lock().unwrap(), vec![want]);
+        let bad: Result<CarCmd, _> =
+            serde_json::from_str(&format!(r#"{{"c":"key_add","pub65":"{gx}","role":"owner","form":"cloud_key"}}"#));
+        assert!(bad.is_err(), "an owner key can never be named");
     }
 }

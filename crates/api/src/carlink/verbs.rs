@@ -6,8 +6,8 @@ use sentryusb_carlink::encoding;
 use sentryusb_carlink::json::{Obj, Value};
 use sentryusb_carlink::registry::{Phase, Resolved, Row};
 use sentryusb_tesla_ble::carlink::cmd::{
-    CarCmd, ClosureMove, ClosurePart, CopLevel, FrontSeat, HeatSeat, KeeperMode, Pin4, Pub65, SunroofMove,
-    VehicleName, WindowMove,
+    AddableRole, CarCmd, ClosureMove, ClosurePart, CopLevel, FrontSeat, HeatSeat, KeeperMode, KeyForm, Pin4, Pub65,
+    SunroofMove, VehicleName, WindowMove,
 };
 use sentryusb_tesla_ble::carlink::read::{
     Bcs, ChargeSnap, ClimateSnap, ClosuresSnap, CopState, DefrostState, KeeperState, MediaSnap, PreconStatus,
@@ -16,10 +16,13 @@ use sentryusb_tesla_ble::carlink::read::{
 use sentryusb_tesla_ble::carlink::read::ReadWhat;
 
 /// Car verbs this build does not run (refused `unknown_verb`, not in the
-/// status `verbs`).
-// SPEC-Q72 door-open/door-close, SPEC-Q73 key-add, SPEC-Q74 key-temporary,
-// SPEC-Q76 nearby-chargers.
-pub(crate) const UNSUPPORTED_THIS_BUILD: &[&str] = &["door-open", "door-close", "nearby-chargers", "key-add", "key-temporary"];
+/// status `verbs`). `key-add` and `key-temporary` have their command and the
+/// key-card flow (E.3), but stay off until the flow is verified on a car (E.3
+/// notes: Phase 4, behind their own car flags; `key-temporary` stays unbuilt if
+/// the car does not take an impermanent add through the tap flow). Also open:
+/// the car's refusal of the request is not read yet, so it would end
+/// `failed`/`timeout` instead of `car_refused` (SPEC-Q104); settle that first.
+pub(crate) const UNSUPPORTED_THIS_BUILD: &[&str] = &["key-add", "key-temporary"];
 
 /// What the Pi knows about the paired car.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -30,7 +33,7 @@ pub(crate) struct CarFacts {
 impl CarFacts {
     /// SPEC-Q77: the VIN's 4th character is the model (`X` = Model X).
     pub(crate) fn from_vin(vin: Option<&str>) -> CarFacts {
-        CarFacts { model_x: vin.is_some_and(|v| v.as_bytes().get(3) == Some(&b'X')) }
+        CarFacts { model_x: vin.is_some_and(|v| v.trim().as_bytes().get(3).map(u8::to_ascii_uppercase) == Some(b'X')) }
     }
 }
 
@@ -61,12 +64,23 @@ pub(crate) enum Src {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pre {
     None,
-    /// GVD charge: plugged in (SPEC-Q71).
-    PluggedIn,
+    /// GVD.Charge, then `registry::cable_check` (E.3): `charge-port-open` only
+    /// on `Disconnected`, `charge-cable-unlatch` only on a plugged-in state.
+    Cable,
     /// GVD location for `homelink`.
     Location,
-    /// The car's key list (SPEC-Q75).
+    /// The car's key list (E.3 `key-remove`).
     KeyRemove,
+}
+
+/// What the executor does after the send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confirm {
+    /// The car's answer to the send is the outcome.
+    Reply,
+    /// E.3 `key-add`/`key-temporary`: the car waits for a key-card tap; the
+    /// whitelist is read every 5 s until the deadline.
+    Whitelist,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +116,28 @@ fn u8_(args: &Obj, k: &str) -> Result<u8, String> {
 fn pin(args: &Obj) -> Result<Pin4, String> {
     Pin4::new(s(args, "pin")?).map_err(|e| e.to_string())
 }
+fn pub65(args: &Obj) -> Result<Pub65, String> {
+    let raw = encoding::b64url_decode(s(args, "pub")?).map_err(|_| "args.pub")?;
+    Pub65::new(&raw).map_err(|e| e.to_string())
+}
+fn role_form(args: &Obj) -> Result<(AddableRole, KeyForm), String> {
+    let role = AddableRole::parse(s(args, "role")?).ok_or("args.role")?;
+    let form = KeyForm::parse(s(args, "form")?).ok_or("args.form")?;
+    Ok((role, form))
+}
+
+/// The resend class's command-level cross-check: the executor follows
+/// `Resolved::resend`; a command whose own class says `once` is never treated
+/// as `safe` (whichever is stricter wins).
+pub(crate) fn once(r: &Resolved, cmd: &CarCmd) -> bool {
+    r.resend == sentryusb_carlink::registry::Resend::Once
+        || cmd.repeat() == sentryusb_tesla_ble::carlink::cmd::Repeat::Once
+}
+
+/// How a planned verb is confirmed.
+pub(crate) fn confirm(cmd: &CarCmd) -> Confirm {
+    if cmd.tap_request().is_some() { Confirm::Whitelist } else { Confirm::Reply }
+}
 
 fn t(pairs: &[(&str, Value)]) -> Obj {
     let mut o = Obj::new();
@@ -133,6 +169,14 @@ pub(crate) fn plan(r: &Resolved, args: &Obj) -> Result<VerbPlan, String> {
             (C::Closure { part: ClosurePart::Trunk, mv: ClosureMove::Close }, Some(Src::Bcs), t(&[("trunk_open", Bool(false))]), Pre::None)
         }
         "trunk-stop" => (C::Closure { part: ClosurePart::Trunk, mv: ClosureMove::Stop }, Some(Src::Bcs), Obj::new(), Pre::None),
+        // E.3 `door-open`/`door-close`: OPEN or CLOSE only, the door named by
+        // the car's driver/passenger side. No D.6 target (`doors_open` is the
+        // whole mask): `already` comes only from the car.
+        "door-open" | "door-close" => {
+            let part = ClosurePart::door(s(args, "door")?).ok_or("args.door")?;
+            let mv = if verb == "door-open" { ClosureMove::Open } else { ClosureMove::Close };
+            (C::Closure { part, mv }, Some(Src::Bcs), Obj::new(), Pre::None)
+        }
         "tonneau" => {
             let (mv, target) = match s(args, "action")? {
                 "open" => (ClosureMove::Open, t(&[("tonneau_open", Bool(true))])),
@@ -142,11 +186,13 @@ pub(crate) fn plan(r: &Resolved, args: &Obj) -> Result<VerbPlan, String> {
             };
             (C::Closure { part: ClosurePart::Tonneau, mv }, Some(Src::Bcs), target, Pre::None)
         }
-        "charge-port-open" => (C::ChargePortOpen, Some(Src::Bcs), t(&[("charge_port_open", Bool(true))]), Pre::None),
+        // E.3, SPEC answer Q71: the same car message releases a plugged-in
+        // cable, so it needs a GVD.Charge read showing `Disconnected` first.
+        "charge-port-open" => (C::ChargePortOpen, Some(Src::Bcs), t(&[("charge_port_open", Bool(true))]), Pre::Cable),
         "charge-port-close" => (C::ChargePortClose, Some(Src::Bcs), t(&[("charge_port_open", Bool(false))]), Pre::None),
-        // SPEC-Q71: no dedicated message; the charge port open action releases a
+        // E.3: no dedicated message; the charge port open action releases a
         // latched cable, sent only when the car reports a cable plugged in.
-        "charge-cable-unlatch" => (C::ChargePortOpen, g(ReadWhat::Charge), t(&[("cable_latched", Bool(false))]), Pre::PluggedIn),
+        "charge-cable-unlatch" => (C::ChargePortOpen, g(ReadWhat::Charge), t(&[("cable_latched", Bool(false))]), Pre::Cable),
         "charge-start" => (C::ChargeStart, g(ReadWhat::Charge), t(&[("charging", Bool(true))]), Pre::None),
         "charge-stop" => (C::ChargeStop, g(ReadWhat::Charge), t(&[("charging", Bool(false))]), Pre::None),
         "set-charge-limit" => {
@@ -278,10 +324,15 @@ pub(crate) fn plan(r: &Resolved, args: &Obj) -> Result<VerbPlan, String> {
         }
         "sw-update-cancel" => (C::SwUpdateCancel, g(ReadWhat::SwUpdate), Obj::new(), Pre::None),
         "set-vehicle-name" => (C::SetVehicleName { name: VehicleName(s(args, "name")?.to_string()) }, None, Obj::new(), Pre::None),
-        "key-remove" => {
-            let raw = encoding::b64url_decode(s(args, "pub")?).map_err(|_| "args.pub")?;
-            let pub65 = Pub65::new(&raw).map_err(|e| e.to_string())?;
-            (C::KeyRemove { pub65 }, None, Obj::new(), Pre::KeyRemove)
+        "key-remove" => (C::KeyRemove { pub65: pub65(args)? }, None, Obj::new(), Pre::KeyRemove),
+        "key-add" => {
+            let (role, form) = role_form(args)?;
+            (C::KeyAdd { pub65: pub65(args)?, role, form }, None, Obj::new(), Pre::None)
+        }
+        "key-temporary" => {
+            let (role, form) = role_form(args)?;
+            let seconds = u32::try_from(i(args, "seconds")?).map_err(|_| "args.seconds")?;
+            (C::KeyTemporary { pub65: pub65(args)?, role, form, seconds }, None, Obj::new(), Pre::None)
         }
         v => return Err(format!("{v} has no command in this build")),
     };
@@ -327,8 +378,8 @@ fn bcs_value(k: &str, b: &Bcs) -> Value {
         "trunk_open" => ob(c.trunk.open()),
         "tonneau_open" => ob(c.tonneau.open()),
         "charge_port_open" => ob(c.charge_port.open()),
-        // Bits as D.7: 0 front driver, 1 front passenger, 2 rear driver, 3 rear
-        // passenger (SPEC-Q72); null when any door is unknown.
+        // Bits as D.7: 0 driver front, 1 passenger front, 2 driver rear, 3
+        // passenger rear (E.3 door names); null when any door is unknown.
         "doors_open" => {
             let doors = [c.front_driver_door, c.front_passenger_door, c.rear_driver_door, c.rear_passenger_door];
             let mut m = 0i64;
@@ -446,14 +497,17 @@ fn media_value(k: &str, m: &MediaSnap) -> Value {
 
 fn sw_value(k: &str, s: &SwUpdateSnap) -> Value {
     match k {
-        "update_state" => os(s.status.and_then(|s| match s {
-            SwStatus::Installing => Some("installing"),
-            SwStatus::Scheduled => Some("scheduled"),
-            SwStatus::Available => Some("available"),
-            SwStatus::DownloadingWifiWait => Some("wifi_wait"),
-            SwStatus::Downloading => Some("downloading"),
-            SwStatus::Unknown => None,
-        })),
+        // E.3 "State key values": a read with no update status is `none`; the
+        // car's `Unknown` stays null (answer pending, Q102).
+        "update_state" => os(match s.status {
+            None => Some("none"),
+            Some(SwStatus::Installing) => Some("installing"),
+            Some(SwStatus::Scheduled) => Some("scheduled"),
+            Some(SwStatus::Available) => Some("available"),
+            Some(SwStatus::DownloadingWifiWait) => Some("wifi_wait"),
+            Some(SwStatus::Downloading) => Some("downloading"),
+            Some(SwStatus::Unknown) => None,
+        }),
         _ => Value::Null,
     }
 }
@@ -514,6 +568,7 @@ mod tests {
         assert!(CarFacts::from_vin(Some("5YJXCAE20LF000001")).model_x);
         assert!(!CarFacts::from_vin(Some("5YJ3E1EA4JF000001")).model_x);
         assert!(!CarFacts::from_vin(None).model_x);
+        assert!(CarFacts::from_vin(Some(" 5yjxcae20lf000001 ")).model_x, "trimmed and upper-cased (E.3)");
     }
 
     #[test]

@@ -1,0 +1,166 @@
+{
+ "file": "pi-extra/hash.json",
+ "contract": "docs/car-control.md v1.2 2026-12-11",
+ "sections": "B.1",
+ "about": "The Pi's own vin_h, actor and idem cases (from its v1.1 tests). Same ops as ../hash.json.",
+ "fixtures": {},
+ "cases": [
+  {
+   "name": "vin_h '5YJ3E1EA7KF000001'",
+   "op": "vin_h",
+   "in": {
+    "vin": "5YJ3E1EA7KF000001"
+   },
+   "out": {
+    "result": "ok",
+    "vin": "5YJ3E1EA7KF000001",
+    "vin_h": "fd8a73dd8722dcb3",
+    "hashed_hex": "73656e7472796d6174652d76696e0035594a3345314541374b46303030303031"
+   }
+  },
+  {
+   "name": "vin_h ' 5yj3e1ea7kf000001\\n'",
+   "op": "vin_h",
+   "in": {
+    "vin": " 5yj3e1ea7kf000001\n"
+   },
+   "out": {
+    "result": "ok",
+    "vin": "5YJ3E1EA7KF000001",
+    "vin_h": "fd8a73dd8722dcb3",
+    "hashed_hex": "73656e7472796d6174652d76696e0035594a3345314541374b46303030303031"
+   }
+  },
+  {
+   "name": "vin_h '7SAYGDEE0PF000002'",
+   "op": "vin_h",
+   "in": {
+    "vin": "7SAYGDEE0PF000002"
+   },
+   "out": {
+    "result": "ok",
+    "vin": "7SAYGDEE0PF000002",
+    "vin_h": "8bfaba36a250b124",
+    "hashed_hex": "73656e7472796d6174652d76696e003753415947444545305046303030303032"
+   }
+  },
+  {
+   "name": "vin_h '5YJ3E1EA7KF00000' refused",
+   "op": "vin_h",
+   "in": {
+    "vin": "5YJ3E1EA7KF00000"
+   },
+   "out": {
+    "result": "bad_vin"
+   }
+  },
+  {
+   "name": "vin_h '5YJ3E1EA7KF0000011' refused",
+   "op": "vin_h",
+   "in": {
+    "vin": "5YJ3E1EA7KF0000011"
+   },
+   "out": {
+    "result": "bad_vin"
+   }
+  },
+  {
+   "name": "vin_h '5YJ3E1EA7KF00000-' refused",
+   "op": "vin_h",
+   "in": {
+    "vin": "5YJ3E1EA7KF00000-"
+   },
+   "out": {
+    "result": "bad_vin"
+   }
+  },
+  {
+   "name": "vin_h '' refused",
+   "op": "vin_h",
+   "in": {
+    "vin": ""
+   },
+   "out": {
+    "result": "bad_vin"
+   }
+  },
+  {
+   "name": "actor account 1",
+   "op": "actor",
+   "in": {
+    "secret": "0707070707070707070707070707070707070707070707070707070707070707",
+    "account": 1
+   },
+   "out": {
+    "hmac_msg_hex": "73656e7472796d6174652d6163746f720031",
+    "actor": "u-8c1415b79075"
+   }
+  },
+  {
+   "name": "actor account 42",
+   "op": "actor",
+   "in": {
+    "secret": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "account": 42
+   },
+   "out": {
+    "hmac_msg_hex": "73656e7472796d6174652d6163746f72003432",
+    "actor": "u-5a192ebc53ee"
+   }
+  },
+  {
+   "name": "actor account 18446744073709551615",
+   "op": "actor",
+   "in": {
+    "secret": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "account": 18446744073709551615
+   },
+   "out": {
+    "hmac_msg_hex": "73656e7472796d6174652d6163746f72003138343436373434303733373039353531363135",
+    "actor": "u-6ebf3fd0be6e"
+   }
+  },
+  {
+   "name": "idem account 1 car c1",
+   "op": "idem",
+   "in": {
+    "account": 1,
+    "car": "c1",
+    "key": "abcdefghijklmnop"
+   },
+   "out": {
+    "hashed_hex": "73656e7472796d6174652d6964656d0031006331006162636465666768696a6b6c6d6e6f70",
+    "idem": "9ed11f4c9e0b42fd0d9f9fa6d7ee1d85",
+    "key_format_ok": true
+   }
+  },
+  {
+   "name": "idem account 42 car c1234567890",
+   "op": "idem",
+   "in": {
+    "account": 42,
+    "car": "c1234567890",
+    "key": "A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-A_b-"
+   },
+   "out": {
+    "hashed_hex": "73656e7472796d6174652d6964656d00343200633132333435363738393000415f622d415f622d415f622d415f622d415f622d415f622d415f622d415f622d415f622d415f622d415f622d415f622d415f622d415f622d415f622d415f622d",
+    "idem": "32e96e35991965c481b93093145f66df",
+    "key_format_ok": true
+   }
+  },
+  {
+   "name": "idem account 7 car c9",
+   "op": "idem",
+   "in": {
+    "account": 7,
+    "car": "c9",
+    "key": "0123456789ABCDEF"
+   },
+   "out": {
+    "hashed_hex": "73656e7472796d6174652d6964656d00370063390030313233343536373839414243444546",
+    "idem": "1f6d2a54b3f2bc0f1ae31427a79016fb",
+    "key_format_ok": true
+   }
+  }
+ ]
+}
