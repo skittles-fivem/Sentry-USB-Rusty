@@ -432,3 +432,159 @@ export function winterChanges(saved: WinterSettings, draft: WinterSettings): Par
   }
   return out as Partial<Omit<WinterSettings, "mqttPassSet">>
 }
+
+// ─── Battery heat (run by the Pi) ────────────────────────────────────────────
+
+/** Per-day start time keys, Sunday first like the day mask. */
+export const DAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const
+export type DayKey = typeof DAY_KEYS[number]
+
+/** Monday first, as people read a week. */
+export const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0] as const
+
+/** The longest heating run; also the safety net when the car is left to finish by itself. */
+export const BATTERY_HEAT_CAP_MINUTES = 120
+
+export interface BatteryHeatSchedule {
+  id: number
+  name: string
+  enabled: boolean
+  daysOfWeek: number
+  oneTime: boolean
+  /** Minutes after midnight on the Pi's clock. */
+  startTime: number
+  /** Start times for days that differ from startTime. */
+  times: Partial<Record<DayKey, number>>
+  /** Stop after this long; null lets the car finish (2 hours at most). */
+  maxMinutes: number | null
+  /** Stop when the coldest cell reaches this (°F, needs Sentry Mate). */
+  targetF: number | null
+  /** Only heat when the coldest cell is below this (°F, needs Sentry Mate). */
+  startBelowF: number | null
+}
+
+export type BatteryHeatState = "idle" | "waiting" | "heating" | "done" | "error"
+
+export interface BatteryHeatStatus {
+  state: BatteryHeatState
+  /** Why it waits, or why the last run ended. */
+  reason?: string | null
+  /** The car's or the helper's own words. */
+  detail?: string | null
+  since?: number | null
+  /** Heating: stops by then at the latest. Waiting: gives up then. */
+  until?: number | null
+  /** When the last run ended. */
+  at?: number | null
+  nextRun: number | null
+  error: string | null
+}
+
+export interface BatteryHeatResponse {
+  items: { schedule: BatteryHeatSchedule; status: BatteryHeatStatus }[]
+  maxSchedules: number
+  sentryMateConfigured: boolean
+  coldestF: number | null
+}
+
+/** The start time on a day of the week (Sunday = 0). */
+export function startOn(s: Pick<BatteryHeatSchedule, "startTime" | "times">, day: number): number {
+  return s.times[DAY_KEYS[day]] ?? s.startTime
+}
+
+/**
+ * The selected days' start times as one start time plus overrides: the
+ * first selected day (Monday first) gives the main time.
+ */
+export function splitDayTimes(mask: number, perDay: Partial<Record<DayKey, number>>): { startTime: number; times: Partial<Record<DayKey, number>> } {
+  const days = WEEK_ORDER.filter(d => dayOn(mask, d))
+  const startTime = days.length ? perDay[DAY_KEYS[days[0]]] ?? -1 : -1
+  const times: Partial<Record<DayKey, number>> = {}
+  for (const d of days) {
+    const t = perDay[DAY_KEYS[d]]
+    if (t !== undefined && t !== startTime) times[DAY_KEYS[d]] = t
+  }
+  return { startTime, times }
+}
+
+/** "6:00 AM", or "6:00 AM · Tue 5:00 AM · Fri 7:30 AM" with per-day times. */
+export function batteryHeatTimes(s: Pick<BatteryHeatSchedule, "startTime" | "times" | "daysOfWeek" | "oneTime">, locale?: string): string {
+  const parts = [formatMinutes(s.startTime, locale)]
+  if (!s.oneTime) {
+    for (const d of WEEK_ORDER) {
+      const t = s.times[DAY_KEYS[d]]
+      if (t !== undefined && t !== s.startTime && dayOn(s.daysOfWeek, d)) parts.push(`${DAY_LABELS[d]} ${formatMinutes(t, locale)}`)
+    }
+  }
+  return parts.join(" · ")
+}
+
+/** "up to 30 min" or "until the car finishes". */
+export function batteryHeatLimitText(maxMinutes: number | null): string {
+  return maxMinutes == null ? "until the car finishes" : `up to ${maxMinutes} min`
+}
+
+/**
+ * The Pi's rules for a battery heat schedule; null when it is fine. `useF`:
+ * the unit the user types temperatures in, for the limits in messages.
+ */
+export function validateBatteryHeat(s: BatteryHeatSchedule, sentryMate: boolean, useF = true): string | null {
+  const name = validateName(s.name)
+  if (name) return name
+  if (!Number.isInteger(s.daysOfWeek) || s.daysOfWeek < 1 || s.daysOfWeek > EVERY_DAY) return "Pick at least one day."
+  if (!validTime(s.startTime)) return "Enter a start time."
+  for (const [day, t] of Object.entries(s.times)) {
+    if (t === undefined || !validTime(t)) return `Enter a start time for ${DAY_LABELS[DAY_KEYS.indexOf(day as DayKey)] ?? day}.`
+  }
+  if (s.maxMinutes != null && (!Number.isInteger(s.maxMinutes) || s.maxMinutes < 5 || s.maxMinutes > BATTERY_HEAT_CAP_MINUTES))
+    return `Heat for up to must be 5 to ${BATTERY_HEAT_CAP_MINUTES} minutes, or empty to let the car finish.`
+  const range = `between ${formatTempF(32, useF)} and ${formatTempF(100, useF)}`
+  if (s.targetF != null && (!Number.isFinite(s.targetF) || s.targetF < 32 || s.targetF > 100)) return `Stop at battery temperature must be ${range}.`
+  if (s.startBelowF != null && (!Number.isFinite(s.startBelowF) || s.startBelowF < 32 || s.startBelowF > 100)) return `Start only below must be ${range}.`
+  if (s.targetF != null && s.startBelowF != null && s.targetF < s.startBelowF) return "Stop at battery temperature can't be below the start-below temperature."
+  if (s.startBelowF != null && !sentryMate) return "Start only below a battery temperature needs Sentry Mate: set up its connection in Winter battery warm-up first."
+  return null
+}
+
+const BATTERY_HEAT_REASONS: Record<string, string> = {
+  "not-plugged-in": "not plugged in",
+  "plug-unknown": "no plug reading yet",
+  "not-in-park": "not in Park",
+  "no-temperature": "no live battery temperature",
+  "refused": "the car refused",
+  "retry": "retrying",
+  "missed": "didn't start in time",
+  "car-finished": "the car finished",
+  "time-limit": "time limit reached",
+  "safety-limit": "2-hour safety limit reached",
+  "target": "battery reached the target",
+  "already-warm": "battery already warm",
+  "stopped": "stopped",
+  "unplugged": "unplugged",
+}
+
+export function batteryHeatReasonText(reason: string | null | undefined): string {
+  return reason ? BATTERY_HEAT_REASONS[reason] ?? reason : ""
+}
+
+/** The schedule's status in a few words. */
+export function batteryHeatStatusText(status: BatteryHeatStatus, locale?: string): string {
+  const reason = batteryHeatReasonText(status.reason)
+  switch (status.state) {
+    case "heating": {
+      const since = status.since != null ? ` since ${formatUnixClock(status.since, locale)}` : ""
+      const until = status.until != null ? `, until ${formatUnixClock(status.until, locale)} at the latest` : ""
+      return `Heating${since}${until}`
+    }
+    case "waiting": {
+      const until = status.until != null ? ` (until ${formatUnixClock(status.until, locale)})` : ""
+      return `Waiting${reason ? `: ${reason}` : ""}${until}`
+    }
+    case "done": return `Done${reason ? `: ${reason}` : ""}`
+    case "error": {
+      const words = status.detail ?? status.error
+      return `Error${reason ? `: ${reason}` : ""}${words ? ` (${words})` : ""}`
+    }
+    default: return "Idle"
+  }
+}

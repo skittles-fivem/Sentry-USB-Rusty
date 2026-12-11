@@ -1077,6 +1077,7 @@ async fn tick(
                                 if let Some(cs) = c.charging_state {
                                     *last_charging_state = Some(TimedReading::now(cs));
                                 }
+                                note_manual_precon_status(c.manual_precon_status);
                                 any_ok = true;
                             }
                             Err(e) => warn!("parked-awake charge refresh failed: {e:#}"),
@@ -1406,6 +1407,7 @@ async fn tick(
                     if let Some(cs) = c.charging_state {
                         *last_charging_state = Some(TimedReading::now(cs));
                     }
+                    note_manual_precon_status(c.manual_precon_status);
                     true
                 }
                 Err(e) => {
@@ -1700,8 +1702,23 @@ fn write_gate_status_file(
     // Written whole and renamed into place: readers (the update gate, the
     // winter warm-up) must never see a truncated or half-written file.
     let tmp = format!("{GATE_STATUS_PATH}.tmp");
-    if std::fs::write(&tmp, gate_status_body(sentry, charging, shift, now)).is_ok() {
+    let manual_precon = *LAST_MANUAL_PRECON.lock().unwrap_or_else(|e| e.into_inner());
+    let body = gate_status_body(sentry, charging, shift, manual_precon.as_ref(), now);
+    if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, GATE_STATUS_PATH);
+    }
+}
+
+/// The last manual battery preconditioning status a charge read reported,
+/// held between reads like the other gate inputs. Charge reads run while the
+/// car is awake (it is, while it preconditions), so the battery heat
+/// schedules learn that the car ended preconditioning by itself (`Idle`)
+/// from reads the daemon makes anyway, never from a read of their own.
+static LAST_MANUAL_PRECON: std::sync::Mutex<Option<TimedReading<&'static str>>> = std::sync::Mutex::new(None);
+
+fn note_manual_precon_status(status: Option<&'static str>) {
+    if let Some(status) = status {
+        *LAST_MANUAL_PRECON.lock().unwrap_or_else(|e| e.into_inner()) = Some(TimedReading::now(status));
     }
 }
 
@@ -1709,6 +1726,7 @@ fn gate_status_body(
     sentry: Option<&TimedReading<sample::SentryMode>>,
     charging: Option<&TimedReading<sample::ChargingState>>,
     shift: Option<&TimedReading<sample::ShiftState>>,
+    manual_precon: Option<&TimedReading<&'static str>>,
     now: u64,
 ) -> String {
     let sentry_s = sentry
@@ -1742,8 +1760,13 @@ fn gate_status_body(
     let sentry_age = age_line("sentry_mode", sentry.map(|r| r.at));
     let charging_age = age_line("charging_state", charging.map(|r| r.at));
     let shift_age = age_line("shift_state", shift.map(|r| r.at));
+    // Only once a charge read has reported it; the age line says how old.
+    // Additive: readers that don't know these keys skip them.
+    let manual_precon_s = manual_precon
+        .map(|r| format!("manual_precon_status={}\nmanual_precon_status_age_s={}\n", r.value, r.at.elapsed().as_secs()))
+        .unwrap_or_default();
     format!(
-        "sentry_mode={sentry_s}\n{sentry_age}charging_state={charging_s}\n{charging_age}shift_state={shift_s}\n{shift_age}updated={now}\n"
+        "sentry_mode={sentry_s}\n{sentry_age}charging_state={charging_s}\n{charging_age}shift_state={shift_s}\n{shift_age}{manual_precon_s}updated={now}\n"
     )
 }
 
@@ -2228,7 +2251,7 @@ mod tests {
     fn gate_file_holds_the_last_gear_with_its_age() {
         // A tick without a drive poll still reports the held reading.
         let held = reading_aged(sample::ShiftState::Drive, Duration::from_secs(20));
-        let body = gate_status_body(None, None, Some(&held), 1_700_000_000);
+        let body = gate_status_body(None, None, Some(&held), None, 1_700_000_000);
         assert_eq!(
             body,
             "sentry_mode=unknown\ncharging_state=unknown\nshift_state=Drive\n\
@@ -2236,12 +2259,18 @@ mod tests {
         );
 
         let old = reading_aged(sample::ShiftState::Park, GATE_READING_MAX_AGE);
-        let body = gate_status_body(None, None, Some(&old), 1_700_000_000);
+        let body = gate_status_body(None, None, Some(&old), None, 1_700_000_000);
         assert!(body.contains("shift_state=Park\nshift_state_age_s=600\nshift_state_stale=true\n"), "{body}");
 
         // Only before any drive poll has reported a gear.
-        let body = gate_status_body(None, None, None, 1_700_000_000);
+        let body = gate_status_body(None, None, None, None, 1_700_000_000);
         assert!(body.contains("shift_state=absent\nupdated=1700000000\n"), "{body}");
+
+        // The manual battery preconditioning status, once a charge read
+        // reported it, with its age.
+        let precon = TimedReading { value: "Idle", at: Instant::now() - Duration::from_secs(42) };
+        let body = gate_status_body(None, None, None, Some(&precon), 1_700_000_000);
+        assert!(body.contains("shift_state=absent\nmanual_precon_status=Idle\nmanual_precon_status_age_s=42\nupdated=1700000000\n"), "{body}");
     }
 
     #[test]

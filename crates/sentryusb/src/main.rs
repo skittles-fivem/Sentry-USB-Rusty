@@ -246,6 +246,9 @@ async fn main() {
         // Warms a plugged-in car's battery in winter when the owner turned
         // it on (Settings, Winter precondition). Idle otherwise.
         sentryusb_api::winter_precondition::spawn();
+        // Battery heat schedules (Schedules page): heat only the battery at
+        // the owner's times while plugged in. Idle with none set.
+        sentryusb_api::battery_heat::spawn();
     }
 
     // Drive store (SQLite)

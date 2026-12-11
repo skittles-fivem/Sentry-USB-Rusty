@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Link } from "react-router-dom"
 import {
   AddIcon,
+  BatteryAndroidFrameBoltIcon,
   CachedIcon,
   DeleteIcon,
   DeviceThermostatIcon,
@@ -19,8 +20,17 @@ import { settingsHref } from "@/lib/settings/areas"
 import { useUnits } from "@/lib/units"
 import { cn } from "@/lib/utils"
 import {
+  BATTERY_HEAT_CAP_MINUTES,
+  DAY_KEYS,
   DAY_LABELS,
   EVERY_DAY,
+  WEEK_ORDER,
+  batteryHeatLimitText,
+  batteryHeatStatusText,
+  batteryHeatTimes,
+  splitDayTimes,
+  startOn,
+  validateBatteryHeat,
   WEEKDAYS,
   WEEKENDS,
   WINTER_DEFAULTS,
@@ -51,8 +61,11 @@ import {
   winterModeText,
   winterStateText,
   winterWindowText,
+  type BatteryHeatResponse,
+  type BatteryHeatSchedule,
   type CarLocation,
   type ChargeSchedule,
+  type DayKey,
   type PreconditionSchedule,
   type ScheduleKind,
   type SchedulesResponse,
@@ -72,6 +85,17 @@ const iconButton =
   "inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-100 disabled:opacity-40"
 
 type AnySchedule = ChargeSchedule | PreconditionSchedule
+
+/** The editor's types: the car's two, and the Pi's battery heat. */
+type EditorKind = ScheduleKind | "battery-heat"
+
+type Deleting =
+  | { kind: ScheduleKind; schedule: AnySchedule }
+  | { kind: "battery-heat"; schedule: BatteryHeatSchedule }
+
+function deleteTitle(d: Deleting): string {
+  return d.kind === "battery-heat" ? (d.schedule.name.trim() || "Battery heat") : scheduleTitle(d.kind, d.schedule.name)
+}
 
 async function readBody(res: Response): Promise<Record<string, unknown>> {
   try {
@@ -97,7 +121,8 @@ export default function Schedules() {
   const [list, setList] = useState<ListState>({ kind: "loading" })
   const [refreshing, setRefreshing] = useState(false)
   const [editor, setEditor] = useState<EditorTarget | null>(null)
-  const [deleting, setDeleting] = useState<{ kind: ScheduleKind; schedule: AnySchedule } | null>(null)
+  const [deleting, setDeleting] = useState<Deleting | null>(null)
+  const battery = useBatteryHeat()
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   // Only the newest load may write the list, so a slow earlier answer can't
@@ -157,16 +182,50 @@ export default function Schedules() {
     const { kind, schedule } = deleting
     setBusyKey(`${kind}-${schedule.id}`)
     setActionError(null)
+    const path = kind === "battery-heat" ? `/api/battery-heat/${schedule.id}` : `/api/schedules/${kind}/${schedule.id}`
     try {
-      const res = await fetch(`/api/schedules/${kind}/${schedule.id}`, { method: "DELETE" })
+      const res = await fetch(path, { method: "DELETE" })
       const body = await readBody(res)
       if (!res.ok || body.ok === false) setActionError(errorText(body, `Couldn't delete the schedule (${res.status}).`))
+      else if (kind === "battery-heat") battery.adopt(body as unknown as BatteryHeatResponse)
     } catch {
       setActionError("Couldn't reach the Pi. Try again.")
     }
     setBusyKey(null)
     setDeleting(null)
-    void load(false)
+    if (kind === "battery-heat") void battery.reload()
+    else void load(false)
+  }
+
+  /** A battery heat change: POST/DELETE to the Pi, then show what it says. */
+  async function batteryAction(key: string, path: string, init: RequestInit) {
+    setBusyKey(key)
+    setActionError(null)
+    try {
+      const res = await fetch(path, init)
+      const body = await readBody(res)
+      if (!res.ok || body.ok === false) setActionError(errorText(body, `That didn't work (${res.status}).`))
+      else battery.adopt(body as unknown as BatteryHeatResponse)
+    } catch {
+      setActionError("Couldn't reach the Pi. Try again.")
+    }
+    setBusyKey(null)
+  }
+
+  const saveBattery = async (schedule: BatteryHeatSchedule): Promise<string | null> => {
+    try {
+      const res = await fetch("/api/battery-heat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(schedule),
+      })
+      const body = await readBody(res)
+      if (!res.ok || body.ok === false) return errorText(body, `Couldn't save the schedule (${res.status}).`)
+      battery.adopt(body as unknown as BatteryHeatResponse)
+      return null
+    } catch {
+      return "Couldn't reach the Pi. Try again."
+    }
   }
 
   const data = list.kind === "ready" ? list.data : null
@@ -253,24 +312,43 @@ export default function Schedules() {
                 onDelete={() => setDeleting({ kind: "precondition", schedule: s })} />
             ))}
           </ScheduleSection>
-          <div>
-            <button type="button" className={cn(primaryButton, "inline-flex items-center gap-1.5")}
-              onClick={() => setEditor({ kind: null, schedule: null })}>
-              <AddIcon className="h-4 w-4" /> Add schedule
-            </button>
-          </div>
         </>
+      )}
+
+      <BatteryHeatSection
+        state={battery.state}
+        busyKey={busyKey}
+        onToggle={s => void batteryAction(`battery-heat-${s.id}`, "/api/battery-heat", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...s, enabled: !s.enabled }),
+        })}
+        onEdit={s => setEditor({ kind: "battery-heat", schedule: s })}
+        onDelete={s => setDeleting({ kind: "battery-heat", schedule: s })}
+        onRun={s => void batteryAction(`battery-heat-${s.id}`, `/api/battery-heat/${s.id}/run`, { method: "POST" })}
+        onStop={s => void batteryAction(`battery-heat-${s.id}`, `/api/battery-heat/${s.id}/stop`, { method: "POST" })}
+        onAdd={() => setEditor({ kind: "battery-heat-new", schedule: null })}
+      />
+
+      {(data || battery.state.kind === "ready") && (
+        <div>
+          <button type="button" className={cn(primaryButton, "inline-flex items-center gap-1.5")}
+            onClick={() => setEditor({ kind: null, schedule: null })}>
+            <AddIcon className="h-4 w-4" /> Add schedule
+          </button>
+        </div>
       )}
 
       <WinterCard />
 
-      {editor && data && (
+      {editor && (
         <ScheduleEditor
           target={editor}
           data={data}
+          carLoading={list.kind === "loading"}
+          battery={battery.state.kind === "ready" ? battery.state.data : null}
           onClose={() => setEditor(null)}
           onSave={save}
-          onSaved={() => { setEditor(null); void load(false) }}
+          onSaveBattery={saveBattery}
+          onSaved={kind => { setEditor(null); if (kind === "battery-heat") void battery.reload(); else void load(false) }}
         />
       )}
 
@@ -287,7 +365,7 @@ export default function Schedules() {
             </div>
           }>
           <p className="t-sm">
-            “{scheduleTitle(deleting.kind, deleting.schedule.name)}” will be removed from the car.
+            “{deleteTitle(deleting)}” will be removed from {deleting.kind === "battery-heat" ? "this Pi" : "the car"}.
           </p>
         </Modal>
       )}
@@ -346,11 +424,14 @@ function ScheduleRow({ kind, schedule, times, busy, onToggle, onEdit, onDelete }
 
 type EditorTarget =
   | { kind: null; schedule: null }
+  /** Adding, with Battery heat picked. */
+  | { kind: "battery-heat-new"; schedule: null }
   | { kind: "charge"; schedule: ChargeSchedule }
   | { kind: "precondition"; schedule: PreconditionSchedule }
+  | { kind: "battery-heat"; schedule: BatteryHeatSchedule }
 
 interface Draft {
-  kind: ScheduleKind
+  kind: EditorKind
   name: string
   days: number
   oneTime: boolean
@@ -364,14 +445,39 @@ interface Draft {
   longitude: string
   // Where the location came from, so the form can say it in words.
   where: "car" | "schedule" | "manual"
+  // Battery heat: one time for every day, or one per selected day.
+  sameTime: boolean
+  dayTimes: Record<DayKey, string>
+  // Typed text; "" means not set. Temperatures in the user's unit.
+  maxMinutes: string
+  targetText: string
+  belowText: string
 }
 
-function initialDraft(target: EditorTarget, car: CarLocation | null): Draft {
+function sameDayTimes(time: string): Record<DayKey, string> {
+  return Object.fromEntries(DAY_KEYS.map(k => [k, time])) as Record<DayKey, string>
+}
+
+function initialDraft(target: EditorTarget, car: CarLocation | null, useF: boolean): Draft {
   const base: Draft = {
-    kind: "charge", name: "", days: EVERY_DAY, oneTime: false, enabled: true,
+    kind: target.kind === "battery-heat-new" ? "battery-heat" : "charge", name: "", days: EVERY_DAY, oneTime: false, enabled: true,
     startEnabled: true, start: "23:00", endEnabled: false, end: "06:00", readyBy: "07:30",
     latitude: car ? String(car.latitude) : "", longitude: car ? String(car.longitude) : "",
     where: car ? "car" : "manual",
+    sameTime: true, dayTimes: sameDayTimes("06:00"), maxMinutes: "30", targetText: "", belowText: "",
+  }
+  if (target.kind === "battery-heat-new") return { ...base, start: "06:00" }
+  if (target.kind === "battery-heat") {
+    const b = target.schedule
+    const dayTimes = Object.fromEntries(DAY_KEYS.map((k, d) => [k, minutesToInput(startOn(b, d))])) as Record<DayKey, string>
+    const sameTime = b.oneTime || WEEK_ORDER.filter(d => dayOn(b.daysOfWeek, d)).every(d => startOn(b, d) === b.startTime)
+    return {
+      ...base, kind: "battery-heat", name: b.name, days: b.daysOfWeek, oneTime: b.oneTime, enabled: b.enabled,
+      start: minutesToInput(b.startTime), sameTime, dayTimes,
+      maxMinutes: b.maxMinutes == null ? "" : String(b.maxMinutes),
+      targetText: b.targetF == null ? "" : fToInput(b.targetF, useF),
+      belowText: b.startBelowF == null ? "" : fToInput(b.startBelowF, useF),
+    }
   }
   if (!target.schedule) return base
   const s = target.schedule
@@ -385,6 +491,33 @@ function initialDraft(target: EditorTarget, car: CarLocation | null): Draft {
     return { ...shared, startEnabled: c.startEnabled, start: minutesToInput(c.startTime), endEnabled: c.endEnabled, end: minutesToInput(c.endTime) }
   }
   return { ...shared, readyBy: minutesToInput(target.schedule.preconditionTime) }
+}
+
+/** A typed temperature, or null when empty; NaN when it isn't a number. */
+function optionalF(text: string, useF: boolean): number | null {
+  if (text.trim() === "") return null
+  return inputToF(text, useF) ?? Number.NaN
+}
+
+function draftToBatteryHeat(draft: Draft, id: number, useF: boolean): BatteryHeatSchedule {
+  // One time: the next start at this time, on any day. The picked days are
+  // still sent, so switching back to Weekly later brings them back.
+  const days = (draft.days & EVERY_DAY) || (draft.oneTime ? EVERY_DAY : 0)
+  const single = { startTime: inputToMinutes(draft.start) ?? -1, times: {} }
+  const split = () => {
+    const perDay: Partial<Record<DayKey, number>> = {}
+    for (const k of DAY_KEYS) perDay[k] = inputToMinutes(draft.dayTimes[k]) ?? -1
+    return splitDayTimes(days, perDay)
+  }
+  const { startTime, times } = draft.oneTime || draft.sameTime ? single : split()
+  const max = draft.maxMinutes.trim()
+  return {
+    id, name: draft.name.trim(), enabled: draft.enabled, daysOfWeek: days, oneTime: draft.oneTime,
+    startTime, times,
+    maxMinutes: max === "" ? null : Number(max),
+    targetF: optionalF(draft.targetText, useF),
+    startBelowF: optionalF(draft.belowText, useF),
+  }
 }
 
 function draftToSchedule(draft: Draft, id: number): AnySchedule {
@@ -404,25 +537,64 @@ function draftToSchedule(draft: Draft, id: number): AnySchedule {
   return { ...common, preconditionTime: inputToMinutes(draft.readyBy) ?? -1 }
 }
 
-function ScheduleEditor({ target, data, onClose, onSave, onSaved }: {
+function ScheduleEditor({ target, data, carLoading, battery, onClose, onSave, onSaveBattery, onSaved }: {
   target: EditorTarget
-  data: SchedulesResponse
+  /** The car's schedules, when they could be read. */
+  data: SchedulesResponse | null
+  /** The car's schedules are still being read. */
+  carLoading: boolean
+  battery: BatteryHeatResponse | null
   onClose: () => void
   onSave: (kind: ScheduleKind, schedule: AnySchedule) => Promise<string | null>
-  onSaved: () => void
+  onSaveBattery: (schedule: BatteryHeatSchedule) => Promise<string | null>
+  onSaved: (kind: EditorKind) => void
 }) {
-  const car = data.carLocation
-  const [draft, setDraft] = useState<Draft>(() => initialDraft(target, car))
+  const { tempF } = useUnits()
+  const car = data?.carLocation ?? null
+  const [draft, setDraft] = useState<Draft>(() => initialDraft(target, car, tempF))
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const adding = target.schedule === null
   const update = (patch: Partial<Draft>) => { setDraft(d => ({ ...d, ...patch })); setError(null) }
+  // Opened while the car's schedules were still loading: once they arrive,
+  // a new schedule's location is the car's, unless one was typed meanwhile.
+  const [seenCar, setSeenCar] = useState(car)
+  if (car !== seenCar) {
+    setSeenCar(car)
+    if (car && draft.where === "manual" && draft.latitude.trim() === "" && draft.longitude.trim() === "")
+      setDraft({ ...draft, where: "car", latitude: String(car.latitude), longitude: String(car.longitude) })
+  }
+  const isBattery = draft.kind === "battery-heat"
+  const unit = tempF ? "°F" : "°C"
+  const sentryMate = battery?.sentryMateConfigured ?? false
 
-  const count = draft.kind === "charge" ? data.charge.length : data.precondition.length
-  const max = draft.kind === "charge" ? data.maxCharge : data.maxPrecondition
+  const count = draft.kind === "charge" ? data?.charge.length ?? 0
+    : draft.kind === "precondition" ? data?.precondition.length ?? 0
+    : battery?.items.length ?? 0
+  const max = draft.kind === "charge" ? data?.maxCharge ?? null
+    : draft.kind === "precondition" ? data?.maxPrecondition ?? null
+    : battery?.maxSchedules ?? null
   const full = adding && max != null && count >= max
+  // The car's schedules couldn't be read (asleep, Bluetooth): only battery heat can be added.
+  const carUnavailable = !isBattery && data === null
 
   async function submit() {
+    if (draft.kind === "battery-heat") {
+      const schedule = draftToBatteryHeat(draft, target.schedule?.id ?? 0, tempF)
+      if (!draft.oneTime && !draft.sameTime && WEEK_ORDER.some(d => dayOn(schedule.daysOfWeek, d) && inputToMinutes(draft.dayTimes[DAY_KEYS[d]]) == null)) {
+        setError("Enter a start time for each day.")
+        return
+      }
+      if (draft.maxMinutes.trim() !== "" && !/^\d+$/.test(draft.maxMinutes.trim())) { setError("Heat for up to must be whole minutes."); return }
+      const invalid = validateBatteryHeat(schedule, sentryMate, tempF)
+      if (invalid) { setError(invalid); return }
+      setSaving(true)
+      const failure = await onSaveBattery(schedule)
+      setSaving(false)
+      if (failure) setError(failure)
+      else onSaved("battery-heat")
+      return
+    }
     const schedule = draftToSchedule(draft, target.schedule?.id ?? 0)
     const invalid = draft.kind === "charge"
       ? validateCharge(schedule as ChargeSchedule)
@@ -432,7 +604,7 @@ function ScheduleEditor({ target, data, onClose, onSave, onSaved }: {
     const failure = await onSave(draft.kind, schedule)
     setSaving(false)
     if (failure) setError(failure)
-    else onSaved()
+    else onSaved(draft.kind)
   }
 
   return (
@@ -440,7 +612,7 @@ function ScheduleEditor({ target, data, onClose, onSave, onSaved }: {
       footer={
         <div className="flex items-center justify-end gap-2">
           <button type="button" className={secondaryButton} onClick={onClose} disabled={saving}>Cancel</button>
-          <button type="button" className={primaryButton} onClick={() => void submit()} disabled={saving || full}>
+          <button type="button" className={primaryButton} onClick={() => void submit()} disabled={saving || full || carUnavailable}>
             {saving ? "Saving…" : "Save"}
           </button>
         </div>
@@ -448,18 +620,34 @@ function ScheduleEditor({ target, data, onClose, onSave, onSaved }: {
       <div className="space-y-4">
         {adding && (
           <Field label="Type">
-            <SegPicker<ScheduleKind>
+            <SegPicker<EditorKind>
               value={draft.kind}
-              onChange={kind => update({ kind })}
-              options={[{ value: "charge", label: "Charge" }, { value: "precondition", label: "Precondition" }]}
+              onChange={kind => update({ kind, ...(kind === "battery-heat" && draft.kind !== "battery-heat" ? { start: "06:00" } : {}) })}
+              options={[
+                { value: "charge", label: "Charge" },
+                { value: "precondition", label: "Precondition" },
+                { value: "battery-heat", label: "Battery heat (Pi)" },
+              ]}
             />
-            {full && <p className="t-xs mt-1 text-amber-300">The car already has {max} of these. Delete one first.</p>}
+            {full && <p className="t-xs mt-1 text-amber-300">
+              {isBattery ? `There are already ${max} battery heat schedules.` : `The car already has ${max} of these.`} Delete one first.
+            </p>}
+            {carUnavailable && (carLoading
+              ? <p className="t-xs mt-1 text-slate-400">Loading the car's schedules…</p>
+              : <p className="t-xs mt-1 text-amber-300">The car's schedules couldn't be read. Load them first to add one.</p>)}
           </Field>
+        )}
+
+        {isBattery && (
+          <p className="t-xs">
+            Heats only the battery using Tesla's battery preconditioning. Run by this Pi, not stored in the car. Only while
+            plugged in; stops if unplugged or shifted out of Park.
+          </p>
         )}
 
         <Field label="Name">
           <input type="text" className={inputClass} value={draft.name} maxLength={40}
-            placeholder={draft.kind === "charge" ? "Charge" : "Precondition"}
+            placeholder={draft.kind === "charge" ? "Charge" : draft.kind === "precondition" ? "Precondition" : "Battery heat"}
             onChange={e => update({ name: e.target.value })} aria-label="Name" />
         </Field>
 
@@ -477,7 +665,9 @@ function ScheduleEditor({ target, data, onClose, onSave, onSaved }: {
           </Field>
         )}
 
-        {draft.kind === "charge" ? (
+        {isBattery ? (
+          <BatteryHeatFields draft={draft} update={update} unit={unit} sentryMate={sentryMate} />
+        ) : draft.kind === "charge" ? (
           <div className="space-y-3">
             <TimeRow label="Start time" enabled={draft.startEnabled} value={draft.start}
               onEnabled={startEnabled => update({ startEnabled })} onValue={start => update({ start })} />
@@ -490,9 +680,9 @@ function ScheduleEditor({ target, data, onClose, onSave, onSaved }: {
               onChange={e => update({ readyBy: e.target.value })} />
           </Field>
         )}
-        <p className="t-xs -mt-2">Times are the car's local time.</p>
+        {!isBattery && <p className="t-xs -mt-2">Times are the car's local time.</p>}
 
-        <Field label="Location">
+        {!isBattery && <Field label="Location">
           {draft.where === "manual" ? (
             <div className="flex gap-2">
               <input type="number" inputMode="decimal" step="any" className={inputClass} placeholder="Latitude"
@@ -515,7 +705,7 @@ function ScheduleEditor({ target, data, onClose, onSave, onSaved }: {
               )}
             </div>
           )}
-        </Field>
+        </Field>}
 
         {error && <p className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">{error}</p>}
       </div>
@@ -579,6 +769,212 @@ function DayChips({ value, onChange, disabled }: { value: number; onChange: (mas
       </div>
     </>
   )
+}
+
+// ─── Battery heat ────────────────────────────────────────────────────────────
+
+function BatteryHeatFields({ draft, update, unit, sentryMate }: {
+  draft: Draft
+  update: (patch: Partial<Draft>) => void
+  unit: string
+  sentryMate: boolean
+}) {
+  const selected = WEEK_ORDER.filter(d => dayOn(draft.days, d))
+  const single = draft.oneTime || draft.sameTime
+  const temps = draft.targetText.trim() !== "" || draft.belowText.trim() !== ""
+  return (
+    <div className="space-y-3">
+      {!draft.oneTime && (
+        <Toggle label="Same time every day" checked={draft.sameTime}
+          onChange={sameTime => update(sameTime
+            // Back to one time: the first selected day's.
+            ? { sameTime, start: selected.length ? draft.dayTimes[DAY_KEYS[selected[0]]] : draft.start }
+            : { sameTime, dayTimes: sameDayTimes(draft.start) })} />
+      )}
+      {single ? (
+        <Field label="Start time">
+          <input type="time" className={cn(inputClass, "w-auto")} value={draft.start} aria-label="Start time"
+            onChange={e => update({ start: e.target.value })} />
+        </Field>
+      ) : (
+        <Field label="Start times">
+          {selected.length === 0 ? <p className="t-xs">Pick days above.</p> : (
+            <div className="grid gap-2 sm:grid-cols-2">
+              {selected.map(d => (
+                <label key={d} className="flex items-center gap-2">
+                  <span className="t-sm w-10">{DAY_LABELS[d]}</span>
+                  <input type="time" className={cn(inputClass, "w-auto")} aria-label={`${DAY_LABELS[d]} start time`}
+                    value={draft.dayTimes[DAY_KEYS[d]]}
+                    onChange={e => update({ dayTimes: { ...draft.dayTimes, [DAY_KEYS[d]]: e.target.value } })} />
+                </label>
+              ))}
+            </div>
+          )}
+        </Field>
+      )}
+      <p className="t-xs -mt-1">Times use the Pi's clock.</p>
+
+      <Field label="Heat for up to (minutes)">
+        <input type="number" inputMode="numeric" min={5} max={BATTERY_HEAT_CAP_MINUTES} className={cn(inputClass, "w-48")}
+          placeholder="Until the car finishes" aria-label="Heat for up to" value={draft.maxMinutes}
+          onChange={e => update({ maxMinutes: e.target.value })} />
+        <p className="t-xs mt-1">
+          5 to {BATTERY_HEAT_CAP_MINUTES} minutes. Leave it empty to let the car finish by itself; the Pi then stops it after
+          2 hours at the latest.
+        </p>
+      </Field>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label={`Start only below (${unit})`}>
+          <input type="number" inputMode="numeric" className={inputClass} placeholder="Any temperature" aria-label="Start only below"
+            value={draft.belowText} onChange={e => update({ belowText: e.target.value })} />
+        </Field>
+        <Field label={`Stop at battery temperature (${unit})`}>
+          <input type="number" inputMode="numeric" className={inputClass} placeholder="Optional" aria-label="Stop at battery temperature"
+            value={draft.targetText} onChange={e => update({ targetText: e.target.value })} />
+        </Field>
+      </div>
+      <p className={cn("t-xs", temps && !sentryMate && "text-amber-300")}>
+        Battery temperatures come from Sentry Mate, configured in Winter battery warm-up
+        {sentryMate ? "" : " (not set up yet)"}. Start only below heats only when a live reading shows the battery is colder
+        (already warm: skipped that day). The Pi never wakes the car just to read it.
+      </p>
+    </div>
+  )
+}
+
+type BatteryListState =
+  | { kind: "loading" }
+  | { kind: "ready"; data: BatteryHeatResponse }
+  | { kind: "error"; message: string }
+
+/** The Pi's battery heat schedules, polled while the page is on screen. */
+function useBatteryHeat() {
+  const [state, setState] = useState<BatteryListState>({ kind: "loading" })
+  // Only the newest answer may write the list.
+  const seq = useRef(0)
+
+  const adopt = useCallback((data: BatteryHeatResponse) => {
+    if (!Array.isArray(data.items)) return
+    seq.current++
+    setState({ kind: "ready", data })
+  }, [])
+
+  const reload = useCallback(async () => {
+    const mine = ++seq.current
+    const failed = (message: string) => setState(s => s.kind === "ready" ? s : { kind: "error", message })
+    try {
+      const res = await fetch("/api/battery-heat", { cache: "no-store" })
+      const body = await readBody(res)
+      if (mine !== seq.current) return
+      if (!res.ok || !Array.isArray(body.items)) { failed(errorText(body, `Couldn't load battery heat schedules (${res.status}).`)); return }
+      setState({ kind: "ready", data: body as unknown as BatteryHeatResponse })
+    } catch {
+      if (mine === seq.current) failed("Couldn't reach the Pi.")
+    }
+  }, [])
+
+  useEffect(() => {
+    const first = window.setTimeout(() => void reload(), 0)
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void reload()
+    }, POLL_MS)
+    const onVisible = () => { if (document.visibilityState === "visible") void reload() }
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      window.clearTimeout(first)
+      window.clearInterval(timer)
+      document.removeEventListener("visibilitychange", onVisible)
+    }
+  }, [reload])
+
+  return { state, reload, adopt }
+}
+
+function BatteryHeatSection({ state, busyKey, onToggle, onEdit, onDelete, onRun, onStop, onAdd }: {
+  state: BatteryListState
+  busyKey: string | null
+  onToggle: (s: BatteryHeatSchedule) => void
+  onEdit: (s: BatteryHeatSchedule) => void
+  onDelete: (s: BatteryHeatSchedule) => void
+  onRun: (s: BatteryHeatSchedule) => void
+  onStop: (s: BatteryHeatSchedule) => void
+  onAdd: () => void
+}) {
+  const { tempF } = useUnits()
+  const data = state.kind === "ready" ? state.data : null
+  return (
+    <section className="glass-card p-4">
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-200">
+          <BatteryAndroidFrameBoltIcon className="h-4 w-4 text-orange-400" />Battery heat schedules
+        </h2>
+        {data && <span className="t-xs">{data.items.length} of {data.maxSchedules}</span>}
+      </div>
+      <p className="t-xs mb-3">
+        Heats only the battery at set times, using Tesla's battery preconditioning. Run by this Pi, not stored in the car.
+      </p>
+      {state.kind === "loading" && <p className="t-sm text-slate-500">Loading…</p>}
+      {state.kind === "error" && <p className="t-sm text-red-300" role="alert">{state.message}</p>}
+      {data && data.items.length === 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="t-sm text-slate-500">No battery heat schedules.</p>
+          <button type="button" className={secondaryButton} onClick={onAdd}>
+            <AddIcon className="h-4 w-4" /> Add battery heat
+          </button>
+        </div>
+      )}
+      {data && data.items.length > 0 && (
+        <ul className="divide-y divide-white/5">
+          {data.items.map(({ schedule: s, status }) => {
+            const title = s.name.trim() || "Battery heat"
+            const busy = busyKey === `battery-heat-${s.id}`
+            const running = status.state === "heating" || status.state === "waiting" || (status.state === "error" && status.at == null)
+            const temps = [
+              s.startBelowF != null ? `below ${formatTempF(s.startBelowF, tempF)}` : null,
+              s.targetF != null ? `stop at ${formatTempF(s.targetF, tempF)}` : null,
+            ].filter(Boolean).join(" · ")
+            const next = !running && s.enabled && status.nextRun != null ? ` · Next ${formatNextRun(status.nextRun)}` : ""
+            return (
+              <li key={s.id} className="flex flex-wrap items-center gap-3 py-2.5">
+                <div className={cn("min-w-0 flex-1", !s.enabled && !running && "opacity-60")}>
+                  <div className="t-md truncate">{title}</div>
+                  <div className="t-xs mt-0.5">
+                    {daySummary(s.daysOfWeek, s.oneTime)} · {batteryHeatTimes(s)} · {batteryHeatLimitText(s.maxMinutes)}{temps ? ` · ${temps}` : ""}
+                  </div>
+                  <div className={cn("t-xs mt-0.5", status.state === "error" ? "text-red-300" : status.state === "heating" ? "text-orange-300" : "text-slate-400")}>
+                    {batteryHeatStatusText(status)}{next}
+                  </div>
+                </div>
+                {running ? (
+                  <button type="button" className={secondaryButton} disabled={busy} onClick={() => onStop(s)} aria-label={`Stop ${title}`}>
+                    Stop
+                  </button>
+                ) : (
+                  <button type="button" className={secondaryButton} disabled={busy} onClick={() => onRun(s)} aria-label={`Run ${title} now`}>
+                    Run now
+                  </button>
+                )}
+                <input type="checkbox" className="toggle-switch" checked={s.enabled} disabled={busy}
+                  aria-label={`${title} enabled`} onChange={() => onToggle(s)} />
+                <button type="button" className={iconButton} aria-label={`Edit ${title}`} onClick={() => onEdit(s)} disabled={busy}>
+                  <EditIcon className="h-4 w-4" />
+                </button>
+                <button type="button" className={iconButton} aria-label={`Delete ${title}`} onClick={() => onDelete(s)} disabled={busy}>
+                  <DeleteIcon className="h-4 w-4" />
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+/** "Mon 6:00 AM" for a unix moment. */
+function formatNextRun(unixSecs: number): string {
+  return new Date(unixSecs * 1000).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })
 }
 
 // ─── Winter warm-up ──────────────────────────────────────────────────────────

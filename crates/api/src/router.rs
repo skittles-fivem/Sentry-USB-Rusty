@@ -302,6 +302,15 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::winter_precondition::get).put(crate::winter_precondition::put),
         )
         .route("/api/winter-precondition/test", post(crate::winter_precondition::test))
+        // Battery-only heat at set times, run by the Pi (manual battery
+        // preconditioning), alongside the car's own schedules.
+        .route(
+            "/api/battery-heat",
+            get(crate::battery_heat::get).post(crate::battery_heat::save_schedule),
+        )
+        .route("/api/battery-heat/{id}", delete(crate::battery_heat::delete_schedule))
+        .route("/api/battery-heat/{id}/run", post(crate::battery_heat::run))
+        .route("/api/battery-heat/{id}/stop", post(crate::battery_heat::stop))
         .route("/api/charging/tags", get(crate::charging::list_charge_tags))
         .route(
             "/api/charging/home-sessions",

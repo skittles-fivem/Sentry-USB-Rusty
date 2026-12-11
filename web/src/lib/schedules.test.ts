@@ -3,6 +3,13 @@ import test from "node:test"
 
 import {
   WINTER_DEFAULTS,
+  batteryHeatLimitText,
+  batteryHeatReasonText,
+  batteryHeatStatusText,
+  batteryHeatTimes,
+  splitDayTimes,
+  startOn,
+  validateBatteryHeat,
   chargeTimes,
   daySummary,
   dayOn,
@@ -29,6 +36,7 @@ import {
   winterModeText,
   winterStateText,
   winterWindowText,
+  type BatteryHeatSchedule,
   type ChargeSchedule,
   type PreconditionSchedule,
   type WinterStatus,
@@ -230,4 +238,48 @@ test("new states, plug source and gear read in words", () => {
   assert.equal(gearText(base), null)
   assert.equal(gearText({ gear: "P", gearSource: "sentry-mate" }), "Park (Sentry Mate)")
   assert.equal(gearText({ gear: "D", gearSource: null }), "Drive")
+})
+
+test("battery heat times, limits and per-day splits", () => {
+  const s = { startTime: 360, times: { tue: 300, sat: 600 }, daysOfWeek: 62, oneTime: false }
+  assert.equal(batteryHeatTimes(s, "en-US"), "6:00 AM · Tue 5:00 AM")
+  assert.equal(batteryHeatTimes({ ...s, oneTime: true }, "en-US"), "6:00 AM")
+  assert.equal(startOn(s, 2), 300)
+  assert.equal(startOn(s, 1), 360)
+  assert.equal(batteryHeatLimitText(30), "up to 30 min")
+  assert.equal(batteryHeatLimitText(null), "until the car finishes")
+  // Monday's time leads; only differing days are kept, and only selected ones.
+  assert.deepEqual(splitDayTimes(62, { mon: 360, tue: 300, wed: 360, thu: 360, fri: 450, sat: 700, sun: 1 }), { startTime: 360, times: { tue: 300, fri: 450 } })
+  assert.deepEqual(splitDayTimes(65, { sat: 480, sun: 540 }), { startTime: 480, times: { sun: 540 } })
+})
+
+test("battery heat validation mirrors the Pi", () => {
+  const ok: BatteryHeatSchedule = { id: 0, name: "", enabled: true, daysOfWeek: 62, oneTime: false, startTime: 360, times: {}, maxMinutes: 30, targetF: null, startBelowF: null }
+  assert.equal(validateBatteryHeat(ok, false), null)
+  assert.equal(validateBatteryHeat({ ...ok, maxMinutes: null }, false), null)
+  assert.match(validateBatteryHeat({ ...ok, maxMinutes: 4 }, false) ?? "", /5 to 120/)
+  assert.match(validateBatteryHeat({ ...ok, maxMinutes: 121 }, false) ?? "", /5 to 120/)
+  assert.match(validateBatteryHeat({ ...ok, daysOfWeek: 0 }, false) ?? "", /Pick at least one day/)
+  assert.match(validateBatteryHeat({ ...ok, startTime: -1 }, false) ?? "", /start time/)
+  assert.match(validateBatteryHeat({ ...ok, times: { tue: -1 } }, false) ?? "", /start time for Tue/)
+  assert.match(validateBatteryHeat({ ...ok, targetF: 101 }, false) ?? "", /32°F and 100°F/)
+  assert.match(validateBatteryHeat({ ...ok, targetF: 101 }, false, false) ?? "", /between 0°C and 38°C/)
+  assert.match(validateBatteryHeat({ ...ok, startBelowF: 20 }, true, false) ?? "", /Start only below must be between 0°C and 38°C/)
+  assert.equal(validateBatteryHeat({ ...ok, targetF: 60 }, false), null)
+  assert.match(validateBatteryHeat({ ...ok, startBelowF: 50 }, false) ?? "", /needs Sentry Mate/)
+  assert.equal(validateBatteryHeat({ ...ok, startBelowF: 50 }, true), null)
+  assert.match(validateBatteryHeat({ ...ok, startBelowF: 50, targetF: 45 }, true) ?? "", /can't be below/)
+})
+
+test("battery heat status reads in words", () => {
+  assert.equal(batteryHeatStatusText({ state: "idle", nextRun: null, error: null }), "Idle")
+  assert.equal(batteryHeatStatusText({ state: "waiting", reason: "plug-unknown", nextRun: null, error: null }), "Waiting: no plug reading yet")
+  assert.equal(batteryHeatStatusText({ state: "done", reason: "car-finished", nextRun: null, error: null }), "Done: the car finished")
+  assert.equal(batteryHeatStatusText({ state: "done", reason: "already-warm", nextRun: null, error: null }), "Done: battery already warm")
+  assert.equal(
+    batteryHeatStatusText({ state: "error", reason: "refused", detail: "The car refused manual-precondition-start: not allowed", nextRun: null, error: null }),
+    "Error: the car refused (The car refused manual-precondition-start: not allowed)",
+  )
+  assert.equal(batteryHeatReasonText("safety-limit"), "2-hour safety limit reached")
+  assert.equal(batteryHeatReasonText(null), "")
 })

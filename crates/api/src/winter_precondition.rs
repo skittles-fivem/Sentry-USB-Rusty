@@ -32,6 +32,11 @@
 //! preconditioning would otherwise go on while driving and drain the
 //! battery). A failed stop is retried every minute.
 //!
+//! Battery heat schedules (`battery_heat`) use the same manual battery
+//! preconditioning. The two share it by the rule documented there: neither
+//! sends a second start while the other holds it, and an ordinary stop is
+//! only sent by the last one holding it (safety stops always go out).
+//!
 //! GET /api/winter-precondition   settings and live status
 //! PUT /api/winter-precondition   change some settings
 
@@ -366,7 +371,7 @@ impl Settings {
         window_occurrence(self.window_start, self.window_end, self.window_days, t)
     }
 
-    fn configured(&self) -> bool {
+    pub(crate) fn configured(&self) -> bool {
         self.mqtt_config().is_some()
     }
 
@@ -396,12 +401,12 @@ impl Settings {
 /// week (Sunday = 0) and minutes after midnight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LocalTime {
-    day: i32,
-    weekday: u8,
-    minute: u16,
+    pub(crate) day: i32,
+    pub(crate) weekday: u8,
+    pub(crate) minute: u16,
 }
 
-fn local_now() -> LocalTime {
+pub(crate) fn local_now() -> LocalTime {
     use chrono::{Datelike, Timelike};
     let now = chrono::Local::now();
     LocalTime {
@@ -521,7 +526,7 @@ fn apply_update(mut s: Settings, u: SettingsUpdate) -> Result<Settings, String> 
     Ok(s)
 }
 
-fn load_settings() -> Settings {
+pub(crate) fn load_settings() -> Settings {
     let path = sentryusb_config::find_config_path();
     match sentryusb_config::parse_file(path) {
         Ok((active, _)) => Settings::from_config(&active),
@@ -757,7 +762,7 @@ impl Readings {
     }
 }
 
-fn c_to_f(c: f64) -> f64 {
+pub(crate) fn c_to_f(c: f64) -> f64 {
     c * 9.0 / 5.0 + 32.0
 }
 
@@ -869,6 +874,56 @@ pub(crate) fn car_state(r: &Readings, can_live: bool, gate: Option<&str>, now_un
         }
     };
     CarState { plug, plug_source, gear }
+}
+
+/// What battery heat reads from here: the plug and gear the rules act on,
+/// and the coldest cell while CAN is live. Nothing here ever wakes the car.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LiveCar {
+    pub(crate) plug: Plug,
+    /// A current reading says R, N or D.
+    pub(crate) out_of_park: bool,
+    /// The coldest cell in °F, only while CAN frames are flowing.
+    pub(crate) coldest_f: Option<f64>,
+    /// A Sentry Mate broker is set up (in Winter battery warm-up).
+    pub(crate) sentry_mate: bool,
+}
+
+/// The live car as the warm-up sees it now. `gate` is the BLE gate file.
+pub(crate) fn live_car(gate: Option<&str>, now_unix: i64) -> LiveCar {
+    let now = mono_now();
+    let sentry_mate = SHARED.get().is_some_and(|s| lock(&s.settings).configured());
+    let rt = lock(runtime());
+    let can_live = rt.readings.can_live(now);
+    let car = car_state(&rt.readings, can_live, gate, now_unix);
+    LiveCar {
+        plug: car.plug,
+        out_of_park: car.out_of_park(),
+        coldest_f: rt.readings.min_c.filter(|_| can_live).map(c_to_f),
+        sentry_mate,
+    }
+}
+
+/// Whether the saved settings have a Sentry Mate broker. Reads the config.
+pub(crate) fn sentry_mate_configured() -> bool {
+    load_settings().configured()
+}
+
+/// Tell battery heat whether the warm-up holds manual battery
+/// preconditioning now (see the sharing rule in `battery_heat`).
+fn publish_manual_hold(c: &Control) {
+    crate::battery_heat::set_winter_holds_manual(c.heating.is_some_and(|h| h.method == Method::Manual));
+}
+
+/// The manual preconditioning command an action is, if any, for the
+/// sharing rule with battery heat.
+fn manual_command(action: Action) -> Option<crate::battery_heat::ManualCommand> {
+    use crate::battery_heat::ManualCommand;
+    match action {
+        Action::Start(Method::Manual) => Some(ManualCommand::Start),
+        Action::Stop { method: Method::Manual, why } => Some(ManualCommand::Stop { safety: why.is_safety() }),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1266,13 +1321,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Seconds on the Pi's monotonic clock. Wall time can jump when NTP first
 /// syncs after boot; the heating timers must not. It starts well above zero
 /// so heating state restored from before this process started still fits.
-fn mono_now() -> u64 {
+pub(crate) fn mono_now() -> u64 {
     const BASE: u64 = 10 * 365 * 24 * 3600;
     static START: OnceLock<Instant> = OnceLock::new();
     BASE + START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1406,7 +1461,7 @@ fn reconfigure(settings: Settings) {
 /// car's own "supported" / "allowed" flags: either way a "no" comes back as
 /// `car refused the command: <reason>`, which `command_error` maps to
 /// `Outcome::Refused` (so the 10-minute refused-start backoff applies).
-async fn run_command(verb: &str) -> Result<String, (Outcome, String)> {
+pub(crate) async fn run_command(verb: &str) -> Result<String, (Outcome, String)> {
     let timeout = if verb == Action::Start(Method::Manual).verb() {
         BLE_TIMEOUT_MANUAL_START
     } else {
@@ -1504,6 +1559,43 @@ async fn tick(shared: &Shared) {
         return;
     }
 
+    // Battery heat holds manual battery preconditioning too: a start would
+    // be a second one, and an ordinary stop would end its heating. Count
+    // the command as done without sending it (the sharing rule in
+    // `battery_heat`); safety stops always go out. The shared turn is held
+    // from this check until our own hold is published below (after the
+    // command), so the two features never both let go, or decide while the
+    // other's command is still on its way.
+    let _turn = match manual_command(action) {
+        Some(_) => Some(crate::battery_heat::manual_turn().await),
+        None => None,
+    };
+    if let Some(cmd) = manual_command(action) {
+        if !crate::battery_heat::manual_command_needed(cmd, crate::battery_heat::battery_heat_holds_manual()) {
+            tracing::info!("[winter-precondition] {} not sent: a battery heat schedule holds manual battery preconditioning", action.verb());
+            let mut rt = lock(runtime());
+            let was_heating = rt.control.heating.is_some();
+            record(&mut rt.control, action, Outcome::Ok, now, once_occurrence);
+            publish_manual_hold(&rt.control);
+            match &rt.control.heating {
+                Some(_) if !was_heating => rt.heating_since_unix = Some(unix_now()),
+                None => rt.heating_since_unix = None,
+                _ => {}
+            }
+            rt.state = Some(match action {
+                Action::Start(_) => State::Heating,
+                _ => state,
+            });
+            let saved = save_control(&rt.control, now, unix_now());
+            drop(rt);
+            write_saved(&saved);
+            if matches!(action, Action::Stop { .. }) {
+                shared.wake.notify_one();
+            }
+            return;
+        }
+    }
+
     if action.is_safety_stop() {
         tracing::warn!("[winter-precondition] {} while heating: sending {}", state.as_str(), action.verb());
     } else {
@@ -1522,6 +1614,7 @@ async fn tick(shared: &Shared) {
         rt.manual_precon_status_at = rt.manual_precon_status.as_ref().map(|_| unix_now());
     }
     record(&mut rt.control, action, outcome, now, once_occurrence);
+    publish_manual_hold(&rt.control);
     rt.last_action = Some(action.verb().to_string());
     rt.last_action_at = Some(unix_now());
     match &rt.control.heating {
@@ -1575,6 +1668,7 @@ pub fn spawn() {
         // Heating the last process started is still ours to stop.
         let mut rt = lock(runtime());
         rt.control = restore_control(&saved, mono_now(), unix_now());
+        publish_manual_hold(&rt.control);
         rt.heating_since_unix = saved.heating_since.filter(|_| rt.control.heating.is_some());
     }
     tokio::spawn(mqtt::run(rx, on_mqtt_event));
@@ -2950,6 +3044,33 @@ mod tests {
         // An older state file without it is fine.
         let old: SavedControl = serde_json::from_str(r#"{"heatingMethod":null}"#).unwrap();
         assert_eq!(restore_control(&old, 50, 1_700_000_900).once_done, None);
+    }
+
+    #[test]
+    fn only_manual_commands_fall_under_the_sharing_rule_with_battery_heat() {
+        use crate::battery_heat::ManualCommand;
+        assert_eq!(manual_command(Action::Start(Method::Manual)), Some(ManualCommand::Start));
+        assert_eq!(manual_command(Action::Start(Method::Climate)), None);
+        assert_eq!(manual_command(Action::Start(Method::Max)), None);
+        assert_eq!(manual_command(Action::Stop { method: Method::Manual, why: StopWhy::Target }), Some(ManualCommand::Stop { safety: false }));
+        assert_eq!(manual_command(Action::Stop { method: Method::Manual, why: StopWhy::Window }), Some(ManualCommand::Stop { safety: false }));
+        assert_eq!(manual_command(Action::Stop { method: Method::Manual, why: StopWhy::Unplugged }), Some(ManualCommand::Stop { safety: true }));
+        assert_eq!(manual_command(Action::Stop { method: Method::Manual, why: StopWhy::NotInPark }), Some(ManualCommand::Stop { safety: true }));
+        assert_eq!(manual_command(Action::Stop { method: Method::Climate, why: StopWhy::Target }), None);
+        assert_eq!(manual_command(Action::MarkDone(OCC)), None);
+        // With a battery heat run heating, Winter's start and ordinary stop
+        // aren't sent; its safety stop is.
+        let needed = |a| crate::battery_heat::manual_command_needed(manual_command(a).unwrap(), true);
+        assert!(!needed(Action::Start(Method::Manual)));
+        assert!(!needed(Action::Stop { method: Method::Manual, why: StopWhy::Target }));
+        assert!(needed(Action::Stop { method: Method::Manual, why: StopWhy::Unplugged }));
+        // A skipped start still records Winter as heating (shared), so its
+        // own target stop comes later; a skipped stop ends its heating.
+        let mut c = Control::default();
+        record(&mut c, Action::Start(Method::Manual), Outcome::Ok, 100, None);
+        assert!(c.heating.is_some_and(|h| h.method == Method::Manual));
+        record(&mut c, Action::Stop { method: Method::Manual, why: StopWhy::Target }, Outcome::Ok, 200, None);
+        assert!(c.heating.is_none());
     }
 
     #[test]

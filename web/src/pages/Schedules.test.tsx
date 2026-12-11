@@ -30,9 +30,22 @@ const SCHEDULES = {
   carLocation: { latitude: 45.5, longitude: -122.6 },
 }
 
+const BATTERY = {
+  items: [{
+    schedule: {
+      id: 1700000000, name: "Work", enabled: true, daysOfWeek: 62, oneTime: false, startTime: 360, times: { fri: 450 },
+      maxMinutes: 30, targetF: null, startBelowF: null,
+    },
+    status: { state: "idle", nextRun: null, error: null },
+  }],
+  maxSchedules: 20,
+  sentryMateConfigured: true,
+  coldestF: 50,
+}
+
 type Call = { path: string; method: string; body: unknown }
 
-async function mount(answer: (call: Call) => Response | undefined) {
+async function mount(answer: (call: Call) => Response | Promise<Response> | undefined) {
   const win = new Window({ url: "http://localhost/schedules" })
   const values = { window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true }
   const originals = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
@@ -46,6 +59,7 @@ async function mount(answer: (call: Call) => Response | undefined) {
     if (custom) return custom
     if (call.path.includes("/api/setup/config")) return Response.json({ TEMPERATURE_UNIT: "F" })
     if (call.path.includes("/api/winter-precondition")) return Response.json(WINTER)
+    if (call.path.startsWith("/api/battery-heat")) return Response.json({ ...BATTERY, ok: true })
     return Response.json(SCHEDULES)
   }
   const { createRoot } = await import("react-dom/client")
@@ -278,6 +292,237 @@ test("warm once target in Celsius", async () => {
     await act(async () => typeInto(page, target, "18"))
     await act(async () => page.button("Save")!.click())
     assert.deepEqual(page.calls.find(c => c.method === "PUT")?.body, { mode: "once", targetF: 64 })
+  } finally {
+    await page.cleanup()
+  }
+})
+
+/** Waits (briefly) for the battery heat list; its first fetch runs on a timer. */
+async function batteryLoaded(page: Awaited<ReturnType<typeof mount>>) {
+  for (let i = 0; i < 50 && !/Battery heat schedules\d|of 20/.test(page.container.textContent ?? ""); i++) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
+}
+
+function inDialog(page: Awaited<ReturnType<typeof mount>>) {
+  const dialog = page.win.document.querySelector('[role="dialog"]') as unknown as HTMLElement
+  const button = (text: string) => [...dialog.querySelectorAll("button")].find(b => b.textContent?.trim() === text) as HTMLButtonElement | undefined
+  const input = (label: string) => dialog.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)
+  return { dialog, button, input }
+}
+
+test("battery heat schedules list with status, toggle, run now and delete", async () => {
+  const page = await mount(() => undefined)
+  try {
+    await batteryLoaded(page)
+    const text = page.container.textContent ?? ""
+    assert.match(text, /Battery heat schedules/)
+    assert.match(text, /1 of 20/)
+    assert.match(text, /Weekdays · 6:00 AM · Fri 7:30 AM · up to 30 min/)
+    assert.match(text, /Idle/)
+    await act(async () => page.container.querySelector<HTMLInputElement>('[aria-label="Work enabled"]')!.click())
+    const toggle = page.calls.find(c => c.method === "POST" && c.path === "/api/battery-heat")
+    assert.deepEqual(toggle?.body, { ...BATTERY.items[0].schedule, enabled: false })
+    await act(async () => page.container.querySelector<HTMLButtonElement>('[aria-label="Run Work now"]')!.click())
+    assert.ok(page.calls.some(c => c.method === "POST" && c.path === "/api/battery-heat/1700000000/run"))
+    await act(async () => page.container.querySelector<HTMLButtonElement>('[aria-label="Delete Work"]')!.click())
+    assert.match(page.win.document.body.textContent ?? "", /“Work” will be removed from this Pi\./)
+    await act(async () => inDialog(page).button("Delete")!.click())
+    assert.ok(page.calls.some(c => c.method === "DELETE" && c.path === "/api/battery-heat/1700000000"))
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("a heating battery heat schedule offers Stop and says until when", async () => {
+  const heating = {
+    ...BATTERY,
+    items: [{ ...BATTERY.items[0], status: { state: "heating", since: 1_800_000_000, until: 1_800_001_800, nextRun: null, error: null } }],
+  }
+  const page = await mount(call => call.path.startsWith("/api/battery-heat") ? Response.json({ ...heating, ok: true }) : undefined)
+  try {
+    await batteryLoaded(page)
+    assert.match(page.container.textContent ?? "", /Heating since .*, until .* at the latest/)
+    assert.equal(page.container.querySelector('[aria-label="Run Work now"]'), null)
+    await act(async () => page.container.querySelector<HTMLButtonElement>('[aria-label="Stop Work"]')!.click())
+    assert.ok(page.calls.some(c => c.method === "POST" && c.path === "/api/battery-heat/1700000000/stop"))
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("the add modal's third type adds a battery heat schedule with per-day times and optional limits", async () => {
+  const page = await mount(() => undefined)
+  try {
+    await batteryLoaded(page)
+    await act(async () => page.button("Add schedule")!.click())
+    let d = inDialog(page)
+    assert.deepEqual([...d.dialog.querySelectorAll("button[aria-pressed]")].slice(0, 3).map(b => b.textContent), ["Charge", "Precondition", "Battery heat (Pi)"])
+    await act(async () => d.button("Battery heat (Pi)")!.click())
+    d = inDialog(page)
+    const text = d.dialog.textContent ?? ""
+    assert.match(text, /Heats only the battery using Tesla's battery preconditioning\. Run by this Pi, not stored in the car\. Only while plugged in; stops if unplugged or shifted out of Park\./)
+    assert.match(text, /2 hours at the latest/)
+    assert.match(text, /Sentry Mate, configured in Winter battery warm-up/)
+    assert.equal(d.input("Latitude"), null, "no location for the Pi's schedules")
+    await act(async () => typeInto(page, d.input("Name")!, "Work"))
+    await act(async () => d.button("Weekdays")!.click())
+    // One time per selected day.
+    const same = [...d.dialog.querySelectorAll("label")].find(l => l.textContent === "Same time every day")!
+    await act(async () => (page.win.document.getElementById(same.getAttribute("for")!) as unknown as HTMLInputElement).click())
+    assert.equal(d.input("Sat start time"), null)
+    assert.equal(d.input("Mon start time")!.value, "06:00")
+    await act(async () => typeInto(page, d.input("Tue start time")!, "05:15"))
+    await act(async () => typeInto(page, d.input("Heat for up to")!, ""))
+    await act(async () => typeInto(page, d.input("Stop at battery temperature")!, "60"))
+    await act(async () => d.button("Save")!.click())
+    const post = page.calls.find(c => c.method === "POST" && c.path === "/api/battery-heat")
+    assert.deepEqual(post?.body, {
+      id: 0, name: "Work", enabled: true, daysOfWeek: 62, oneTime: false, startTime: 360, times: { tue: 315 },
+      maxMinutes: null, targetF: 60, startBelowF: null,
+    })
+    assert.equal(page.win.document.querySelector('[role="dialog"]'), null, "closed after saving")
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("battery heat validation: minutes range, and start-below needs Sentry Mate", async () => {
+  const page = await mount(call => call.path.startsWith("/api/battery-heat") && call.method === "GET"
+    ? Response.json({ ...BATTERY, sentryMateConfigured: false }) : undefined)
+  try {
+    await batteryLoaded(page)
+    await act(async () => page.container.querySelector<HTMLButtonElement>('[aria-label="Edit Work"]')!.click())
+    const d = inDialog(page)
+    // Editing keeps the per-day time.
+    assert.equal(d.input("Fri start time")!.value, "07:30")
+    assert.equal(d.input("Heat for up to")!.value, "30")
+    await act(async () => typeInto(page, d.input("Heat for up to")!, "200"))
+    await act(async () => d.button("Save")!.click())
+    assert.match(d.dialog.textContent ?? "", /Heat for up to must be 5 to 120 minutes/)
+    await act(async () => typeInto(page, d.input("Heat for up to")!, "45"))
+    await act(async () => typeInto(page, d.input("Start only below")!, "50"))
+    await act(async () => d.button("Save")!.click())
+    assert.match(d.dialog.textContent ?? "", /needs Sentry Mate/)
+    assert.ok(!page.calls.some(c => c.method === "POST"))
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("battery heat can be added while the car's schedules can't be read", async () => {
+  const page = await mount(call => call.path.startsWith("/api/schedules")
+    ? Response.json({ error: "Bluetooth isn't paired." }, { status: 409 }) : undefined)
+  try {
+    await batteryLoaded(page)
+    await act(async () => page.button("Add schedule")!.click())
+    let d = inDialog(page)
+    assert.match(d.dialog.textContent ?? "", /Load them first/)
+    assert.equal(d.button("Save")!.disabled, true)
+    await act(async () => d.button("Battery heat (Pi)")!.click())
+    d = inDialog(page)
+    assert.equal(d.button("Save")!.disabled, false)
+    await act(async () => d.button("Save")!.click())
+    const post = page.calls.find(c => c.method === "POST")
+    assert.equal(post?.path, "/api/battery-heat")
+    assert.deepEqual(post?.body, {
+      id: 0, name: "", enabled: true, daysOfWeek: 127, oneTime: false, startTime: 360, times: {},
+      maxMinutes: 30, targetF: null, startBelowF: null,
+    })
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("battery heat temperatures in Celsius: saved in °F, shown and checked in °C", async () => {
+  const saved = {
+    ...BATTERY,
+    items: [{ ...BATTERY.items[0], schedule: { ...BATTERY.items[0].schedule, targetF: 50, startBelowF: 41 } }],
+  }
+  const page = await mount(call => {
+    if (call.path.includes("/api/setup/config")) return Response.json({ TEMPERATURE_UNIT: "C" })
+    if (call.path.startsWith("/api/battery-heat")) return Response.json({ ...saved, ok: true })
+    return undefined
+  })
+  try {
+    await batteryLoaded(page)
+    for (let i = 0; i < 50 && !/stop at 10°C/.test(page.container.textContent ?? ""); i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    }
+    assert.match(page.container.textContent ?? "", /below 5°C · stop at 10°C/)
+    await act(async () => page.container.querySelector<HTMLButtonElement>('[aria-label="Edit Work"]')!.click())
+    const d = inDialog(page)
+    assert.equal(d.input("Stop at battery temperature")!.value, "10")
+    assert.equal(d.input("Start only below")!.value, "5")
+    assert.match(d.dialog.textContent ?? "", /Stop at battery temperature \(°C\)/)
+    // Out of range: the limits in °C.
+    await act(async () => typeInto(page, d.input("Stop at battery temperature")!, "40"))
+    await act(async () => d.button("Save")!.click())
+    assert.match(d.dialog.textContent ?? "", /must be between 0°C and 38°C/)
+    await act(async () => typeInto(page, d.input("Start only below")!, "5"))
+    await act(async () => typeInto(page, d.input("Stop at battery temperature")!, "10"))
+    await act(async () => d.button("Save")!.click())
+    const post = page.calls.find(c => c.method === "POST" && c.path === "/api/battery-heat")
+    assert.equal((post?.body as { startBelowF: number }).startBelowF, 41)
+    assert.equal((post?.body as { targetF: number }).targetF, 50)
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("a one-time battery heat schedule keeps its days for switching back to Weekly", async () => {
+  const page = await mount(() => undefined)
+  try {
+    await batteryLoaded(page)
+    await act(async () => page.button("Add schedule")!.click())
+    let d = inDialog(page)
+    await act(async () => d.button("Battery heat (Pi)")!.click())
+    d = inDialog(page)
+    await act(async () => d.button("Weekdays")!.click())
+    await act(async () => d.button("One time")!.click())
+    await act(async () => d.button("Save")!.click())
+    const post = page.calls.find(c => c.method === "POST" && c.path === "/api/battery-heat")
+    assert.equal((post?.body as { daysOfWeek: number; oneTime: boolean }).daysOfWeek, 62)
+    assert.equal((post?.body as { oneTime: boolean }).oneTime, true)
+  } finally {
+    await page.cleanup()
+  }
+  // Editing a saved one-time schedule and switching to Weekly shows its days.
+  const once = { ...BATTERY, items: [{ ...BATTERY.items[0], schedule: { ...BATTERY.items[0].schedule, oneTime: true, times: {} } }] }
+  const edit = await mount(call => call.path.startsWith("/api/battery-heat") ? Response.json({ ...once, ok: true }) : undefined)
+  try {
+    await batteryLoaded(edit)
+    await act(async () => edit.container.querySelector<HTMLButtonElement>('[aria-label="Edit Work"]')!.click())
+    const d = inDialog(edit)
+    await act(async () => d.button("Weekly")!.click())
+    const pressed = [...d.dialog.querySelectorAll("button[aria-pressed='true']")].map(b => b.textContent)
+    assert.ok(!pressed.includes("Sun") && !pressed.includes("Sat"), `weekend not picked: ${pressed.join(",")}`)
+    assert.ok(pressed.includes("Mon") && pressed.includes("Fri"))
+  } finally {
+    await edit.cleanup()
+  }
+})
+
+test("Add schedule while the car's schedules load says so, then uses the car's location", async () => {
+  let release = () => {}
+  const loaded = new Promise<void>(resolve => { release = resolve })
+  const page = await mount(call => call.path === "/api/schedules"
+    ? loaded.then(() => Response.json(SCHEDULES)) : undefined)
+  try {
+    await batteryLoaded(page)
+    await act(async () => page.button("Add schedule")!.click())
+    let d = inDialog(page)
+    assert.match(d.dialog.textContent ?? "", /Loading the car's schedules…/)
+    assert.doesNotMatch(d.dialog.textContent ?? "", /couldn't be read/)
+    assert.equal(d.button("Save")!.disabled, true)
+    await act(async () => { release(); await loaded })
+    for (let i = 0; i < 50 && !/Car's current location/.test(inDialog(page).dialog.textContent ?? ""); i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    }
+    d = inDialog(page)
+    assert.match(d.dialog.textContent ?? "", /Car's current location/)
+    assert.equal(d.input("Latitude"), null)
+    assert.equal(d.button("Save")!.disabled, false)
   } finally {
     await page.cleanup()
   }

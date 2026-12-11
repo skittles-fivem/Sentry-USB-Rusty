@@ -416,6 +416,7 @@ pub async fn sample_charge_ble(session: &PersistentSession) -> Result<ChargeResu
         charging_state,
         meta,
         detail,
+        manual_precon_status: sentryusb_tesla_ble::responses::manual_precon_status_token(&charge),
     })
 }
 

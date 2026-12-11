@@ -208,6 +208,11 @@ pub struct ChargeResult {
     /// normal install is unaffected. Persistence + API/web surfacing is
     /// a follow-up once the decode is validated on real hardware.
     pub detail: ChargeDetail,
+    /// The car's manual battery preconditioning status (`Idle`, `Heating`,
+    /// `KeepHot`), when it reports one. Written to the gate file so the
+    /// battery heat schedules see the car end preconditioning by itself
+    /// without a read of their own.
+    pub manual_precon_status: Option<&'static str>,
 }
 
 /// Extra fields from the BLE `ChargeState` message that the car already
