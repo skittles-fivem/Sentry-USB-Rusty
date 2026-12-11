@@ -251,7 +251,7 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, panel, 
         <CameraGrid
           player={player}
           clipSets={clipSets}
-          cameras={shownCameras}
+          cameras={cameras}
           fit={fit}
           gap={GAP}
           triggeredCamera={triggeredCamera}
