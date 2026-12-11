@@ -7,6 +7,7 @@ import {
 import { LinkButton } from "@/components/settings/areas/system/parts"
 import { InstallFromFile } from "@/components/settings/areas/updates/InstallFromFile"
 import { UpdateSourceControl } from "@/components/settings/sections/UpdateSourceControl"
+import { SystemPackages } from "@/components/settings/areas/updates/SystemPackages"
 import { UpdateProgressModal } from "@/components/settings/areas/updates/UpdateProgressModal"
 import { useUpdates, type ReleaseInfo, type Updates } from "@/components/settings/areas/updates/useUpdates"
 import { InfoButton } from "@/components/ui/InfoButton"
@@ -168,6 +169,8 @@ export default function UpdatesArea() {
       <SettingsGroup title="Install from a file">
         <InstallFromFile />
       </SettingsGroup>
+
+      <SystemPackages />
 
       <SettingsGroup title="Update source">
         {/* Official, or a custom repository (owner or owner/name) whose
