@@ -173,7 +173,7 @@ export default function UpdatesArea() {
         {/* Official, or a custom repository (owner or owner/name) whose
             releases are test builds; writes REPO in sentryusb.conf. */}
         <SettingsBlock id="update-source">
-          <div className="settings-flat -mt-px"><UpdateSource updates={updates} /></div>
+          <UpdateSource updates={updates} />
         </SettingsBlock>
       </SettingsGroup>
 
