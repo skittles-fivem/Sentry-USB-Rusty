@@ -105,7 +105,7 @@ export function CloudStatusBar() {
             <CloudOffIcon className="h-4 w-4" />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="t-md">Connect SentryCloud</div>
+            <div className="t-md">Connect Sentry Cloud</div>
             <div className="t-xs">
               Encrypted upload of drive data. Enter your 6-digit code in Settings.
             </div>
@@ -122,7 +122,7 @@ export function CloudStatusBar() {
             }
           }}
           title="Hide — you can still connect from Settings"
-          aria-label="Hide SentryCloud"
+          aria-label="Hide Sentry Cloud"
           className="-mr-1 shrink-0 rounded-md p-1.5 text-slate-500 transition-colors hover:bg-white/5 hover:text-slate-300"
         >
           <CloseIcon className="h-4 w-4" />
@@ -198,7 +198,7 @@ export function CloudStatusBar() {
           <WarningIcon className="h-4 w-4" />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="t-md">SentryCloud — last upload failed</div>
+          <div className="t-md">Sentry Cloud — last upload failed</div>
           <div className="t-xs truncate">{status.lastUploadError}</div>
         </div>
         <ChevronRightIcon className="h-4 w-4 text-slate-600" />

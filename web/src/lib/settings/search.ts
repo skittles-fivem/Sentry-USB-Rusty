@@ -35,17 +35,21 @@ export function normalizeQuery(query: string): string {
 
 /**
  * The rows a query finds, by area, in the page's order: it is looked for in
- * the row's label and hint, its group and its area's name.
+ * the row's label, hint, group and keywords, or, when none of an area's
+ * rows match, in the area's name (which then finds all of them).
  */
 export function searchRows(areas: AreaRows[], query: string): AreaMatches[] {
   const needle = normalizeQuery(query)
   if (!needle) return []
   const matches: AreaMatches[] = []
   for (const { area, rows } of areas) {
-    const ids = rows
-      .filter((row) => [row.label, row.hint, row.group, AREA_NAMES[area], row.keywords]
+    let ids = rows
+      .filter((row) => [row.label, row.hint, row.group, row.keywords]
         .filter(Boolean).join(" ").toLowerCase().includes(needle))
       .map((row) => row.id)
+    // The area's name alone ("archive" in "Footage & Archive") would match
+    // every row in it; it counts only when nothing in the area matches.
+    if (!ids.length && AREA_NAMES[area].toLowerCase().includes(needle)) ids = rows.map((row) => row.id)
     if (ids.length) matches.push({ area, ids })
   }
   return matches

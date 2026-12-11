@@ -22,6 +22,7 @@ import {
   SettingsIcon,
 } from "@/components/icons"
 import { MobileNotificationsSection } from "@/components/settings/sections/MobileNotificationsSection"
+import { TabBar } from "@/components/ui/TabBar"
 import { cn } from "@/lib/utils"
 import { NotificationHistoryItem, type NotificationEvent } from "@/components/notifications/NotificationHistoryItem"
 
@@ -291,25 +292,22 @@ export default function Notifications() {
       </div>
 
       {/* Tab bar */}
-      <div className="tab-bar">
-        {TABS.map((tab) => (
-          <button
-            key={tab.id}
-            onClick={() => selectTab(tab.id)}
-            aria-pressed={activeTab === tab.id}
-            className={cn("tab-item flex items-center justify-center gap-2", activeTab === tab.id && "active")}
-          >
-            <tab.icon className="h-3.5 w-3.5 hidden sm:block" />
-            {tab.label}
-          </button>
-        ))}
-      </div>
+      <TabBar
+        label="Notifications sections"
+        tabs={TABS.map((tab) => tab.id)}
+        active={activeTab}
+        onSelect={selectTab}
+        renderLabel={(id) => {
+          const tab = TABS.find((t) => t.id === id)!
+          return <><tab.icon className="hidden h-3.5 w-3.5 sm:block" />{tab.label}</>
+        }}
+      />
 
       {/* ── History Tab ──────────────────────────────────────────────── */}
       {activeTab === "history" && (
         <div className="space-y-4">
           {/* Toolbar */}
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             {/* Filter */}
             <div className="flex items-center gap-2">
               <FilterAltIcon className="h-4 w-4 text-slate-500" />

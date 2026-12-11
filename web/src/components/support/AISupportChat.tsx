@@ -16,6 +16,7 @@ import {
   TaskIcon,
 } from "@/components/icons"
 import { cn, errorMessage } from "@/lib/utils"
+import { useAppDialog } from "@/components/ui/useAppDialog"
 import { AssistantMarkdown } from "./assistantMarkdown"
 import {
   isSupportConversationGone,
@@ -170,7 +171,7 @@ function mergeMessages(current: SupportMessage[], incoming: SupportMessage[]) {
 function displayTime(value: string) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ""
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
 }
 
 function formatBytes(bytes: number) {
@@ -194,6 +195,7 @@ export function AISupportChat({
   storageKey = DEFAULT_STORAGE_KEY,
 }: AISupportChatProps) {
   const navigate = useNavigate()
+  const { confirm: confirmDialog, dialog: confirmDialogElement } = useAppDialog()
   const normalizedStorageKey = storageKey ?? null
   const [initialStored] = useState(() => readStoredConversation(normalizedStorageKey))
   const [conversation, setConversation] = useState<SupportConversation | null>(() =>
@@ -393,9 +395,12 @@ export function AISupportChat({
 
   const startNewConversation = useCallback(async () => {
     if (!conversation) return
-    const confirmed = window.confirm(
-      "End and permanently delete this conversation from Sentry Six servers? Any diagnostics approved for this conversation will also be deleted. This cannot be undone.",
-    )
+    const confirmed = await confirmDialog({
+      title: "End this conversation?",
+      message: "It is permanently deleted from Sentry Six servers, along with any diagnostics approved for it. This cannot be undone.",
+      confirmLabel: "End and delete",
+      danger: true,
+    })
     if (!confirmed) return
 
     setError(null)
@@ -415,7 +420,7 @@ export function AISupportChat({
     } catch (err) {
       setError(errorMessage(err, "Could not end the conversation."))
     }
-  }, [conversation, normalizedStorageKey, transport])
+  }, [confirmDialog, conversation, normalizedStorageKey, transport])
 
   const deleteStaleConversation = useCallback(async () => {
     if (!conversation || deletingStaleConversation) return
@@ -574,7 +579,8 @@ export function AISupportChat({
       navigate(local.path)
       return
     }
-    if (!["setting", "operation"].includes(local.kind) || !local.confirmation || !window.confirm(local.confirmation)) return
+    if (!["setting", "operation"].includes(local.kind) || !local.confirmation) return
+    if (!(await confirmDialog({ title: "Apply this change?", message: local.confirmation, confirmLabel: "Apply" }))) return
 
     setUiActionStates((current) => ({ ...current, [key]: { phase: "working" } }))
     try {
@@ -608,7 +614,7 @@ export function AISupportChat({
         },
       }))
     }
-  }, [navigate])
+  }, [confirmDialog, navigate])
 
   const fileOperationInProgress = Object.values(fileDecisions).some(
     (state) => state.phase === "approving" || state.phase === "denying",
@@ -627,7 +633,7 @@ export function AISupportChat({
             <ContactSupportIcon className="h-5 w-5" />
           </div>
           <div className="min-w-0">
-            <h1 className="text-lg font-semibold text-slate-100">AI Support &amp; Help</h1>
+            <h1 className="text-2xl font-bold text-slate-100">AI Support &amp; Help</h1>
             <p className="text-xs text-slate-500">Product-specific help for Sentry USB Rusty</p>
           </div>
         </div>
@@ -728,21 +734,22 @@ export function AISupportChat({
                 </button>
               </div>
               <div className="mt-1.5 flex items-center justify-between gap-3 text-[10px] text-slate-500">
-                <span>Enter to send · Shift+Enter for a new line</span>
+                <span className="hidden [@media(hover:hover)]:inline">Enter to send · Shift+Enter for a new line</span>
                 <span className="t-num">{draft.length}/{MESSAGE_LIMIT}</span>
               </div>
             </div>
           </>
         )}
       </section>
+      {confirmDialogElement}
     </div>
   )
 }
 
 function DisclosureGate({ onAcknowledge }: { onAcknowledge: () => void }) {
   return (
-    <div className="flex min-h-full flex-1 items-center justify-center px-4 py-8" aria-label="AI support disclosure">
-      <div className="w-full max-w-md rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 text-center shadow-2xl shadow-black/20 sm:p-6">
+    <div className="flex min-h-0 flex-1 overflow-y-auto px-4 py-6" aria-label="AI support disclosure">
+      <div className="m-auto w-full max-w-md text-center">
         <span className="halo-amber mx-auto flex h-10 w-10 items-center justify-center rounded-xl">
           <GppMaybeIcon className="h-5 w-5" />
         </span>
@@ -791,8 +798,8 @@ function DisclosureRefreshGate({
   onForget: () => void
 }) {
   return (
-    <div className="flex min-h-full flex-1 items-center justify-center px-4 py-8" aria-label="AI support privacy update">
-      <div className="w-full max-w-md rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 text-center shadow-2xl shadow-black/20 sm:p-6">
+    <div className="flex min-h-0 flex-1 overflow-y-auto px-4 py-6" aria-label="AI support privacy update">
+      <div className="m-auto w-full max-w-md text-center">
         <span className="halo-amber mx-auto flex h-10 w-10 items-center justify-center rounded-xl">
           <GppMaybeIcon className="h-5 w-5" />
         </span>

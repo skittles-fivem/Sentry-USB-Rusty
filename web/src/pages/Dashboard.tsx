@@ -756,7 +756,7 @@ function SystemTile({
           value={
             <Link
               to="/settings?area=car"
-              className="text-blue-400 hover:text-blue-300"
+              className="text-slate-300 underline decoration-white/30 underline-offset-2 hover:text-slate-100"
             >
               Off
             </Link>
@@ -796,8 +796,11 @@ function NetworkTile({ status }: { status: PiStatus }) {
       <Row icon={<LanIcon className="h-3.5 w-3.5" />} label="Ethernet" sub={haveEth ? "Connected" : "Not connected"} />
       {haveEth && rates("ether")}
       {(haveWifi || haveEth) && (
-        <details className="text-xs text-slate-400">
-          <summary className="cursor-pointer py-2">Connection details</summary>
+        <details className="group text-xs text-slate-400">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 py-2 [&::-webkit-details-marker]:hidden">
+            <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90" />
+            Connection details
+          </summary>
           {adapters?.filter(adapter => adapter.connected).map(adapter => (
             <div key={adapter.device} className="py-1">
               <Row label={`Wi-Fi address (${adapter.device})`} value={adapter.ip || "Unavailable"} />
@@ -852,6 +855,14 @@ function StorageTile({
         { label: "Snapshots", size: breakdown.snapshots_size, color: "#6366f1" },
       ].filter((s) => s.size > 0)
     : []
+  // Whatever the categories don't cover (system files, other data) so the
+  // bar's length matches the used percentage in the header.
+  if (breakdown) {
+    const other =
+      breakdown.total_space - breakdown.free_space - segments.reduce((sum, s) => sum + s.size, 0)
+    if (segments.length > 0 && other > breakdown.total_space * 0.005)
+      segments.push({ label: "Other", size: other, color: "#64748b" })
+  }
 
   return (
     <StatusTile
@@ -867,8 +878,11 @@ function StorageTile({
           / {formatBytes(totalSpace)} · {usedPctStr} used
         </span>
       </div>
-      <details className="text-xs text-slate-400">
-        <summary className="cursor-pointer py-1">{status.storage_health?.message ?? "Storage managed automatically"}</summary>
+      <details className="group text-xs text-slate-400">
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 py-2 [&::-webkit-details-marker]:hidden">
+          <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90" />
+          {status.storage_health?.message || "Storage managed automatically"}
+        </summary>
         <p className="mt-1">Older snapshots are released when recording needs space. High usage is expected.</p>
       </details>
       {drive && <DriveHealthLine drive={drive} tool={tool} compact />}
@@ -1000,9 +1014,10 @@ function ActivityTile({ driveStats, archiveCycle, archiveProgress, processProgre
   const upload = formatThroughput(rates.reduce((sum, rate) => sum + (rate.bps ?? 0), 0), rateState)
   return (
     <section aria-label="Archive and library" className="glass-card p-4 sm:p-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="flex items-center gap-2 text-base font-semibold text-slate-100"><BoltIcon className="h-5 w-5 text-emerald-400" />{title}</h2>
-        {active && <Pill kind="accent"><LiveDot />{archiveProgress ? "Transfer" : processing ? "Processing" : showWork ? WORK_PILL[work!.phase] ?? "Working" : "Working"}</Pill>}
+      <div className="tile-header">
+        <span className="tile-icon halo-accent"><BoltIcon className="h-4 w-4" /></span>
+        <h2 className="tile-title">{title}</h2>
+        {active && <span className="tile-action"><Pill kind="accent"><LiveDot />{archiveProgress ? "Transfer" : processing ? "Processing" : showWork ? WORK_PILL[work!.phase] ?? "Working" : "Working"}</Pill></span>}
       </div>
       {active && (
         <div className="mt-4 space-y-3">

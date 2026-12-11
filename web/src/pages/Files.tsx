@@ -14,6 +14,7 @@ import {
 } from "@/components/icons"
 import { cn } from "@/lib/utils"
 import { SelectMenu } from "@/components/ui/SelectMenu"
+import { useAppDialog } from "@/components/ui/useAppDialog"
 import { responseError, uploadRelativePath } from "@/lib/file-upload"
 
 type SortOption =
@@ -95,6 +96,7 @@ export default function Files() {
   const uploadRef = useRef<HTMLInputElement>(null)
   const folderRef = useRef<HTMLInputElement>(null)
   const uploadMenuRef = useRef<HTMLDetailsElement>(null)
+  const dialogs = useAppDialog()
   const request = useRef(0)
   const controller = useRef<AbortController | null>(null)
   const locationRef = useRef("")
@@ -243,8 +245,15 @@ export default function Files() {
   )
 
   async function deleteSelected() {
-    if (busy || !selected.size || !confirm(`Permanently delete ${selected.size} selected item(s)?`))
-      return
+    if (busy || !selected.size) return
+    const count = selected.size
+    const ok = await dialogs.confirm({
+      title: `Delete ${count} ${count === 1 ? "item" : "items"}?`,
+      message: "The selected files and folders are deleted permanently.",
+      confirmLabel: "Delete permanently",
+      danger: true,
+    })
+    if (!ok) return
     const path = currentPath
     setBusy(true)
     setOperationError(null)
@@ -271,7 +280,7 @@ export default function Files() {
     setBusy(false)
   }
   async function newFolder() {
-    const name = prompt("Folder name:")?.trim()
+    const name = (await dialogs.prompt({ title: "New folder", label: "Folder name", confirmLabel: "Create" }))?.trim()
     if (!name) return
     if ([".", ".."].includes(name) || /[/\\\0]/.test(name)) {
       setOperationError("Enter a folder name without path separators.")
@@ -366,10 +375,15 @@ export default function Files() {
   }
   async function retryUpload(index: number, overwrite = false) {
     const item = uploads[index]
+    if (uploadBusy.current || !item) return
     if (
-      uploadBusy.current ||
-      !item ||
-      (overwrite && !confirm(`Replace ${item.fileName} in ${item.destination}?`))
+      overwrite &&
+      !(await dialogs.confirm({
+        title: `Replace ${item.fileName}?`,
+        message: `A file with this name already exists in ${item.destination}.`,
+        confirmLabel: "Replace",
+        danger: true,
+      }))
     )
       return
     uploadBusy.current = true
@@ -404,6 +418,7 @@ export default function Files() {
   const crumbs = currentPath.slice(base.length).split("/").filter(Boolean)
   return (
     <div className="flex min-h-[70vh] flex-col gap-4">
+      {dialogs.dialog}
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold text-slate-100">Files</h1>
         <div className="flex gap-2">
@@ -620,7 +635,8 @@ export default function Files() {
               <table className="w-full text-left text-sm">
                 <thead className="text-xs text-slate-400">
                   <tr>
-                    <th className="w-12 p-3">
+                    <th className="w-12 p-1.5">
+                      <label className="inline-flex cursor-pointer p-1.5">
                       <input
                         aria-label="Select all listed files"
                         type="checkbox"
@@ -631,6 +647,7 @@ export default function Files() {
                           )
                         }
                       />
+                      </label>
                     </th>
                     <th className="py-3">Name</th>
                     <th className="hidden p-3 text-right sm:table-cell">Modified</th>
@@ -646,13 +663,15 @@ export default function Files() {
                         selected.has(f.path) && "bg-emerald-500/10",
                       )}
                     >
-                      <td className="p-3">
+                      <td className="p-1.5">
+                        <label className="inline-flex cursor-pointer p-1.5">
                         <input
                           aria-label={`Select ${f.name}`}
                           type="checkbox"
                           checked={selected.has(f.path)}
                           onChange={() => toggle(f.path)}
                         />
+                        </label>
                       </td>
                       <td className="max-w-[50vw] py-3 pr-3">
                         <button

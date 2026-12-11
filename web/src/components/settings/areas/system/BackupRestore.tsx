@@ -209,7 +209,7 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
     <RowError>Restore failed. Please try again.</RowError>
   ) : restoring && source?.kind === "file" ? (
     <p role="status" className="flex items-center gap-1.5 text-xs text-slate-400">
-      <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> Restoring...
+      <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> Restoring…
     </p>
   ) : null
 
@@ -218,7 +218,7 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
       <SettingRow settingKey="backup_location" label="Keep backups on">
         <RowSegmented label="Keep backups on" value={location.value === "ssd" ? "ssd" : "archive"} disabled={!location.ready}
           onChange={(next) => { void location.set(next) }}
-          options={[{ value: "archive", label: "Archive Server" }, { value: "ssd", label: "Local SSD" }]} />
+          options={[{ value: "archive", label: "Archive server" }, { value: "ssd", label: "Local SSD" }]} />
       </SettingRow>
 
       <SettingRow id="backups" below={restoreFeedback}>
@@ -256,7 +256,7 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
         )}>
         <div className="flex flex-wrap gap-2">
           <RowButton kind="primary" onClick={() => { void backupNow() }} disabled={backupState === "loading"}>
-            {backupState === "loading" ? "Backing up..." : backupState === "success" ? "Done!" : backupState === "error" ? "Failed" : "Backup Now"}
+            {backupState === "loading" ? "Backing up…" : backupState === "success" ? "Backed up" : backupState === "error" ? "Failed" : "Back up now"}
           </RowButton>
           {hidden > 0 && (
             <RowButton onClick={() => setShowAll((value) => !value)}>{showAll ? "Show less" : `Show all (${backups.length})`}</RowButton>

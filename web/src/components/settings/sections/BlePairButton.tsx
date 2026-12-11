@@ -196,7 +196,7 @@ export function BlePairButton() {
       }
       if (statusRes?.status === "paired") {
         setBleState("paired")
-        setBleMsg("Paired — click to re-pair.")
+        setBleMsg("Paired.")
         return
       }
       if (!fetchedVin) {
@@ -686,9 +686,12 @@ export function BlePairButton() {
           for troubleshooting) shouldn't leak the VIN. The eye toggle
           reveals it; partial values (mid-edit) always show in full so
           typing isn't surprising. */}
-      <label className="flex flex-col gap-1">
-        <span className="t-xs text-slate-500">Tesla VIN (17 chars)</span>
-        <div className="relative">
+      <label className="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2">
+        <span className="min-w-[120px] flex-1">
+          <span className="t-md font-medium">Tesla VIN</span>
+          <span className="t-xs mt-px block text-[11.5px]">17 characters</span>
+        </span>
+        <div className="relative w-[190px] max-sm:w-full">
           <input
             type="text"
             value={
@@ -728,9 +731,12 @@ export function BlePairButton() {
         </div>
       </label>
 
-      <div className="rounded-lg border border-white/10 bg-white/[0.02] p-3">
-        <label className="flex items-center justify-between gap-3 text-xs text-slate-200">
-          <span>Pair as Driver key <span className="text-amber-400">(experimental)</span></span>
+      <div>
+        <label className="flex items-center justify-between gap-3">
+          <span className="t-md font-medium">
+            Pair as Driver key
+            <span className="ml-[7px] inline-block whitespace-nowrap rounded-[5px] border border-amber-400/30 px-[5px] py-px align-[1px] text-[9.5px] font-semibold uppercase leading-[1.45] tracking-[0.06em] text-amber-300">Experimental</span>
+          </span>
           <input
             type="checkbox"
             role="switch"
@@ -742,7 +748,7 @@ export function BlePairButton() {
           />
         </label>
         {driverKey && (
-          <p id="ble-driver-key-help" className="mt-2 text-xs leading-relaxed text-slate-400">
+          <p id="ble-driver-key-help" className="t-xs mt-1 text-[11.5px] leading-relaxed">
             Some vehicle functions may be restricted. Already paired? Remove the Sentry USB
             key from the car's Locks screen, then pair again as Driver.
           </p>

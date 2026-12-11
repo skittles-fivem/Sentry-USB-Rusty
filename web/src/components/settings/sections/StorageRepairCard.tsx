@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { preferencesChanged, readAllPreferences } from "@/lib/preferences"
 import {
-  BuildIcon,
   CheckCircleIcon,
   ErrorIcon,
   HardDriveIcon,
@@ -351,8 +350,9 @@ export function StorageRepairCard({ onRunSetup }: {
       icon={<HardDriveIcon className="h-3.5 w-3.5" />}
       halo={health?.state === "corrupt" || health?.state === "shut_down" ? "red" : "amber"}
       title="Repair Storage"
+      // The Health row above already says "Healthy"; only flag a problem here.
       badge={
-        meta && (
+        meta && health?.state !== "healthy" && (
           <span className={cn("rounded-md px-2 py-0.5 text-[10px] font-medium", meta.tone)}>
             {meta.label}
           </span>
@@ -366,25 +366,14 @@ export function StorageRepairCard({ onRunSetup }: {
         loss or update.
       </p>
 
+      {/* Device and filesystem are on the Health row above. */}
       {health && (
-        <div className="rounded-lg border border-white/5 bg-white/[0.02] px-3 py-2 text-[11px] text-slate-400">
-          <div className="flex justify-between gap-3">
-            <span>Device</span>
-            <span className="text-slate-300">{health.device || "not found"}</span>
-          </div>
-          <div className="flex justify-between gap-3">
-            <span>Filesystem</span>
-            <span className="text-slate-300">{health.fstype || "—"}</span>
-          </div>
-          <div className="flex justify-between gap-3">
-            <span>Mounted</span>
-            <span className="text-slate-300">{health.mounted ? "yes" : "no"}</span>
-          </div>
-          <div className="flex justify-between gap-3">
-            <span>cam_disk.bin</span>
-            <span className="text-slate-300">{health.cam_disk_present ? "present" : "missing"}</span>
-          </div>
-        </div>
+        <p className="t-xs">
+          {health.mounted ? "Mounted" : <span className="text-amber-300">Not mounted</span>}
+          {" · "}
+          cam_disk.bin{" "}
+          {health.cam_disk_present ? "present" : <span className="text-amber-300">missing</span>}
+        </p>
       )}
 
       {health && health.dmesg_errors.length > 0 && phase === "idle" && (
@@ -563,10 +552,9 @@ export function StorageRepairCard({ onRunSetup }: {
       <div className="space-y-3 border-t border-white/5 pt-3">
         <label className="flex cursor-pointer items-start justify-between gap-3">
           <div className="flex items-start gap-2">
-            <BuildIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-400" />
             <div>
-              <span className="text-xs font-medium text-slate-200">Auto repair at boot</span>
-              <span className="mt-0.5 block text-[10px] text-slate-500">
+              <span className="t-md font-medium">Auto repair at boot</span>
+              <span className="t-xs mt-px block text-[11.5px]">
                 If storage is corrupt after a power loss, run the
                 non-destructive repair automatically at boot and reboot when
                 it succeeds. You&apos;ll get a notification either way.
@@ -589,12 +577,11 @@ export function StorageRepairCard({ onRunSetup }: {
           )}
         >
           <div className="flex items-start gap-2">
-            <WarningIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" />
             <div>
-              <span className="text-xs font-medium text-slate-200">
-                Auto force fix (destructive)
+              <span className="t-md font-medium">
+                Auto force fix <span className="text-red-300">(destructive)</span>
               </span>
-              <span className="mt-0.5 block text-[10px] text-slate-500">
+              <span className="t-xs mt-px block text-[11.5px]">
                 If the safe repair fails, automatically run{" "}
                 <span className="font-mono">xfs_repair -L</span> and reboot.
                 It discards the pending XFS log, and the repair can then
@@ -613,7 +600,7 @@ export function StorageRepairCard({ onRunSetup }: {
         </label>
       </div>
 
-      <p className="text-[10px] leading-relaxed text-slate-500">
+      <p className="t-xs text-[11.5px] leading-relaxed">
         While repairing, the archive loop and the car-facing USB drive are
         stopped (the Tesla pauses recording). The web UI stays up. After a
         successful repair the Pi reboots by itself to reconnect the drive.

@@ -128,7 +128,7 @@ export function SizeRow({ settingKey, label, defaultVal, placeholder, warning, e
         onBlur={commit}
         onChange={(event) => setLocalVal(event.target.value.replace(/[^0-9]/g, ""))}
         className={rowInputClass({ bad: !!error, width: "small" })} />
-      <SelectMenu label={`${label} units`} value={unit} disabled={!setting.ready} onChange={(value) => changeUnit(value as Unit)}
+      <SelectMenu size="row" label={`${label} units`} value={unit} disabled={!setting.ready} onChange={(value) => changeUnit(value as Unit)}
         options={[{ value: "G", label: "GB" }, { value: "M", label: "MB" }]} />
     </SettingRow>
   )

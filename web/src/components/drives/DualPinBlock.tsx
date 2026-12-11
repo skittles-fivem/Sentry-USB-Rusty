@@ -63,7 +63,7 @@ function Row({ label, batteryPct, timestamp, labelClass }: RowProps) {
           </span>
         )}
         {batteryPct !== undefined && <span aria-hidden>·</span>}
-        <span>{formatRelativeTime(timestamp)}</span>
+        <span className="whitespace-nowrap">{formatRelativeTime(timestamp)}</span>
       </div>
     </div>
   )

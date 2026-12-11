@@ -38,11 +38,9 @@ export default function FootageArea() {
         <ArchiveDestination archive={archive} />
       </SettingsGroup>
 
-      <SettingsGroup title="Archive check">
+      <SettingsGroup title="Archive verification">
         {/* SHA-256 / basic check of archived clips, optional auto-delete. */}
-        <SettingsBlock id="archive-verify">
-          <div className="settings-flat -mt-px"><ArchiveVerifySection /></div>
-        </SettingsBlock>
+        <ArchiveVerifySection />
       </SettingsGroup>
 
       <SettingsGroup title="Drives the car sees">

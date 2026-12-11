@@ -94,17 +94,17 @@ const PASSWORD_ERROR = "WiFi Access Point password must be at least 8 characters
 
 test("the hotspot switch stages the wizard's keys and checks the password inline", async () => harness({}, {}, () => ({}), async (h) => {
   await h.render(createElement(HotspotRows))
-  assert.equal(h.switchFor("WiFi access point").checked, false)
+  assert.equal(h.switchFor("Wi-Fi access point").checked, false)
   assert.equal(h.container.querySelector('input[aria-label="Access point name"]'), null)
 
-  await act(async () => h.switchFor("WiFi access point").click())
+  await act(async () => h.switchFor("Wi-Fi access point").click())
   assert.equal(configDraft.getState().draft.AP_SSID, "SENTRYUSB WIFI")
   assert.ok(h.text().includes(PASSWORD_ERROR))
 
   await h.type(h.container.querySelector('input[aria-label="Access point password"]') as HTMLInputElement, "12345678")
   assert.ok(!h.text().includes(PASSWORD_ERROR))
 
-  await act(async () => h.switchFor("WiFi access point").click())
+  await act(async () => h.switchFor("Wi-Fi access point").click())
   const { draft } = configDraft.getState()
   assert.deepEqual([draft.AP_SSID, draft.AP_PASS, draft.AP_IP], ["", "", ""])
   assert.deepEqual(h.writes, [], "restart settings are staged, not saved")
@@ -173,6 +173,6 @@ test("the Network area draws its groups, and a ?travel=1 link is handled", async
   for (const text of ["Connection", "Hotspot", "Away Mode", "Sentry Cloud", "Device hostname", "Travel Mode"]) {
     assert.ok(h.text().includes(text), text)
   }
-  assert.equal(h.switchFor("WiFi access point").checked, true)
+  assert.equal(h.switchFor("Wi-Fi access point").checked, true)
   assert.ok(handled >= 1)
 }))

@@ -455,8 +455,10 @@ test("search finds rows by label, hint, group and area name, grouped by area", (
   assert.deepEqual(searchRows(areas, "bluetooth"), [{ area: "car", ids: ["TESLA_BLE_VIN", "pairing"] }], "by group")
   assert.deepEqual(searchRows(areas, " car "), [
     { area: "footage", ids: ["CAM_SIZE", "SNAPSHOT_INTERVAL"] },
-    { area: "car", ids: ["TESLA_BLE_VIN", "pairing"] },
-  ], "by area name, and by a word in a group title or hint, in the page's order")
+    { area: "car", ids: ["pairing"] },
+  ], "by a word in a group title, hint or keyword, in the page's order; the area name alone does not add every row")
+  assert.deepEqual(searchRows(areas, "display"), [{ area: "display", ids: ["TIME_ZONE"] }],
+    "an area's name finds all its rows when none of them match otherwise")
   assert.deepEqual(searchRows(areas, "key card"), [{ area: "car", ids: ["pairing"] }], "by keyword")
   assert.deepEqual(searchRows(areas, "nothing like this"), [])
 

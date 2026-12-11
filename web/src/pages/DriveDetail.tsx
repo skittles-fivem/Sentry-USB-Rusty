@@ -50,7 +50,7 @@ export default function DriveDetail() {
   const { drive, loading, error, saveTags } = useDriveDetail(id)
 
   return (
-    <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
+    <div className="w-full">
       <Link
         to="/drives"
         className="mb-4 inline-flex items-center gap-2 text-sm text-slate-400 hover:text-slate-200"
@@ -207,7 +207,7 @@ function DriveDetailContent({ drive, onSaveTags }: DriveDetailContentProps) {
   return (
     <>
       <div className="flex items-start justify-between gap-3">
-        <h1 className="text-2xl font-semibold text-slate-100 sm:text-3xl">
+        <h1 className="text-2xl font-bold text-slate-100">
           {drive.summon ? "Summon to" : "Drive to"} {title}
         </h1>
         {showTessieBadge && (

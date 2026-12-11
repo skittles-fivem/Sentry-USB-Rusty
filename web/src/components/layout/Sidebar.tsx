@@ -131,7 +131,8 @@ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
             >
               <span className="relative shrink-0">
                 <item.icon className="h-5 w-5" />
-                {showBadge && (
+                {/* The dot only stands in for the "Update" pill when the label is hidden. */}
+                {showBadge && collapsed && (
                   <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-amber-400" />
                 )}
               </span>
@@ -242,7 +243,7 @@ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
           title={collapsed ? "Logout" : undefined}
           aria-label={collapsed ? "Logout" : undefined}
           className={cn(
-            "mx-2 mb-1 flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-slate-600 transition-colors hover:bg-white/5 hover:text-slate-400",
+            "mx-2 mb-1 flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-slate-400 transition-colors hover:bg-white/5 hover:text-slate-200",
             collapsed && "justify-center"
           )}
         >
@@ -253,6 +254,7 @@ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
 
       <button
         onClick={onToggle}
+        aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
         className="absolute right-0 top-1/2 z-40 -translate-y-1/2 translate-x-1/2 flex h-6 w-6 items-center justify-center rounded-full border border-white/10 bg-slate-900 text-slate-500 shadow-lg transition-colors hover:bg-slate-800 hover:text-slate-300"
       >
         {collapsed ? <ChevronRightIcon className="h-3 w-3" /> : <ChevronLeftIcon className="h-3 w-3" />}

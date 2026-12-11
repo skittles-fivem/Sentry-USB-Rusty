@@ -60,6 +60,20 @@ export function fmtMoney(
   currency: string | null | undefined,
 ): string {
   if (amount == null) return "—"
+  // An ISO code from the rates editor ("USD", "EUR") formats as currency,
+  // not as a "USD4.50" prefix. Symbols ("$", "€") stay a plain prefix.
+  if (currency && /^[A-Z]{3}$/.test(currency)) {
+    try {
+      return new Intl.NumberFormat(undefined, {
+        style: "currency",
+        currency,
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }).format(amount)
+    } catch {
+      return `${amount.toFixed(2)} ${currency}`
+    }
+  }
   const sym = currency || "$"
   return `${sym}${amount.toFixed(2)}`
 }

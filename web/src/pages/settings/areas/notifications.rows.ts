@@ -11,6 +11,6 @@ export const rows: SearchRow[] = [
     id: serviceRowId(service), label: service.label, group: WHERE,
     keywords: `notification service provider ${service.fields.map((field) => field.label).join(" ")}`,
   })),
-  { id: "NOTIFICATION_TITLE", label: "Title", group: WHERE, keywords: "notification title name" },
+  { id: "NOTIFICATION_TITLE", label: "Title", hint: "Shown at the top of every notification", group: "Message", keywords: "notification title name" },
   ...EVENTS.map((event) => ({ id: event.key, label: event.label, group: WHAT, keywords: "event alert notify" })),
 ]

@@ -395,6 +395,59 @@ html[data-style="liquid"] .settings-flat .glass-card {
   outline-offset: 2px;
 }
 
+/* ── Checkbox ──────────────────────────────────────────────────── */
+/* Every plain checkbox (multi-select, acknowledgements) gets the same
+   dark box with an accent tick instead of the browser's white square.
+   In a layer so size utilities on the element still win. */
+@layer components {
+  input[type="checkbox"]:not(.toggle-switch) {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    display: inline-grid;
+    place-content: center;
+    flex-shrink: 0;
+    vertical-align: middle;
+    border-radius: 5px;
+    border: 1.5px solid rgba(255, 255, 255, 0.28);
+    background: rgba(255, 255, 255, 0.03);
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  input[type="checkbox"]:not(.toggle-switch)::before {
+    content: "";
+    width: 10px;
+    height: 10px;
+    background: #04110a;
+    clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+    transform: scale(0);
+    transition: transform 0.12s ease;
+  }
+  input[type="checkbox"]:not(.toggle-switch):checked::before {
+    transform: scale(1);
+  }
+  input[type="checkbox"]:not(.toggle-switch):hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--color-accent) 60%, transparent);
+  }
+  input[type="checkbox"]:not(.toggle-switch):focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--color-accent) 50%, transparent);
+    outline-offset: 2px;
+  }
+  input[type="checkbox"]:not(.toggle-switch):disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+}
+/* Outside the layer on purpose: the ticked colour must beat the bg-* and
+   border-* utilities that older checkboxes still carry (bg-white/5 etc.),
+   or a ticked box looks unticked. */
+input[type="checkbox"]:not(.toggle-switch):checked {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+}
+
 /* ── Tab bar ───────────────────────────────────────────────────── */
 .tab-bar {
   /* Outer corner radius. The active pill derives its radius from this so
@@ -801,12 +854,14 @@ html[data-style="liquid"] .settings-flat .glass-card {
 /* Tab bar — horizontal-scroll variant for mobile (6 tabs > 375px). */
 .tab-bar--scroll { overflow-x: auto; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; position: relative; scrollbar-width: none; }
 .tab-bar--scroll::-webkit-scrollbar { display: none; }
-.tab-bar--scroll .tab-item { flex: 0 0 auto; min-width: 92px; scroll-snap-align: start; }
 .tab-bar-wrap { position: relative; }
-.tab-bar-wrap::after {
-  content: ""; position: absolute; top: 1px; right: 1px; bottom: 1px; width: 28px;
-  pointer-events: none; border-radius: 0 11px 11px 0;
-  background: linear-gradient(to right, rgba(11,14,19,0), rgba(11,14,19,0.92));
+@media (max-width: 639px) {
+  .tab-bar--scroll .tab-item { flex: 0 0 auto; min-width: 92px; scroll-snap-align: start; }
+  .tab-bar-wrap::after {
+    content: ""; position: absolute; top: 1px; right: 1px; bottom: 1px; width: 28px;
+    pointer-events: none; border-radius: 0 11px 11px 0;
+    background: linear-gradient(to right, rgba(11,14,19,0), rgba(11,14,19,0.92));
+  }
 }
 
 /* Action chip — used in actions rail and elsewhere */

@@ -1,10 +1,10 @@
 import type { SearchRow } from "@/lib/settings/search"
 
 export const rows: SearchRow[] = [
-  { id: "wifi", label: "Wi-Fi", hint: "WiFi is configured during SD card imaging", group: "Connection", keywords: "wifi wireless ssid signal ip band channel adapter" },
+  { id: "wifi", label: "Wi-Fi", hint: "Wi-Fi is configured during SD card imaging", group: "Connection", keywords: "wifi wireless ssid signal ip band channel adapter" },
   { id: "ethernet", label: "Ethernet", group: "Connection", keywords: "lan wired link ip" },
   { id: "hostname", label: "Device hostname", group: "Connection", keywords: "hostname name local mdns sentryusb.local" },
-  { id: "hotspot", label: "WiFi access point", group: "Hotspot", keywords: "ap hotspot" },
+  { id: "hotspot", label: "Wi-Fi access point", group: "Hotspot", keywords: "ap hotspot" },
   { id: "hotspot-name", label: "Name", group: "Hotspot", keywords: "access point ssid" },
   { id: "hotspot-password", label: "Password", hint: "Must be at least 8 characters", group: "Hotspot", keywords: "access point" },
   { id: "hotspot-ip", label: "IP address", group: "Hotspot", keywords: "access point address" },

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import { SelectMenu } from "@/components/ui/SelectMenu"
 import {
   BoltIcon,
   DownloadIcon,
@@ -265,15 +266,15 @@ export default function ControlBar({
           </button>
         )}
 
-        <select
-          value={speed}
-          onChange={(e) => player.setSpeed(Number(e.target.value))}
-          className="rounded-lg border border-white/10 bg-transparent py-1 pl-1.5 pr-1 text-[11px] font-medium text-slate-300 outline-none hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-blue-400"
-          title="Playback speed"
-          aria-label="Playback speed"
-        >
-          {SPEEDS.map((s) => <option key={s} value={s} className="bg-slate-900">{s}x</option>)}
-        </select>
+<SelectMenu
+          label="Playback speed"
+          size="row"
+          align="end"
+          value={String(speed)}
+          onChange={(v) => player.setSpeed(Number(v))}
+          options={SPEEDS.map((s) => ({ value: String(s), label: `${s}x` }))}
+          className="border-white/10 bg-transparent px-1.5 text-[11px] font-medium text-slate-300"
+        />
 
         {cameraCount > 1 && (
           <button

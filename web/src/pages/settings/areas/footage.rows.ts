@@ -2,6 +2,7 @@ import type { SearchRow } from "@/lib/settings/search"
 
 const SAVED = "What gets saved"
 const WHERE = "Where it goes"
+const VERIFY = "Archive verification"
 const DRIVES = "Drives the car sees"
 const STORAGE = "Storage"
 const ADVANCED = "Advanced"
@@ -31,6 +32,12 @@ export const rows: SearchRow[] = [
   { id: "RCLONE_PATH", label: "Remote path", group: WHERE, keywords: "rclone" },
   { id: "rclone-server", label: "Archive server", hint: "For connectivity checks", group: WHERE, keywords: "rclone" },
   { id: "archive-test", label: "Test connection", group: WHERE, keywords: "find shares nfs smb rsync rclone" },
+
+  { id: "archive-verify", label: "Verify archived clips", hint: "Compare each clip on the archive server with the Pi’s copy (SHA-256)", group: VERIFY, keywords: "verify verification sha-256 sha256 checksum archive check" },
+  { id: "archive-verify-delete", label: "Delete snapshots once verified twice", group: VERIFY, keywords: "auto delete verified snapshots free space" },
+  { id: "archive-verify-mode", label: "Verification method", group: VERIFY, keywords: "quick basic checksum frames samples verify" },
+  { id: "archive-verify-parallel", label: "Clips checked at once", group: VERIFY, keywords: "parallel verify ARCHIVE_VERIFY_PARALLEL" },
+  { id: "archive-verify-trust", label: "Trust Sentry Manager's earlier conversions", group: VERIFY, keywords: "unconfirmed re-encoded conversions sentry manager verify" },
 
   { id: "CAM_SIZE", label: "Dashcam", group: DRIVES, keywords: "size teslacam drive" },
   { id: "MUSIC_SIZE", label: "Music", group: DRIVES, keywords: "size drive" },

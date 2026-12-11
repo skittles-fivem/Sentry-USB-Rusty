@@ -744,14 +744,14 @@ function TimeRow({ label, enabled, value, onEnabled, onValue }: {
 function DayChips({ value, onChange, disabled }: { value: number; onChange: (mask: number) => void; disabled?: boolean }) {
   return (
     <>
-      <div className="flex flex-wrap gap-1">
+      <div className="grid max-w-md grid-cols-7 gap-1">
         {DAY_LABELS.map((label, day) => {
           const on = dayOn(value, day)
           return (
             <button key={label} type="button" aria-pressed={on} disabled={disabled}
               onClick={() => onChange(toggleDay(value, day))}
               className={cn(
-                "min-w-[2.75rem] rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors disabled:opacity-50",
+                "min-w-0 rounded-lg border px-1 py-1.5 text-xs font-medium transition-colors disabled:opacity-50",
                 on ? "border-blue-500/40 bg-blue-500/10 text-blue-400" : "border-white/10 bg-white/[0.02] text-slate-400 hover:bg-white/[0.05]",
               )}>
               {label}
@@ -1299,7 +1299,7 @@ function WinterCard() {
           </div>
 
           {status && (
-            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-lg border border-white/5 bg-white/[0.02] p-3 text-sm">
+            <dl className="grid grid-cols-1 gap-x-4 gap-y-0.5 rounded-lg sm:grid-cols-[auto_1fr] sm:gap-y-1.5 [&>dd]:mb-1.5 sm:[&>dd]:mb-0 border border-white/5 bg-white/[0.02] p-3 text-sm">
               <dt className="text-slate-500">Status</dt>
               <dd className="text-slate-200">{winterStateText(status, tempF)}</dd>
               <dt className="text-slate-500">Mode</dt>

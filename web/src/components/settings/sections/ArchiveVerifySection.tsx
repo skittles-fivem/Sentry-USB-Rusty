@@ -1,15 +1,13 @@
 import { useEffect, useState } from "react"
-import { CloudIcon } from "@/components/icons"
-import { PrefCard } from "@/components/settings/PrefCard"
+import { RowSegmented } from "@/components/settings/rows/RowControls"
+import { RowError, RowSwitch, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { InfoButton } from "@/components/ui/InfoButton"
-import { SegPicker } from "@/components/ui/SegPicker"
-import { Toggle } from "@/components/ui/Toggle"
 
 type VerifyMode = "full" | "basic"
 
 const MODE_OPTIONS: { value: VerifyMode; label: string }[] = [
-  { value: "full", label: "Quick (checksums and samples)" },
-  { value: "basic", label: "Basic (size and frames)" },
+  { value: "full", label: "Quick" },
+  { value: "basic", label: "Basic" },
 ]
 
 const PARALLEL_OPTIONS = ["4", "8", "16", "32"] as const
@@ -28,8 +26,10 @@ interface ArchiveVerifySettings {
 }
 
 /** Settings for SHA-256 verification of archived clips and the optional
- *  auto-delete of snapshots verified twice. archiveloop reads both from
- *  sentryusb.conf at every archive cycle, so changes apply without a restart. */
+ *  auto-delete of snapshots verified twice, drawn as rows of the
+ *  "Archive verification" group. archiveloop reads both from
+ *  sentryusb.conf at every archive cycle, so changes apply without a restart.
+ *  Row ids match footage.rows.ts. */
 export function ArchiveVerifySection() {
   const [settings, setSettings] = useState<ArchiveVerifySettings | null>(null)
   const [saving, setSaving] = useState(false)
@@ -69,12 +69,15 @@ export function ArchiveVerifySection() {
   const noArchive = settings?.archive_system === "none"
   const mountedShare = settings?.archive_system === "cifs" || settings?.archive_system === "nfs"
   const mode: VerifyMode = settings?.mode === "basic" ? "basic" : "full"
+  const locked = !settings || saving || !settings.verify
   return (
-    <PrefCard
-      icon={<CloudIcon className="h-3.5 w-3.5" />}
-      halo="accent"
-      title="Archive verification"
-      help={
+    <>
+      <SettingRow
+        id="archive-verify"
+        label="Verify archived clips"
+        hint={noArchive ? "Set up an archive server to use verification." : "Compare each clip on the archive server with the Pi’s copy (SHA-256)."}
+        below={error && <RowError>{error}</RowError>}
+      >
         <InfoButton title="Archive verification">
           <p>
             After each archive, SentryUSB computes a SHA-256 checksum of every clip it sent, once from the
@@ -91,129 +94,128 @@ export function ArchiveVerifySection() {
             and otherwise the quick check; it doesn't download whole clips again.
           </p>
         </InfoButton>
-      }
-    >
-      {noArchive && <p className="t-xs">Set up an archive server to use verification.</p>}
-      <Toggle
-        checked={!!settings?.verify}
-        disabled={!settings || saving || noArchive}
-        onChange={(verify) => void save({ verify })}
-        label="Verify archived clips (SHA-256)"
-        sub="Compare each clip on the archive server with the Pi’s copy."
-      />
-      <Toggle
-        checked={!!settings?.auto_delete}
-        disabled={!settings || saving || noArchive || !settings.verify}
-        onChange={(auto_delete) => void save({ auto_delete })}
+        <RowSwitch
+          label="Verify archived clips"
+          checked={!!settings?.verify}
+          disabled={!settings || saving || noArchive}
+          onChange={(verify) => void save({ verify })}
+        />
+      </SettingRow>
+      <SettingRow
+        id="archive-verify-delete"
         label="Delete snapshots once verified twice"
-        sub="Frees space on the Pi after the archive server has every clip."
-        help={
-          <InfoButton title="Delete verified snapshots">
-            <p>
-              A snapshot is deleted from the Pi only when every clip in it has matched the archive server’s
-              copy twice, with the second check at least an hour after the first.
-            </p>
-            <ul className="list-disc space-y-2 pl-5">
-              <li>The newest snapshot is always kept.</li>
-              <li>
-                A snapshot holding any clip from a folder that isn’t archived is kept
-                {settings && !settings.recent_clips_archived ? " (Recent Clips aren’t archived on this device, so snapshots with them are kept)" : ""}.
-              </li>
-              <li>
-                Deleting waits for the snapshot lock, so it never runs while a snapshot is being taken, linked
-                or cleaned up, and each snapshot is re-checked just before it’s deleted.
-              </li>
-            </ul>
-            <p>This cannot be undone. The archive server then holds the only copy of that footage.</p>
-          </InfoButton>
-        }
-      />
+        hint="Frees space on the Pi after the archive server has every clip."
+      >
+        <InfoButton title="Delete verified snapshots">
+          <p>
+            A snapshot is deleted from the Pi only when every clip in it has matched the archive server’s
+            copy twice, with the second check at least an hour after the first.
+          </p>
+          <ul className="list-disc space-y-2 pl-5">
+            <li>The newest snapshot is always kept.</li>
+            <li>
+              A snapshot holding any clip from a folder that isn’t archived is kept
+              {settings && !settings.recent_clips_archived ? " (Recent Clips aren’t archived on this device, so snapshots with them are kept)" : ""}.
+            </li>
+            <li>
+              Deleting waits for the snapshot lock, so it never runs while a snapshot is being taken, linked
+              or cleaned up, and each snapshot is re-checked just before it’s deleted.
+            </li>
+          </ul>
+          <p>This cannot be undone. The archive server then holds the only copy of that footage.</p>
+        </InfoButton>
+        <RowSwitch
+          label="Delete snapshots once verified twice"
+          checked={!!settings?.auto_delete}
+          disabled={!settings || saving || noArchive || !settings.verify}
+          onChange={(auto_delete) => void save({ auto_delete })}
+        />
+      </SettingRow>
       {mountedShare && (
-        <div className="space-y-1.5">
-          <div className="flex items-center gap-1.5">
-            <p className="text-sm text-slate-200">Verification method</p>
-            <InfoButton title="Quick or basic verification">
-              <p>
-                <strong>Quick</strong> compares SHA-256 checksums when Sentry Manager's checksum record is on the share,
-                and reads nothing back. Clips without a record line yet wait for Sentry Manager, up to 24 hours, and
-                are then checked by the quick check: the clip's size, its frame index (the MP4 "moov" box, so frame
-                count and frame rate must match) and four 64 KB samples of the video, about 300 KB per clip. A
-                cut-off or truncated copy can't pass; damage confined to video between the samples can, and Sentry
-                Manager checks the clips it receives itself.
-              </p>
-              <p>
-                <strong>Basic</strong> compares each clip's size and its frame index on the Pi and on the server: the video
-                codec, the number of frames, the duration and the size of every frame. It reads the index only, usually
-                well under 100 KB per clip, so a clip takes well under a second to check. It doesn't wait for Sentry
-                Manager, and the Pi doesn't hash clips ahead of time. A clip Sentry Manager re-encoded passes when its
-                frame count and duration match the original, or when it has one frame more or fewer and the same
-                duration (Sentry Manager keeps the timing when the car's encoder skipped a frame).
-              </p>
-              <p>
-                A cut-off, missing or rewritten copy can't pass the basic check. Damage that leaves every frame's
-                size unchanged (bit rot inside the video) can, so a basic match is weaker than a checksum. Basic
-                matches count toward auto-delete like full ones.
-              </p>
-            </InfoButton>
-          </div>
-          <SegPicker<VerifyMode>
+        <SettingRow
+          id="archive-verify-mode"
+          label="Verification method"
+          hint={mode === "basic"
+            ? "Fastest: compares size and frames. Well under a second per clip."
+            : "SHA-256 from Sentry Manager's record when it's there, else size, frame index and video samples."}
+        >
+          <InfoButton title="Quick or basic verification">
+            <p>
+              <strong>Quick</strong> compares SHA-256 checksums when Sentry Manager's checksum record is on the share,
+              and reads nothing back. Clips without a record line yet wait for Sentry Manager, up to 24 hours, and
+              are then checked by the quick check: the clip's size, its frame index (the MP4 "moov" box, so frame
+              count and frame rate must match) and four 64 KB samples of the video, about 300 KB per clip. A
+              cut-off or truncated copy can't pass; damage confined to video between the samples can, and Sentry
+              Manager checks the clips it receives itself.
+            </p>
+            <p>
+              <strong>Basic</strong> compares each clip's size and its frame index on the Pi and on the server: the video
+              codec, the number of frames, the duration and the size of every frame. It reads the index only, usually
+              well under 100 KB per clip, so a clip takes well under a second to check. It doesn't wait for Sentry
+              Manager, and the Pi doesn't hash clips ahead of time. A clip Sentry Manager re-encoded passes when its
+              frame count and duration match the original, or when it has one frame more or fewer and the same
+              duration (Sentry Manager keeps the timing when the car's encoder skipped a frame).
+            </p>
+            <p>
+              A cut-off, missing or rewritten copy can't pass the basic check. Damage that leaves every frame's
+              size unchanged (bit rot inside the video) can, so a basic match is weaker than a checksum. Basic
+              matches count toward auto-delete like full ones.
+            </p>
+          </InfoButton>
+          <RowSegmented<VerifyMode>
+            label="Verification method"
             options={MODE_OPTIONS}
             value={mode}
             onChange={(next) => { if (next !== mode) void save({ mode: next }) }}
-            disabled={!settings || saving || !settings.verify}
+            disabled={locked}
           />
-          <p className="t-xs">
-            {mode === "basic"
-              ? "Fastest: compares size and frames. Well under a second per clip."
-              : "SHA-256 from Sentry Manager's record when it's there, else size, frame index and video samples."}
-          </p>
-        </div>
+        </SettingRow>
       )}
       {mountedShare && (
-        <div className="space-y-1.5">
-          <div className="flex items-center gap-1.5">
-            <p className="text-sm text-slate-200">Clips checked at once</p>
-            <InfoButton title="Clips checked at once">
-              <p>
-                Checking a clip is mostly waiting for the archive server to answer, so the Pi checks several clips at
-                the same time. More at once finishes sooner and uses more of the network and the server.
-              </p>
-              <p>
-                Lower it if the Pi or the archive server is sluggish while verification runs.
-              </p>
-              <p>Saved as ARCHIVE_VERIFY_PARALLEL in sentryusb.conf (1 to 32, default 32).</p>
-            </InfoButton>
-          </div>
-          <SegPicker<ParallelOption>
-            options={PARALLEL_OPTIONS.map((v) => ({ value: v, label: v }))}
-            value={String(settings?.parallel ?? 32) as ParallelOption}
-            onChange={(next) => { if (Number(next) !== settings?.parallel) void save({ parallel: Number(next) }) }}
-            disabled={!settings || saving || !settings.verify}
-          />
-        </div>
-      )}
-      <Toggle
-        checked={!!settings?.trust_unconfirmed}
-        disabled={!settings || saving || noArchive || !settings.verify}
-        onChange={(trust_unconfirmed) => void save({ trust_unconfirmed })}
-        label="Trust Sentry Manager's earlier conversions"
-        sub="Count clips it re-encoded before they could be checked as verified."
-        help={
-          <InfoButton title="Earlier conversions">
+        <SettingRow id="archive-verify-parallel" label="Clips checked at once">
+          <InfoButton title="Clips checked at once">
             <p>
-              Sentry Manager now records each original clip's SHA-256 before it re-encodes it, so the Pi can verify
-              converted clips by checksum. Clips it converted before that, without the Pi having checked them first,
-              can't be verified this way: the original is gone. They show as "unconfirmed", and snapshots holding them
-              are never deleted automatically.
+              Checking a clip is mostly waiting for the archive server to answer, so the Pi checks several clips at
+              the same time. More at once finishes sooner and uses more of the network and the server.
             </p>
             <p>
-              Turn this on to count those clips as verified, relying on Sentry Manager's own conversion checks for them.
-              It only affects clips already marked unconfirmed; new conversions are still checked by checksum.
+              Lower it if the Pi or the archive server is sluggish while verification runs.
             </p>
+            <p>Saved as ARCHIVE_VERIFY_PARALLEL in sentryusb.conf (1 to 32, default 32).</p>
           </InfoButton>
-        }
-      />
-      {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
-    </PrefCard>
+          <RowSegmented<ParallelOption>
+            label="Clips checked at once"
+            options={PARALLEL_OPTIONS.map((v) => ({ value: v, label: v }))}
+            value={String(settings?.parallel ?? 32)}
+            onChange={(next) => { if (Number(next) !== settings?.parallel) void save({ parallel: Number(next) }) }}
+            disabled={locked}
+          />
+        </SettingRow>
+      )}
+      <SettingRow
+        id="archive-verify-trust"
+        label="Trust Sentry Manager's earlier conversions"
+        hint="Count clips it re-encoded before they could be checked as verified."
+      >
+        <InfoButton title="Earlier conversions">
+          <p>
+            Sentry Manager now records each original clip's SHA-256 before it re-encodes it, so the Pi can verify
+            converted clips by checksum. Clips it converted before that, without the Pi having checked them first,
+            can't be verified this way: the original is gone. They show as "unconfirmed", and snapshots holding them
+            are never deleted automatically.
+          </p>
+          <p>
+            Turn this on to count those clips as verified, relying on Sentry Manager's own conversion checks for them.
+            It only affects clips already marked unconfirmed; new conversions are still checked by checksum.
+          </p>
+        </InfoButton>
+        <RowSwitch
+          label="Trust Sentry Manager's earlier conversions"
+          checked={!!settings?.trust_unconfirmed}
+          disabled={!settings || saving || noArchive || !settings.verify}
+          onChange={(trust_unconfirmed) => void save({ trust_unconfirmed })}
+        />
+      </SettingRow>
+    </>
   )
 }

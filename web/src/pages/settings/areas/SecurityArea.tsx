@@ -57,7 +57,7 @@ function PrivacyGroup() {
           </Modal>
         )}
       </SettingRow>
-      <SettingRow id="legal">
+      <SettingRow id="legal" label="Legal">
         <div className="flex flex-wrap justify-end gap-2">
           <a href="https://sentry-six.com/terms" target="_blank" rel="noopener noreferrer" className={LINK}>Terms of Service</a>
           <a href="https://sentry-six.com/privacy" target="_blank" rel="noopener noreferrer" className={LINK}>Privacy Policy</a>

@@ -32,8 +32,10 @@ test('switching to a test fork and back writes REPO and labels the source', asyn
   const root = createRoot(container)
   try {
     await act(async () => root.render(createElement(StrictMode, {}, createElement(UpdateSourceControl, { onChange: s => changes.push(s.repo) }))))
-    const [official, custom] = [...container.querySelectorAll('input[type="radio"]')] as unknown as HTMLInputElement[]
-    assert.equal(official.checked, true)
+    const choice = (text: string) => [...container.querySelectorAll('[aria-label="Update source"] button')]
+      .find(b => b.textContent === text) as unknown as HTMLButtonElement
+    const [official, custom] = [choice('Official'), choice('Custom repository')]
+    assert.equal(official.getAttribute('aria-pressed'), 'true')
     assert.ok(!container.textContent.includes('test builds'))
     await act(async () => custom.click())
     const input = container.querySelector('input[type="text"]') as unknown as HTMLInputElement

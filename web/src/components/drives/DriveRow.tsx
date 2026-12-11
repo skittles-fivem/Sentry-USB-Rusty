@@ -54,12 +54,13 @@ export function DriveRow({
         }
       }}
       className={cn(
-        "group relative flex cursor-pointer items-stretch gap-4 rounded-2xl border bg-white/[0.025] p-4 transition-all",
+        "group relative flex cursor-pointer flex-col gap-3 rounded-2xl sm:flex-row sm:items-stretch sm:gap-4 border bg-white/[0.025] p-4 transition-all",
         selected
           ? "border-emerald-400/40 bg-emerald-400/[0.05]"
           : "border-white/[0.06] hover:border-emerald-400/30 hover:bg-white/[0.04]",
       )}
     >
+      <div className="flex min-w-0 flex-1 items-stretch gap-4">
       {selectMode && (
         <div className="flex items-center pr-1">
           <span
@@ -99,9 +100,10 @@ export function DriveRow({
           }}
         />
       </div>
+      </div>
 
-      <div className="flex flex-col items-end justify-between gap-2">
-        <div className="flex flex-wrap items-center justify-end gap-1.5">
+      <div className="flex w-full flex-row items-end justify-between gap-2 sm:w-auto sm:flex-col">
+        <div className="flex min-w-0 flex-wrap items-center justify-start gap-1.5 sm:justify-end">
           <Chip>
             <SpeedIcon className="h-3.5 w-3.5" />
             {formatDistance(drive.distanceMi, drive.distanceKm, metric)}
@@ -133,7 +135,7 @@ export function DriveRow({
                 drive.safetyScore >= 90
                   ? "bg-emerald-400/15 text-emerald-200 ring-emerald-400/20"
                   : drive.safetyScore >= 70
-                    ? "bg-blue-400/15 text-blue-200 ring-blue-400/20"
+                    ? "bg-sky-400/15 text-sky-200 ring-sky-400/20"
                     : drive.safetyScore >= 40
                       ? "bg-amber-400/15 text-amber-200 ring-amber-400/20"
                       : "bg-red-400/15 text-red-200 ring-red-400/20"
@@ -144,7 +146,14 @@ export function DriveRow({
             </Chip>
           )}
         </div>
-        <div className="flex items-end gap-2">
+        {/* On phones a named tag pill sits above the map so the chips keep
+            room for two per line instead of stacking one per line. */}
+        <div
+          className={cn(
+            "flex shrink-0 gap-2 sm:flex-row sm:items-end",
+            drive.tags?.length ? "flex-col items-end" : "flex-row items-end",
+          )}
+        >
           <div
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => e.stopPropagation()}

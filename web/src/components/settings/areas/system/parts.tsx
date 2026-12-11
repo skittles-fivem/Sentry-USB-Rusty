@@ -33,7 +33,7 @@ export function Facts({ items }: { items: [string, ReactNode][] }) {
       {items.map(([label, value]) => (
         <div key={label} className="min-w-0 rounded-[9px] border border-white/[0.06] bg-white/[0.03] px-2.5 py-2">
           <small className="block text-[10.5px] uppercase tracking-[0.06em] text-slate-500">{label}</small>
-          <b className="block truncate text-[13px] font-semibold text-slate-200">{value}</b>
+          <b className="block break-words text-[13px] font-semibold text-slate-200">{value}</b>
         </div>
       ))}
     </div>

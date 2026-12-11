@@ -118,9 +118,8 @@ export function HomeLocationRow({ state, onSaved }: {
           onSaved={(next) => { onSaved(next); setEditing(false) }} />
       )}>
       {home && (
-        <span className="text-right text-sm text-slate-300">
-          {set ? "Set" : "Not set"}
-          {set && <small className="block text-[11px] text-slate-500">radius {Math.round(home.radiusM)} m</small>}
+        <span className="t-xs">
+          {set ? `Saved · ${Math.round(home.radiusM)} m radius` : "Not set"}
         </span>
       )}
       {!editing && <RowButton disabled={!state} onClick={() => setEditing(true)}>Edit on map</RowButton>}

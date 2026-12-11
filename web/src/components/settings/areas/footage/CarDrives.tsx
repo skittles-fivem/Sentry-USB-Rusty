@@ -75,7 +75,7 @@ function DataDriveRow() {
         {error && <RowError>{error}</RowError>}
         {wipes && <Callout tone="amber">WARNING: The selected drive will be wiped.</Callout>}
       </div>}>
-      <SelectMenu label="External data drive" value={value} disabled={!drive.ready} onChange={drive.set}
+      <SelectMenu size="row" label="External data drive" value={value} disabled={!drive.ready} onChange={drive.set}
         options={[
           { value: "", label: "None (use SD card)" },
           ...(value && !devices.some((device) => device.path === value) ? [{ value, label: `${value} (configured)` }] : []),

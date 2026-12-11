@@ -161,7 +161,7 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
             )}
           </button>
           {processMenuOpen && !(processing || backendProcessing) && (
-            <div className={`absolute right-0 z-50 mt-1 w-60 p-1.5 ${DROPDOWN_SURFACE}`}>
+            <div className={`absolute left-0 z-50 mt-1 w-60 p-1.5 sm:left-auto sm:right-0 ${DROPDOWN_SURFACE}`}>
               <MenuItem
                 icon={<PlayArrowIcon className="h-3.5 w-3.5 text-emerald-400" />}
                 title="Process new drives"

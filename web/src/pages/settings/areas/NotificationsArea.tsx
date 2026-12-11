@@ -19,9 +19,11 @@ export default function NotificationsArea() {
         </SettingRow>
         <SettingRow id="paired-phones" label="Paired phones" below={<PairedPhones />} />
         {SERVICES.map((service) => <ServiceRow key={service.id} service={service} />)}
-        <SettingRow settingKey="NOTIFICATION_TITLE" label="Title">
-          <CommitInput label="Title" value={title.value} placeholder="SentryUSB" disabled={!title.ready} className="w-52"
-            onCommit={(next) => title.set(next)} />
+      </SettingsGroup>
+      <SettingsGroup title="Message">
+        <SettingRow settingKey="NOTIFICATION_TITLE" label="Title" hint="Shown at the top of every notification">
+          <CommitInput label="Title" value={title.value} placeholder="SentryUSB" disabled={!title.ready}
+            className="row-input-wide w-[190px] max-sm:w-full" onCommit={(next) => title.set(next)} />
         </SettingRow>
       </SettingsGroup>
       <SettingsGroup title="What you hear about">

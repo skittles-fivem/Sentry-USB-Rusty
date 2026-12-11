@@ -38,8 +38,9 @@ export function formatBytes(bytes: number): string {
 
 export function formatTemp(milliCelsius: number, useFahrenheit = false): string {
   const celsius = milliCelsius / 1000
+  // Whole degrees with a space, like the Settings area summary ("126 °F").
   if (useFahrenheit) {
-    return ((celsius * 9) / 5 + 32).toFixed(1) + "°F"
+    return `${Math.round((celsius * 9) / 5 + 32)} °F`
   }
-  return celsius.toFixed(1) + "°C"
+  return `${Math.round(celsius)} °C`
 }

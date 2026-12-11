@@ -214,9 +214,9 @@ export default function Charging() {
     pageEnd={Math.min(safePage * PAGE_SIZE, visible.length)} total={visible.length} onChange={setPage} />
 
   return (
-    <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
+    <div className="w-full">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3 sm:mb-6">
-        <h1 className="text-2xl font-semibold text-slate-100 sm:text-3xl">
+        <h1 className="text-2xl font-bold text-slate-100">
           Charging
         </h1>
         <button type="button" onClick={() => void reload()} className="rounded-full border border-white/10 px-3 py-1.5 text-sm text-slate-300">Refresh</button>

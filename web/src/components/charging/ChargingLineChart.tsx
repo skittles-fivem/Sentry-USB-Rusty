@@ -54,7 +54,7 @@ function ChargingLineChart({
             tickLine={false}
             axisLine={false}
             tickMargin={4}
-            width={48}
+            width={unit.trim().length > 1 ? 60 : 48}
             domain={yDomain}
           />
           <Tooltip

@@ -153,7 +153,10 @@ export function InstallFromFile() {
               <UploadFileIcon className="h-4 w-4" />
             </span>
             <div className="min-w-0 flex-1">
-              <b className="block text-[13px] font-semibold text-slate-200">Drop an update .zip</b>
+              <b className="block text-[13px] font-semibold text-slate-200">
+                <span className="hidden [@media(pointer:fine)]:inline">Drop or choose an update .zip</span>
+                <span className="[@media(pointer:fine)]:hidden">Choose an update .zip</span>
+              </b>
               {upload && (
                 <div className="mt-1.5 flex items-center gap-2">
                   <div role="progressbar" aria-label="Upload" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}

@@ -58,7 +58,7 @@ test("the Car area draws its four groups from the Pi's settings", async () => {
     assert.doesNotMatch(text, /Set “While archiving” to Bluetooth too/)
     assert.doesNotMatch(text, /required/)
     assert.match(text, /Force ON now/)
-    assert.match(text, /Set\s*radius 150 m/)
+    assert.match(text, /Saved · 150 m radius/)
     assert.deepEqual(writes, [])
   } finally {
     await act(async () => root.unmount())

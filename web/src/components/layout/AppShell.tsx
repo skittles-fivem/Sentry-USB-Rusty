@@ -94,6 +94,7 @@ export function AppShell() {
               <HolidayLights />
               <button
                 onClick={() => setMobileNavOpen(true)}
+                aria-label="Open menu"
                 className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-slate-200"
               >
                 <MenuIcon className="h-5 w-5" />

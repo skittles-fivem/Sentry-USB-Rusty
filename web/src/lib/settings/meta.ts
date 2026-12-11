@@ -142,7 +142,7 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   // The Pi takes the new name when it is saved (apply_saved_hostname).
   SENTRYUSB_HOSTNAME: live("network", "Hostname"),
   // Read-only: the access point is on while AP_SSID is set.
-  _AP_ENABLED: setup("network", "WiFi access point", {
+  _AP_ENABLED: setup("network", "Wi-Fi access point", {
     derive: (data) => (data.AP_SSID ? "true" : "false"),
     values: ON_OFF,
   }),

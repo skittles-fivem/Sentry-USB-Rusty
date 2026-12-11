@@ -103,7 +103,7 @@ function TimeZoneRow() {
   const choose = (next: string) => zone.set(next === "auto" && !zone.saved ? "" : next)
   return (
     <SettingRow settingKey="TIME_ZONE" label="Time zone">
-      <SelectMenu label="Time zone" searchable searchPlaceholder="Search time zones…" value={value} disabled={!zone.ready}
+      <SelectMenu size="row" label="Time zone" searchable searchPlaceholder="Search time zones…" value={value} disabled={!zone.ready}
         onChange={choose}
         options={[
           ...(zone.value && !TIME_ZONES.includes(zone.value) ? [{ value: zone.value, label: `${zone.value} (configured)` }] : []),

@@ -133,7 +133,7 @@ export function ReviewStep({ data, setupAlreadyFinished }: StepProps) {
                     <span className={`font-mono text-xs ${locked ? "text-slate-600" : "text-slate-500"}`}>{field}</span>
                     <span className={`max-w-[200px] truncate text-right text-sm ${locked ? "text-slate-600" : "text-slate-300"}`}>
                       {formatReviewValue(field, data[field] ?? "", data)}
-                      {locked && <span className="ml-1 text-xs text-slate-700">(locked)</span>}
+                      {locked && <span className="ml-1 text-xs text-slate-500">(locked)</span>}
                     </span>
                   </div>
                 )
