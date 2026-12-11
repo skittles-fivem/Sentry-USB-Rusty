@@ -22,6 +22,7 @@
 //! reads and writes on the same disk always come first.
 
 pub mod disk_wear;
+pub mod smart_tool;
 
 use std::io::BufRead;
 use std::sync::{Mutex, OnceLock};

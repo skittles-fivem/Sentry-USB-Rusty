@@ -388,6 +388,11 @@ async fn main() {
     // No download can be in flight yet, so every export file left now is a crash leftover.
     sentryusb_api::drives_handler::remove_leftover_exports();
     let keep_awake = sentryusb_api::keep_awake::KeepAwakeManager::new(is_busy);
+    if !args.dev {
+        // Installs smartmontools for the drive health percentage on a Pi
+        // set up before setup did, asking the car to stay awake meanwhile.
+        sentryusb_api::storage_health::smart_tool::spawn(keep_awake.clone());
+    }
     phase!("processor_keepawake_initialized");
 
     // SentryCloud upload pipeline. Background tasks pull pending routes

@@ -14,6 +14,16 @@ use crate::router::AppState;
 
 static SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// For background jobs that must stay out of setup's way: `(finished,
+/// running)`. Running is a run started from the web UI, or one started
+/// elsewhere (CLI, first boot, continuing after its own restart) that
+/// hasn't finished, as `get_setup_status` reports it.
+pub(crate) fn background_view() -> std::io::Result<(bool, bool)> {
+    let finished = setup_finished_checked()?;
+    let running = SETUP_RUNNING.load(Ordering::Relaxed) || (!finished && is_setup_started());
+    Ok((finished, running))
+}
+
 const SETUP_FINISHED_PATHS: &[&str] = &[
     "/sentryusb/SENTRYUSB_SETUP_FINISHED",
     "/boot/firmware/SENTRYUSB_SETUP_FINISHED",

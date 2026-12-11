@@ -44,7 +44,49 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 /// footage space, and what they say is pending is out of date by then.
 const CHECK_KEPT: i64 = 24 * 60 * 60;
 
+/// One apt run at a time: a Settings > Updates check or install, or the
+/// background install of a package Sentry USB needs (see [`Busy`]).
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Set while the busy flag is held by a background install, so a check
+/// or install from Settings can say what it is waiting for.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+
+/// Holds the apt busy flag that the Settings > Updates check and install
+/// also take, so a background install and those never run apt together.
+/// Released when dropped.
+pub(crate) struct Busy(());
+
+impl Busy {
+    /// None while a check or an install (from Settings or another
+    /// background install) is running.
+    pub(crate) fn try_take_for_background() -> Option<Busy> {
+        if RUNNING.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        BACKGROUND.store(true, Ordering::SeqCst);
+        Some(Busy(()))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BACKGROUND.store(false, Ordering::SeqCst);
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Whether any apt run (check, install or background install) is going on.
+pub(crate) fn busy() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
+fn busy_message() -> &'static str {
+    if BACKGROUND.load(Ordering::SeqCst) {
+        "Sentry USB is installing smartmontools (drive health). Try again in a few minutes."
+    } else {
+        "A check or an install is already running."
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Pending {
@@ -133,17 +175,23 @@ pub fn parse_simulation(output: &str) -> Vec<Pending> {
     out
 }
 
-fn apt_dirs() -> Vec<String> {
+/// apt's lists and download cache under `dir` (on the footage partition).
+fn apt_dirs_in(dir: &str) -> Vec<String> {
     vec![
-        format!("-oDir::State::lists={WORK_DIR}/lists"),
-        format!("-oDir::Cache={WORK_DIR}/cache"),
-        format!("-oDir::Cache::archives={WORK_DIR}/cache/archives"),
+        format!("-oDir::State::lists={dir}/lists"),
+        format!("-oDir::Cache={dir}/cache"),
+        format!("-oDir::Cache::archives={dir}/cache/archives"),
     ]
 }
 
 fn apt_command(args: &[String]) -> tokio::process::Command {
+    apt_command_in(WORK_DIR, args)
+}
+
+/// `apt-get` with its lists and downloads under `dir`, non-interactive.
+pub(crate) fn apt_command_in(dir: &str, args: &[String]) -> tokio::process::Command {
     let mut c = tokio::process::Command::new("apt-get");
-    c.args(apt_dirs()).args(args);
+    c.args(apt_dirs_in(dir)).args(args);
     c.env("DEBIAN_FRONTEND", "noninteractive")
         .env("APT_LISTCHANGES_FRONTEND", "none")
         .env("NEEDRESTART_MODE", "l")
@@ -151,15 +199,28 @@ fn apt_command(args: &[String]) -> tokio::process::Command {
     c
 }
 
-fn apt_available() -> bool {
+pub(crate) fn apt_available() -> bool {
     std::path::Path::new("/usr/bin/apt-get").exists() && std::path::Path::new("/backingfiles").is_dir()
 }
 
 /// Runs a command to its end, appending its output to the install log and
 /// handing each line to `on_line`.
-async fn run_logged(mut cmd: tokio::process::Command, timeout: Duration, mut on_line: impl FnMut(&str)) -> anyhow::Result<()> {
+async fn run_logged(cmd: tokio::process::Command, timeout: Duration, on_line: impl FnMut(&str)) -> anyhow::Result<()> {
+    run_to_log(cmd, timeout, Some(LOG_FILE), on_line).await
+}
+
+/// Runs a command to its end, appending its output to `log_file` (if any)
+/// and handing each line to `on_line`. A failure carries apt's last `E:`
+/// line, else its last line on stderr. When `timeout` runs out the command
+/// is killed; pass `Duration::MAX` for a step that must never be (dpkg).
+pub(crate) async fn run_to_log(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+    log_file: Option<&str>,
+    mut on_line: impl FnMut(&str),
+) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(LOG_FILE).ok();
+    let mut log = log_file.and_then(|f| std::fs::OpenOptions::new().create(true).append(true).open(f).ok());
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
@@ -248,7 +309,7 @@ pub async fn check(State(s): State<AppState>) -> (StatusCode, Json<serde_json::V
         return crate::json_error(StatusCode::BAD_REQUEST, "This system has no apt package manager.");
     }
     if RUNNING.swap(true, Ordering::SeqCst) {
-        return crate::json_error(StatusCode::CONFLICT, "A check or an install is already running.");
+        return crate::json_error(StatusCode::CONFLICT, busy_message());
     }
     let hub = s.hub.clone();
     tokio::spawn(async move {
@@ -300,7 +361,7 @@ pub async fn install(State(s): State<AppState>, body: String) -> (StatusCode, Js
         return crate::json_error(StatusCode::CONFLICT, "An archive is running. Install after it finishes.");
     }
     if RUNNING.swap(true, Ordering::SeqCst) {
-        return crate::json_error(StatusCode::CONFLICT, "A check or an install is already running.");
+        return crate::json_error(StatusCode::CONFLICT, busy_message());
     }
     let hub = s.hub.clone();
     let keep_awake = s.keep_awake.clone();

@@ -3,7 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { DriveHealthLine } from "./DriveHealth.tsx"
-import { detailsLine, diskHealthOf, footageDrive, headline, needsRecheck, type DriveHealthInfo } from "./diskHealth.ts"
+import { detailsLine, diskHealthOf, footageDrive, headline, needsRecheck, toolInstalling, type DriveHealthInfo, type SmartTool } from "./diskHealth.ts"
 
 const NVME: DriveHealthInfo = {
   device: "nvme0n1", roles: ["footage", "system"], kind: "nvme", transport: "nvme", model: "Samsung SSD 980 1TB",
@@ -59,4 +59,33 @@ test("the UI asks again while the first check or a Check again is still running"
   assert.equal(needsRecheck({ checked_at: 1, refreshing: true, drives: [NVME] }), true, "a check is running")
   assert.equal(needsRecheck({ checked_at: 1, refreshing: false, drives: [NVME] }), false)
   assert.equal(needsRecheck({ checked_at: 1, drives: [NVME] }), false)
+})
+
+test("the UI keeps asking while smartmontools installs, so the outcome shows without a reload", () => {
+  assert.equal(needsRecheck({ checked_at: 1, drives: [NVME], tool: { state: "installing" } }), true)
+  assert.equal(toolInstalling({ checked_at: 1, drives: [NVME], tool: { state: "installing" } }), true)
+  assert.equal(needsRecheck({ checked_at: 1, drives: [NVME], tool: { state: "failed", error: "x" } }), false)
+  assert.equal(needsRecheck({ checked_at: 1, drives: [NVME], tool: { state: "installed" } }), false)
+  assert.equal(toolInstalling(null), false)
+})
+
+test("a drive waiting for smartmontools says how its automatic install is going", () => {
+  const drive: DriveHealthInfo = {
+    ...SD, device: "sda", roles: ["footage"], kind: "ssd", transport: "usb", model: "T7", needs_tool: true,
+    reason: "smartmontools isn't installed, so the drive's health can't be read (install it with: sudo apt install smartmontools)",
+  }
+  const line = (tool?: SmartTool) => text(renderToStaticMarkup(createElement(DriveHealthLine, { drive, tool })))
+  assert.match(line({ state: "installing", auto: true }), /Drive health: Installing smartmontools…/)
+  assert.match(
+    line({ state: "failed", error: "Unable to locate package smartmontools", auto: true }),
+    /Drive health: smartmontools couldn(?:'|&#x27;)t be installed \(Unable to locate package smartmontools\); it will retry/,
+  )
+  assert.equal(headline(drive, { state: "failed" }), "smartmontools couldn't be installed; it will retry")
+  assert.equal(headline(drive, { state: "missing", auto: true }), "smartmontools isn't installed yet; it will be installed automatically")
+  // Turned off, or an older server: the server's own reason.
+  assert.match(headline(drive, { state: "missing", auto: false }), /sudo apt install smartmontools/)
+  assert.match(line(), /sudo apt install smartmontools/)
+  // Drives that don't need smartctl are never affected.
+  assert.equal(headline(SD, { state: "installing" }), SD.reason)
+  assert.equal(headline(NVME, { state: "failed", error: "x" }), "87%")
 })

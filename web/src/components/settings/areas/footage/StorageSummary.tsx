@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react"
 import { SettingRow } from "@/components/settings/rows/SettingsRows"
 import { DriveHealthLine } from "@/components/storage/DriveHealth"
-import { diskHealthOf, needsRecheck, type DiskHealth } from "@/components/storage/diskHealth"
+import { diskHealthOf, needsRecheck, toolInstalling, type DiskHealth } from "@/components/storage/diskHealth"
 import type { PiStatus } from "@/lib/api"
 import { cn, formatBytes } from "@/lib/utils"
 
@@ -34,6 +34,8 @@ function Value({ children, small }: { children: ReactNode; small?: string | null
 const POLL_MS = 3000
 /** About two minutes: enough for a slow drive check, then it stops asking. */
 const MAX_POLLS = 40
+/** While smartmontools installs (minutes): until it has finished. */
+const INSTALL_POLL_MS = 10_000
 
 /** Space, snapshots and the footage drive's health. */
 export function StorageSummary({ status }: { status: PiStatus | null }) {
@@ -59,7 +61,12 @@ export function StorageSummary({ status }: { status: PiStatus | null }) {
         .then((data: StorageHealth | null) => {
           if (cancelled) return
           apply(data)
-          if (needsRecheck(diskHealthOf(data)) && polls++ < MAX_POLLS) timer = setTimeout(() => load("/api/storage/health"), POLL_MS)
+          const next = diskHealthOf(data)
+          // An install takes minutes: asked less often, for as long as it runs.
+          if (toolInstalling(next)) {
+            polls = 0
+            timer = setTimeout(() => load("/api/storage/health"), INSTALL_POLL_MS)
+          } else if (needsRecheck(next) && polls++ < MAX_POLLS) timer = setTimeout(() => load("/api/storage/health"), POLL_MS)
           else setChecking(false)
         })
         .catch(() => { if (!cancelled) setChecking(false) })
@@ -117,7 +124,7 @@ export function StorageSummary({ status }: { status: PiStatus | null }) {
                     {drive.roles.includes("footage") ? (drive.roles.includes("system") ? "Footage & system drive" : "Footage drive") : "System drive"}
                   </div>
                 )}
-                <DriveHealthLine drive={drive} alignEnd />
+                <DriveHealthLine drive={drive} tool={disk.tool} alignEnd />
               </div>
             ))}
             <button type="button" className="action-chip" disabled={checking || disk.refreshing === true} onClick={checkAgain}>

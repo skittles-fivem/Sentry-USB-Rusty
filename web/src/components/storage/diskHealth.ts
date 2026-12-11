@@ -17,6 +17,17 @@ export interface DriveHealthInfo {
   warnings: string[]
   reason: string | null
   checked_at: number
+  /** No reading only because smartmontools isn't installed (newer servers only). */
+  needs_tool?: boolean
+}
+
+/** smartmontools on the Pi, which the server installs by itself when missing. */
+export interface SmartTool {
+  state: "installed" | "missing" | "installing" | "failed" | string
+  /** Why the last automatic install failed. */
+  error?: string
+  /** Automatic install is on (AUTO_INSTALL_SMARTMONTOOLS isn't "no"). */
+  auto?: boolean
 }
 
 export interface DiskHealth {
@@ -24,11 +35,22 @@ export interface DiskHealth {
   /** A check is running on the server (newer servers only). */
   refreshing?: boolean
   drives: DriveHealthInfo[]
+  /** smartmontools' install state (newer servers only). */
+  tool?: SmartTool
 }
 
-/** Whether to ask again shortly: never checked yet, or a check is running. */
+/** Whether smartmontools is being installed on the server right now. */
+export function toolInstalling(disk: DiskHealth | null): boolean {
+  return disk?.tool?.state === "installing"
+}
+
+/**
+ * Whether to ask again shortly: never checked yet, a check is running, or
+ * smartmontools is being installed (its outcome, and the reading after it,
+ * then show without a reload).
+ */
 export function needsRecheck(disk: DiskHealth | null): boolean {
-  return disk != null && (disk.refreshing === true || disk.checked_at == null || disk.drives.length === 0)
+  return disk != null && (disk.refreshing === true || disk.checked_at == null || disk.drives.length === 0 || toolInstalling(disk))
 }
 
 /** `disk_health` from a /api/storage/health body; null on older servers. */
@@ -72,9 +94,22 @@ export function detailsLine(d: DriveHealthInfo): string {
   return parts.join(" · ")
 }
 
+/** Why a drive that needs smartmontools has no reading, from the install state; null to use the drive's own reason. */
+export function toolLine(tool: SmartTool | null | undefined): string | null {
+  if (tool?.state === "installing") return "Installing smartmontools…"
+  if (tool?.state === "failed") {
+    return `smartmontools couldn't be installed${tool.error ? ` (${tool.error})` : ""}; it will retry`
+  }
+  if (tool?.state === "missing" && tool.auto) return "smartmontools isn't installed yet; it will be installed automatically"
+  // "installed": the next check reads the drive.
+  if (tool?.state === "installed") return "smartmontools installed; reading the drive's health…"
+  return null
+}
+
 /** The headline: "87%", "SMART passed", or why there's no reading. */
-export function headline(d: DriveHealthInfo): string {
+export function headline(d: DriveHealthInfo, tool?: SmartTool | null): string {
   if (d.health_percent != null) return `${d.health_percent}%`
+  if (!d.available && d.needs_tool) return toolLine(tool) ?? d.reason ?? "Drive doesn't report health"
   if (!d.available) return d.reason ?? "Drive doesn't report health"
   if (d.smart_passed === false) return "SMART: failing"
   if (d.smart_passed === true) return "SMART: passed"

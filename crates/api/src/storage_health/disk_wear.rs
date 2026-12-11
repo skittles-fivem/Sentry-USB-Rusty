@@ -122,6 +122,10 @@ pub struct DriveHealth {
     /// behind the same bridge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sys_id: Option<String>,
+    /// No reading only because smartctl isn't installed (the UI then says
+    /// how its automatic install is going: `disk_health.tool`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_tool: bool,
 }
 
 /// One alerting condition of a drive.
@@ -555,6 +559,7 @@ pub fn finish(device: &str, transport: Transport, r: Reading, now: i64) -> Drive
         asleep: false,
         no_smart_since: None,
         sys_id: None,
+        needs_tool: false,
     }
 }
 
@@ -635,6 +640,11 @@ fn smartctl_path() -> Option<&'static str> {
     SMARTCTL_PATHS.into_iter().find(|p| Path::new(p).exists())
 }
 
+/// Whether smartctl is installed (`super::smart_tool` installs it if not).
+pub fn smartctl_installed() -> bool {
+    smartctl_path().is_some()
+}
+
 async fn run_smartctl(bin: &str, disk: &str, dtype: Option<&str>) -> Option<Value> {
     let dev = format!("/dev/{disk}");
     let mut args: Vec<&str> = vec!["--json=c", "-i", "-H", "-A", "-n", "standby"];
@@ -712,6 +722,7 @@ async fn check_drive(disk: &str, prev: Option<&DriveHealth>, now: i64) -> DriveH
         let mut d = finish(disk, transport, Reading::default(), now);
         d.model = read_trim(sys_block(disk).join("device/model"));
         d.reason = Some("smartmontools isn't installed, so the drive's health can't be read (install it with: sudo apt install smartmontools)".into());
+        d.needs_tool = true;
         return d;
     };
     // A bridge that refused SMART with every type isn't asked again for a
@@ -971,6 +982,7 @@ pub fn status_json() -> Value {
         "checked_at": (h.checked_at > 0).then_some(h.checked_at),
         "refreshing": refreshing(),
         "drives": drives,
+        "tool": super::smart_tool::tool_json(smartctl_installed()),
     })
 }
 

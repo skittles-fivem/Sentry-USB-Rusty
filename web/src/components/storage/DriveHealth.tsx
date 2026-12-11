@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils"
-import { detailsLine, headline, kindLabel, type DriveHealthInfo } from "./diskHealth"
+import { detailsLine, headline, kindLabel, type DriveHealthInfo, type SmartTool } from "./diskHealth"
 
 function barTone(d: DriveHealthInfo): string {
   if (d.level === "failed" || (d.health_percent ?? 100) < 10) return "bg-red-400"
@@ -8,7 +8,7 @@ function barTone(d: DriveHealthInfo): string {
 }
 
 /** "Drive health: 87%" with a small bar, kind and model, and details. */
-export function DriveHealthLine({ drive, compact, alignEnd }: { drive: DriveHealthInfo; compact?: boolean; alignEnd?: boolean }) {
+export function DriveHealthLine({ drive, tool, compact, alignEnd }: { drive: DriveHealthInfo; tool?: SmartTool | null; compact?: boolean; alignEnd?: boolean }) {
   const details = detailsLine(drive)
   const sub = [kindLabel(drive), drive.model].filter(Boolean).join(" · ")
   const pct = drive.health_percent
@@ -27,7 +27,7 @@ export function DriveHealthLine({ drive, compact, alignEnd }: { drive: DriveHeal
           drive.level === "failed" && "text-red-300",
           drive.level === "warning" && "text-amber-300",
         )}>
-          {headline(drive)}
+          {headline(drive, tool)}
         </span>
       </div>
       <div className="mt-0.5 text-[11px] text-slate-500">{sub}</div>

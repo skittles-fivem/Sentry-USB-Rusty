@@ -594,6 +594,13 @@ export TEMPERATURE_POSTARCHIVE=true
 # Requested packages should be space delineated
 # export INSTALL_USER_REQUESTED_PACKAGES="iftop mosh sysstat"
 
+# Drive health (the % of life left on an SSD) is read with smartmontools.
+# If it isn't installed, SentryUSB installs it by itself in the background
+# (5 minutes after boot, then every 6 hours until it works, or every 30
+# minutes while offline; never while setup or an archive runs). Uncomment to
+# turn that off.
+# export AUTO_INSTALL_SMARTMONTOOLS=no
+
 # Uncomment if you want to use different vm/cpu parameters.
 # Leave commented to use SentryUSB's defaults, or set to 'default'
 # to use the system defaults.
