@@ -1720,6 +1720,14 @@ impl ItemBody {
         }
     }
 
+    /// The typed body of a type's fields ([`ItemBody::to_fields`]): the S.3
+    /// field check, then the typed form (the Pi's stores read their saved
+    /// items back with it).
+    pub fn from_fields(type_name: &str, o: &Obj) -> Result<ItemBody, PayloadError> {
+        crate::registry::validate_item_fields(type_name, o, &[]).map_err(|e| Rule(e.why()))?;
+        Self::read(type_name, o)
+    }
+
     /// The typed body of an object whose fields passed
     /// [`crate::registry::validate_item_fields`] for `type_name`.
     pub(crate) fn read(type_name: &str, o: &Obj) -> Result<ItemBody, PayloadError> {

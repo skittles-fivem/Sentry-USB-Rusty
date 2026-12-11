@@ -294,6 +294,13 @@ pub struct ChargeSnap {
     pub precon_status: Option<PreconStatus>,
     /// SPEC-Q71, from `charging_state`.
     pub plugged: Option<bool>,
+    /// The car's manual battery preconditioning "supported" / "allowed"
+    /// flags (absent on older firmware): a `false` is a refusal before any
+    /// send (`responses::manual_precon_gate`).
+    #[serde(default)]
+    pub precon_supported: Option<bool>,
+    #[serde(default)]
+    pub precon_allowed: Option<bool>,
 }
 
 impl ChargeSnap {
@@ -334,6 +341,12 @@ impl ChargeSnap {
                 }
             }),
             plugged: charging_state.and_then(ChargingState::plugged),
+            precon_supported: c.optional_manual_precon_supported.map(
+                |crate::proto::car_server::charge_state::OptionalManualPreconSupported::ManualPreconSupported(v)| v,
+            ),
+            precon_allowed: c.optional_manual_precon_allowed.map(
+                |crate::proto::car_server::charge_state::OptionalManualPreconAllowed::ManualPreconAllowed(v)| v,
+            ),
         }
     }
 }
@@ -654,6 +667,10 @@ pub enum ReadWhat {
     Location,
     Media,
     SwUpdate,
+    /// The car's charge schedule list (GVD charge schedule state, P4.5).
+    ChargeSched,
+    /// The car's precondition schedule list (P4.5).
+    PrecondSched,
 }
 
 /// One GVD reading, tagged by sub-state: `{"drive":{…}}`.
@@ -667,6 +684,9 @@ pub enum Snap {
     Location(LocationSnap),
     Media(MediaSnap),
     SwUpdate(SwUpdateSnap),
+    /// Every charge schedule the car lists (hidden ones included), raw.
+    ChargeSched(Vec<crate::schedules::ChargeScheduleJson>),
+    PrecondSched(Vec<crate::schedules::PreconditionScheduleJson>),
 }
 
 impl Snap {
@@ -679,6 +699,8 @@ impl Snap {
             Snap::Location(_) => ReadWhat::Location,
             Snap::Media(_) => ReadWhat::Media,
             Snap::SwUpdate(_) => ReadWhat::SwUpdate,
+            Snap::ChargeSched(_) => ReadWhat::ChargeSched,
+            Snap::PrecondSched(_) => ReadWhat::PrecondSched,
         }
     }
 }

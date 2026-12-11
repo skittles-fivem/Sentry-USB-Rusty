@@ -436,6 +436,8 @@ impl LeaseCar for PersistentSession {
                 ReadWhat::Location => Snap::Location(LocationSnap::from_proto(&self.get_location().await?)),
                 ReadWhat::Media => Snap::Media(MediaSnap::from_proto(&self.get_media().await?)),
                 ReadWhat::SwUpdate => Snap::SwUpdate(SwUpdateSnap::from_proto(&self.get_software_update().await?)),
+                ReadWhat::ChargeSched => Snap::ChargeSched(self.get_charge_schedules().await?),
+                ReadWhat::PrecondSched => Snap::PrecondSched(self.get_precondition_schedules().await?),
             })
         }
         .await;

@@ -5,7 +5,8 @@
 //!   signed for this connection on `…/will` (QoS 0, retain 0) (I.2, C.1).
 //! - SUBSCRIBE `…/req` at QoS 1 and nothing else; SUBACK must grant QoS 1.
 //! - Inbound: one request at a time; PUBACK only once the host saved its
-//!   receipt (SPEC-Q47). Outbound: QoS 1, never retained, at most 16 in flight.
+//!   receipt (SPEC-Q47). Outbound: QoS 1, at most 16 in flight; only `sched`
+//!   is retained (C.1, S.2).
 //! - A PUBACK missing for 30 s closes the connection; unacknowledged `res` and
 //!   `log` messages are sent again on the next connection with DUP = 1,
 //!   statuses are not (SPEC-Q46).
@@ -186,6 +187,15 @@ impl Outbox {
     pub(crate) fn push(&self, m: Msg) {
         {
             let mut g = self.lock();
+            // P4.6: at most one `sched` waits; a newer one replaces it (each
+            // carries the whole list).
+            if m.t == Topic::Sched {
+                if let Some(i) = g.q.iter().position(|(q, _)| q.t == Topic::Sched) {
+                    if let Some((old, _)) = g.q.remove(i) {
+                        g.bytes -= old.bytes.len();
+                    }
+                }
+            }
             g.bytes += m.bytes.len();
             g.q.push_back((m, Instant::now()));
             g.enforce();
@@ -205,15 +215,19 @@ impl Outbox {
         g.enforce();
     }
 
-    /// The next message to send: the oldest `res`, else the oldest status,
-    /// else (only when `log_ok`) the oldest `log`; with its queue time.
+    /// The next message to send: the oldest `res` or `sched` (in their
+    /// order, so an S command's `sched` leaves before its final, S.3 step 3),
+    /// else the oldest status, else (only when `log_ok`) the oldest `log`;
+    /// with its queue time.
     fn pop(&self, log_ok: bool) -> Option<(Msg, u64, Instant)> {
         let mut g = self.lock();
-        let i = [Topic::Res, Topic::Status]
+        let i = g
+            .q
             .iter()
-            .find_map(|t| g.q.iter().position(|(m, _)| m.t == *t))
+            .position(|(m, _)| matches!(m.t, Topic::Res | Topic::Sched))
+            .or_else(|| g.q.iter().position(|(m, _)| m.t == Topic::Status))
             .or_else(|| g.q.iter().position(|(m, _)| m.t == Topic::Log).filter(|_| log_ok))
-            .or_else(|| g.q.iter().position(|(m, _)| !matches!(m.t, Topic::Res | Topic::Status | Topic::Log)))?;
+            .or_else(|| g.q.iter().position(|(m, _)| !matches!(m.t, Topic::Res | Topic::Status | Topic::Log | Topic::Sched)))?;
         let (m, at) = g.q.remove(i)?;
         g.bytes -= m.bytes.len();
         Some((m, g.generation, at))
@@ -588,8 +602,9 @@ pub(crate) async fn send_within_for_tests(stream: &mut Box<dyn Stream>, bytes: &
     send_within(stream, bytes, limit).await
 }
 
-/// Publish one message at QoS 1, retain 0. It is tracked before the write,
-/// so a failed write still counts as unacknowledged.
+/// Publish one message at QoS 1, retain 0, except `sched`: retain 1, the only
+/// retained topic (C.1, S.2). It is tracked before the write, so a failed
+/// write still counts as unacknowledged.
 #[allow(clippy::too_many_arguments)]
 async fn send_msg(
     cfg: &LinkConfig,
@@ -602,7 +617,8 @@ async fn send_msg(
     limit: Duration,
 ) -> Result<(), String> {
     let id = next_id(last_id, in_flight);
-    let packet = wire::publish_packet(&cfg.topic(msg.t), &msg.bytes, 1, false, msg.dup, id);
+    let retain = msg.t == Topic::Sched;
+    let packet = wire::publish_packet(&cfg.topic(msg.t), &msg.bytes, 1, retain, msg.dup, id);
     in_flight.push_back(InFlight { id, msg, generation, sent_at: Instant::now(), first_status });
     send_within(stream, &packet, limit).await
 }

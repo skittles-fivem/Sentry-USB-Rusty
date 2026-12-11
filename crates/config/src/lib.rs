@@ -260,6 +260,11 @@ pub fn write_file(path: &str, new_config: &SetupConfig) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("failed to rename config tmp into place: {}", path));
     }
+    // And the folder, so the rename itself survives a power cut (the schedule
+    // store records a warm-up change only once the data is on disk, I.9).
+    if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
 
     Ok(())
 }

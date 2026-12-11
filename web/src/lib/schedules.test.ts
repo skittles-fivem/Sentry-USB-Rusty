@@ -2,6 +2,15 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
+  agoText,
+  carCopyText,
+  lastActionText,
+  originBadgeText,
+  syncChipText,
+  syncId,
+  unaddressableText,
+  winterTestText,
+  type SyncView,
   WINTER_DEFAULTS,
   batteryHeatLimitText,
   batteryHeatReasonText,
@@ -282,4 +291,55 @@ test("battery heat status reads in words", () => {
   )
   assert.equal(batteryHeatReasonText("safety-limit"), "2-hour safety limit reached")
   assert.equal(batteryHeatReasonText(null), "")
+})
+
+const SYNC: SyncView = {
+  ver: 412, n: 231, shared: true, tz: "Europe/Amsterdam", tzUnknown: false, sentMs: 1_000_000,
+  carRead: { state: "ok", okMs: 900_000, unaddressable: 0 },
+  items: {
+    "ch-7": { ver: 410, origin: "car", atMs: 940_000 },
+    "bh-1700000000": { ver: 412, origin: "sm", atMs: 988_000 },
+    "wu": { ver: 1, origin: "pi", atMs: 400_000 },
+  },
+  unconfirmed: null, origin: "sm", atMs: 988_000, paired: true,
+}
+
+test("the sync chip says what Sentry Mate sees, or why not", () => {
+  assert.deepEqual(syncChipText(SYNC, 1_012_000), { tone: "ok", text: "Shared with Sentry Mate · list v412 · sent 12 s ago" })
+  assert.equal(syncChipText({ ...SYNC, sentMs: null }, 0)?.text, "Shared with Sentry Mate · list v412 · not sent yet")
+  assert.equal(syncChipText({ ...SYNC, shared: false, notShared: "group_off" }, 0)?.text,
+    "Not shared: turn on Schedules in Settings › Sentry Mate control")
+  assert.equal(syncChipText({ ...SYNC, shared: false, notShared: "tz_unknown" }, 0)?.text, "Set the Pi's time zone to share schedules")
+  assert.equal(syncChipText({ ...SYNC, shared: false, notShared: "control_off" }, 0)?.text, "Sentry Mate control is off")
+  assert.equal(syncChipText({ ...SYNC, shared: false, paired: false, notShared: "unpaired" }, 0), null)
+  assert.equal(syncChipText(null, 0), null)
+})
+
+test("rows say who changed them last", () => {
+  assert.equal(syncId("charge", 7), "ch-7")
+  assert.equal(syncId("precondition", 9), "pc-9")
+  assert.equal(syncId("battery-heat", 1700000000), "bh-1700000000")
+  const now = 1_000_000
+  assert.equal(originBadgeText(SYNC, "bh-1700000000", now), "Set from Sentry Mate · 12 s ago")
+  assert.equal(originBadgeText(SYNC, "ch-7", now), "Changed in the car or Tesla app · 1 min ago")
+  assert.equal(originBadgeText(SYNC, "wu", now), "Set here · 10 min ago")
+  assert.equal(originBadgeText({ ...SYNC, unconfirmed: "ch-7" }, "ch-7", now), "Sent; not read back yet")
+  assert.equal(originBadgeText(SYNC, "pc-1", now), null)
+  assert.equal(originBadgeText({ ...SYNC, paired: false }, "ch-7", now), null)
+  assert.equal(agoText(5_000, 0), "0 s ago")
+})
+
+test("the car copy and hidden car schedules read in words", () => {
+  assert.match(carCopyText({ ...SYNC, carRead: { state: "asleep", okMs: 900_000, unaddressable: 0 } }, "en-US") ?? "", /^Car copy as of .* \(car asleep\)$/)
+  assert.equal(carCopyText({ ...SYNC, carRead: { state: "never", okMs: null, unaddressable: 0 } }), null)
+  assert.equal(unaddressableText(SYNC), null)
+  assert.equal(unaddressableText({ ...SYNC, carRead: { ...SYNC.carRead, unaddressable: 2 } }), "2 schedules in the car can't be shown in Sentry Mate")
+})
+
+test("a tracked test and a release read in words", () => {
+  assert.equal(winterTestText({ test: false }), null)
+  assert.equal(winterTestText({ test: true, testFrom: "sentry-mate", testEndsInSecs: 1500 }), "Test (from Sentry Mate) · ends in 25 min at the latest")
+  assert.equal(winterTestText({ test: true, testFrom: "pi", testEndsInSecs: null }), "Test")
+  assert.equal(lastActionText("released"), "Climate was left on because the car is not in Park")
+  assert.equal(lastActionText("climate-on"), "climate-on")
 })

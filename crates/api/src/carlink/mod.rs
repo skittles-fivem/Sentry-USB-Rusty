@@ -13,13 +13,16 @@
 pub(crate) mod core;
 pub(crate) mod env;
 pub(crate) mod exec;
+pub(crate) mod heat;
 pub(crate) mod link;
 pub(crate) mod port;
 pub(crate) mod qr;
 pub mod routes;
+pub(crate) mod sched;
 pub(crate) mod sidefx;
 pub(crate) mod ui;
 pub(crate) mod verbs;
+pub(crate) mod warmup;
 
 #[cfg(test)]
 mod sim;
@@ -27,6 +30,8 @@ mod sim;
 mod tests;
 #[cfg(test)]
 mod tests_exec;
+#[cfg(test)]
+mod tests_sched;
 #[cfg(test)]
 mod tests_v12;
 
@@ -121,6 +126,76 @@ pub(crate) struct Service {
     /// published when it is queued (the real link marks it once written).
     #[cfg(test)]
     hold_publish: std::sync::atomic::AtomicBool,
+    /// Piece 4: the schedule store and its publishing.
+    pub(crate) sched: Arc<sched::SchedStore>,
+    sched_pub: Mutex<SchedPub>,
+    warm_since: warmup::Since,
+    #[cfg(test)]
+    pub(crate) fake_sources: Arc<sched::FakeSources>,
+    /// The warm-up the test verbs and `cancel` act on (P4.10).
+    warm: Arc<dyn warmup::WarmupCtl>,
+    #[cfg(test)]
+    pub(crate) fake_warm: Arc<warmup::FakeWarm>,
+    /// Tests: queued Pi-only edits wait until the test runs the applier.
+    #[cfg(test)]
+    pub(crate) hold_applier: std::sync::atomic::AtomicBool,
+}
+
+/// When `sched` was last published, and what is owed (P4.6).
+#[derive(Debug, Default)]
+struct SchedPub {
+    /// A new `ver`, a re-read or a sharing change since the last publish.
+    dirty: bool,
+    /// The last publish (mono ms).
+    last_mono: Option<u64>,
+    /// The connection the last publish went out on.
+    epoch: Option<u64>,
+    /// The zone, polled every 60 s (mono ms of the last poll).
+    tz: Option<String>,
+    tz_polled: Option<u64>,
+    /// A build that failed is logged at most once a minute.
+    last_fail_log: Option<u64>,
+}
+
+/// The coalescing gap of `sched` publishes, and the heartbeat (P4.6).
+const SCHED_GAP_MS: u64 = 2_000;
+const SCHED_HEARTBEAT_MS: u64 = 15 * 60_000;
+const TZ_POLL_MS: u64 = 60_000;
+
+/// The schedule store, while the service runs (the runners record their
+/// changes through it; in `--dev` it is absent and the next start reconciles).
+pub(crate) fn sched_store() -> Option<&'static sched::SchedStore> {
+    service().map(|s| &*s.sched)
+}
+
+/// The schedule store's sync state for the Pi's pages, with the reason it is
+/// not shared (P4.12).
+pub(crate) fn sched_view() -> Option<sched::SyncView> {
+    service().map(Service::sched_view)
+}
+
+/// The Pi's wall clock in ms (the service's, when it runs).
+pub(crate) fn wall_ms() -> u64 {
+    match service() {
+        Some(s) => s.env.now_ms(),
+        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+    }
+}
+
+/// The store's hooks: a new `ver` is logged (while paired) and published.
+struct SchedHooks(&'static Service);
+
+impl sched::Hooks for SchedHooks {
+    fn changed(&self, c: &sched::Change) {
+        // `ver` 0: a car re-read with no change, which still makes a new `n`.
+        if c.ver > 0 {
+            match self.0.with_core(|core, _| core.log_sched(c.ver, c.origin, &c.items_changed, c.at_ms)) {
+                Ok(outs) => self.0.dispatch(outs),
+                Err(e) => tracing::warn!("Sentry Mate control: could not log schedule version {}: {e}", c.ver),
+            }
+        }
+        lock(&self.0.sched_pub).dirty = true;
+    }
 }
 
 static SERVICE: OnceLock<&'static Service> = OnceLock::new();
@@ -142,10 +217,13 @@ pub fn spawn() {
     if SERVICE.set(svc).is_err() {
         return;
     }
+    svc.sched.set_hooks(Box::new(SchedHooks(svc)));
     svc.resume_watches();
     let host: Arc<dyn Host> = Arc::new(HostRef(svc));
     tokio::spawn(link::run(svc.link_cfg.subscribe(), host, svc.outbox.clone(), Timing::default()));
     tokio::spawn(service_loop(svc, events));
+    // P4.5: the car's schedule lists are re-read while it is awake.
+    tokio::spawn(crate::schedules::reread_loop());
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -167,6 +245,24 @@ impl Service {
             }
         };
         let (link_cfg, _) = watch::channel(cfg);
+        #[cfg(test)]
+        let fake_sources = sched::FakeSources::new();
+        #[cfg(test)]
+        let sources: Arc<dyn sched::PiSources> = fake_sources.clone();
+        #[cfg(not(test))]
+        let sources: Arc<dyn sched::PiSources> = Arc::new(sched::ProdSources);
+        let store = Arc::new(sched::SchedStore::open(root, env.now_ms(), sources, Arc::new(Mutex::new(sched::SchedInfo::default()))));
+        #[cfg(test)]
+        let fake_warm = Arc::new(warmup::FakeWarm::default());
+        #[cfg(test)]
+        let warm: Arc<dyn warmup::WarmupCtl> = fake_warm.clone();
+        #[cfg(not(test))]
+        let warm: Arc<dyn warmup::WarmupCtl> = Arc::new(warmup::ProdWarm);
+        let mut core = core;
+        if let Ok(c) = core.as_mut() {
+            c.set_sched_info(store.info());
+            c.set_warm(Arc::clone(&warm));
+        }
         let svc = Service {
             root: root.to_path_buf(),
             opened_mono_ms: Mutex::new(env.mono_ms()),
@@ -187,6 +283,16 @@ impl Service {
             keep_awake_flag: PathBuf::from(sentryusb_tesla_ble::command::SENTRY_HOLD_FLAG),
             #[cfg(test)]
             hold_publish: std::sync::atomic::AtomicBool::new(false),
+            sched: store,
+            sched_pub: Mutex::new(SchedPub::default()),
+            warm_since: warmup::Since::default(),
+            #[cfg(test)]
+            fake_sources,
+            warm,
+            #[cfg(test)]
+            fake_warm,
+            #[cfg(test)]
+            hold_applier: std::sync::atomic::AtomicBool::new(false),
         };
         svc.dispatch(outs);
         (svc, rx)
@@ -213,8 +319,22 @@ impl Service {
         }
         let svc: &'static Service = Box::leak(Box::new(svc));
         let _ = svc.me.set(svc);
+        svc.sched.set_hooks(Box::new(SchedHooks(svc)));
         svc.resume_watches();
         svc
+    }
+
+    /// The store's view plus the core's part of the sharing rule. The core
+    /// lock is released before the store's is taken.
+    pub(crate) fn sched_view(&self) -> sched::SyncView {
+        let blocker = match &*lock(&self.core) {
+            Ok(core) => core.sharing_blocker(),
+            Err(_) => Some("control_off"),
+        };
+        let mut v = self.sched.view();
+        v.paired = blocker != Some("unpaired");
+        v.not_shared = if v.shared { None } else { blocker.or(if v.tz_unknown { Some("tz_unknown") } else { None }) };
+        v
     }
 
     /// Run `f` on the core. A fatal core error stops the service (link off).
@@ -271,6 +391,8 @@ impl Service {
                 Out::Run(job) => self.start_job(*job),
                 Out::Stop(scope) => self.stop(&scope),
                 Out::DropWatches => self.drop_watch_handles(),
+                Out::Sched(bytes) => self.outbox.push(Msg::new(Topic::Sched, bytes)),
+                Out::SchedQueued => self.start_applier(),
             }
         }
     }
@@ -296,6 +418,7 @@ impl Service {
                     before: Default::default(),
                     after: Default::default(),
                     may_have_run: false,
+                    sched: None,
                 };
                 self.job_done(&job, r);
             }
@@ -354,6 +477,11 @@ impl Service {
         }
         if done {
             self.env.after_car_done();
+        }
+        // S.3 step 3: a car-item S verb's `sched` goes out before its final
+        // (a refusal's car version too).
+        if matches!(verb, "sched-add" | "sched-edit" | "sched-delete") {
+            self.publish_sched();
         }
         let outs = self.with_core(|c, e| c.finish_car(job, &r, e));
         {
@@ -546,6 +674,142 @@ impl Service {
         lock(&self.running).is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn sched_queue_len(&self) -> usize {
+        self.with_core(|c, _| Ok(c.sched_queue_len())).unwrap_or(0)
+    }
+
+    // ------------------------------------------------------------ schedules (piece 4)
+
+    /// Run the schedule-store queue's applier (off the caller's task when a
+    /// runtime is there; it never holds the core's lock while applying).
+    fn start_applier(&self) {
+        #[cfg(test)]
+        if self.hold_applier.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        match (self.me.get().copied(), tokio::runtime::Handle::try_current()) {
+            (Some(me), Ok(h)) => {
+                h.spawn_blocking(move || me.apply_queue());
+            }
+            _ => self.apply_queue(),
+        }
+    }
+
+    /// S.3 step 1, in FIFO order: an entry past its deadline is `expired`
+    /// with nothing written; otherwise, under the store's lock, the conflict
+    /// rule, the broker precondition, the data file, the new `ver` with
+    /// `origin:"sm"` and its `sched` log entry; then `sched` is published and
+    /// the final (with `sched:{ver, item}` and its `cmd` entry) follows.
+    pub(crate) fn apply_queue(&self) {
+        use sentryusb_carlink::payload::ResSched;
+        loop {
+            let Ok(Some(job)) = self.with_core(|c, _| Ok(c.sched_next())) else { return };
+            let now = self.env.now_ms();
+            let (status, code, msg, res_sched): (ResStatus, &str, Option<String>, Option<ResSched>) = if now > job.deadline_ms {
+                (ResStatus::Expired, "expired", None, None)
+            } else {
+                match sentryusb_carlink::registry::sched_args(job.resolved.row.verb, &job.args) {
+                    Some(Ok(args)) => match self.sched.sm_apply(&args, now) {
+                        Ok((item, ver)) => (ResStatus::Done, "ok", None, Some(ResSched { ver, item, read_back_failed: false })),
+                        Err(sched::SmRefusal::Conflict { ver, item }) => {
+                            (ResStatus::Refused, "changed_on_pi", None, Some(ResSched { ver, item, read_back_failed: false }))
+                        }
+                        Err(sched::SmRefusal::BadArgs) => {
+                            (ResStatus::Refused, "bad_args", Some("base_version is above the Pi's list version".into()), None)
+                        }
+                        Err(sched::SmRefusal::Precondition(m)) => (ResStatus::Refused, "precondition", Some(m.into()), None),
+                        Err(sched::SmRefusal::Failed(m)) => {
+                            tracing::warn!("Sentry Mate control: a schedule edit was not applied: {m}");
+                            (ResStatus::Failed, "internal", Some("the Pi could not save the change".into()), None)
+                        }
+                    },
+                    _ => (ResStatus::Failed, "internal", Some("could not read the schedule command".into()), None),
+                }
+            };
+            if status == ResStatus::Done {
+                // S.3 step 3: `sched` before the final.
+                self.publish_sched();
+            }
+            match self.with_core(|c, e| c.finish_sched(&job, status, code, msg.as_deref(), res_sched, e)) {
+                Ok(outs) => self.changed(outs),
+                Err(e) => tracing::warn!("Sentry Mate control: a schedule edit's final failed: {e}"),
+            }
+        }
+    }
+
+    /// Every second: the zone (polled every 60 s), the sharing rule, the Pi
+    /// items (I.9 reconcile), the warm-up's live state, and a `sched` publish
+    /// when one is due: a change (at most one per 2 s, always the latest
+    /// state), a new connection, or the 15-min heartbeat.
+    pub(crate) fn sched_tick(&self) {
+        let Some(epoch) = self.sched_refresh() else { return };
+        let mono = self.env.mono_ms();
+        let due = {
+            let p = lock(&self.sched_pub);
+            let since = p.last_mono.map(|l| mono.saturating_sub(l));
+            p.epoch != Some(epoch)
+                || (p.dirty && since.is_none_or(|s| s >= SCHED_GAP_MS))
+                || since.is_some_and(|s| s >= SCHED_HEARTBEAT_MS)
+        };
+        if due {
+            lock(&self.sched_pub).epoch = Some(epoch);
+            self.publish_sched();
+        }
+    }
+
+    /// The zone (polled every 60 s), the sharing rule, the I.9 reconcile and
+    /// the warm-up's live state. The connection's epoch when connected.
+    fn sched_refresh(&self) -> Option<u64> {
+        let now = self.env.now_ms();
+        let mono = self.env.mono_ms();
+        let tz = {
+            let mut p = lock(&self.sched_pub);
+            if p.tz_polled.is_none_or(|t| mono.saturating_sub(t) >= TZ_POLL_MS) {
+                p.tz_polled = Some(mono);
+                p.tz = self.sched.sources().tz();
+            }
+            p.tz.clone()
+        };
+        let Ok((paired, on, epoch)) = self.with_core(|c, _| Ok((c.is_paired(), c.sharing_on(), c.current_epoch()))) else { return None };
+        self.sched.set_sharing(paired && on && tz.is_some(), tz, now);
+        self.sched.reconcile_pi(now);
+        let w = warmup::live(&self.warm_since, now);
+        lock(&self.sched.info()).warmup = Some(w);
+        epoch
+    }
+
+    /// Build, seal and queue the next `sched` now (not coalesced: also the
+    /// publish an S command needs before its final, S.3 step 3). Nothing while
+    /// unpaired or not connected (the next connection publishes).
+    pub(crate) fn publish_sched(&self) {
+        self.sched_refresh();
+        let now = self.env.now_ms();
+        let mono = self.env.mono_ms();
+        let Ok((ident, up)) = self.with_core(|c, _| Ok((c.sched_ident(), c.current_epoch().is_some()))) else { return };
+        let (Some(ident), true) = (ident, up) else { return };
+        let built = self.sched.build(&ident, now).map_err(|e| e.0).and_then(|s| self.with_core(|c, _| c.seal_sched(&s)));
+        let mut p = lock(&self.sched_pub);
+        match built {
+            Ok(Some(out)) => {
+                p.dirty = false;
+                p.last_mono = Some(mono);
+                drop(p);
+                self.dispatch(vec![out]);
+                // `sched_ver` changed: a status soon.
+                self.poke.notify_one();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // Never published; the last good one stays retained.
+                if p.last_fail_log.is_none_or(|t| mono.saturating_sub(t) >= 60_000) {
+                    p.last_fail_log = Some(mono);
+                    tracing::warn!("Sentry Mate control: the schedule list was not published: {e}");
+                }
+            }
+        }
+    }
+
     /// After a change on the page: a status soon (the 2 s spacing applies).
     fn changed(&self, outs: Vec<Out>) {
         self.dispatch(outs);
@@ -649,8 +913,10 @@ impl Service {
         *at = now;
         drop(at);
         match Core::open(&self.root, &*self.env) {
-            Ok((core, outs)) => {
+            Ok((mut core, outs)) => {
                 tracing::info!("Sentry Mate control: its state opened again");
+                core.set_sched_info(self.sched.info());
+                core.set_warm(Arc::clone(&self.warm));
                 let cfg = core.link_config();
                 *g = Ok(core);
                 drop(g);
@@ -715,6 +981,12 @@ impl Service {
         self.link_off();
         let r = core.pair_commit(plan, &*self.env);
         drop(g);
+        // I.9/Q31: a new pairing starts the schedule counters over, before
+        // its first status.
+        if r.is_ok() {
+            self.sched.reset_counters(self.env.now_ms());
+            lock(&self.sched_pub).epoch = None;
+        }
         // A repeat pairing is unpair then pair (I.1): the running command and
         // every watch stop (no effect when nothing ran).
         self.stop(&StopScope::All);
@@ -733,6 +1005,10 @@ impl Service {
         }
         self.link_off();
         let r = self.ui(|c, e| c.unpair(e));
+        if r.is_ok() {
+            self.sched.reset_counters(self.env.now_ms());
+            lock(&self.sched_pub).epoch = None;
+        }
         // G.5: the running command and every watch stop.
         self.stop(&StopScope::All);
         self.drop_watch_handles();
@@ -756,6 +1032,9 @@ impl Service {
         *lock(&self.opened_mono_ms) = self.env.mono_ms();
         match Core::open(&self.root, &*self.env) {
             Ok((mut core, outs)) => {
+                core.set_sched_info(self.sched.info());
+                core.set_warm(Arc::clone(&self.warm));
+                self.sched.reset_counters(self.env.now_ms());
                 let noted = core.note_reset(&*self.env);
                 let cfg = core.link_config();
                 *g = Ok(core);
@@ -873,6 +1152,11 @@ impl Service {
         }
     }
 
+    /// The BLE mutex every API-side lease user holds (P3.6, P4.11).
+    pub(crate) fn ble_mutex(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.ble)
+    }
+
     #[cfg(test)]
     pub(crate) fn outbox(&self) -> &Arc<Outbox> {
         &self.outbox
@@ -922,6 +1206,10 @@ impl Host for HostRef {
         if let Ok(outs) = self.0.with_core(|c, _| c.republish()) {
             self.0.dispatch(outs);
         }
+        // P4.6: the schedule list goes out on every connection, right after
+        // the first status (which the link sends first, directly).
+        lock(&self.0.sched_pub).epoch = Some(epoch);
+        self.0.publish_sched();
         Ok(first)
     }
 
@@ -969,6 +1257,7 @@ async fn service_loop(svc: &'static Service, mut events: mpsc::UnboundedReceiver
                 let _ = tokio::task::spawn_blocking(move || {
                     svc.retry_open();
                     svc.hold_tick();
+                    svc.sched_tick();
                     svc.status_tick();
                     svc.log_sync_step();
                 }).await;
@@ -993,6 +1282,14 @@ async fn service_loop(svc: &'static Service, mut events: mpsc::UnboundedReceiver
 struct ServiceFx(&'static Service);
 
 impl SideFx for ServiceFx {
+    fn sched(&self) -> Option<&sched::SchedStore> {
+        Some(&self.0.sched)
+    }
+
+    fn warm(&self) -> Option<&dyn warmup::WarmupCtl> {
+        Some(&*self.0.warm)
+    }
+
     fn before_first_send(&self, job: &Job) -> Result<(), String> {
         let verb = job.resolved.row.verb;
         // SPEC-Q98: the relock watch's record is saved before the unlock (or

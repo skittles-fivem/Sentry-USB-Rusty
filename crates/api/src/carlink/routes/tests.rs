@@ -180,6 +180,7 @@ async fn no_web_login_refuses_everything_with_login_required() {
         call("PUT", "/api/carlink/settings").json(json!({"master_on": true})),
         call("GET", "/api/carlink/log"),
         call("GET", "/api/carlink/log?bad=1"),
+        call("GET", "/api/carlink/sched"),
         call("POST", "/api/carlink/car-codes").json(json!({"label": "Anna"})).peer("127.0.0.1:4000"),
     ] {
         let (s, v, _) = c.send(&auth, Some(svc)).await;
@@ -212,6 +213,13 @@ async fn a_session_is_needed_even_from_loopback() {
     assert_eq!(v["relock_s"], 60);
     assert!(v["sentry_hold"].is_null());
     assert!(v["groups"].as_array().unwrap().iter().all(|g| g["on"] == false));
+    // The Schedules page's sync state (P4.12): not paired, so not shared.
+    let (s, v) = pi.send(call("GET", "/api/carlink/sched").peer("127.0.0.1:4000")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["paired"], false);
+    assert_eq!(v["shared"], false);
+    assert_eq!(v["notShared"], "unpaired");
+    assert!(v["ver"].as_u64().unwrap() >= 1);
 }
 
 #[tokio::test]

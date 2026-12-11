@@ -47,18 +47,11 @@ use axum::Json;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sentryusb_carlink::payload::How;
 use tokio::sync::{Notify, watch};
 
 use crate::sentry_mate_mqtt::{self as mqtt, MqttConfig, MqttEvent};
 
-const BLE_ACTION: &str = "/root/bin/sentryusb-ble-action";
-/// Long enough for the helper to wake a sleeping car before sending.
-const BLE_TIMEOUT: Duration = Duration::from_secs(45);
-/// The manual start also reads the car's "supported / allowed" flags first
-/// and its status after: give it more than the helper's own 60 s limit, so
-/// the helper's timeout (or the car's answer) decides, never a kill here
-/// while the daemon goes on to send the start anyway.
-const BLE_TIMEOUT_MANUAL_START: Duration = Duration::from_secs(70);
 /// The control loop's regular pace; new MQTT data also starts a pass.
 const TICK: Duration = Duration::from_secs(30);
 /// The plug reading may be this old. The telemetry daemon only rewrites it
@@ -79,9 +72,6 @@ const RETRY_SECS: u64 = 60;
 /// ...), don't ask again with that method for this long: every start wakes
 /// the car, and the answer is likely the same.
 const REFUSED_RETRY_SECS: u64 = 10 * 60;
-/// °C to °F conversion isn't exact in floating point; a reading that is the
-/// mark to within this counts as at the mark.
-const AT_MARK_F: f64 = 1e-6;
 /// A failed command shows as the "error" state for this long.
 const ERROR_SHOWN_SECS: u64 = 15 * 60;
 
@@ -127,6 +117,24 @@ impl Method {
             "climate" => Some(Method::Climate),
             "max" => Some(Method::Max),
             _ => None,
+        }
+    }
+
+    /// The method of an S.3 `how`.
+    pub(crate) fn from_how(how: How) -> Self {
+        match how {
+            How::Manual => Method::Manual,
+            How::Climate => Method::Climate,
+            How::Max => Method::Max,
+        }
+    }
+
+    /// The S.3 `how` of this method.
+    pub(crate) fn how(self) -> How {
+        match self {
+            Method::Manual => How::Manual,
+            Method::Climate => How::Climate,
+            Method::Max => How::Max,
         }
     }
 
@@ -179,10 +187,12 @@ impl Mode {
 pub(crate) struct Settings {
     enabled: bool,
     mode: Mode,
-    low_f: f64,
-    high_f: f64,
+    /// Temperatures in deci-°C (S.3 `low_dc`/`high_dc`/`target_dc`, B.1a):
+    /// the stored truth since piece 4; the old `_F` floats migrate at load.
+    low_dc: i32,
+    high_dc: i32,
     /// Warm once: heat until the coldest cell is at least this.
-    target_f: f64,
+    target_dc: i32,
     method: Method,
     /// The time window heating may start in: minutes after local midnight
     /// on the Pi. A start after the end crosses midnight.
@@ -204,9 +214,10 @@ impl Default for Settings {
         Self {
             enabled: false,
             mode: Mode::Range,
-            low_f: 40.0,
-            high_f: 70.0,
-            target_f: 60.0,
+            // 40 / 70 / 60 °F.
+            low_dc: 44,
+            high_dc: 211,
+            target_dc: 156,
             method: Method::Manual,
             window_start: 5 * 60,
             window_end: 8 * 60,
@@ -224,6 +235,13 @@ impl Default for Settings {
 
 const K_ENABLED: &str = "WINTER_PRECONDITION_ENABLED";
 const K_MODE: &str = "WINTER_PRECONDITION_MODE";
+/// The temperatures in deci-°C (piece 4). When any of these is present they
+/// win, and the old `_F` keys are ignored.
+const K_LOW_DC: &str = "WINTER_PRECONDITION_LOW_DC";
+const K_TARGET_DC: &str = "WINTER_PRECONDITION_TARGET_DC";
+const K_HIGH_DC: &str = "WINTER_PRECONDITION_HIGH_DC";
+/// The old float °F keys: still written (for an older build), read to
+/// migrate, and read when an older build changed them.
 const K_LOW: &str = "WINTER_PRECONDITION_LOW_F";
 const K_TARGET: &str = "WINTER_PRECONDITION_TARGET_F";
 const K_HIGH: &str = "WINTER_PRECONDITION_HIGH_F";
@@ -255,14 +273,27 @@ impl Settings {
     fn from_config(c: &sentryusb_config::SetupConfig) -> Self {
         let d = Self::default();
         let text = |k: &str, default: &str| c.get(k).map(|v| v.trim().to_string()).unwrap_or_else(|| default.to_string());
-        let number = |k: &str, default: f64| c.get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(default);
+        // B.1a/Q6/Q10: the `_DC` keys win; only `_F` keys are converted. (The
+        // `_F` keys are still written, for an older build; they are ignored
+        // here whenever a `_DC` key is present.)
+        let dc_keys = [K_LOW_DC, K_HIGH_DC, K_TARGET_DC].iter().any(|k| c.contains_key(*k));
+        let number = |k_dc: &str, k_f: &str, default: i32| -> i32 {
+            if dc_keys {
+                c.get(k_dc).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(default)
+            } else {
+                c.get(k_f)
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .and_then(sentryusb_carlink::sched::dc_from_f_float)
+                    .unwrap_or(default)
+            }
+        };
         let prefix = text(K_PREFIX, &d.mqtt_prefix);
         let mut s = Self {
             enabled: is_true(c.get(K_ENABLED)),
             mode: c.get(K_MODE).and_then(|m| Mode::parse(m.trim())).unwrap_or(d.mode),
-            low_f: number(K_LOW, d.low_f),
-            high_f: number(K_HIGH, d.high_f),
-            target_f: number(K_TARGET, d.target_f),
+            low_dc: number(K_LOW_DC, K_LOW, d.low_dc),
+            high_dc: number(K_HIGH_DC, K_HIGH, d.high_dc),
+            target_dc: number(K_TARGET_DC, K_TARGET, d.target_dc),
             method: c.get(K_METHOD).and_then(|m| Method::parse(m.trim())).unwrap_or(d.method),
             window_start: c.get(K_WINDOW_START).and_then(|v| v.trim().parse().ok()).unwrap_or(d.window_start),
             window_end: c.get(K_WINDOW_END).and_then(|v| v.trim().parse().ok()).unwrap_or(d.window_end),
@@ -274,10 +305,47 @@ impl Settings {
             mqtt_pin: mqtt::normalize_pin(&text(K_PIN, "")).unwrap_or_default(),
             mqtt_allow_plain: is_true(c.get(K_PLAIN)),
         };
-        if s.validate().is_err() {
+        // An impossible value or combination turns the feature off instead of
+        // acting on it; the values out of their own range then take their
+        // defaults, so the `wu` item stays valid (S.3). A broker that is not
+        // usable keeps the switch as saved: it shows as `not_configured` and
+        // never heats (`configured()` is false).
+        if s.validate_wu().is_err() {
             s.enabled = false;
+            if !(LOW_MIN_DC..=LOW_MAX_DC).contains(&s.low_dc) {
+                s.low_dc = d.low_dc;
+            }
+            if !(HIGH_MIN_DC..=HIGH_MAX_DC).contains(&s.high_dc) {
+                s.high_dc = d.high_dc;
+            }
+            if !(TARGET_MIN_DC..=TARGET_MAX_DC).contains(&s.target_dc) {
+                s.target_dc = d.target_dc;
+            }
+            if s.window_start > 1439 || s.window_end > 1439 {
+                s.window_start = d.window_start;
+                s.window_end = d.window_end;
+            }
+            if !(1..=EVERY_DAY).contains(&s.window_days) {
+                s.window_days = d.window_days;
+            }
+            if s.high_dc < s.low_dc + GAP_DC {
+                s.low_dc = d.low_dc;
+                s.high_dc = d.high_dc;
+            }
+            if s.window_start == s.window_end {
+                s.window_start = d.window_start;
+                s.window_end = d.window_end;
+            }
         }
         s
+    }
+
+    /// The config has only the old float °F keys (or the old check interval):
+    /// the next save writes the deci-°C keys (P4.4), and keeps the °F ones.
+    pub(crate) fn needs_migration(c: &sentryusb_config::SetupConfig) -> bool {
+        let dc_keys = [K_LOW_DC, K_HIGH_DC, K_TARGET_DC].iter().any(|k| c.contains_key(*k));
+        let f_keys = [K_LOW, K_HIGH, K_TARGET].iter().any(|k| c.contains_key(*k));
+        c.contains_key(K_OLD_CHECK) || (f_keys && !dc_keys)
     }
 
     fn write_to(&self, c: &mut sentryusb_config::SetupConfig) {
@@ -286,9 +354,9 @@ impl Settings {
         };
         put(K_ENABLED, self.enabled.to_string());
         put(K_MODE, self.mode.as_str().into());
-        put(K_LOW, format_number(self.low_f));
-        put(K_HIGH, format_number(self.high_f));
-        put(K_TARGET, format_number(self.target_f));
+        put(K_LOW_DC, self.low_dc.to_string());
+        put(K_HIGH_DC, self.high_dc.to_string());
+        put(K_TARGET_DC, self.target_dc.to_string());
         put(K_METHOD, self.method.as_str().into());
         put(K_WINDOW_START, self.window_start.to_string());
         put(K_WINDOW_END, self.window_end.to_string());
@@ -302,16 +370,31 @@ impl Settings {
         put(K_PIN, self.mqtt_pin.clone());
         put(K_PLAIN, self.mqtt_allow_plain.to_string());
         c.remove(K_OLD_CHECK);
+        // The same temperatures as float °F, which convert back to exactly
+        // these deci-°C: a build from before piece 4 (a downgrade or a
+        // channel switch) still reads the owner's settings.
+        for (k, dc) in [(K_LOW, self.low_dc), (K_HIGH, self.high_dc), (K_TARGET, self.target_dc)] {
+            c.insert(k.to_string(), format!("{}", sentryusb_carlink::sched::f_float_from_dc(dc)));
+        }
     }
 
     fn validate(&self) -> Result<(), String> {
-        if !self.low_f.is_finite() || !(-20.0..=80.0).contains(&self.low_f) {
+        self.validate_wu()?;
+        self.validate_broker()
+    }
+
+    /// The nine `wu` fields only (S.3), all `warmup-set` checks: the broker
+    /// settings are Pi-local and never refuse a `warmup-set` (`on:false` is
+    /// always accepted; an unusable broker shows as `not_configured`).
+    fn validate_wu(&self) -> Result<(), String> {
+        // S.3 in deci-°C (Q10), so the page never refuses what `warmup-set` takes.
+        if !(LOW_MIN_DC..=LOW_MAX_DC).contains(&self.low_dc) {
             return Err("Start heating at must be from -20 to 80 °F".into());
         }
-        if !self.high_f.is_finite() || self.high_f < self.low_f + 5.0 || self.high_f > 100.0 {
-            return Err("Stop heating at must be at least 5 °F above the start, and at most 100 °F".into());
+        if self.high_dc < self.low_dc + GAP_DC || self.high_dc > HIGH_MAX_DC {
+            return Err("Stop heating at must be at least 5 °F (2.7 °C) above the start, and at most 100 °F".into());
         }
-        if !self.target_f.is_finite() || !(32.0..=100.0).contains(&self.target_f) {
+        if !(TARGET_MIN_DC..=TARGET_MAX_DC).contains(&self.target_dc) {
             return Err("Warm once's target must be from 32 to 100 °F".into());
         }
         if self.window_start > 1439 || self.window_end > 1439 {
@@ -323,6 +406,11 @@ impl Settings {
         if !(1..=EVERY_DAY).contains(&self.window_days) {
             return Err("Pick at least one day for the time window".into());
         }
+        Ok(())
+    }
+
+    /// The Pi-local broker settings (the page's save).
+    fn validate_broker(&self) -> Result<(), String> {
         if !self.mqtt_url.is_empty() {
             mqtt::parse_broker_url(&self.mqtt_url, self.mqtt_allow_plain)?;
         }
@@ -380,9 +468,14 @@ impl Settings {
         json!({
             "enabled": self.enabled,
             "mode": self.mode.as_str(),
-            "lowF": self.low_f,
-            "highF": self.high_f,
-            "targetF": self.target_f,
+            // Whole °F for display (and for a page that still sends °F);
+            // the deci-°C values are the stored ones.
+            "lowF": f_from_dc(self.low_dc),
+            "highF": f_from_dc(self.high_dc),
+            "targetF": f_from_dc(self.target_dc),
+            "lowDc": self.low_dc,
+            "highDc": self.high_dc,
+            "targetDc": self.target_dc,
             "method": self.method.as_str(),
             "windowStart": self.window_start,
             "windowEnd": self.window_end,
@@ -394,6 +487,42 @@ impl Settings {
             "mqttPin": self.mqtt_pin,
             "mqttAllowPlain": self.mqtt_allow_plain,
         })
+    }
+}
+
+/// The S.3 `wu` item of the saved settings (P4.3). The broker settings are
+/// never part of it.
+#[cfg_attr(test, allow(dead_code))] // ProdSources; the tests use FakeSources
+pub(crate) fn wire_item() -> sentryusb_carlink::payload::ItemBody {
+    let settings = match SHARED.get() {
+        Some(sh) => lock(&sh.settings).clone(),
+        None => load_settings(),
+    };
+    settings.wire_body()
+}
+
+impl Settings {
+    #[cfg_attr(test, allow(dead_code))] // ProdSources; the tests use FakeSources
+    pub(crate) fn wire_body(&self) -> sentryusb_carlink::payload::ItemBody {
+        use sentryusb_carlink::payload::{ItemBody, WarmupMode};
+        let b = |s: &Settings| ItemBody::Warmup {
+            on: s.enabled,
+            mode: match s.mode {
+                Mode::Range => WarmupMode::Range,
+                Mode::Once => WarmupMode::Once,
+            },
+            low_dc: s.low_dc,
+            high_dc: s.high_dc,
+            target_dc: s.target_dc,
+            how: s.method.how(),
+            start: s.window_start,
+            end: s.window_end,
+            days: s.window_days,
+        };
+        let body = b(self);
+        // `from_config` keeps every value in range; a body that still fails
+        // S.3 (never expected) is published as the defaults, switched off.
+        if body.validate().is_ok() { body } else { b(&Settings { enabled: false, ..Settings::default() }) }
     }
 }
 
@@ -441,9 +570,30 @@ pub(crate) fn window_occurrence(start: u16, end: u16, days: u8, t: LocalTime) ->
     }
 }
 
-/// 40 rather than 40.0 in the config file.
-fn format_number(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e9 { format!("{}", v as i64) } else { v.to_string() }
+/// S.3 `wu` ranges in deci-°C (−20..=80 °F, ≤ 100 °F, 32..=100 °F) and the
+/// smallest gap between the marks (Q10: 27 dc, about 5 °F).
+const LOW_MIN_DC: i32 = -289;
+const LOW_MAX_DC: i32 = 267;
+const HIGH_MIN_DC: i32 = -262;
+const HIGH_MAX_DC: i32 = 378;
+const TARGET_MIN_DC: i32 = 0;
+const TARGET_MAX_DC: i32 = 378;
+const GAP_DC: i32 = 27;
+
+fn f_from_dc(dc: i32) -> i32 {
+    sentryusb_carlink::encoding::f_from_dc(dc)
+}
+
+/// A temperature from a PUT: `…Dc` wins; a `…F` (an older page) is converted,
+/// except that the °F the GET showed for the current value keeps it as it is
+/// (an untouched field never drifts).
+fn put_dc(dc: Option<i32>, f: Option<f64>, current: i32) -> Result<i32, String> {
+    match (dc, f) {
+        (Some(dc), _) => Ok(dc),
+        (None, Some(f)) if f == f64::from(f_from_dc(current)) => Ok(current),
+        (None, Some(f)) => sentryusb_carlink::sched::dc_from_f_float(f).ok_or_else(|| "Temperatures must be numbers".to_string()),
+        (None, None) => Ok(current),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -454,6 +604,9 @@ pub(crate) struct SettingsUpdate {
     low_f: Option<f64>,
     high_f: Option<f64>,
     target_f: Option<f64>,
+    low_dc: Option<i32>,
+    high_dc: Option<i32>,
+    target_dc: Option<i32>,
     method: Option<String>,
     window_start: Option<u16>,
     window_end: Option<u16>,
@@ -480,18 +633,12 @@ fn apply_update(mut s: Settings, u: SettingsUpdate) -> Result<Settings, String> 
     if let Some(v) = u.enabled {
         s.enabled = v;
     }
-    if let Some(v) = u.low_f {
-        s.low_f = v;
-    }
-    if let Some(v) = u.high_f {
-        s.high_f = v;
-    }
+    s.low_dc = put_dc(u.low_dc, u.low_f, s.low_dc)?;
+    s.high_dc = put_dc(u.high_dc, u.high_f, s.high_dc)?;
     if let Some(v) = u.mode {
         s.mode = Mode::parse(&v).ok_or("Mode must be range or once")?;
     }
-    if let Some(v) = u.target_f {
-        s.target_f = v;
-    }
+    s.target_dc = put_dc(u.target_dc, u.target_f, s.target_dc)?;
     if let Some(v) = u.method {
         s.method = Method::parse(&v).ok_or("Method must be manual, climate or max")?;
     }
@@ -883,8 +1030,10 @@ pub(crate) struct LiveCar {
     pub(crate) plug: Plug,
     /// A current reading says R, N or D.
     pub(crate) out_of_park: bool,
-    /// The coldest cell in °F, only while CAN frames are flowing.
+    /// The coldest cell in °F, only while CAN frames are flowing (display).
     pub(crate) coldest_f: Option<f64>,
+    /// The same reading in deci-°C (what the rules compare, S.3).
+    pub(crate) coldest_dc: Option<i32>,
     /// A Sentry Mate broker is set up (in Winter battery warm-up).
     pub(crate) sentry_mate: bool,
 }
@@ -900,6 +1049,7 @@ pub(crate) fn live_car(gate: Option<&str>, now_unix: i64) -> LiveCar {
         plug: car.plug,
         out_of_park: car.out_of_park(),
         coldest_f: rt.readings.min_c.filter(|_| can_live).map(c_to_f),
+        coldest_dc: rt.readings.min_c.filter(|_| can_live).and_then(sentryusb_carlink::sched::dc_from_c),
         sentry_mate,
     }
 }
@@ -907,6 +1057,13 @@ pub(crate) fn live_car(gate: Option<&str>, now_unix: i64) -> LiveCar {
 /// Whether the saved settings have a Sentry Mate broker. Reads the config.
 pub(crate) fn sentry_mate_configured() -> bool {
     load_settings().configured()
+}
+
+/// S.3's precondition for `warmup-set on:true` and a battery-heat
+/// `start_below_dc`: a broker URL is saved (usable or not; an unusable one
+/// shows as `not_configured`).
+pub(crate) fn broker_url_saved() -> bool {
+    !load_settings().mqtt_url.is_empty()
 }
 
 /// Tell battery heat whether the warm-up holds manual battery
@@ -987,7 +1144,26 @@ pub(crate) struct Control {
     /// Warm once: the window occurrence (the local day it started) that is
     /// done. Saved, so a restart doesn't heat again that morning.
     once_done: Option<i32>,
+    /// The tracked test run (S.3 `warmup-test-start`, the page's Test now;
+    /// design P4.10): the heating on record is the test's.
+    test: Option<TestRun>,
+    /// The window occurrence in which the owner (or Sentry Mate) stopped the
+    /// automatic heating: no new automatic start until the next occurrence
+    /// (`// SPEC-Q111`).
+    stopped_occurrence: Option<i32>,
 }
+
+/// A tracked test run (P4.10), on the monotonic clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TestRun {
+    since: u64,
+    /// Ended from outside (master off, unpair, a cancel, the stop flag): the
+    /// next pass stops it.
+    ending: bool,
+}
+
+/// A test run ends after this long at the latest (S.3).
+const TEST_SECS: u64 = 30 * 60;
 
 /// What happened to a command that was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1016,6 +1192,10 @@ pub(crate) enum StopWhy {
     Unplugged,
     /// Safeguard: the car left Park.
     NotInPark,
+    /// A test run ended (its stop temperature, 30 min, or ended from outside).
+    TestEnd,
+    /// "Stop heating" (the page's Stop or `warmup-test-stop`).
+    Requested,
 }
 
 impl StopWhy {
@@ -1061,9 +1241,9 @@ pub(crate) struct Inputs {
     configured: bool,
     method: Method,
     mode: Mode,
-    low_f: f64,
-    high_f: f64,
-    target_f: f64,
+    low_dc: i32,
+    high_dc: i32,
+    target_dc: i32,
     /// Inside the owner's time window.
     in_window: bool,
     /// The window occurrence now (the local day it started), when inside.
@@ -1096,7 +1276,8 @@ pub(crate) fn decide(i: &Inputs, c: &Control) -> (State, Option<Action>) {
 
 fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
     // A reading only counts while CAN frames are still flowing.
-    let temp_f = i.min_c.filter(|_| i.can_live).map(c_to_f);
+    // In deci-°C: "at the mark" is an exact integer comparison (S.3).
+    let temp = i.min_c.filter(|_| i.can_live).and_then(sentryusb_carlink::sched::dc_from_c);
     let once = i.mode == Mode::Once;
 
     if let Some(h) = c.heating {
@@ -1110,6 +1291,19 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
         }
         if i.plug == Plug::Unplugged {
             return (State::Unplugged, stop(StopWhy::Unplugged));
+        }
+        // A test run (S.3): whatever the window, mode or the on switch, it
+        // ends at the saved mode's stop temperature on a live reading, after
+        // 30 min, or when ended from outside.
+        if let Some(t) = c.test {
+            let mark = if once { i.target_dc } else { i.high_dc };
+            if t.ending || i.now.saturating_sub(t.since) >= TEST_SECS || temp.is_some_and(|x| x >= mark) {
+                return (State::Waiting, stop(StopWhy::TestEnd));
+            }
+            if i.plug == Plug::Yes && i.now.saturating_sub(h.last_sent) >= RESEND_SECS {
+                return (State::Heating, Some(Action::Start(h.method)));
+            }
+            return (State::Heating, None);
         }
         if !i.in_window {
             // The window is over: heating that is ours ends with it, with
@@ -1133,8 +1327,8 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
         if i.now.saturating_sub(h.since) >= MAX_HEAT_SECS {
             return (State::Cooldown, stop(StopWhy::Cap));
         }
-        let mark = if once { i.target_f } else { i.high_f };
-        if temp_f.is_some_and(|f| f >= mark - AT_MARK_F) {
+        let mark = if once { i.target_dc } else { i.high_dc };
+        if temp.is_some_and(|t| t >= mark) {
             return (if once { State::Done } else { State::Waiting }, stop(StopWhy::Target));
         }
         if i.plug != Plug::Yes {
@@ -1170,16 +1364,20 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
     if once && c.once_done == Some(occurrence) {
         return (State::Done, None);
     }
+    // SPEC-Q111: the owner stopped the automatic heating in this occurrence.
+    if c.stopped_occurrence == Some(occurrence) {
+        return (State::Waiting, None);
+    }
     if c.cooldown_until.is_some_and(|t| i.now < t) {
         return (State::Cooldown, None);
     }
-    let Some(temp_f) = temp_f else {
+    let Some(temp) = temp else {
         // No current reading: wait for Sentry Mate. The car is never woken
         // just to read it, and an old reading never starts heating (nor, in
         // warm-once mode, ends the morning).
         return (State::NoData, None);
     };
-    if once && temp_f >= i.target_f - AT_MARK_F {
+    if once && temp >= i.target_dc {
         // Already warm: nothing to do until the next window.
         return (State::Done, Some(Action::MarkDone(occurrence)));
     }
@@ -1188,7 +1386,7 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
         // for a current one.
         return (State::NoData, None);
     }
-    if once || temp_f <= i.low_f + AT_MARK_F {
+    if once || temp <= i.low_dc {
         return (State::Heating, Some(Action::Start(i.method)));
     }
     (State::Waiting, None)
@@ -1250,6 +1448,10 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
         }
         Action::MarkDone(_) => {}
     }
+    // A test run is the heating on record: it ends with it.
+    if c.heating.is_none() {
+        c.test = None;
+    }
 }
 
 /// `after_action`, plus warm-once bookkeeping: `once_occurrence` is the
@@ -1299,6 +1501,22 @@ struct Runtime {
     /// value is never shown for a newer start.
     manual_precon_status: Option<String>,
     manual_precon_status_at: Option<i64>,
+    /// A start in this window occurrence was refused by the E.2 gate: the
+    /// status shows `not_in_park` until a start passes or the occurrence ends.
+    gate_refused: Option<i32>,
+    /// The last failed command was the car's refusal (not a missing answer).
+    last_refused: bool,
+    /// Who started the test run on record (not saved: after a restart an SM
+    /// test can no longer be ended by its id, only by its own rules).
+    test_from: Option<TestFrom>,
+}
+
+/// Who started a test run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) enum TestFrom {
+    PiPage,
+    Sm(sentryusb_carlink::encoding::Ulid),
 }
 
 struct Shared {
@@ -1350,6 +1568,12 @@ struct SavedControl {
     /// Warm once: the window occurrence that is done, as days since
     /// 0001-01-01 of the local day it started (a date, so no clock shift).
     once_done: Option<i32>,
+    /// A test run's start (P4.10), so a restart keeps its 30-min end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_since: Option<i64>,
+    /// SPEC-Q111: the occurrence in which the automatic heating was stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stopped_occurrence: Option<i32>,
 }
 
 fn save_control(c: &Control, now_mono: u64, now_unix: i64) -> SavedControl {
@@ -1362,6 +1586,8 @@ fn save_control(c: &Control, now_mono: u64, now_unix: i64) -> SavedControl {
         last_run_since: c.last_run.map(|(s, _)| unix(s)),
         last_run_ended: c.last_run.map(|(_, e)| unix(e)),
         once_done: c.once_done,
+        test_since: c.test.filter(|_| c.heating.is_some()).map(|t| unix(t.since)),
+        stopped_occurrence: c.stopped_occurrence,
     }
 }
 
@@ -1382,7 +1608,8 @@ fn restore_control(s: &SavedControl, now_mono: u64, now_unix: i64) -> Control {
         .map(|t| now_mono + (t.saturating_sub(now_unix).max(0) as u64).min(COOLDOWN_SECS))
         .filter(|t| *t > now_mono);
     let last_run = s.last_run_since.zip(s.last_run_ended).map(|(a, b)| (past(a), past(b)));
-    Control { heating, cooldown_until, last_run, once_done: s.once_done, ..Control::default() }
+    let test = s.test_since.filter(|_| heating.is_some()).map(|t| TestRun { since: past(t), ending: false });
+    Control { heating, cooldown_until, last_run, once_done: s.once_done, test, stopped_occurrence: s.stopped_occurrence, ..Control::default() }
 }
 
 fn write_saved(saved: &SavedControl) {
@@ -1455,30 +1682,6 @@ fn reconfigure(settings: Settings) {
     shared.wake.notify_one();
 }
 
-/// Run one helper verb. `Ok` carries the helper's stdout (the manual start
-/// prints `manual_precon_status=<token>`). The helper checks the car's reply
-/// to every command, and for `manual-precondition-start` first checks the
-/// car's own "supported" / "allowed" flags: either way a "no" comes back as
-/// `car refused the command: <reason>`, which `command_error` maps to
-/// `Outcome::Refused` (so the 10-minute refused-start backoff applies).
-pub(crate) async fn run_command(verb: &str) -> Result<String, (Outcome, String)> {
-    let timeout = if verb == Action::Start(Method::Manual).verb() {
-        BLE_TIMEOUT_MANUAL_START
-    } else {
-        BLE_TIMEOUT
-    };
-    match sentryusb_shell::run_with_timeout(timeout, BLE_ACTION, &[verb]).await {
-        Ok(stdout) => {
-            // Ask the telemetry daemon for a fresh reading (and gate file),
-            // as the climate controls do.
-            crate::ble::invalidate_latest_sample();
-            let _ = sentryusb_shell::run("systemctl", &["kill", "-s", "SIGUSR1", "sentryusb-telemetry"]).await;
-            Ok(stdout)
-        }
-        Err(e) => Err(command_error(verb, &format!("{e:#}"))),
-    }
-}
-
 /// The `manual_precon_status=<token>` line the manual start prints, when the
 /// car reported one. Only the known tokens are accepted.
 fn manual_precon_status(stdout: &str) -> Option<&'static str> {
@@ -1490,19 +1693,222 @@ fn manual_precon_status(stdout: &str) -> Option<&'static str> {
     })
 }
 
-/// The error to show for a failed command: the car's own reason when it
-/// refused (low battery, DC charger connected, navigating to a
-/// Supercharger, not supported, ...), else what the helper said. Also
-/// whether it was a refusal or a failure to get an answer.
-fn command_error(verb: &str, helper_error: &str) -> (Outcome, String) {
-    const REFUSED: &str = "car refused the command: ";
-    match helper_error.find(REFUSED) {
-        Some(at) => {
-            let reason = helper_error[at + REFUSED.len()..].lines().next().unwrap_or_default().trim();
-            (Outcome::Refused, format!("The car refused {verb}: {reason}"))
+/// Why a start was not sent (`carlink::heat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotSentWhy {
+    NotInPark,
+    GearUnknown,
+    NoWake,
+    Busy,
+    /// The start's own GVD.Charge read said unplugged.
+    Unplugged,
+}
+
+impl NotSentWhy {
+    fn as_str(self) -> &'static str {
+        match self {
+            NotSentWhy::NotInPark => "not in Park",
+            NotSentWhy::GearUnknown => "the gear could not be read",
+            NotSentWhy::NoWake => "the car is asleep and was woken for this lately",
+            NotSentWhy::Busy => "Bluetooth is busy",
+            NotSentWhy::Unplugged => "the car is not plugged in",
         }
-        None => (Outcome::Failed, format!("{verb} failed: {helper_error}")),
     }
+}
+
+/// What became of an action sent through `carlink::heat`.
+pub(crate) enum Sent {
+    /// Sent: the car's answer, as `run_command` gave it before.
+    Done(Result<String, (Outcome, String)>),
+    /// A Climate or Max stop: nothing sent (not positively in Park).
+    Released,
+    /// A start that was not sent.
+    Held(NotSentWhy),
+}
+
+/// Send one start or stop through the heating gate (P4.11): a start passes
+/// the E.2 gate on fresh reads (unknown gear never starts), a stop follows
+/// `park::heat_stop` and never wakes the car.
+pub(crate) async fn send_action(action: Action, occurrence: Option<i32>) -> Sent {
+    use crate::carlink::heat::{self, HeatKey, StartOutcome, StopOutcome};
+    let to = |o: Outcome, m: Option<String>, verb: &str| match o {
+        Outcome::Ok => Ok(String::new()),
+        o => Err((o, m.unwrap_or_else(|| format!("{verb} failed")))),
+    };
+    match action {
+        Action::Start(m) => match heat::start(m.how(), HeatKey::Window(occurrence.unwrap_or(0))).await {
+            StartOutcome::Sent(o, msg) => Sent::Done(to(o, msg, m.start_verb())),
+            StartOutcome::NotInPark => Sent::Held(NotSentWhy::NotInPark),
+            StartOutcome::GearUnknown => Sent::Held(NotSentWhy::GearUnknown),
+            StartOutcome::NoWake => Sent::Held(NotSentWhy::NoWake),
+            StartOutcome::Busy => Sent::Held(NotSentWhy::Busy),
+            StartOutcome::Unplugged => Sent::Held(NotSentWhy::Unplugged),
+        },
+        Action::Stop { method, .. } => match heat::stop(method.how()).await {
+            StopOutcome::Sent(o, msg) => Sent::Done(to(o, msg, method.stop_verb())),
+            StopOutcome::Released => Sent::Released,
+            // SPEC-Q105: a sleeping car is not heating; the stop counts as done.
+            StopOutcome::NothingToStop => Sent::Done(Ok(String::new())),
+        },
+        Action::MarkDone(_) => Sent::Done(Ok(String::new())),
+    }
+}
+
+// ---- The tracked test run (P4.10) -----------------------------------------
+
+/// What a test start does (S.3 `warmup-test-start`, the page's Test now).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestPlan {
+    /// The warm-up's automatic heating runs: `already`, it stays automatic.
+    AlreadyAuto,
+    /// A test runs: `already`, it keeps its 30-min end.
+    AlreadyTest,
+    /// A battery-heat run holds manual battery preconditioning and the method
+    /// is `manual`: the test joins it, nothing is sent.
+    Join,
+    /// Send the start with this method (the E.2 gate first).
+    Start(Method),
+}
+
+/// What "Stop heating" does (S.3 `warmup-test-stop`, the page's Stop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopPlan {
+    /// The warm-up is not heating (a battery-heat run may be): `already`.
+    NotHeating,
+    /// A battery-heat run still holds the same method: release the claim,
+    /// nothing sent.
+    Shared(Method),
+    /// Send the off for this method.
+    Stop(Method),
+}
+
+fn current_settings() -> Settings {
+    match SHARED.get() {
+        Some(sh) => lock(&sh.settings).clone(),
+        None => load_settings(),
+    }
+}
+
+fn wake_tick() {
+    if let Some(sh) = SHARED.get() {
+        sh.wake.notify_one();
+    }
+}
+
+/// The test start plan; `method`: the page's choice (Sentry Mate uses the
+/// saved `how`).
+pub(crate) fn plan_test_start(method: Option<Method>) -> TestPlan {
+    let method = method.unwrap_or_else(|| current_settings().method);
+    let rt = lock(runtime());
+    match (rt.control.heating, rt.control.test) {
+        (Some(_), Some(_)) => TestPlan::AlreadyTest,
+        (Some(_), None) => TestPlan::AlreadyAuto,
+        (None, _) if method == Method::Manual && crate::battery_heat::battery_heat_holds_manual() => TestPlan::Join,
+        (None, _) => TestPlan::Start(method),
+    }
+}
+
+/// A test run started (its start was sent, or it joined a battery-heat run):
+/// the heating is on record as the test's, ended by the test's own rules.
+pub(crate) fn test_started(from: TestFrom, method: Method, joined: bool) {
+    let now = mono_now();
+    let saved = {
+        let mut rt = lock(runtime());
+        let was_heating = rt.control.heating.is_some();
+        after_action(&mut rt.control, Action::Start(method), Outcome::Ok, now);
+        if rt.control.test.is_none() {
+            rt.control.test = Some(TestRun { since: now, ending: false });
+        }
+        rt.test_from = Some(from);
+        if !was_heating {
+            rt.heating_since_unix = Some(unix_now());
+        }
+        rt.gate_refused = None;
+        rt.failed_at = None;
+        rt.state = Some(State::Heating);
+        rt.last_action = Some(if joined { "test-joined".to_string() } else { method.start_verb().to_string() });
+        rt.last_action_at = Some(unix_now());
+        publish_manual_hold(&rt.control);
+        save_control(&rt.control, now, unix_now())
+    };
+    write_saved(&saved);
+    wake_tick();
+}
+
+/// The stop plan now.
+pub(crate) fn plan_test_stop() -> StopPlan {
+    let rt = lock(runtime());
+    match rt.control.heating {
+        None => StopPlan::NotHeating,
+        Some(h) if h.method == Method::Manual && crate::battery_heat::battery_heat_holds_manual() => StopPlan::Shared(h.method),
+        Some(h) => StopPlan::Stop(h.method),
+    }
+}
+
+/// "Stop heating" ended the warm-up's heating (the off was sent, released, or
+/// a battery-heat run keeps heating). Automatic heating that was stopped
+/// does not start again in this window occurrence (`// SPEC-Q111`).
+pub(crate) fn stopped_by_request(method: Method) {
+    let occurrence = current_settings().occurrence(local_now());
+    let now = mono_now();
+    let saved = {
+        let mut rt = lock(runtime());
+        if rt.control.heating.is_none() {
+            return;
+        }
+        let was_test = rt.control.test.is_some();
+        record(&mut rt.control, Action::Stop { method, why: StopWhy::Requested }, Outcome::Ok, now, None);
+        if !was_test {
+            rt.control.stopped_occurrence = occurrence;
+        }
+        if rt.state == Some(State::Heating) {
+            rt.state = Some(State::Waiting);
+        }
+        rt.test_from = None;
+        rt.heating_since_unix = None;
+        rt.last_action = Some(method.stop_verb().to_string());
+        rt.last_action_at = Some(unix_now());
+        publish_manual_hold(&rt.control);
+        save_control(&rt.control, now, unix_now())
+    };
+    write_saved(&saved);
+    wake_tick();
+}
+
+/// Master off, unpair, a `cancel` naming its id (or `all`), the D.3 stop
+/// flag: a test Sentry Mate started ends (S.3); the next pass stops its
+/// heating once under the E.2 stop rule. `ids` None: any SM test.
+#[cfg_attr(test, allow(dead_code))] // ProdWarm / ProdSources; the tests use fakes
+pub(crate) fn end_sm_tests(ids: Option<&[sentryusb_carlink::encoding::Ulid]>) {
+    let ended = {
+        let mut rt = lock(runtime());
+        let Runtime { test_from, control, .. } = &mut *rt;
+        match (test_from, control.test.as_mut()) {
+            (Some(TestFrom::Sm(id)), Some(t)) if ids.is_none_or(|ids| ids.contains(id)) => {
+                t.ending = true;
+                true
+            }
+            _ => false,
+        }
+    };
+    if ended {
+        wake_tick();
+    }
+}
+
+/// The SM test run on record (its command id), for `cancel`.
+#[cfg_attr(test, allow(dead_code))] // ProdWarm / ProdSources; the tests use fakes
+pub(crate) fn sm_test_id() -> Option<sentryusb_carlink::encoding::Ulid> {
+    let rt = lock(runtime());
+    match (rt.test_from, rt.control.test) {
+        (Some(TestFrom::Sm(id)), Some(_)) if rt.control.heating.is_some() => Some(id),
+        _ => None,
+    }
+}
+
+/// A current reading positively says the car is unplugged.
+pub(crate) fn positively_unplugged() -> bool {
+    lock(runtime()).plugged_in == Some(false)
 }
 
 /// One pass: read the inputs, decide, send at most one command.
@@ -1524,9 +1930,9 @@ async fn tick(shared: &Shared) {
             configured: settings.configured(),
             method: settings.method,
             mode: settings.mode,
-            low_f: settings.low_f,
-            high_f: settings.high_f,
-            target_f: settings.target_f,
+            low_dc: settings.low_dc,
+            high_dc: settings.high_dc,
+            target_dc: settings.target_dc,
             in_window: occurrence.is_some(),
             occurrence,
             min_c: rt.readings.min_c,
@@ -1544,6 +1950,14 @@ async fn tick(shared: &Shared) {
         rt.plugged_in_source = car.plug_source.filter(|_| rt.plugged_in.is_some());
         rt.gear = car.gear;
         rt.state = Some(state);
+        if rt.gate_refused.is_some() && rt.gate_refused != occurrence {
+            rt.gate_refused = None;
+        }
+        // A Park reading that needed no wake (Sentry Mate's DI_gear or the
+        // gate file) lets the heating gate wake the car again (E.2, Q16).
+        if matches!(car.gear, Some((Gear::Park, _))) {
+            crate::carlink::heat::non_waking_gear(Some(sentryusb_carlink::park::Shift::P), crate::carlink::heat::mono_ms());
+        }
         (state, action)
     };
     let Some(action) = action else { return };
@@ -1601,9 +2015,51 @@ async fn tick(shared: &Shared) {
     } else {
         tracing::info!("[winter-precondition] {} ({})", action.verb(), state.as_str());
     }
-    let result = run_command(action.verb()).await;
+    let mut result = send_action(action, occurrence).await;
+    // A re-send of a running heating that its own fresh reads refused (out
+    // of Park, or no cable): the heating is still ours, so the safety stop
+    // goes out now under the E.2 stop rule, instead of waiting for a slower
+    // reading to say so.
+    let mut action = action;
+    let mut state = state;
+    let heating = lock(runtime()).control.heating;
+    if let Some((stop, stop_state)) = refused_resend_stop(action, &result, heating) {
+        tracing::warn!("[winter-precondition] {} refused by its own reads while heating: sending {}", action.verb(), stop.verb());
+        action = stop;
+        state = stop_state;
+        result = send_action(action, occurrence).await;
+    }
     let now = mono_now();
     let mut rt = lock(runtime());
+    let result = match result {
+        Sent::Done(r) => r,
+        Sent::Released => {
+            // E.2 stop rule: Climate or Max left on, no longer ours.
+            tracing::warn!("[winter-precondition] {} not sent: the car is not positively in Park; the heating is released", action.verb());
+            Ok("released".to_string())
+        }
+        Sent::Held(why) => {
+            // Nothing went out: the gate refused, no wake was allowed, or the
+            // BLE was busy. Not an error; tried again after RETRY_SECS.
+            tracing::info!("[winter-precondition] {} not sent ({})", action.verb(), why.as_str());
+            rt.control.hold_until = Some(now + RETRY_SECS);
+            rt.state = Some(match why {
+                NotSentWhy::NotInPark | NotSentWhy::GearUnknown => State::NotInPark,
+                NotSentWhy::Unplugged => State::Unplugged,
+                _ => State::Waiting,
+            });
+            rt.gate_refused = matches!(why, NotSentWhy::NotInPark | NotSentWhy::GearUnknown).then_some(occurrence).flatten();
+            return;
+        }
+    };
+    if matches!(action, Action::Stop { why: StopWhy::NotInPark | StopWhy::Unplugged, .. }) && rt.control.heating.is_some() {
+        // The stop that followed a refused re-send: no new start for a while
+        // (the next pass would only be refused again).
+        rt.control.hold_until = Some(now + RETRY_SECS);
+    }
+    if matches!(action, Action::Start(_)) {
+        rt.gate_refused = None;
+    }
     let was_heating = rt.control.heating.is_some();
     let outcome = match &result {
         Ok(_) => Outcome::Ok,
@@ -1615,7 +2071,10 @@ async fn tick(shared: &Shared) {
     }
     record(&mut rt.control, action, outcome, now, once_occurrence);
     publish_manual_hold(&rt.control);
-    rt.last_action = Some(action.verb().to_string());
+    rt.last_action = Some(match &result {
+        Ok(s) if s == "released" => "released".to_string(),
+        _ => action.verb().to_string(),
+    });
     rt.last_action_at = Some(unix_now());
     match &rt.control.heating {
         Some(_) if !was_heating => rt.heating_since_unix = Some(unix_now()),
@@ -1643,6 +2102,7 @@ async fn tick(shared: &Shared) {
         Err((outcome, e)) => {
             tracing::warn!("[winter-precondition] {e}");
             rt.last_error = Some(e);
+            rt.last_refused = outcome == Outcome::Refused;
             rt.failed_at = Some(now);
             if outcome == Outcome::Refused && matches!(action, Action::Stop { .. }) {
                 // Counted as stopped: save that, and let the rules go on.
@@ -1657,8 +2117,39 @@ async fn tick(shared: &Shared) {
     }
 }
 
+/// A start re-sent while heating that its own fresh reads refused because
+/// the car is positively out of Park or unplugged: the safety stop for the
+/// heating on record (E.2 stop rule), and the state to show.
+fn refused_resend_stop(action: Action, sent: &Sent, heating: Option<Heating>) -> Option<(Action, State)> {
+    let (Action::Start(_), Sent::Held(why), Some(h)) = (action, sent, heating) else { return None };
+    match why {
+        NotSentWhy::NotInPark => Some((Action::Stop { method: h.method, why: StopWhy::NotInPark }, State::NotInPark)),
+        NotSentWhy::Unplugged => Some((Action::Stop { method: h.method, why: StopWhy::Unplugged }, State::Unplugged)),
+        // Unknown gear, no wake, busy: nothing positive to act on.
+        NotSentWhy::GearUnknown | NotSentWhy::NoWake | NotSentWhy::Busy => None,
+    }
+}
+
 /// Start the MQTT client and the control loop. Not used in --dev.
+/// P4.4: an older config's float °F keys become deci-°C keys, written once
+/// (idempotent: a restored backup migrates again at the next start).
+fn migrate_config() {
+    let path = sentryusb_config::find_config_path();
+    let Ok((mut active, _)) = sentryusb_config::parse_file(path) else { return };
+    if !Settings::needs_migration(&active) {
+        return;
+    }
+    let s = Settings::from_config(&active);
+    s.write_to(&mut active);
+    let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
+    match sentryusb_config::write_file(path, &active) {
+        Ok(()) => tracing::info!("[winter-precondition] temperatures migrated to deci-°C"),
+        Err(e) => tracing::warn!("[winter-precondition] could not migrate the temperatures: {e}"),
+    }
+}
+
 pub fn spawn() {
+    migrate_config();
     let settings = load_settings();
     let (tx, rx) = watch::channel(settings.mqtt_config());
     if SHARED.set(Shared { settings: Mutex::new(settings), wake: Notify::new(), mqtt: tx }).is_err() {
@@ -1688,6 +2179,114 @@ pub fn spawn() {
 
 /// `local` is the Pi's local time now: the window shown is the one in
 /// `settings`, which a PUT may have just changed before the loop's next pass.
+/// The warm-up's live state for the signed status (S.5 `warmup`, P4.9), in
+/// the Pi's own words; `carlink::warmup` maps it to the wire.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LiveWarm {
+    /// The wire state (see `wire_state`).
+    pub(crate) state: State,
+    /// The method of heating that is ours (only while heating).
+    pub(crate) how: Option<How>,
+    /// Fixed text plus the car's own words, only with `State::Error`.
+    pub(crate) msg: Option<String>,
+    pub(crate) pack_min_c: Option<f64>,
+    pub(crate) pack_max_c: Option<f64>,
+    /// Seconds since the pack reading arrived.
+    pub(crate) reading_age_s: Option<u64>,
+    pub(crate) in_window: bool,
+    pub(crate) plugged_in: Option<bool>,
+    /// A tracked test run is going (S.5 `test`).
+    pub(crate) test: bool,
+}
+
+impl State {
+    /// The S.5 wire word (`not_in_park`, …).
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            State::NotConfigured => "not_configured",
+            State::NoData => "no_data",
+            State::NotInPark => "not_in_park",
+            State::OutsideWindow => "outside_window",
+            s => s.as_str(),
+        }
+    }
+}
+
+/// The state the page shows before errors (the last pass, corrected for a
+/// settings change since).
+fn base_state(rt: &Runtime, in_window: bool, done_for_today: bool) -> State {
+    match rt.state.unwrap_or(State::NoData) {
+        // Outside the window nothing starts; heating still on record
+        // is being stopped, which the last pass already shows.
+        _ if !in_window && rt.control.heating.is_none() => State::OutsideWindow,
+        // The window was just widened: the next pass says what now.
+        State::OutsideWindow if in_window => State::NoData,
+        // A new occurrence (or a mode change) since the last pass.
+        State::Done if !done_for_today && rt.control.heating.is_none() => State::NoData,
+        s => s,
+    }
+}
+
+/// The S.5 rules (P4.9): `heating` whenever heating is ours; a broker that is
+/// not usable is `not_configured` (the broker is never part of `wu`, S.3); a
+/// start the E.2 gate refused shows `not_in_park` for that occurrence; `error`
+/// only for a failed or refused heating command, with fixed text plus the
+/// car's words (never helper output, the broker URL or a path).
+fn wire_state(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) -> (State, Option<String>) {
+    let occurrence = settings.occurrence(local);
+    let in_window = occurrence.is_some();
+    let done_for_today = settings.mode == Mode::Once && occurrence.is_some() && rt.control.once_done == occurrence;
+    if rt.control.heating.is_some() {
+        return (State::Heating, None);
+    }
+    if !settings.enabled {
+        return (State::Off, None);
+    }
+    // S.5: `heating` only while heating is ours (it carries `how`); a pass
+    // that has not run since the heating ended may still say Heating.
+    let not_heating = |s: State| if s == State::Heating { State::Waiting } else { s };
+    if !settings.configured() || rt.mqtt == MqttState::Error {
+        return (State::NotConfigured, None);
+    }
+    if in_window && rt.gate_refused.is_some() && rt.gate_refused == occurrence {
+        return (State::NotInPark, None);
+    }
+    if rt.failed_at.is_some_and(|t| now.saturating_sub(t) < ERROR_SHOWN_SECS) {
+        let msg = match (&rt.last_error, rt.last_refused) {
+            // "The car refused <verb>: <the car's words>", built in `carlink::heat`.
+            (Some(e), true) if e.starts_with("The car refused ") => e.clone(),
+            _ => "The car did not answer".to_string(),
+        };
+        let msg = sentryusb_carlink::encoding::sanitise_name(&msg, 200).unwrap_or_else(|| "The car did not answer".into());
+        return (State::Error, Some(msg));
+    }
+    (not_heating(base_state(rt, in_window, done_for_today)), None)
+}
+
+/// The live warm-up for the status (`carlink::warmup`). Reads only memory.
+pub(crate) fn live_warm() -> LiveWarm {
+    let settings = match SHARED.get() {
+        Some(sh) => lock(&sh.settings).clone(),
+        None => Settings::default(),
+    };
+    let now = mono_now();
+    let local = local_now();
+    let rt = lock(runtime());
+    let (state, msg) = wire_state(&settings, &rt, now, local);
+    let can_live = rt.readings.can_live(now);
+    LiveWarm {
+        state,
+        how: rt.control.heating.map(|h| h.method.how()).filter(|_| state == State::Heating),
+        msg,
+        pack_min_c: rt.readings.min_c.filter(|_| can_live),
+        pack_max_c: rt.readings.max_c.filter(|_| can_live),
+        reading_age_s: rt.readings.temp_at.filter(|_| can_live && rt.readings.min_c.is_some()).map(|t| now.saturating_sub(t)),
+        in_window: settings.occurrence(local).is_some(),
+        plugged_in: rt.plugged_in,
+        test: rt.control.test.is_some() && rt.control.heating.is_some(),
+    }
+}
+
 fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) -> serde_json::Value {
     let occurrence = settings.occurrence(local);
     let in_window = occurrence.is_some();
@@ -1697,16 +2296,7 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
     } else if !settings.configured() {
         State::NotConfigured
     } else {
-        let base = match rt.state.unwrap_or(State::NoData) {
-            // Outside the window nothing starts; heating still on record
-            // is being stopped, which the last pass already shows.
-            _ if !in_window && rt.control.heating.is_none() => State::OutsideWindow,
-            // The window was just widened: the next pass says what now.
-            State::OutsideWindow if in_window => State::NoData,
-            // A new occurrence (or a mode change) since the last pass.
-            State::Done if !done_for_today && rt.control.heating.is_none() => State::NoData,
-            s => s,
-        };
+        let base = base_state(rt, in_window, done_for_today);
         let failed_recently = rt.failed_at.is_some_and(|t| now.saturating_sub(t) < ERROR_SHOWN_SECS);
         if base != State::Heating && (failed_recently || rt.mqtt == MqttState::Error) { State::Error } else { base }
     };
@@ -1735,6 +2325,14 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
         "heating": rt.control.heating.is_some(),
         "heatingMethod": rt.control.heating.map(|h| h.method.as_str()),
         "heatingSince": rt.heating_since_unix,
+        // P4.10: the tracked test run ("pi": the page's Test now, "sentry-mate").
+        "test": rt.control.test.is_some() && rt.control.heating.is_some(),
+        "testFrom": match rt.test_from.filter(|_| rt.control.test.is_some()) {
+            Some(TestFrom::PiPage) => Some("pi"),
+            Some(TestFrom::Sm(_)) => Some("sentry-mate"),
+            None => None,
+        },
+        "testEndsInSecs": rt.control.test.filter(|_| rt.control.heating.is_some()).map(|t| (t.since + TEST_SECS).saturating_sub(now)),
         "lastAction": rt.last_action,
         "lastActionAt": rt.last_action_at,
         "lastError": rt.last_error,
@@ -1746,8 +2344,15 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
 }
 
 fn full_body(settings: &Settings) -> serde_json::Value {
+    // Before the runtime's lock: the store's lock is always taken first.
+    let sync = crate::carlink::sched_view();
     let rt = lock(runtime());
-    json!({ "settings": settings.body(), "status": status_body(settings, &rt, mono_now(), local_now()) })
+    json!({
+        "settings": settings.body(),
+        "status": status_body(settings, &rt, mono_now(), local_now()),
+        // Piece 4: how the `wu` item is shared with Sentry Mate (P4.12).
+        "sync": sync,
+    })
 }
 
 /// GET /api/winter-precondition
@@ -1758,12 +2363,15 @@ pub async fn get() -> (StatusCode, Json<serde_json::Value>) {
     }
 }
 
-/// PUT /api/winter-precondition with some of the settings.
-/// POST /api/winter-precondition/test: send one start or stop right now,
-/// for trying a heat method by hand. Ignores the time window, the
-/// temperatures and the enable switch, and doesn't change what the
-/// automatic loop thinks it started. Body: `{"action":"start"|"stop",
-/// "method":"manual"|"climate"|"max"}` (method defaults to the saved one).
+const PLUG_IN_FIRST: &str = "Plug in the car first";
+
+/// POST /api/winter-precondition/test: the tracked test run (P4.10), the
+/// same run as Sentry Mate's `warmup-test-start`/`-stop`. Body:
+/// `{"action":"start"|"stop","method"?:"manual"|"climate"|"max"}` (method
+/// defaults to the saved one). A start heats now whatever the window, mode,
+/// temperature or the on switch, through the E.2 gate; it is tracked and
+/// ends by the test's rules (stop temperature, 30 min, unplug, leaving P).
+/// Stop ends the warm-up's own heating (test or automatic).
 pub async fn test(
     axum::extract::State(state): axum::extract::State<crate::router::AppState>,
     Json(body): Json<serde_json::Value>,
@@ -1775,20 +2383,84 @@ pub async fn test(
     if let Err(e) = crate::schedules::ble_ready(&state).await {
         return e;
     }
-    let method = match method {
-        Some(m) => m,
-        None => match tokio::task::spawn_blocking(load_settings).await {
-            Ok(s) => s.method,
-            Err(e) => return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("config task failed: {e}")),
-        },
+    let ok = |verb: &str, msg: &str, already: bool| {
+        (StatusCode::OK, Json(serde_json::json!({ "ok": true, "verb": verb, "already": already, "message": msg })))
     };
-    let verb = if start { method.start_verb() } else { method.stop_verb() };
-    match run_command(verb).await {
-        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "verb": verb, "message": format!("{verb} sent; the car accepted it") }))),
-        Err((outcome, msg)) => {
+    if start {
+        // S.3 / I.9: a test start is refused when a current reading positively
+        // says unplugged (the start's own GVD.Charge read checks again).
+        if positively_unplugged() {
+            return crate::json_error(StatusCode::CONFLICT, PLUG_IN_FIRST);
+        }
+        let plan = match tokio::task::spawn_blocking(move || plan_test_start(method)).await {
+            Ok(p) => p,
+            Err(e) => return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("config task failed: {e}")),
+        };
+        let m = match plan {
+            TestPlan::AlreadyAuto => return ok("test", "The warm-up is already heating; it stays automatic", true),
+            TestPlan::AlreadyTest => return ok("test", "A test is already running", true),
+            TestPlan::Join => {
+                test_started(TestFrom::PiPage, Method::Manual, true);
+                return ok("test", "A battery heat schedule is already heating; the test joined it", true);
+            }
+            TestPlan::Start(m) => m,
+        };
+        let verb = m.start_verb();
+        let _turn = if m == Method::Manual { Some(crate::battery_heat::manual_turn().await) } else { None };
+        // P4.11: the start passes the E.2 gate on fresh reads.
+        let sent = match crate::carlink::heat::start(m.how(), crate::carlink::heat::HeatKey::Test(0)).await {
+            crate::carlink::heat::StartOutcome::Sent(Outcome::Ok, _) => Sent::Done(Ok(String::new())),
+            crate::carlink::heat::StartOutcome::Sent(o, msg) => Sent::Done(Err((o, msg.unwrap_or_else(|| format!("{verb} failed"))))),
+            crate::carlink::heat::StartOutcome::NotInPark => Sent::Held(NotSentWhy::NotInPark),
+            crate::carlink::heat::StartOutcome::GearUnknown => Sent::Held(NotSentWhy::GearUnknown),
+            crate::carlink::heat::StartOutcome::NoWake => Sent::Held(NotSentWhy::NoWake),
+            crate::carlink::heat::StartOutcome::Busy => Sent::Held(NotSentWhy::Busy),
+            crate::carlink::heat::StartOutcome::Unplugged => return crate::json_error(StatusCode::CONFLICT, PLUG_IN_FIRST),
+        };
+        if matches!(sent, Sent::Done(Ok(_))) {
+            test_started(TestFrom::PiPage, m, false);
+        }
+        return test_reply(verb, sent);
+    }
+    let plan = match tokio::task::spawn_blocking(plan_test_stop).await {
+        Ok(p) => p,
+        Err(e) => return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("task failed: {e}")),
+    };
+    let m = match (plan, method) {
+        (StopPlan::Shared(m), _) => {
+            stopped_by_request(m);
+            return ok(m.stop_verb(), "Heating continues for a battery heat schedule", false);
+        }
+        (StopPlan::Stop(m), _) => m,
+        // Not the warm-up's heating: a stop by hand with the method picked
+        // (as the page always could); nothing on record changes.
+        (StopPlan::NotHeating, Some(m)) => {
+            let sent = send_action(Action::Stop { method: m, why: StopWhy::Requested }, None).await;
+            return test_reply(m.stop_verb(), sent);
+        }
+        (StopPlan::NotHeating, None) => return ok("test", "The warm-up is not heating", true),
+    };
+    let _turn = if m == Method::Manual { Some(crate::battery_heat::manual_turn().await) } else { None };
+    // P4.11: the stop follows `park::heat_stop` (never wakes the car).
+    let sent = send_action(Action::Stop { method: m, why: StopWhy::Requested }, None).await;
+    if matches!(sent, Sent::Done(Ok(_)) | Sent::Released) {
+        stopped_by_request(m);
+    }
+    test_reply(m.stop_verb(), sent)
+}
+
+fn test_reply(verb: &str, sent: Sent) -> (StatusCode, Json<serde_json::Value>) {
+    match sent {
+        Sent::Done(Ok(_)) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "verb": verb, "message": format!("{verb} sent; the car accepted it") }))),
+        Sent::Done(Err((outcome, msg))) => {
             let code = if outcome == Outcome::Refused { StatusCode::CONFLICT } else { StatusCode::BAD_GATEWAY };
             crate::json_error(code, &msg)
         }
+        Sent::Released => (StatusCode::OK, Json(serde_json::json!({
+            "ok": true, "verb": verb, "released": true,
+            "message": "Not sent: the car is not in Park, so climate is left on (stop it in the car)",
+        }))),
+        Sent::Held(why) => crate::json_error(StatusCode::CONFLICT, &format!("{verb} not sent: {}", why.as_str())),
     }
 }
 
@@ -1805,27 +2477,67 @@ fn parse_test(body: &serde_json::Value) -> Result<(bool, Option<Method>), String
     Ok((start, method))
 }
 
+/// Sentry Mate's `warmup-set` (S.3, P4.8), run by the schedule store under
+/// its lock: the nine `wu` fields replace the saved ones (the broker settings
+/// are kept), written to `sentryusb.conf` (fsync), then the running warm-up
+/// follows. `Err`: nothing written.
+#[cfg_attr(test, allow(dead_code))] // ProdWarm / ProdSources; the tests use fakes
+pub(crate) fn apply_warmup_set(body: &sentryusb_carlink::payload::ItemBody) -> Result<(), String> {
+    use sentryusb_carlink::payload::{ItemBody, WarmupMode};
+    let ItemBody::Warmup { on, mode, low_dc, high_dc, target_dc, how, start, end, days } = body else {
+        return Err("not a warm-up item".into());
+    };
+    let path = sentryusb_config::find_config_path();
+    let (mut active, _) = sentryusb_config::parse_file(path).map_err(|e| format!("{e}"))?;
+    let mut s = Settings::from_config(&active);
+    s.enabled = *on;
+    s.mode = match mode {
+        WarmupMode::Range => Mode::Range,
+        WarmupMode::Once => Mode::Once,
+    };
+    s.low_dc = *low_dc;
+    s.high_dc = *high_dc;
+    s.target_dc = *target_dc;
+    s.method = Method::from_how(*how);
+    s.window_start = *start;
+    s.window_end = *end;
+    s.window_days = *days;
+    s.validate_wu()?;
+    s.write_to(&mut active);
+    let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
+    sentryusb_config::write_file(path, &active).map_err(|e| format!("{e}"))?;
+    reconfigure(s);
+    Ok(())
+}
+
 pub async fn put(Json(body): Json<serde_json::Value>) -> (StatusCode, Json<serde_json::Value>) {
     let update = match parse_update(body) {
         Ok(u) => u,
         Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &e),
     };
     let result = tokio::task::spawn_blocking(move || -> Result<Settings, (StatusCode, String)> {
-        let path = sentryusb_config::find_config_path();
-        let (mut active, _) = sentryusb_config::parse_file(path)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
-        let settings = apply_update(Settings::from_config(&active), update).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        settings.write_to(&mut active);
-        let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
-        sentryusb_config::write_file(path, &active).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
-        Ok(settings)
+        let write = || -> Result<Settings, (StatusCode, String)> {
+            let path = sentryusb_config::find_config_path();
+            let (mut active, _) = sentryusb_config::parse_file(path)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+            let settings = apply_update(Settings::from_config(&active), update).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            settings.write_to(&mut active);
+            let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
+            sentryusb_config::write_file(path, &active).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+            // The running warm-up (and the `wu` item the store reads) follow at once.
+            reconfigure(settings.clone());
+            Ok(settings)
+        };
+        // Recorded at once as one `pi` version of the `wu` item (only when a
+        // `wu` field changed: the broker settings are not part of it).
+        match crate::carlink::sched_store() {
+            Some(store) => store.pi_change(sentryusb_carlink::payload::Origin::Pi, crate::carlink::wall_ms(), write).map(|(s, _)| s),
+            None => write(),
+        }
     })
     .await;
     match result {
-        Ok(Ok(settings)) => {
-            reconfigure(settings.clone());
-            (StatusCode::OK, Json(full_body(&settings)))
-        }
+        Ok(Ok(settings)) => (StatusCode::OK, Json(full_body(&settings))),
         Ok(Err((status, e))) => crate::json_error(status, &e),
         Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("config task failed: {e}")),
     }
@@ -1851,7 +2563,8 @@ mod tests {
         let s = Settings::from_config(&conf(&[]));
         assert_eq!(s, Settings::default());
         assert_eq!(s.body(), json!({
-            "enabled": false, "mode": "range", "lowF": 40.0, "highF": 70.0, "targetF": 60.0, "method": "manual",
+            "enabled": false, "mode": "range", "lowF": 40, "highF": 70, "targetF": 60,
+            "lowDc": 44, "highDc": 211, "targetDc": 156, "method": "manual",
             "windowStart": 300, "windowEnd": 480, "windowDays": 127,
             "mqttUrl": "", "mqttUser": "", "mqttPassSet": false, "mqttPrefix": "sentrymate",
             "mqttPin": "", "mqttAllowPlain": false,
@@ -1870,8 +2583,14 @@ mod tests {
         .unwrap();
         let mut c = conf(&[]);
         s.write_to(&mut c);
-        assert_eq!(c[K_LOW], "35");
-        assert_eq!(c[K_HIGH], "65.5");
+        assert_eq!(c[K_LOW_DC], "17");
+        assert_eq!(c[K_HIGH_DC], "186");
+        // The °F keys stay readable by a build from before piece 4, and
+        // convert back to exactly the same deci-°C.
+        for (k, dc) in [(K_LOW, 17), (K_HIGH, 186)] {
+            let f: f64 = c[k].parse().unwrap();
+            assert_eq!(sentryusb_carlink::sched::dc_from_f_float(f), Some(dc), "{k}");
+        }
         assert_eq!(c[K_PIN], vec!["AB"; 32].join(":"));
         assert_eq!((c[K_WINDOW_START].as_str(), c[K_WINDOW_END].as_str(), c[K_WINDOW_DAYS].as_str()), ("1380", "360", "62"));
         assert_eq!(Settings::from_config(&c), s);
@@ -1905,8 +2624,13 @@ mod tests {
         assert!(ok(json!({"lowF": 80, "highF": 100})));
         assert!(!ok(json!({"lowF": -21})));
         assert!(!ok(json!({"lowF": 81, "highF": 100})));
-        assert!(!ok(json!({"lowF": 40, "highF": 44.9})));
-        assert!(ok(json!({"lowF": 40, "highF": 45})));
+        // Q10: the gap is 27 deci-°C (S.3), so 33/38 °F is accepted.
+        assert!(!ok(json!({"lowF": 40, "highF": 44.5})));
+        assert!(ok(json!({"lowF": 40, "highF": 44.9})));
+        assert!(ok(json!({"lowF": 33, "highF": 38})));
+        assert!(ok(json!({"lowDc": 0, "highDc": 27})));
+        assert!(!ok(json!({"lowDc": 0, "highDc": 26})));
+        assert!(!ok(json!({"lowDc": -290})) && !ok(json!({"highDc": 379})) && !ok(json!({"targetDc": -1})));
         assert!(!ok(json!({"highF": 101})));
         assert!(ok(json!({"windowStart": 0, "windowEnd": 1439})));
         assert!(ok(json!({"windowStart": 1320, "windowEnd": 360})));
@@ -1957,15 +2681,30 @@ mod tests {
             (K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_LOW, "warm"), (K_METHOD, "seat"), (K_WINDOW_DAYS, "x"),
         ]));
         assert!(s.enabled);
-        assert_eq!((s.low_f, s.method, s.window_days), (40.0, Method::Manual, 127));
+        assert_eq!((s.low_dc, s.method, s.window_days), (44, Method::Manual, 127));
         // A window that can't be (same start and end) turns it off.
         let s = Settings::from_config(&conf(&[(K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_WINDOW_START, "300"), (K_WINDOW_END, "300")]));
         assert!(!s.enabled);
         // An impossible combination turns the feature off instead of acting on it.
         let s = Settings::from_config(&conf(&[(K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_LOW, "60"), (K_HIGH, "62")]));
         assert!(!s.enabled);
+        // No broker (or one that is not usable): the switch stays as saved,
+        // shown as not configured, and nothing can heat (S.5, Q12).
         let s = Settings::from_config(&conf(&[(K_ENABLED, "true")]));
-        assert!(!s.enabled);
+        assert!(s.enabled && !s.configured());
+        let s = Settings::from_config(&conf(&[(K_ENABLED, "true"), (K_URL, "mqtt://plain")]));
+        assert!(s.enabled && !s.configured());
+    }
+
+    /// `warmup-set` checks only the `wu` fields: a broker setting the current
+    /// rules reject never refuses it (Q12: `on:false` is always accepted).
+    #[test]
+    fn warmup_set_checks_only_the_wu_fields() {
+        let mut s = Settings::from_config(&conf(&[(K_URL, "mqtt://plain"), (K_PREFIX, "/bad/")]));
+        assert!(s.validate().is_err(), "the page's save checks the broker");
+        assert_eq!(s.validate_wu(), Ok(()));
+        s.high_dc = s.low_dc + 26;
+        assert!(s.validate_wu().is_err());
     }
 
     // ---- readings
@@ -2083,9 +2822,9 @@ mod tests {
             configured: true,
             method: Method::Climate,
             mode: Mode::Range,
-            low_f: 40.0,
-            high_f: 70.0,
-            target_f: 60.0,
+            low_dc: 44,
+            high_dc: 211,
+            target_dc: 156,
             in_window: true,
             occurrence: Some(OCC),
             min_c: Some(10.0),
@@ -2109,6 +2848,49 @@ mod tests {
 
     fn stop(method: Method, why: StopWhy) -> Option<Action> {
         Some(Action::Stop { method, why })
+    }
+
+    /// P4.10: a test run heats whatever the window, mode or the on switch;
+    /// it ends at the saved mode's stop temperature on a live reading, after
+    /// 30 min, on unplug and on leaving P (those two by the safeguards), and
+    /// when ended from outside. Its end clears the test.
+    #[test]
+    fn a_test_ends_at_high_dc_or_target_dc_after_30_min_on_unplug_on_leaving_p_and_from_outside() {
+        let t0 = 10_000;
+        let test = |ending| Control { test: Some(TestRun { since: t0, ending }), ..heating(Method::Climate, t0, t0) };
+        let end = stop(Method::Climate, StopWhy::TestEnd);
+        // Outside the window and switched off: the test keeps heating.
+        let off = Inputs { enabled: false, in_window: false, occurrence: None, ..inputs(t0 + 60) };
+        assert_eq!(decide(&off, &test(false)), (State::Heating, None));
+        // Range: high_dc (21.1 °C = 211 dc) on a live reading; once: target_dc.
+        assert_eq!(decide(&Inputs { min_c: Some(21.1), ..off }, &test(false)).1, end);
+        assert_eq!(decide(&Inputs { min_c: Some(21.0), ..off }, &test(false)).1, None);
+        let once = Inputs { mode: Mode::Once, min_c: Some(15.6), ..off };
+        assert_eq!(decide(&once, &test(false)).1, end);
+        // Not a live reading: no end on temperature.
+        assert_eq!(decide(&Inputs { min_c: Some(30.0), can_live: false, ..off }, &test(false)).1, None);
+        // 30 min on the monotonic clock.
+        assert_eq!(decide(&Inputs { now: t0 + TEST_SECS, ..off }, &test(false)).1, end);
+        // Just before: not an end (the 20-min re-send is due by then, gated).
+        assert_eq!(decide(&Inputs { now: t0 + TEST_SECS - 1, ..off }, &test(false)).1, Some(Action::Start(Method::Climate)));
+        // Unplug and leaving P: the safeguards (stop sent / released by heat_stop).
+        assert_eq!(decide(&Inputs { plug: Plug::Unplugged, ..off }, &test(false)).1, stop(Method::Climate, StopWhy::Unplugged));
+        assert_eq!(decide(&Inputs { out_of_park: true, ..off }, &test(false)).1, stop(Method::Climate, StopWhy::NotInPark));
+        // Ended from outside (master off, unpair, cancel, the stop flag).
+        assert_eq!(decide(&off, &test(true)).1, end);
+        let mut c = test(false);
+        after_action(&mut c, Action::Stop { method: Method::Climate, why: StopWhy::TestEnd }, Outcome::Ok, t0 + 100);
+        assert_eq!((c.heating, c.test), (None, None));
+    }
+
+    /// SPEC-Q111: automatic heating stopped by request does not start again
+    /// in the same window occurrence; the next occurrence may.
+    #[test]
+    fn stopped_automatic_heating_waits_for_the_next_occurrence() {
+        let cold = Inputs { min_c: Some(-5.0), ..inputs(1000) };
+        let c = Control { stopped_occurrence: Some(OCC), ..Control::default() };
+        assert_eq!(decide(&cold, &c), (State::Waiting, None));
+        assert_eq!(decide(&Inputs { occurrence: Some(OCC + 1), ..cold }, &c), (State::Heating, START));
     }
 
     #[test]
@@ -2381,6 +3163,8 @@ mod tests {
             safety_hold_until: Some(1800),
             start_refused: Some((Method::Manual, 1900)),
             once_done: Some(OCC),
+            test: Some(TestRun { since: 1500, ending: true }),
+            stopped_occurrence: Some(OCC - 1),
         };
         let saved = save_control(&c, 2000, 1_700_000_000);
         assert_eq!(saved.heating_since, Some(1_700_000_000 - 1000));
@@ -2397,6 +3181,9 @@ mod tests {
         assert_eq!(r.last_run, Some((100 + shift, 200 + shift)));
         assert_eq!((r.hold_until, r.safety_hold_until, r.start_refused), (None, None, None));
         assert_eq!(r.once_done, Some(OCC));
+        // P4.10: a test run keeps its start (so its 30-min end), not its `ending`.
+        assert_eq!(r.test, Some(TestRun { since: 1500 + shift, ending: false }));
+        assert_eq!(r.stopped_occurrence, Some(OCC - 1));
         // A wall clock behind the saved times counts them as now, and a
         // cooldown never runs longer than a cooldown.
         let r = restore_control(&back, 1_000_000, 1_600_000_000);
@@ -2609,32 +3396,13 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_shows_the_cars_reason() {
-        let helper = "command failed (exit 3): ERROR daemon refused action: car refused the command: low battery\nmore";
-        assert_eq!(
-            command_error("manual-precondition-start", helper),
-            (Outcome::Refused, "The car refused manual-precondition-start: low battery".to_string())
-        );
-        assert_eq!(command_error("climate-on", "timed out"), (Outcome::Failed, "climate-on failed: timed out".to_string()));
-    }
-
-    #[test]
-    fn an_unsupported_or_not_allowed_manual_start_backs_off_as_a_refusal() {
-        // The helper's capability check refuses before sending; the text is
-        // the same "car refused the command:" the reply check uses.
-        for why in [
-            "car does not support manual battery preconditioning",
-            "car does not allow manual battery preconditioning right now",
-        ] {
-            let helper = format!("command failed (exit 3): ERROR car refused the command: {why}");
-            let (outcome, msg) = command_error("manual-precondition-start", &helper);
-            assert_eq!(outcome, Outcome::Refused);
-            assert!(msg.ends_with(why), "{msg}");
-            let mut c = Control::default();
-            after_action(&mut c, Action::Start(Method::Manual), outcome, 1000);
-            assert_eq!(c.start_refused, Some((Method::Manual, 1000 + REFUSED_RETRY_SECS)));
-            assert_eq!(c.heating, None);
-        }
+    fn a_refused_manual_start_backs_off_ten_minutes() {
+        // `carlink::heat` answers Refused for the car's "no" (its own flags or
+        // its reply); the rules then hold that method for 10 minutes.
+        let mut c = Control::default();
+        after_action(&mut c, Action::Start(Method::Manual), Outcome::Refused, 1000);
+        assert_eq!(c.start_refused, Some((Method::Manual, 1000 + REFUSED_RETRY_SECS)));
+        assert_eq!(c.heating, None);
     }
 
     #[test]
@@ -2739,24 +3507,61 @@ mod tests {
     #[test]
     fn mode_and_target_are_settings_and_validated() {
         let s = update(json!({"mode": "once", "targetF": 65})).unwrap();
-        assert_eq!((s.mode, s.target_f), (Mode::Once, 65.0));
+        assert_eq!((s.mode, s.target_dc), (Mode::Once, 183));
         let mut c = conf(&[]);
         s.write_to(&mut c);
-        assert_eq!((c[K_MODE].as_str(), c[K_TARGET].as_str()), ("once", "65"));
+        assert_eq!((c[K_MODE].as_str(), c[K_TARGET_DC].as_str()), ("once", "183"));
         assert_eq!(Settings::from_config(&c), s);
         assert_eq!(s.body()["mode"], "once");
-        assert_eq!(s.body()["targetF"], 65.0);
+        assert_eq!(s.body()["targetF"], 65);
+        assert_eq!(s.body()["targetDc"], 183);
         let ok = |v: serde_json::Value| update(v).is_ok();
         assert!(ok(json!({"targetF": 32})) && ok(json!({"targetF": 100})) && ok(json!({"targetF": 59.5})));
-        assert!(!ok(json!({"targetF": 31.9})) && !ok(json!({"targetF": 100.1})) && !ok(json!({"targetF": "warm"})));
+        assert!(!ok(json!({"targetF": 31.9})) && !ok(json!({"targetF": 100.2})) && !ok(json!({"targetF": "warm"})));
         assert!(ok(json!({"mode": "range"})) && ok(json!({"mode": "once"})));
         assert!(!ok(json!({"mode": "twice"})) && !ok(json!({"mode": 1})));
         // Hand-edited nonsense falls back, or turns the feature off.
         let s = Settings::from_config(&conf(&[(K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_MODE, "x"), (K_TARGET, "hot")]));
         assert!(s.enabled);
-        assert_eq!((s.mode, s.target_f), (Mode::Range, 60.0));
+        assert_eq!((s.mode, s.target_dc), (Mode::Range, 156));
         let s = Settings::from_config(&conf(&[(K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_TARGET, "120")]));
         assert!(!s.enabled);
+    }
+
+    #[test]
+    fn old_f_keys_migrate_to_dc_and_dc_keys_win() {
+        // The old defaults, written as floats by an older build.
+        let old = conf(&[(K_ENABLED, "true"), (K_URL, "mqtts://b"), (K_LOW, "40"), (K_HIGH, "70"), (K_TARGET, "60")]);
+        assert!(Settings::needs_migration(&old));
+        let s = Settings::from_config(&old);
+        assert_eq!((s.low_dc, s.high_dc, s.target_dc, s.enabled), (44, 211, 156, true));
+        let mut c = old.clone();
+        s.write_to(&mut c);
+        assert!(!Settings::needs_migration(&c));
+        assert_eq!((c[K_LOW_DC].as_str(), c[K_HIGH_DC].as_str(), c[K_TARGET_DC].as_str()), ("44", "211", "156"));
+        // Migrating again (a restored backup) gives the same.
+        assert_eq!(Settings::from_config(&c), s);
+        // Non-integer floats and the range ends.
+        let s = Settings::from_config(&conf(&[(K_LOW, "-20"), (K_HIGH, "41.5"), (K_TARGET, "100")]));
+        assert_eq!((s.low_dc, s.high_dc, s.target_dc), (-289, 53, 378));
+        // Any _DC key wins; the _F keys are then ignored.
+        let s = Settings::from_config(&conf(&[(K_LOW_DC, "10"), (K_LOW, "70"), (K_HIGH, "90")]));
+        assert_eq!((s.low_dc, s.high_dc), (10, 211));
+        // The same temperature heats the same before and after the migration.
+        let i = |min_c: f64| Inputs { min_c: Some(min_c), low_dc: 44, ..inputs(1000) };
+        assert_eq!(decide(&i(4.4), &Control::default()).0, State::Heating);
+        assert_eq!(decide(&i(4.5), &Control::default()).0, State::Waiting);
+    }
+
+    #[test]
+    fn an_old_page_sending_f_back_does_not_drift() {
+        let s = Settings { low_dc: 45, ..Settings::default() };
+        assert_eq!(s.body()["lowF"], 40);
+        let u: SettingsUpdate = serde_json::from_value(json!({"lowF": 40, "highF": 70})).unwrap();
+        let s2 = apply_update(s.clone(), u).unwrap();
+        assert_eq!((s2.low_dc, s2.high_dc), (45, 211));
+        let u: SettingsUpdate = serde_json::from_value(json!({"lowF": 41, "lowDc": 50})).unwrap();
+        assert_eq!(apply_update(s, u).unwrap().low_dc, 50);
     }
 
     #[test]
@@ -3071,6 +3876,31 @@ mod tests {
         assert!(c.heating.is_some_and(|h| h.method == Method::Manual));
         record(&mut c, Action::Stop { method: Method::Manual, why: StopWhy::Target }, Outcome::Ok, 200, None);
         assert!(c.heating.is_none());
+    }
+
+    /// A 20-min re-send that its own fresh reads refuse (driven off, or the
+    /// cable pulled) stops the heating on record at once; an unknown gear or
+    /// a busy BLE does not.
+    #[test]
+    fn a_resend_refused_out_of_park_or_unplugged_sends_the_safety_stop() {
+        let h = Some(Heating { method: Method::Climate, since: 10, last_sent: 10 });
+        let start = Action::Start(Method::Climate);
+        assert_eq!(
+            refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), h),
+            Some((Action::Stop { method: Method::Climate, why: StopWhy::NotInPark }, State::NotInPark))
+        );
+        assert_eq!(
+            refused_resend_stop(start, &Sent::Held(NotSentWhy::Unplugged), h),
+            Some((Action::Stop { method: Method::Climate, why: StopWhy::Unplugged }, State::Unplugged))
+        );
+        assert!(Action::Stop { method: Method::Climate, why: StopWhy::NotInPark }.is_safety_stop());
+        for why in [NotSentWhy::GearUnknown, NotSentWhy::NoWake, NotSentWhy::Busy] {
+            assert_eq!(refused_resend_stop(start, &Sent::Held(why), h), None);
+        }
+        // Not heating (a first start), or not a start: nothing to stop.
+        assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), None), None);
+        let stop = Action::Stop { method: Method::Climate, why: StopWhy::Window };
+        assert_eq!(refused_resend_stop(stop, &Sent::Held(NotSentWhy::NotInPark), h), None);
     }
 
     #[test]

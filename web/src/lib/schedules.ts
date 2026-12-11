@@ -38,6 +38,99 @@ export interface SchedulesResponse {
   maxCharge: number | null
   maxPrecondition: number | null
   carLocation: CarLocation | null
+  /** How the schedules are shared with Sentry Mate (absent on an older Pi). */
+  sync?: SyncView | null
+}
+
+// ─── Sharing with Sentry Mate (the Pi's schedule store) ─────────────────────
+
+/** Who made a change: Sentry Mate, the car (or the Tesla app), or this Pi. */
+export type SyncOrigin = "sm" | "car" | "pi"
+
+export interface SyncItem {
+  ver: number
+  origin: SyncOrigin
+  /** Pi wall time in ms. */
+  atMs: number
+}
+
+export type NotShared = "unpaired" | "control_off" | "group_off" | "tz_unknown"
+
+/** `GET /api/carlink/sched`, also `sync` in the three schedule responses. */
+export interface SyncView {
+  /** The list version Sentry Mate sees. */
+  ver: number
+  /** Publishes so far. */
+  n: number
+  shared: boolean
+  tz: string | null
+  tzUnknown: boolean
+  /** When the last list went out (Pi wall ms). */
+  sentMs: number | null
+  carRead: { state: string; okMs: number | null; unaddressable: number }
+  /** Per item id: "ch-<id>", "pc-<id>", "bh-<id>", "wu". */
+  items: Record<string, SyncItem>
+  /** The item whose car write is not read back yet. */
+  unconfirmed: string | null
+  origin: SyncOrigin
+  atMs: number
+  paired: boolean
+  notShared?: NotShared
+}
+
+/** The store's id of a row: the same ids Sentry Mate uses. */
+export function syncId(kind: ScheduleKind | "battery-heat", id: number): string {
+  return `${kind === "charge" ? "ch" : kind === "precondition" ? "pc" : "bh"}-${id}`
+}
+
+/** "12 s ago", "5 min ago", from two ms times. */
+export function agoText(thenMs: number, nowMs: number): string {
+  const secs = Math.max(0, Math.round((nowMs - thenMs) / 1000))
+  return secs < 60 ? `${secs} s ago` : formatAge(secs)
+}
+
+/**
+ * The sync chip's text, or null when it is hidden (not paired). Shared:
+ * "Shared with Sentry Mate · list v412 · sent 12 s ago".
+ */
+export function syncChipText(sync: SyncView | null | undefined, nowMs: number): { tone: "ok" | "muted" | "warn"; text: string } | null {
+  if (!sync || !sync.paired) return null
+  if (sync.shared) {
+    const sent = sync.sentMs != null ? ` · sent ${agoText(sync.sentMs, nowMs)}` : " · not sent yet"
+    return { tone: "ok", text: `Shared with Sentry Mate · list v${sync.ver}${sent}` }
+  }
+  switch (sync.notShared) {
+    case "control_off": return { tone: "muted", text: "Sentry Mate control is off" }
+    case "group_off": return { tone: "muted", text: "Not shared: turn on Schedules in Settings › Sentry Mate control" }
+    case "tz_unknown": return { tone: "warn", text: "Set the Pi's time zone to share schedules" }
+    default: return { tone: "muted", text: "Not shared with Sentry Mate" }
+  }
+}
+
+/** "Car copy as of 14:02 (car asleep)", or null before the first read. */
+export function carCopyText(sync: SyncView | null | undefined, locale?: string): string | null {
+  if (!sync || !sync.paired || sync.carRead.okMs == null) return null
+  const at = new Date(sync.carRead.okMs).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" })
+  const why = sync.carRead.state === "asleep" ? " (car asleep)" : sync.carRead.state === "failed" ? " (last read failed)" :
+    sync.carRead.state === "no_ble" ? " (no Bluetooth)" : ""
+  return `Car copy as of ${at}${why}`
+}
+
+/** "2 schedules in the car can't be shown in Sentry Mate", or null. */
+export function unaddressableText(sync: SyncView | null | undefined): string | null {
+  const n = sync?.paired ? sync.carRead.unaddressable : 0
+  if (!n) return null
+  return `${n} schedule${n === 1 ? "" : "s"} in the car can't be shown in Sentry Mate`
+}
+
+/** A row's badge: who changed it last, or that a car write is not read back yet. */
+export function originBadgeText(sync: SyncView | null | undefined, id: string, nowMs: number): string | null {
+  if (!sync || !sync.paired) return null
+  if (sync.unconfirmed === id) return "Sent; not read back yet"
+  const item = sync.items[id]
+  if (!item) return null
+  const who = item.origin === "sm" ? "Set from Sentry Mate" : item.origin === "car" ? "Changed in the car or Tesla app" : "Set here"
+  return `${who} · ${agoText(item.atMs, nowMs)}`
 }
 
 export type ScheduleKind = "charge" | "precondition"
@@ -275,6 +368,10 @@ export interface WinterStatus {
   lastAction: string | null
   lastActionAt: number | null
   lastError: string | null
+  /** A tracked test run is heating (the page's Test now, or Sentry Mate's). */
+  test?: boolean
+  testFrom?: "pi" | "sentry-mate" | null
+  testEndsInSecs?: number | null
   /** The car's manual battery preconditioning status, read before the last manual start. */
   manualPreconStatus: ManualPreconStatus | null
   manualPreconStatusAt: number | null
@@ -290,6 +387,20 @@ export function manualPreconStatusText(status: ManualPreconStatus): string {
 export interface WinterResponse {
   settings: WinterSettings
   status: WinterStatus
+  sync?: SyncView | null
+}
+
+/** "Test (from Sentry Mate) · ends in 25 min", or null when no test runs. */
+export function winterTestText(status: Pick<WinterStatus, "test" | "testFrom" | "testEndsInSecs">): string | null {
+  if (!status.test) return null
+  const from = status.testFrom === "sentry-mate" ? "Test (from Sentry Mate)" : "Test"
+  const ends = status.testEndsInSecs != null ? ` · ends in ${Math.max(1, Math.ceil(status.testEndsInSecs / 60))} min at the latest` : ""
+  return from + ends
+}
+
+/** The last action in words; "released" is explained. */
+export function lastActionText(action: string): string {
+  return action === "released" ? "Climate was left on because the car is not in Park" : action
 }
 
 export const WINTER_DEFAULTS: WinterSettings = {
@@ -481,10 +592,12 @@ export interface BatteryHeatStatus {
 }
 
 export interface BatteryHeatResponse {
-  items: { schedule: BatteryHeatSchedule; status: BatteryHeatStatus }[]
+  /** `needsFixing`: a stored schedule the Pi won't run or share until it is edited. */
+  items: { schedule: BatteryHeatSchedule; status: BatteryHeatStatus; needsFixing?: boolean }[]
   maxSchedules: number
   sentryMateConfigured: boolean
   coldestF: number | null
+  sync?: SyncView | null
 }
 
 /** The start time on a day of the week (Sunday = 0). */

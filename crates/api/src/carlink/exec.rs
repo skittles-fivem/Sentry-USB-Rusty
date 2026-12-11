@@ -19,8 +19,15 @@ use sentryusb_tesla_ble::carlink::cmd::{CarCmd, EST_MS_VCSEC};
 use sentryusb_tesla_ble::carlink::lease::{CarReply, ErrKind, NotSent, Op, OpReply, Reply, SendOutcome, UnknownWhy};
 use sentryusb_tesla_ble::carlink::read::{Bcs, DriveSnap, ReadWhat, ShiftFull, Sleep, Snap, WhitelistEntry};
 
+use sentryusb_carlink::encoding::ItemId;
+use sentryusb_carlink::payload::{ItemBody, Origin, ResSched};
+use sentryusb_carlink::registry::SchedArgs;
+use sentryusb_carlink::sched::RawCarItem;
+
 use super::env::Env;
 use super::link::SentMark;
+use super::sched::{SchedStore, SmRefusal};
+use super::warmup::{StopPlan, TestPlan, WarmupCtl};
 use super::port::{CarPort, Cancel, Lease, PortError};
 use super::verbs::{self, CmdPlan, Confirm, Pre, Reading, Src, VerbPlan};
 
@@ -92,6 +99,8 @@ pub(crate) struct CarResult {
     /// (I.6 Undo: false when nothing was written or every written frame was
     /// answered "not run" or refused).
     pub may_have_run: bool,
+    /// D.6 `sched` (the car-item S verbs).
+    pub sched: Option<ResSched>,
 }
 
 /// One reading, for the status cache and the Sentry hold.
@@ -107,6 +116,15 @@ pub(crate) trait SideFx: Send + Sync {
     fn before_first_send(&self, job: &Job) -> Result<(), String>;
     /// Every reading any lease made.
     fn observed(&self, r: &Observed<'_>);
+    /// The schedule store (the car-item S verbs, P4.7). None: they fail
+    /// `internal` with nothing sent.
+    fn sched(&self) -> Option<&SchedStore> {
+        None
+    }
+    /// The warm-up (the two test verbs, P4.10).
+    fn warm(&self) -> Option<&dyn WarmupCtl> {
+        None
+    }
 }
 
 /// A side-effect sink that does nothing (tests of the executor alone).
@@ -163,6 +181,8 @@ struct Exec<'a> {
     /// The `wake` verb's `after`: its last poll.
     after_fixed: Option<Obj>,
     plan: Option<VerbPlan>,
+    /// D.6 `sched` of a car-item S verb.
+    sched: Option<ResSched>,
 }
 
 /// Run one car verb. Never panics; every path gives a final.
@@ -184,6 +204,7 @@ pub(crate) async fn run(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &A
         before: Obj::new(),
         after_fixed: None,
         plan: None,
+        sched: None,
     };
     let e = x.go().await;
     let after = if x.sent || x.after_fixed.is_some() { x.after().await } else { Obj::new() };
@@ -205,6 +226,7 @@ pub(crate) async fn run(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &A
         before: only_keys(&x.before, keys),
         after: only_keys(&after, keys),
         may_have_run: x.ran,
+        sched: x.sched,
     }
 }
 
@@ -393,6 +415,9 @@ impl Exec<'_> {
     async fn go(&mut self) -> End {
         if let Some(e) = self.pre_checks() {
             return e;
+        }
+        if self.job.resolved.row.s_verb() {
+            return self.s_verb().await;
         }
         let plan = match verbs::plan(&self.job.resolved, &self.job.args) {
             Ok(p) => p,
@@ -617,6 +642,49 @@ impl Exec<'_> {
         }
     }
 
+    /// The E.2 gate on fresh reads, once, sending nothing (the car-item S
+    /// verbs run it before their fresh read, S.3 step 2; `send_loop` runs it
+    /// again before every send).
+    async fn gate_only(&mut self, est: u64) -> Option<End> {
+        let resolved: Resolved = self.job.resolved;
+        let mut gate_bcs: Read<BcsRead> = match self.last_bcs {
+            Some(b) => Read::Ok(bcs_read(&b)),
+            None => Read::NotRead,
+        };
+        let mut gate_drive: Read<DriveRead> = Read::NotRead;
+        loop {
+            if self.cancel.is_set() {
+                return Some(end(ResStatus::Cancelled, "cancelled", None));
+            }
+            if !self.deadline_allows(0, est) {
+                return Some(end(ResStatus::Expired, "expired", None));
+            }
+            let inp = GateInput {
+                accepted_ms: self.accepted_ms(),
+                send_ms: self.mono() + SEND_ALLOWANCE_MS,
+                bcs: gate_bcs,
+                drive: gate_drive,
+            };
+            match park::gate(&resolved, &inp) {
+                Gate::Need(NeedRead::Bcs) => {
+                    gate_bcs = self.read_bcs().await.as_ref().map_or(Read::Failed, |b| Read::Ok(bcs_read(b)));
+                }
+                Gate::Need(NeedRead::Drive) if self.job.accepted_sent.get().is_none() => {
+                    tokio::time::sleep(std::time::Duration::from_millis(ACCEPTED_POLL_MS)).await;
+                }
+                Gate::Need(NeedRead::Drive) => gate_drive = self.read_drive().await,
+                Gate::Refuse(r) => {
+                    let msg = match r {
+                        park::ParkRefusal::Precondition => Some("the car is asleep"),
+                        _ => None,
+                    };
+                    return Some(end(ResStatus::Refused, r.code(), msg));
+                }
+                Gate::Exempt | Gate::PassAsleep | Gate::Pass => return None,
+            }
+        }
+    }
+
     /// Steps 5 and 6, with the retries.
     async fn send_loop(&mut self, cmd: &CarCmd) -> End {
         let est = self.est(Some(cmd));
@@ -823,6 +891,299 @@ impl Exec<'_> {
                 };
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------- piece 4: the S verbs
+
+/// The S.3 read-back must finish this long after the write.
+const READ_BACK_MS: u64 = 15_000;
+const NOT_KEPT: &str = "The car did not keep the change";
+const NOT_READ_BACK: &str = "Sent; not read back yet";
+const PLUG_IN_FIRST: &str = "Plug in the car first";
+const SHARED_HEAT: &str = "Heating continues for a battery-heat schedule";
+/// The longest a warm-up test verb waits for the shared manual turn.
+const TURN_WAIT_MS: u64 = 1_000;
+const TURN_BUSY: &str = "A battery-heat schedule is sending a heating command; try again";
+
+fn refusal_end(r: &SmRefusal) -> (End, Option<ResSched>) {
+    match r {
+        SmRefusal::Conflict { ver, item } => {
+            (end(ResStatus::Refused, "changed_on_pi", None), Some(ResSched { ver: *ver, item: *item, read_back_failed: false }))
+        }
+        SmRefusal::BadArgs => (end(ResStatus::Refused, "bad_args", Some("base_version is above the Pi's list version")), None),
+        SmRefusal::Precondition(m) => (end(ResStatus::Refused, "precondition", Some(m)), None),
+        SmRefusal::Failed(m) => (end(ResStatus::Failed, "internal", Some(m)), None),
+    }
+}
+
+/// The car command that writes `raw` (an add or an edit, S.3 step 2).
+fn write_cmd(raw: &RawCarItem) -> CarCmd {
+    match raw.clone() {
+        RawCarItem::Charge { id, name, days_of_week, start_enabled, start_time, end_enabled, end_time, one_time, enabled, lat, lon } => {
+            CarCmd::ChargeScheduleAdd {
+                id,
+                name,
+                days: u8::try_from(days_of_week).unwrap_or(0),
+                start: start_enabled.then(|| u16::try_from(start_time).unwrap_or(u16::MAX)),
+                end: end_enabled.then(|| u16::try_from(end_time).unwrap_or(u16::MAX)),
+                one_time,
+                enabled,
+                lat,
+                lon,
+            }
+        }
+        RawCarItem::Precond { id, name, days_of_week, precondition_time, one_time, enabled, lat, lon } => CarCmd::PrecondScheduleAdd {
+            id,
+            name,
+            days: u8::try_from(days_of_week).unwrap_or(0),
+            precondition_time: u16::try_from(precondition_time).unwrap_or(u16::MAX),
+            one_time,
+            enabled,
+            lat,
+            lon,
+        },
+    }
+}
+
+fn read_fail_code(kind: Option<ErrKind>) -> &'static str {
+    match kind {
+        Some(ErrKind::Timeout) => "timeout",
+        Some(ErrKind::Handshake) => "no_session",
+        _ => "ble_error",
+    }
+}
+
+impl Exec<'_> {
+    /// The S verbs in the executor: the car-item edits (P4.7) and the two
+    /// warm-up test verbs (P4.10). Pi-only edits never come here (queue).
+    async fn s_verb(&mut self) -> End {
+        let verb = self.job.resolved.row.verb;
+        if matches!(verb, "warmup-test-start" | "warmup-test-stop") {
+            return self.warmup_test(verb == "warmup-test-start").await;
+        }
+        let Some(store) = self.fx.sched() else {
+            return end(ResStatus::Failed, "internal", Some("the schedule store is not running"));
+        };
+        let args = match sentryusb_carlink::registry::sched_args(verb, &self.job.args) {
+            Some(Ok(a)) => a,
+            _ => return end(ResStatus::Failed, "internal", Some("could not read the schedule command")),
+        };
+        // SPEC-Q112. The conflict rule before any car contact: a conflict now stays one
+        // after any read (an item that is missing or newer than
+        // `base_version` can only get newer), so the car is not woken for it.
+        if let Err(r) = store.conflict(&args) {
+            let (e, sched) = refusal_end(&r);
+            self.sched = sched;
+            return e;
+        }
+        match self.op(Op::Hello).await {
+            Ok(OpReply { t1, r: Reply::Hello { vcsec, infotainment, .. }, .. }) => {
+                self.fx.observed(&Observed::Hello { vcsec, infotainment, at_mono: t1 });
+            }
+            Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return end(ResStatus::Failed, "ble_down", Some(&msg)),
+            Ok(_) => return end(ResStatus::Failed, "internal", Some("unexpected answer to hello")),
+            Err(e) => return end(ResStatus::Failed, "ble_down", Some(&e.to_string())),
+        }
+        let Some(b) = self.read_bcs().await else {
+            return end(ResStatus::Refused, "gear_unknown", Some("could not read the car's state"));
+        };
+        let est = sentryusb_tesla_ble::carlink::cmd::EST_MS_INFOTAINMENT;
+        if b.v.sleep == Sleep::Asleep
+            && let Some(e) = self.auto_wake(est).await
+        {
+            return e;
+        }
+        // S.3 step 2: the Park gate, then a fresh read started after `accepted`.
+        if let Some(e) = self.gate_only(est).await {
+            return e;
+        }
+        // S.3 step 1's lock, taken before the fresh read and held until the
+        // read-back is recorded: no other car write (the Pi page) and no
+        // unlocked read can land between this read and this write.
+        let remaining = self.job.deadline_ms.saturating_sub(self.now());
+        let Ok(_edit) = tokio::time::timeout(std::time::Duration::from_millis(remaining), store.edit.lock()).await else {
+            return end(ResStatus::Expired, "expired", None);
+        };
+        let raw = match self.read_lists().await {
+            Ok(r) => r,
+            Err(kind) => return end(ResStatus::Failed, read_fail_code(kind), Some("could not read the car's schedules")),
+        };
+        // The read differs from the Pi's copy: recorded (and published) first.
+        store.car_read(&raw, self.now());
+        if let Err(r) = store.conflict(&args) {
+            let (e, sched) = refusal_end(&r);
+            self.sched = sched;
+            return e;
+        }
+        let ver_before = store.ver();
+        // The item and the command (B.1a id for an add, the raw-name rule).
+        let (item, cmd, expect) = match &args {
+            SchedArgs::Add { body, .. } => {
+                let ids: Vec<u64> = raw.iter().map(|r| match r {
+                    RawCarItem::Charge { id, .. } | RawCarItem::Precond { id, .. } => *id,
+                }).collect();
+                let id = sentryusb_carlink::sched::next_car_id(self.now() / 1000, &ids);
+                let item = match body {
+                    ItemBody::Charge { .. } => ItemId::Charge(id),
+                    _ => ItemId::Precond(id),
+                };
+                let Some(w) = sentryusb_carlink::sched::raw_for_write(item, body, None) else {
+                    return end(ResStatus::Failed, "internal", Some("not a car schedule"));
+                };
+                (item, write_cmd(&w), sentryusb_carlink::sched::normalise_car_item(&w).ok().map(|(_, b)| b))
+            }
+            SchedArgs::Edit { item, body, .. } => {
+                let fresh = raw.iter().find(|r| r.item_id() == *item).map(|r| r.name().to_string());
+                let Some(w) = sentryusb_carlink::sched::raw_for_write(*item, body, fresh.as_deref()) else {
+                    // `lc`/`ld` (Q109): not read or written by this build; the
+                    // conflict rule already refused them (not in the list).
+                    return end(ResStatus::Failed, "internal", Some("this schedule cannot be written by this build"));
+                };
+                (*item, write_cmd(&w), sentryusb_carlink::sched::normalise_car_item(&w).ok().map(|(_, b)| b))
+            }
+            SchedArgs::Delete { item, .. } => {
+                let cmd = match item {
+                    ItemId::Charge(id) => CarCmd::ChargeScheduleRemove { id: *id },
+                    ItemId::Precond(id) => CarCmd::PrecondScheduleRemove { id: *id },
+                    _ => return end(ResStatus::Failed, "internal", Some("not a car schedule")),
+                };
+                (*item, cmd, None)
+            }
+            SchedArgs::WarmupSet { .. } => return end(ResStatus::Failed, "internal", Some("warmup-set is Pi-only")),
+        };
+        let delete = matches!(args, SchedArgs::Delete { .. });
+        if !delete && expect.is_none() {
+            return end(ResStatus::Failed, "internal", Some("the schedule cannot be written"));
+        }
+        store.begin_write();
+        let e = self.send_loop(&cmd).await;
+        if e.status != ResStatus::Done {
+            return e;
+        }
+        // The read-back (not a send: it may run past the deadline, but must
+        // finish within 15 s after the write).
+        let back = tokio::time::timeout(std::time::Duration::from_millis(READ_BACK_MS), self.read_lists()).await;
+        let now = self.now();
+        let back = match back {
+            Ok(Ok(r)) => r,
+            _ => {
+                store.set_unconfirmed(item, Origin::Sm, expect.as_ref(), now);
+                self.sched = Some(ResSched { ver: ver_before, item, read_back_failed: true });
+                return end(ResStatus::Done, "ok", Some(NOT_READ_BACK));
+            }
+        };
+        let found = back.iter().filter_map(|r| sentryusb_carlink::sched::normalise_car_item(r).ok()).find(|(i, _)| *i == item).map(|(_, b)| b);
+        let kept = match (&expect, &found) {
+            (None, None) => true,
+            (Some(want), Some(got)) => sentryusb_carlink::sched::body_equal(want, got),
+            _ => false,
+        };
+        if !kept {
+            store.car_read(&back, now);
+            return end(ResStatus::Refused, "car_refused", Some(NOT_KEPT));
+        }
+        let ver = store.car_write_read_back(&back, item, Origin::Sm, now).unwrap_or_else(|| store.ver());
+        self.sched = Some(ResSched { ver, item, read_back_failed: false });
+        e
+    }
+
+    /// Both schedule lists (B.1a: a new id is unique against both).
+    async fn read_lists(&mut self) -> Result<Vec<RawCarItem>, Option<ErrKind>> {
+        let mut out = Vec::new();
+        match self.read(ReadWhat::ChargeSched).await? {
+            Timed { v: Snap::ChargeSched(l), .. } => out.extend(l.iter().map(crate::schedules::raw_charge)),
+            _ => return Err(Some(ErrKind::Other)),
+        }
+        match self.read(ReadWhat::PrecondSched).await? {
+            Timed { v: Snap::PrecondSched(l), .. } => out.extend(l.iter().map(crate::schedules::raw_precond)),
+            _ => return Err(Some(ErrKind::Other)),
+        }
+        Ok(out)
+    }
+
+    /// `warmup-test-start` / `warmup-test-stop` (S.3, P4.10): wake, the plug
+    /// pre-read (start), the warm-up's plan, then the E.2 gate and the send
+    /// of the method's command; the run is then the warm-up's to end.
+    async fn warmup_test(&mut self, start: bool) -> End {
+        let Some(warm) = self.fx.warm() else {
+            return end(ResStatus::Failed, "internal", Some("the warm-up is not running"));
+        };
+        let key = |w: &dyn WarmupCtl| {
+            let mut o = Obj::new();
+            o.push("warmup_state", Value::Str(w.wire_state().to_string()));
+            o
+        };
+        self.before = key(warm);
+        match self.op(Op::Hello).await {
+            Ok(OpReply { t1, r: Reply::Hello { vcsec, infotainment, .. }, .. }) => {
+                self.fx.observed(&Observed::Hello { vcsec, infotainment, at_mono: t1 });
+            }
+            Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return end(ResStatus::Failed, "ble_down", Some(&msg)),
+            Ok(_) => return end(ResStatus::Failed, "internal", Some("unexpected answer to hello")),
+            Err(e) => return end(ResStatus::Failed, "ble_down", Some(&e.to_string())),
+        }
+        let Some(b) = self.read_bcs().await else {
+            return end(ResStatus::Refused, "gear_unknown", Some("could not read the car's state"));
+        };
+        let est = sentryusb_tesla_ble::carlink::cmd::EST_MS_INFOTAINMENT;
+        if b.v.sleep == Sleep::Asleep
+            && let Some(e) = self.auto_wake(est).await
+        {
+            return e;
+        }
+        // P4.10: the shared-manual rule. The plan (join, shared stop) and the
+        // send happen under the same turn the battery-heat runner and the
+        // Pi page take. They take the turn first and then the BLE this job
+        // already holds, so this side only tries for a moment: a runner's
+        // safety stop waiting for the BLE is never held up by this job.
+        let remaining = self.job.deadline_ms.saturating_sub(self.now()).min(TURN_WAIT_MS);
+        let Some(_turn) = warm.turn(std::time::Duration::from_millis(remaining)).await else {
+            return end(ResStatus::Refused, "busy", Some(TURN_BUSY));
+        };
+        let r = if start { self.test_start(warm).await } else { self.test_stop(warm).await };
+        self.after_fixed = Some(key(warm));
+        r
+    }
+
+    async fn test_start(&mut self, warm: &dyn WarmupCtl) -> End {
+        // The plug pre-read: refused only when positively unplugged.
+        let disconnected = matches!(
+            self.read(ReadWhat::Charge).await,
+            Ok(Timed { v: Snap::Charge(c), .. }) if c.charging_state.map(|s| s.as_car_name()) == Some("Disconnected")
+        );
+        if disconnected || warm.positively_unplugged() {
+            return end(ResStatus::Refused, "precondition", Some(PLUG_IN_FIRST));
+        }
+        let how = match warm.plan_test_start() {
+            TestPlan::AlreadyAuto | TestPlan::AlreadyTest => return end(ResStatus::Done, "already", None),
+            TestPlan::Join => {
+                warm.test_started(self.job.head.id, sentryusb_carlink::payload::How::Manual, true);
+                return end(ResStatus::Done, "already", None);
+            }
+            TestPlan::Start(h) => h,
+        };
+        let e = self.send_loop(&super::heat::command(how, true)).await;
+        if e.status == ResStatus::Done {
+            warm.test_started(self.job.head.id, how, false);
+        }
+        e
+    }
+
+    async fn test_stop(&mut self, warm: &dyn WarmupCtl) -> End {
+        let how = match warm.plan_test_stop() {
+            StopPlan::NotHeating => return end(ResStatus::Done, "already", None),
+            StopPlan::Shared(h) => {
+                warm.stopped(h);
+                return end(ResStatus::Done, "ok", Some(SHARED_HEAT));
+            }
+            StopPlan::Stop(h) => h,
+        };
+        let e = self.send_loop(&super::heat::command(how, false)).await;
+        if e.status == ResStatus::Done {
+            warm.stopped(how);
+        }
+        e
     }
 }
 

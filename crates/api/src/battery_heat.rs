@@ -9,19 +9,23 @@
 //! a start time (minutes after midnight, the Pi's local time) and optional
 //! per-day start times (`times: {"mon": 360}`) for days that start earlier
 //! or later. At the start time on a matching day, while the car is plugged
-//! in (a current reading says so) and in Park (or the gear is unknown), the
-//! Pi sends the start; that wakes the car. With no current plug reading it
+//! in (a current reading says so) and in Park (checked on fresh reads by
+//! `carlink::heat`, E.2: an unknown gear never starts heating), the Pi sends
+//! the start; that wakes the car. With no current plug reading it
 //! waits, trying every pass, until the start window (the schedule's
 //! `maxMinutes`, or 2 hours) has passed. A Pi that was busy at the start
 //! time catches up inside that window. Each occurrence runs at most once,
 //! across restarts; a one-time schedule turns itself off after its run.
 //!
 //! Options:
-//! - `startBelowF`: only heat when a live Sentry Mate reading shows the
+//! Temperatures are stored in deci-°C (`targetDc`, `startBelowDc`, S.3); the
+//! `…F` fields are whole °F for display, and an older page's °F is converted.
+//!
+//! - `startBelowDc`: only heat when a live Sentry Mate reading shows the
 //!   coldest cell below this. Already at or above it: that occurrence is
 //!   done without heating. No live reading yet: wait inside the window.
 //!   The car is never woken to read it.
-//! - `targetF`: stop early once a live reading shows the coldest cell at or
+//! - `targetDc`: stop early once a live reading shows the coldest cell at or
 //!   above this.
 //! - `maxMinutes` (5 to 120): stop after this long. Left out, the car ends
 //!   preconditioning by itself; 2 hours is the safety net.
@@ -78,7 +82,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Notify;
 
+use crate::carlink::heat::{self, HeatKey, StartOutcome, StopOutcome};
 use crate::winter_precondition::{self as winter, LiveCar, LocalTime, Outcome, Plug};
+use sentryusb_carlink::encoding::ItemId;
+use sentryusb_carlink::payload::{How, ItemBody, Origin};
 
 const STORE_PATH: &str = "/mutable/sentryusb-battery-heat.json";
 const START_VERB: &str = "manual-precondition-start";
@@ -103,7 +110,6 @@ const STALE_GRACE_SECS: u64 = 30 * 60;
 /// A manual preconditioning status older than this is not used.
 const PRECON_MAX_AGE_SECS: i64 = 5 * 60;
 const MAX_SCHEDULES: usize = 20;
-const AT_MARK_F: f64 = 1e-6;
 const EVERY_DAY: u8 = 127;
 /// Keys of the per-day start times, Sunday first like the day mask.
 pub(crate) const DAY_KEYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
@@ -111,6 +117,9 @@ pub(crate) const DAY_KEYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri"
 // ---- Sharing manual preconditioning with Winter warm-up --------------------
 
 static WINTER_HOLDS_MANUAL: AtomicBool = AtomicBool::new(false);
+/// The B.1a high-water mark of `bh` ids: the highest id ever given out. The
+/// schedule store keeps it in `sync.json` and raises it at every load.
+pub(crate) static BH_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BATTERY_HEAT_HOLDS_MANUAL: AtomicBool = AtomicBool::new(false);
 
 /// Winter warm-up says whether it is heating with manual preconditioning.
@@ -130,6 +139,13 @@ pub(crate) fn battery_heat_holds_manual() -> bool {
 pub(crate) async fn manual_turn() -> tokio::sync::MutexGuard<'static, ()> {
     static TURN: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     TURN.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
+}
+
+/// [`manual_turn`] for a caller that already holds the BLE (the executor):
+/// it waits at most `limit`, so the lock order (turn, then BLE) of the
+/// runners never deadlocks with it.
+pub(crate) async fn try_manual_turn(limit: std::time::Duration) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    tokio::time::timeout(limit, manual_turn()).await.ok()
 }
 
 /// A manual preconditioning command one feature is about to send.
@@ -179,23 +195,102 @@ pub(crate) struct Schedule {
     /// Stop after this long; None lets the car finish (2-hour safety net).
     #[serde(default)]
     pub(crate) max_minutes: Option<u16>,
-    /// Stop when the coldest cell is at least this (°F, live reading).
+    /// Stop when the coldest cell is at least this (deci-°C, live reading).
+    /// The stored truth since piece 4 (S.3 `target_dc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_dc: Option<i32>,
+    /// Only start when the coldest cell is below this (deci-°C, live reading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) start_below_dc: Option<i32>,
+    /// `target_dc` in whole °F, for display and for an older page or file that
+    /// only knows °F ([`Schedule::resolve_temps`] converts it once).
     #[serde(default)]
     pub(crate) target_f: Option<f64>,
-    /// Only start when the coldest cell is below this (°F, live reading).
     #[serde(default)]
     pub(crate) start_below_f: Option<f64>,
 }
 
+/// One temperature of a schedule from what was sent or saved (P4.4): the
+/// deci-°C value wins, unless a °F value that disagrees with it came too (an
+/// older page edited the °F field); a °F value equal to what the GET showed for
+/// the current value keeps that value, so an untouched field never drifts.
+fn resolve_dc(dc: Option<i32>, f: Option<f64>, current: Option<i32>) -> Result<Option<i32>, String> {
+    let shown = |d: i32| f64::from(sentryusb_carlink::encoding::f_from_dc(d));
+    match (dc, f) {
+        (Some(d), None) => Ok(Some(d)),
+        (Some(d), Some(f)) if shown(d) == f => Ok(Some(d)),
+        (None, None) => Ok(None),
+        (_, Some(f)) if current.is_some_and(|c| shown(c) == f) => Ok(current),
+        (_, Some(f)) => sentryusb_carlink::sched::dc_from_f_float(f)
+            .map(Some)
+            .ok_or_else(|| "Battery temperatures must be numbers".to_string()),
+    }
+}
+
 impl Schedule {
-    /// Tidy what the owner sent: trim the name, drop per-day times for days
-    /// that aren't picked or that equal the main start time.
+    /// Tidy what the owner sent on the Pi's page: trim the name, then
+    /// [`Schedule::normalize_times`].
     fn normalize(&mut self) {
         self.name = self.name.trim().to_string();
+        self.normalize_times();
+    }
+
+    /// Drop per-day times for days that aren't picked or that equal the main
+    /// start time (the canonical S.3 `times`). Also run at every load.
+    pub(crate) fn normalize_times(&mut self) {
         let (mask, start) = (self.days_of_week, self.start_time);
         self.times.retain(|day, minute| {
             DAY_KEYS.iter().position(|k| k == day).is_none_or(|i| mask & (1 << i) != 0 && *minute != start)
         });
+    }
+
+    /// The deci-°C temperatures from what was sent or saved (`current`: the
+    /// schedule being replaced), then the °F display values from them.
+    pub(crate) fn resolve_temps(&mut self, current: Option<&Schedule>) -> Result<(), String> {
+        self.target_dc = resolve_dc(self.target_dc, self.target_f, current.and_then(|c| c.target_dc))?;
+        self.start_below_dc = resolve_dc(self.start_below_dc, self.start_below_f, current.and_then(|c| c.start_below_dc))?;
+        self.set_display_f();
+        Ok(())
+    }
+
+    fn set_display_f(&mut self) {
+        let f = |d: i32| f64::from(sentryusb_carlink::encoding::f_from_dc(d));
+        self.target_f = self.target_dc.map(f);
+        self.start_below_f = self.start_below_dc.map(f);
+    }
+
+    /// The form written to the file: the pre-piece-4 shape (no deci-°C
+    /// keys; `Schedule` refuses unknown fields in an older build), with the
+    /// temperatures as the float °F that converts back to exactly the same
+    /// deci-°C at the next load. A downgrade (channel switch, reinstall)
+    /// still reads every schedule.
+    pub(crate) fn stored(&self) -> Schedule {
+        let f = |d: i32| sentryusb_carlink::sched::f_float_from_dc(d);
+        Schedule {
+            target_dc: None,
+            start_below_dc: None,
+            target_f: self.target_dc.map(f).or(self.target_f),
+            start_below_f: self.start_below_dc.map(f).or(self.start_below_f),
+            ..self.clone()
+        }
+    }
+
+    /// The load-time migration (P4.4, idempotent): deci-°C from °F, the name
+    /// through the B.1a character rules (never trimmed here), canonical
+    /// `times`. True when anything changed (the file is then rewritten once).
+    pub(crate) fn migrate(&mut self) -> bool {
+        let before = self.clone();
+        // At load a stored deci-°C value wins (P4.4); the °F one is display.
+        if self.target_dc.is_some() {
+            self.target_f = None;
+        }
+        if self.start_below_dc.is_some() {
+            self.start_below_f = None;
+        }
+        let _ = self.resolve_temps(None);
+        self.name = sentryusb_carlink::encoding::sanitise_name(&self.name, 40).unwrap_or_default();
+        self.normalize_times();
+        *self != before
     }
 
     /// `sentry_mate`: a Sentry Mate broker is set up, so live battery
@@ -226,22 +321,29 @@ impl Schedule {
                 return Err(format!("Heat for up to must be {MIN_MINUTES} to {SAFETY_CAP_MINUTES} minutes"));
             }
         }
-        for (what, v) in [("Stop at battery temperature", self.target_f), ("Start only below", self.start_below_f)] {
-            if let Some(f) = v {
-                if !f.is_finite() || !(32.0..=100.0).contains(&f) {
+        // S.3 in deci-°C: 0..=378 (32..=100 °F).
+        for (what, v) in [("Stop at battery temperature", self.target_dc), ("Start only below", self.start_below_dc)] {
+            if let Some(d) = v {
+                if !(0..=378).contains(&d) {
                     return Err(format!("{what} must be from 32 to 100 °F"));
                 }
             }
         }
-        if let (Some(target), Some(below)) = (self.target_f, self.start_below_f) {
+        if let (Some(target), Some(below)) = (self.target_dc, self.start_below_dc) {
             if target < below {
                 return Err("Stop at battery temperature can't be below the start-below temperature".into());
             }
         }
-        if self.start_below_f.is_some() && !sentry_mate {
+        if self.start_below_dc.is_some() && !sentry_mate {
             return Err("Start only below a battery temperature needs Sentry Mate: set up its connection in Winter battery warm-up first".into());
         }
         Ok(())
+    }
+
+    /// The S.3 rules (Sentry Mate's broker aside): a stored schedule that fails
+    /// them (a hand edit) never runs and is not published (Q108).
+    pub(crate) fn s3_ok(&self) -> bool {
+        self.validate(true).is_ok() && self.id != 0
     }
 
     /// The start time on a day of the week (Sunday = 0).
@@ -297,6 +399,59 @@ impl Schedule {
     }
 }
 
+// ---- The schedule store (piece 4) -----------------------------------------
+
+/// The S.3 `battery_heat` item of a schedule (P4.3), None when it fails S.3
+/// (Q108: kept on the Pi, never run, not published).
+#[cfg_attr(test, allow(dead_code))] // ProdSources; the tests use FakeSources
+pub(crate) fn wire_body(s: &Schedule) -> Option<ItemBody> {
+    if !s.s3_ok() {
+        return None;
+    }
+    let mut times = [None; 7];
+    for (k, v) in &s.times {
+        let i = DAY_KEYS.iter().position(|d| d == k)?;
+        times[i] = Some(*v);
+    }
+    let body = ItemBody::BatteryHeat {
+        name: (!s.name.is_empty()).then(|| s.name.clone()),
+        days: s.days_of_week,
+        start: s.start_time,
+        max_minutes: s.max_minutes,
+        one_time: s.one_time,
+        times: (!s.times.is_empty()).then_some(times),
+        target_dc: s.target_dc,
+        start_below_dc: s.start_below_dc,
+        enabled: s.enabled,
+    };
+    body.validate().is_ok().then_some(body)
+}
+
+/// Every publishable battery-heat item (`bh-<id>`), from the entries in memory.
+#[cfg_attr(test, allow(dead_code))] // ProdSources; the tests use FakeSources
+pub(crate) fn wire_items() -> Vec<(ItemId, ItemBody)> {
+    lock(&shared().entries)
+        .iter()
+        .filter(|e| !e.deleted)
+        .filter_map(|e| Some((ItemId::BatteryHeat(e.schedule.id), wire_body(&e.schedule)?)))
+        .collect()
+}
+
+/// Every id in the battery-heat file (deleted-while-heating ones included).
+#[cfg_attr(test, allow(dead_code))] // ProdSources; the tests use FakeSources
+pub(crate) fn all_ids() -> Vec<u64> {
+    lock(&shared().entries).iter().map(|e| e.schedule.id).collect()
+}
+
+/// Run a page change under the schedule store's lock, so it is recorded at
+/// once as one `pi` version (I.9 order: data, counters, log, publish).
+fn change_recorded(f: impl FnOnce(&mut Vec<Entry>) -> Result<u64, (StatusCode, String)>) -> Result<u64, (StatusCode, String)> {
+    match crate::carlink::sched_store() {
+        Some(store) => store.pi_change(Origin::Pi, crate::carlink::wall_ms(), || change(f)).map(|(id, _)| id),
+        None => change(f),
+    }
+}
+
 // ---- Runs ------------------------------------------------------------------
 
 /// One run of a schedule: its occurrence, then waiting, then heating.
@@ -316,6 +471,9 @@ pub(crate) struct Run {
     hold_until: Option<u64>,
     /// The car refused a start: none before this.
     refused_until: Option<u64>,
+    /// The last start was not sent: the E.2 gate (or the BLE) said why, as a
+    /// reason code shown while `hold_until` lasts.
+    gate: Option<&'static str>,
 }
 
 /// What became of a schedule's last run, for the status.
@@ -345,8 +503,8 @@ pub(crate) struct Track {
 pub(crate) struct Car {
     plug: Plug,
     out_of_park: bool,
-    /// Coldest cell, °F, only from a live reading.
-    coldest_f: Option<f64>,
+    /// Coldest cell, deci-°C, only from a live reading.
+    coldest_dc: Option<i32>,
     /// When the car last said its manual preconditioning is Idle
     /// (monotonic), from the telemetry daemon's own reads.
     precon_idle_at: Option<u64>,
@@ -398,14 +556,14 @@ fn waiting_for(s: &Schedule, run: &Run, car: &Car, now: u64) -> Option<&'static 
         Plug::Unplugged => return Some("not-plugged-in"),
         Plug::LastKnown | Plug::Unknown => return Some("plug-unknown"),
     }
-    if s.start_below_f.is_some() && car.coldest_f.is_none() {
+    if s.start_below_dc.is_some() && car.coldest_dc.is_none() {
         return Some("no-temperature");
     }
     if run.refused_until.is_some_and(|t| now < t) {
         return Some("refused");
     }
     if run.hold_until.is_some_and(|t| now < t) {
-        return Some("retry");
+        return Some(run.gate.unwrap_or("retry"));
     }
     None
 }
@@ -437,8 +595,8 @@ pub(crate) fn decide(s: &Schedule, deleted: bool, t: &Track, car: &Car, now: u64
             if now >= since + u64::from(s.limit_minutes()) * 60 {
                 return stop(StopWhy::Limit);
             }
-            if let (Some(target), Some(f)) = (s.target_f, car.coldest_f) {
-                if f >= target - AT_MARK_F {
+            if let (Some(target), Some(t)) = (s.target_dc, car.coldest_dc) {
+                if t >= target {
                     return stop(StopWhy::Target);
                 }
             }
@@ -452,29 +610,31 @@ pub(crate) fn decide(s: &Schedule, deleted: bool, t: &Track, car: &Car, now: u64
             // A start the car refused (and never accepted since) is an error.
             let refused = if run.refused_until.is_some() { "refused" } else { "missed" };
             let reason = match waiting_for(s, &run, car, now) {
-                None | Some("retry") => refused,
+                None | Some("retry" | "asleep") => refused,
                 Some(r) => r,
             };
             return Some(Step::End { reason, error: reason == "refused" });
         }
         let waiting = waiting_for(s, &run, car, now);
-        if matches!(waiting, Some("not-in-park" | "not-plugged-in" | "plug-unknown" | "no-temperature")) {
+        if matches!(waiting, Some("not-in-park" | "not-plugged-in" | "plug-unknown" | "no-temperature" | "gear-unknown" | "asleep")) {
             return None;
         }
         // Warm enough already: this occurrence is done without heating.
-        if let (Some(below), Some(f)) = (s.start_below_f, car.coldest_f) {
-            if f >= below - AT_MARK_F {
+        if let (Some(below), Some(t)) = (s.start_below_dc, car.coldest_dc) {
+            if t >= below {
                 return Some(Step::End { reason: "already-warm", error: false });
             }
         }
-        if let (Some(target), Some(f)) = (s.target_f, car.coldest_f) {
-            if f >= target - AT_MARK_F {
+        if let (Some(target), Some(t)) = (s.target_dc, car.coldest_dc) {
+            if t >= target {
                 return Some(Step::End { reason: "already-warm", error: false });
             }
         }
         return waiting.is_none().then_some(Step::Start);
     }
-    if !s.enabled || deleted {
+    // Q108: a stored schedule that fails S.3 (a hand edit) is kept and shown
+    // as needing a fix, but never runs.
+    if !s.enabled || deleted || !s.s3_ok() {
         return None;
     }
     match s.due_occurrence(local) {
@@ -498,6 +658,10 @@ pub(crate) enum Sent {
     Nothing,
     /// The command went out with this outcome.
     Command(Outcome),
+    /// A start was not sent (`carlink::heat`): the gate refused (`not-in-park`,
+    /// `gear-unknown`), no wake was allowed (`asleep`) or the BLE was busy
+    /// (`retry`). Tried again after RETRY_SECS; not an error.
+    Gated(&'static str),
 }
 
 /// Record a step and what became of it. Returns true when the run ended,
@@ -538,6 +702,10 @@ pub(crate) fn apply(s: &Schedule, t: &mut Track, step: Step, sent: Sent, detail:
                     run.refused_until = Some(now + REFUSED_RETRY_SECS);
                     run.hold_until = None;
                     t.error = detail;
+                }
+                Sent::Gated(why) => {
+                    run.hold_until = Some(now + RETRY_SECS);
+                    run.gate = Some(why);
                 }
             }
             false
@@ -604,7 +772,7 @@ fn to_saved(entries: &[Entry], now: u64, now_unix: i64) -> Saved {
         entries: entries
             .iter()
             .map(|e| SavedEntry {
-                schedule: e.schedule.clone(),
+                schedule: e.schedule.stored(),
                 deleted: e.deleted,
                 last_occurrence: e.track.last_occurrence,
                 run: e.track.run.map(|r| SavedRun {
@@ -648,10 +816,15 @@ fn read_saved() -> Option<Saved> {
     serde_json::from_slice(&std::fs::read(STORE_PATH).ok()?).ok()
 }
 
+/// Written atomically with fsync of the file and its folder (I.9: the data is
+/// on disk before the schedule store records the change).
 fn write_saved(saved: &Saved) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(saved).map_err(|e| e.to_string())?;
-    let tmp = format!("{STORE_PATH}.tmp");
-    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, STORE_PATH)).map_err(|e| e.to_string())
+    let path = std::path::Path::new(STORE_PATH);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err("bad store path".into());
+    };
+    sentryusb_carlink::fsutil::write_atomic(dir, name, &bytes, 0o644).map_err(|e| e.to_string())
 }
 
 // ---- Runtime ---------------------------------------------------------------
@@ -671,7 +844,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// the loop doesn't run).
 fn shared() -> &'static Shared {
     SHARED.get_or_init(|| {
-        let entries = read_saved().map(|s| from_saved(s, winter::mono_now(), winter::unix_now())).unwrap_or_default();
+        let saved = read_saved();
+        let mut entries = saved.map(|s| from_saved(s, winter::mono_now(), winter::unix_now())).unwrap_or_default();
+        // P4.4: deci-°C, names and `times`, at every load (idempotent), so a
+        // restored backup migrates again; written back once when it changed.
+        let migrated = entries.iter_mut().fold(false, |m, e| {
+            let read = e.schedule.clone();
+            e.schedule.migrate();
+            (e.schedule.stored() != read) | m
+        });
+        if migrated {
+            save(&entries);
+        }
+        if let Some(max) = entries.iter().map(|e| e.schedule.id).max() {
+            BH_MARK.fetch_max(max, Ordering::SeqCst);
+        }
         Shared { entries: Mutex::new(entries), wake: Notify::new() }
     })
 }
@@ -704,7 +891,7 @@ fn car_now(live: LiveCar, gate: Option<&str>, now: u64, now_unix: i64) -> Car {
     Car {
         plug: live.plug,
         out_of_park: live.out_of_park,
-        coldest_f: live.coldest_f,
+        coldest_dc: live.coldest_dc,
         precon_idle_at: gate.and_then(|g| precon_idle_at(g, now, now_unix)),
     }
 }
@@ -785,21 +972,42 @@ async fn tick(shared: &Shared) {
                 Step::Stop(why) if why.is_safety() => tracing::warn!("[battery-heat] schedule {id}: {why:?} while heating, sending {verb}"),
                 _ => tracing::info!("[battery-heat] schedule {id}: sending {verb}"),
             }
-            let result = winter::run_command(verb).await;
-            let (outcome, detail) = match result {
-                Ok(_) => (Outcome::Ok, None),
-                Err((outcome, e)) => {
-                    tracing::warn!("[battery-heat] schedule {id}: {e}");
-                    (outcome, Some(e))
+            // P4.11: every start through the E.2 gate on fresh reads (an
+            // unknown gear never starts), every stop through `heat_stop`
+            // (`manual` is always sent; a sleeping car is not heating).
+            let (sent, detail) = if step == Step::Start {
+                let occurrence = lock(&shared.entries).iter().find(|e| e.schedule.id == id).and_then(|e| e.track.run).and_then(|r| r.occurrence);
+                match heat::start(How::Manual, HeatKey::BatteryHeat { id, occurrence }).await {
+                    StartOutcome::Sent(o, d) => (Sent::Command(o), d),
+                    StartOutcome::NotInPark => (Sent::Gated("not-in-park"), None),
+                    StartOutcome::GearUnknown => (Sent::Gated("gear-unknown"), None),
+                    StartOutcome::NoWake => (Sent::Gated("asleep"), None),
+                    StartOutcome::Busy => (Sent::Gated("retry"), None),
+                    StartOutcome::Unplugged => (Sent::Gated("not-plugged-in"), None),
+                }
+            } else {
+                match heat::stop(How::Manual).await {
+                    StopOutcome::Sent(o, d) => (Sent::Command(o), d),
+                    // `manual` is never released; a sleeping car is not heating.
+                    StopOutcome::Released | StopOutcome::NothingToStop => (Sent::Command(Outcome::Ok), None),
                 }
             };
+            let outcome = match sent {
+                Sent::Command(o) => o,
+                _ => Outcome::Failed,
+            };
+            if let Some(e) = &detail {
+                tracing::warn!("[battery-heat] schedule {id}: {e}");
+            } else if let Sent::Gated(why) = sent {
+                tracing::info!("[battery-heat] schedule {id}: start not sent ({why})");
+            }
             let now = winter::mono_now();
             let now_unix = winter::unix_now();
             let local = winter::local_now();
             let mut entries = lock(&shared.entries);
             if let Some(index) = entries.iter().position(|e| e.schedule.id == id) {
                 let scheduled = entries[index].track.run.is_some_and(|r| r.occurrence.is_some());
-                let ended = apply(&schedule, &mut entries[index].track, step, Sent::Command(outcome), detail, now, now_unix);
+                let ended = apply(&schedule, &mut entries[index].track, step, sent, detail, now, now_unix);
                 if ended {
                     after_end(&mut entries, index, scheduled, local);
                 }
@@ -888,11 +1096,18 @@ fn full_body() -> serde_json::Value {
     let now = winter::mono_now();
     let car = car_now(live, gate.as_deref(), now, now_unix);
     let local = winter::local_now();
+    // Before the entries' lock: the store's lock is always taken first.
+    let sync = crate::carlink::sched_view();
     let entries = lock(&shared().entries);
     let items: Vec<serde_json::Value> = entries
         .iter()
         .filter(|e| !e.deleted)
-        .map(|e| json!({ "schedule": e.schedule, "status": status_body(e, now, now_unix, local, Some(&car)) }))
+        .map(|e| json!({
+            "schedule": e.schedule,
+            "status": status_body(e, now, now_unix, local, Some(&car)),
+            // Q108: kept on the Pi, never run, not shared with Sentry Mate.
+            "needsFixing": !e.schedule.s3_ok(),
+        }))
         .collect();
     json!({
         "items": items,
@@ -901,6 +1116,9 @@ fn full_body() -> serde_json::Value {
         // whether a live battery temperature is coming in now.
         "sentryMateConfigured": live.sentry_mate,
         "coldestF": live.coldest_f,
+        "coldestDc": live.coldest_dc,
+        // Piece 4: how these are shared with Sentry Mate (P4.12).
+        "sync": sync,
     })
 }
 
@@ -910,17 +1128,36 @@ pub async fn get() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 /// Add or replace a schedule in `entries`. Returns its id.
-fn upsert(entries: &mut Vec<Entry>, mut s: Schedule, sentry_mate: bool, now_unix: i64, local: LocalTime) -> Result<u64, (StatusCode, String)> {
-    s.normalize();
+fn upsert(entries: &mut Vec<Entry>, s: Schedule, sentry_mate: bool, now_unix: i64, local: LocalTime) -> Result<u64, (StatusCode, String)> {
+    upsert_with(entries, s, sentry_mate, now_unix, local, true)
+}
+
+/// [`upsert`]; `page`: the owner typed it on the Pi page (the name is
+/// trimmed). A Sentry Mate edit stores its name exactly as received (S.3).
+fn upsert_with(
+    entries: &mut Vec<Entry>,
+    mut s: Schedule,
+    sentry_mate: bool,
+    now_unix: i64,
+    local: LocalTime,
+    page: bool,
+) -> Result<u64, (StatusCode, String)> {
+    let current = entries.iter().find(|e| s.id != 0 && e.schedule.id == s.id && !e.deleted).map(|e| e.schedule.clone());
+    s.resolve_temps(current.as_ref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if page {
+        s.normalize();
+    } else {
+        s.normalize_times();
+    }
     s.validate(sentry_mate).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if s.id == 0 {
         if entries.iter().filter(|e| !e.deleted).count() >= MAX_SCHEDULES {
             return Err((StatusCode::CONFLICT, format!("There can be at most {MAX_SCHEDULES} battery heat schedules")));
         }
-        let mut id = now_unix.max(1) as u64;
-        while entries.iter().any(|e| e.schedule.id == id) {
-            id += 1;
-        }
+        // B.1a: never an id used before, even after a delete or a clock step.
+        let in_use: Vec<u64> = entries.iter().map(|e| e.schedule.id).collect();
+        let id = sentryusb_carlink::sched::next_bh_id(now_unix.max(0) as u64, BH_MARK.load(Ordering::SeqCst), &in_use);
+        BH_MARK.fetch_max(id, Ordering::SeqCst);
         s.id = id;
         entries.push(Entry { schedule: s.clone(), deleted: false, track: Track::default() });
         return Ok(s.id);
@@ -985,7 +1222,7 @@ pub async fn save_schedule(Json(body): Json<serde_json::Value>) -> (StatusCode, 
     };
     let result = tokio::task::spawn_blocking(move || {
         let sentry_mate = winter::sentry_mate_configured();
-        change(|entries| upsert(entries, s, sentry_mate, winter::unix_now(), winter::local_now()))
+        change_recorded(|entries| upsert(entries, s, sentry_mate, winter::unix_now(), winter::local_now()))
     })
     .await
     .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, format!("save task failed: {e}"))));
@@ -1011,9 +1248,63 @@ fn remove(entries: &mut Vec<Entry>, id: u64) -> Result<u64, (StatusCode, String)
     Ok(id)
 }
 
+/// A Sentry Mate S command on a `battery_heat` item (S.3, P4.8), run by the
+/// schedule store under its lock (so not through `change_recorded`): the S.3
+/// body becomes a schedule (the name exactly as received, `times` from the
+/// array), then the same add, replace or delete as the page's, with its run
+/// rules (an edit that changes anything but the name, a disable or a delete
+/// of a heating schedule ends its run). Returns the schedule's id.
+#[cfg_attr(test, allow(dead_code))] // ProdSources; the tests use FakeSources
+pub(crate) fn apply_sm(args: &sentryusb_carlink::registry::SchedArgs) -> Result<u64, String> {
+    use sentryusb_carlink::registry::SchedArgs;
+    let schedule = |id: u64, body: &ItemBody| -> Result<Schedule, String> {
+        let ItemBody::BatteryHeat { name, days, start, max_minutes, one_time, times, target_dc, start_below_dc, enabled } = body else {
+            return Err("not a battery heat item".into());
+        };
+        let times = times
+            .iter()
+            .flat_map(|t| t.iter().enumerate())
+            .filter_map(|(i, m)| Some((DAY_KEYS[i].to_string(), (*m)?)))
+            .collect();
+        Ok(Schedule {
+            id,
+            name: name.clone().unwrap_or_default(),
+            enabled: *enabled,
+            days_of_week: *days,
+            one_time: *one_time,
+            start_time: *start,
+            times,
+            max_minutes: *max_minutes,
+            target_dc: *target_dc,
+            start_below_dc: *start_below_dc,
+            target_f: None,
+            start_below_f: None,
+        })
+    };
+    // S.3: a saved broker URL is enough for `start_below_dc` (sm_apply checked it).
+    let sentry_mate = winter::broker_url_saved();
+    let err = |(_, e): (StatusCode, String)| e;
+    let id = match args {
+        SchedArgs::Add { body, .. } => {
+            let s = schedule(0, body)?;
+            change(|entries| upsert_with(entries, s, sentry_mate, winter::unix_now(), winter::local_now(), false)).map_err(err)?
+        }
+        SchedArgs::Edit { item: ItemId::BatteryHeat(id), body, .. } => {
+            let s = schedule(*id, body)?;
+            change(|entries| upsert_with(entries, s, sentry_mate, winter::unix_now(), winter::local_now(), false)).map_err(err)?
+        }
+        SchedArgs::Delete { item: ItemId::BatteryHeat(id), .. } => change(|entries| remove(entries, *id)).map_err(err)?,
+        _ => return Err("not a battery heat command".into()),
+    };
+    if let Some(s) = SHARED.get() {
+        s.wake.notify_one();
+    }
+    Ok(id)
+}
+
 /// DELETE /api/battery-heat/{id}
 pub async fn delete_schedule(Path(id): Path<u64>) -> (StatusCode, Json<serde_json::Value>) {
-    let result = tokio::task::spawn_blocking(move || change(|entries| remove(entries, id)))
+    let result = tokio::task::spawn_blocking(move || change_recorded(|entries| remove(entries, id)))
         .await
         .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, format!("delete task failed: {e}"))));
     reply(result)
@@ -1081,13 +1372,15 @@ mod tests {
             start_time: 6 * 60,
             times: BTreeMap::new(),
             max_minutes: Some(30),
+            target_dc: None,
+            start_below_dc: None,
             target_f: None,
             start_below_f: None,
         }
     }
 
     fn car() -> Car {
-        Car { plug: Plug::Yes, out_of_park: false, coldest_f: Some(40.0), precon_idle_at: None }
+        Car { plug: Plug::Yes, out_of_park: false, coldest_dc: Some(44), precon_idle_at: None }
     }
 
     const NOW: u64 = 1_000_000;
@@ -1295,15 +1588,15 @@ mod tests {
 
     #[test]
     fn start_below_needs_a_live_reading_and_skips_a_warm_battery() {
-        let mut s = Schedule { start_below_f: Some(50.0), ..sched() };
+        let mut s = Schedule { start_below_dc: Some(100), ..sched() };
         let mut t = Track::default();
-        let no_temp = Car { coldest_f: None, ..car() };
+        let no_temp = Car { coldest_dc: None, ..car() };
         assert_eq!(steps(&mut s, &mut t, &no_temp, NOW, at(1, 6, 0)).len(), 1, "begins, then waits for a reading");
         assert_eq!(waiting_for(&s, &t.run.unwrap(), &no_temp, NOW), Some("no-temperature"));
         // Cold: start.
-        assert_eq!(decide(&s, false, &t, &Car { coldest_f: Some(49.0), ..car() }, NOW + 30, at(1, 6, 0)), Some(Step::Start));
+        assert_eq!(decide(&s, false, &t, &Car { coldest_dc: Some(94), ..car() }, NOW + 30, at(1, 6, 0)), Some(Step::Start));
         // Already at 50: done without heating.
-        let warm = Car { coldest_f: Some(50.0), ..car() };
+        let warm = Car { coldest_dc: Some(100), ..car() };
         assert_eq!(decide(&s, false, &t, &warm, NOW + 30, at(1, 6, 0)), Some(Step::End { reason: "already-warm", error: false }));
         // No reading by the end: done, said why.
         assert_eq!(decide(&s, false, &t, &no_temp, NOW + 1800, at(1, 6, 30)), Some(Step::End { reason: "no-temperature", error: false }));
@@ -1351,16 +1644,16 @@ mod tests {
 
     #[test]
     fn the_target_stops_on_a_live_reading() {
-        let s = Schedule { target_f: Some(60.0), ..sched() };
+        let s = Schedule { target_dc: Some(156), ..sched() };
         let t = heating_track(NOW);
-        assert_eq!(decide(&s, false, &t, &Car { coldest_f: Some(59.0), ..car() }, NOW + 60, at(1, 6, 1)), None);
-        assert_eq!(decide(&s, false, &t, &Car { coldest_f: Some(60.0), ..car() }, NOW + 60, at(1, 6, 1)), Some(Step::Stop(StopWhy::Target)));
+        assert_eq!(decide(&s, false, &t, &Car { coldest_dc: Some(150), ..car() }, NOW + 60, at(1, 6, 1)), None);
+        assert_eq!(decide(&s, false, &t, &Car { coldest_dc: Some(156), ..car() }, NOW + 60, at(1, 6, 1)), Some(Step::Stop(StopWhy::Target)));
         // No live reading: only the time limit.
-        assert_eq!(decide(&s, false, &t, &Car { coldest_f: None, ..car() }, NOW + 60, at(1, 6, 1)), None);
+        assert_eq!(decide(&s, false, &t, &Car { coldest_dc: None, ..car() }, NOW + 60, at(1, 6, 1)), None);
         // Already at the target when the start time comes: no heating.
         let mut fresh = Track::default();
         let mut s2 = s.clone();
-        let warm = Car { coldest_f: Some(61.0), ..car() };
+        let warm = Car { coldest_dc: Some(161), ..car() };
         assert_eq!(steps(&mut s2, &mut fresh, &warm, NOW, at(1, 6, 0))[1], Step::End { reason: "already-warm", error: false });
     }
 
@@ -1443,9 +1736,9 @@ mod tests {
         let used = Track { last_occurrence: Some(SUN + 1), ..Track::default() };
         let mut entries = vec![Entry { schedule: s.clone(), deleted: false, track: used.clone() }];
         // 06:20: the target changes, and the toggle goes off and on again.
-        upsert(&mut entries, Schedule { target_f: Some(60.0), ..s.clone() }, false, 5, at(1, 6, 20)).unwrap();
-        upsert(&mut entries, Schedule { enabled: false, target_f: Some(60.0), ..s.clone() }, false, 5, at(1, 6, 20)).unwrap();
-        upsert(&mut entries, Schedule { target_f: Some(60.0), ..s.clone() }, false, 5, at(1, 6, 20)).unwrap();
+        upsert(&mut entries, Schedule { target_dc: Some(156), ..s.clone() }, false, 5, at(1, 6, 20)).unwrap();
+        upsert(&mut entries, Schedule { enabled: false, target_dc: Some(156), ..s.clone() }, false, 5, at(1, 6, 20)).unwrap();
+        upsert(&mut entries, Schedule { target_dc: Some(156), ..s.clone() }, false, 5, at(1, 6, 20)).unwrap();
         assert_eq!(entries[0].track.last_occurrence, Some(SUN + 1));
         assert_eq!(decide(&entries[0].schedule, false, &entries[0].track, &car(), NOW, at(1, 6, 21)), None, "no second start today");
         // Moved to later today: that start is a new one and runs.
@@ -1497,6 +1790,112 @@ mod tests {
         let mut entries = vec![Entry { schedule: Schedule { one_time: true, ..s }, deleted: false, track: Track::default() }];
         after_end(&mut entries, 0, false, at(1, 6, 20));
         assert!(!entries[0].schedule.enabled);
+    }
+
+    /// P4.4: an old file's °F temperatures become deci-°C, names are cleaned
+    /// (not trimmed), `times` is renormalised, and the migration is idempotent.
+    #[test]
+    fn bh_target_f_start_below_f_migrate_and_names_are_cleaned() {
+        let old: Schedule = serde_json::from_str(
+            r#"{"id":7,"name":"Work\u0007\u2028","daysOfWeek":2,"startTime":360,"times":{"mon":360,"tue":400},"targetF":50.0,"startBelowF":41.5}"#,
+        )
+        .unwrap();
+        let mut s = old.clone();
+        assert!(s.migrate());
+        assert_eq!(s.target_dc, Some(100));
+        assert_eq!(s.start_below_dc, Some(53), "41.5 °F = 5.28 °C");
+        assert_eq!(s.name, "Work");
+        assert!(s.times.is_empty(), "only days in `days`, never equal to the start time");
+        let again = s.clone();
+        assert!(!s.migrate(), "idempotent");
+        assert_eq!(s, again);
+        // A dc value present wins over an old °F one.
+        let mut both: Schedule = serde_json::from_str(r#"{"id":8,"daysOfWeek":2,"startTime":360,"targetDc":120,"targetF":50.0}"#).unwrap();
+        both.migrate();
+        assert_eq!(both.target_dc, Some(120));
+        // A whitespace-only name becomes unnamed; an inner space stays.
+        let mut n = Schedule { name: "  ".into(), ..sched() };
+        n.migrate();
+        assert_eq!(n.name, "");
+        let mut n = Schedule { name: " Early run ".into(), ..sched() };
+        n.migrate();
+        assert_eq!(n.name, " Early run ", "S.3: names are kept as received, never trimmed");
+    }
+
+    /// The executor holds the BLE when it asks for the turn, while a runner
+    /// holds the turn and waits for the BLE (a safety stop): the executor
+    /// gives up quickly instead of holding that stop up.
+    #[tokio::test]
+    async fn the_executor_waits_only_briefly_for_the_manual_turn() {
+        let held = manual_turn().await;
+        assert!(try_manual_turn(Duration::from_millis(20)).await.is_none());
+        drop(held);
+    }
+
+    /// The file keeps the pre-piece-4 shape (an older build's `Schedule`
+    /// refuses unknown fields), and the next load gets back exactly the same
+    /// deci-°C.
+    #[test]
+    fn the_saved_file_stays_readable_by_an_older_build_and_round_trips_dc() {
+        /// The schedule as a build before piece 4 parsed it.
+        #[allow(dead_code)]
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Old {
+            #[serde(default)]
+            id: u64,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            enabled: bool,
+            days_of_week: u8,
+            #[serde(default)]
+            one_time: bool,
+            start_time: u16,
+            #[serde(default)]
+            times: BTreeMap<String, u16>,
+            #[serde(default)]
+            max_minutes: Option<u16>,
+            #[serde(default)]
+            target_f: Option<f64>,
+            #[serde(default)]
+            start_below_f: Option<f64>,
+        }
+        for (t, b) in [(100, Some(53)), (44, None), (378, Some(0)), (1, Some(-1))] {
+            let mut s = Schedule { target_dc: Some(t), start_below_dc: b, ..sched() };
+            s.resolve_temps(None).unwrap();
+            let file = serde_json::to_string(&s.stored()).unwrap();
+            assert!(!file.contains("Dc"), "{file}");
+            let old: Old = serde_json::from_str(&file).unwrap();
+            assert!(old.target_f.is_some());
+            let mut back: Schedule = serde_json::from_str(&file).unwrap();
+            back.migrate();
+            assert_eq!((back.target_dc, back.start_below_dc), (Some(t), b));
+            assert_eq!(back.stored(), s.stored(), "nothing to rewrite at the next load");
+        }
+        for dc in -400..=400 {
+            let f = sentryusb_carlink::sched::f_float_from_dc(dc);
+            assert_eq!(sentryusb_carlink::sched::dc_from_f_float(f), Some(dc));
+        }
+    }
+
+    /// Q108: a hand-broken schedule stays in the file but is never run nor
+    /// published.
+    #[test]
+    fn a_hand_broken_bh_item_is_kept_not_run_not_published() {
+        let broken = Schedule { target_dc: Some(50), start_below_dc: Some(100), ..sched() };
+        assert!(!broken.s3_ok());
+        assert!(wire_body(&broken).is_none());
+        let t = Track::default();
+        assert_eq!(decide(&broken, false, &t, &car(), NOW, at(1, 6, 1)), None);
+        let ok = sched();
+        assert!(ok.s3_ok());
+        match wire_body(&ok) {
+            Some(ItemBody::BatteryHeat { name, days, start, max_minutes, .. }) => {
+                assert_eq!((name.as_deref(), days, start, max_minutes), (Some("Work"), 62, 360, Some(30)));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -1580,6 +1979,7 @@ mod tests {
 
     fn parse(v: serde_json::Value) -> Result<Schedule, String> {
         let mut s: Schedule = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        s.resolve_temps(None)?;
         s.normalize();
         s.validate(true)?;
         Ok(s)
@@ -1596,7 +1996,7 @@ mod tests {
             parse(v)
         };
         let s = with(json!({})).unwrap();
-        assert!(s.enabled && !s.one_time && s.max_minutes.is_none() && s.target_f.is_none());
+        assert!(s.enabled && !s.one_time && s.max_minutes.is_none() && s.target_dc.is_none());
         assert!(with(json!({"maxMinutes": 5})).is_ok() && with(json!({"maxMinutes": 120})).is_ok());
         assert!(with(json!({"maxMinutes": 4})).is_err() && with(json!({"maxMinutes": 121})).is_err());
         assert!(with(json!({"maxMinutes": null})).is_ok());
@@ -1615,12 +2015,14 @@ mod tests {
         assert!(with(json!({"surprise": 1})).is_err());
         // Start-below needs Sentry Mate.
         let mut s: Schedule = serde_json::from_value(json!({"daysOfWeek": 62, "startTime": 360, "startBelowF": 50})).unwrap();
+        s.resolve_temps(None).unwrap();
         s.normalize();
         let e = s.validate(false).unwrap_err();
         assert!(e.contains("Sentry Mate"), "{e}");
         assert!(s.validate(true).is_ok());
         // A target alone works without it (the time limit still ends it).
-        let t: Schedule = serde_json::from_value(json!({"daysOfWeek": 62, "startTime": 360, "targetF": 60})).unwrap();
+        let mut t: Schedule = serde_json::from_value(json!({"daysOfWeek": 62, "startTime": 360, "targetF": 60})).unwrap();
+        t.resolve_temps(None).unwrap();
         assert!(t.validate(false).is_ok());
     }
 
@@ -1703,11 +2105,11 @@ mod tests {
 
     #[test]
     fn schedules_round_trip_as_json() {
-        let s = Schedule { times: BTreeMap::from([("fri".into(), 450)]), target_f: Some(60.0), ..sched() };
+        let s = Schedule { times: BTreeMap::from([("fri".into(), 450)]), target_dc: Some(156), target_f: Some(60.0), ..sched() };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v, json!({
             "id": 1, "name": "Work", "enabled": true, "daysOfWeek": 62, "oneTime": false, "startTime": 360,
-            "times": {"fri": 450}, "maxMinutes": 30, "targetF": 60.0, "startBelowF": null,
+            "times": {"fri": 450}, "maxMinutes": 30, "targetDc": 156, "targetF": 60.0, "startBelowF": null,
         }));
         assert_eq!(serde_json::from_value::<Schedule>(v).unwrap(), s);
     }

@@ -58,7 +58,7 @@ impl Fx {
             seq: 0,
             now: T0,
             synced: true,
-            local: Local { busy: false, sched_queue_full: false, control_on: true, supported: &supported_all },
+            local: Local { busy: false, sched_queue_full: false, control_on: true, supported: &supported_all, groups_off: &[] },
         }
     }
 

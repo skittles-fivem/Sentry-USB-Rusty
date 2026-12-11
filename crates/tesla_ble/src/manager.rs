@@ -1153,6 +1153,32 @@ impl PersistentSession {
         bail!("the car did not report awake within {}s of the wake", max_wait.as_secs())
     }
 
+    /// The car's charge schedule list (every schedule, raw), never waking it.
+    pub async fn get_charge_schedules(&self) -> Result<Vec<crate::schedules::ChargeScheduleJson>> {
+        let charge = self
+            .query(Domain::Infotainment, VehicleDataState::ChargeSchedule)
+            .await
+            .and_then(|b| crate::responses::parse_vehicle_data(&b))
+            .context("reading charge schedules")?
+            .charge_schedule_state;
+        Ok(charge
+            .map(|c| c.charge_schedules.iter().map(crate::schedules::ChargeScheduleJson::from_proto).collect())
+            .unwrap_or_default())
+    }
+
+    /// The car's precondition schedule list (every schedule, raw), never waking it.
+    pub async fn get_precondition_schedules(&self) -> Result<Vec<crate::schedules::PreconditionScheduleJson>> {
+        let precondition = self
+            .query(Domain::Infotainment, VehicleDataState::PreconditionSchedule)
+            .await
+            .and_then(|b| crate::responses::parse_vehicle_data(&b))
+            .context("reading precondition schedules")?
+            .preconditioning_schedule_state;
+        Ok(precondition
+            .map(|p| p.precondition_schedules.iter().map(crate::schedules::PreconditionScheduleJson::from_proto).collect())
+            .unwrap_or_default())
+    }
+
     /// The Tesla app's charge and precondition schedules, plus where the
     /// car is (offered as the place for a new schedule). With `wake`, a
     /// sleeping car is woken first. The location is best-effort.

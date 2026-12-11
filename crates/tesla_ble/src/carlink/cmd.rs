@@ -460,6 +460,46 @@ pub enum CarCmd {
     /// E.3 `key-temporary`: `addImpermanentKey` through the same key-card
     /// request (never `…AndRemoveExisting`).
     KeyTemporary { pub65: Pub65, role: AddableRole, form: KeyForm, seconds: u32 },
+    /// The internal E.3 rows `charge-schedule-add`/`-remove` and
+    /// `precondition-schedule-add`/`-remove` (S.3): an add with an id the car
+    /// has replaces that schedule. `name` is written as given (the car's raw
+    /// name when an edit kept it, S.3); `lat`/`lon` in degrees.
+    ChargeScheduleAdd {
+        id: u64,
+        name: String,
+        days: u8,
+        start: Option<u16>,
+        end: Option<u16>,
+        one_time: bool,
+        enabled: bool,
+        lat: f32,
+        lon: f32,
+    },
+    ChargeScheduleRemove { id: u64 },
+    PrecondScheduleAdd {
+        id: u64,
+        name: String,
+        days: u8,
+        precondition_time: u16,
+        one_time: bool,
+        enabled: bool,
+        lat: f32,
+        lon: f32,
+    },
+    PrecondScheduleRemove { id: u64 },
+}
+
+/// The checks every schedule add shares (S.3, the car's own limits aside).
+fn sched_common(id: u64, name: &str, days: u8, lat: f32, lon: f32) -> Result<(), BuildError> {
+    range(id, 1, u64::MAX, "schedule id")?;
+    range(days, 0, 127, "schedule days")?;
+    if name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err(BuildError::Name("schedule name".into()));
+    }
+    if !(lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)) {
+        return Err(BuildError::Range("schedule location"));
+    }
+    Ok(())
 }
 
 /// D.3 `est_ms` of a VCSEC send.
@@ -853,6 +893,46 @@ impl CarCmd {
                 }))
             }
             CarCmd::KeyAdd { .. } | CarCmd::KeyTemporary { .. } => return Err(BuildError::TapOnly),
+            CarCmd::ChargeScheduleAdd { id, name, days, start, end, one_time, enabled, lat, lon } => {
+                sched_common(*id, name, *days, *lat, *lon)?;
+                if start.is_none() && end.is_none() {
+                    return Err(BuildError::Range("charge schedule start/end"));
+                }
+                for m in [start, end].into_iter().flatten() {
+                    range(*m, 0, 1439, "schedule minutes")?;
+                }
+                actions::add_charge_schedule(&crate::schedules::ChargeScheduleJson {
+                    id: *id,
+                    name: name.clone(),
+                    days_of_week: i32::from(*days),
+                    start_enabled: start.is_some(),
+                    start_time: start.map_or(0, i32::from),
+                    end_enabled: end.is_some(),
+                    end_time: end.map_or(0, i32::from),
+                    one_time: *one_time,
+                    enabled: *enabled,
+                    latitude: *lat,
+                    longitude: *lon,
+                })
+            }
+            CarCmd::PrecondScheduleAdd { id, name, days, precondition_time, one_time, enabled, lat, lon } => {
+                sched_common(*id, name, *days, *lat, *lon)?;
+                range(*precondition_time, 0, 1439, "schedule minutes")?;
+                actions::add_precondition_schedule(&crate::schedules::PreconditionScheduleJson {
+                    id: *id,
+                    name: name.clone(),
+                    days_of_week: i32::from(*days),
+                    precondition_time: i32::from(*precondition_time),
+                    one_time: *one_time,
+                    enabled: *enabled,
+                    latitude: *lat,
+                    longitude: *lon,
+                })
+            }
+            CarCmd::ChargeScheduleRemove { id } => actions::remove_charge_schedule(range(*id, 1, u64::MAX, "schedule id")?),
+            CarCmd::PrecondScheduleRemove { id } => {
+                actions::remove_precondition_schedule(range(*id, 1, u64::MAX, "schedule id")?)
+            }
         })
     }
 
@@ -964,6 +1044,29 @@ mod tests {
             CarCmd::SwUpdateCancel,
             CarCmd::SetVehicleName { name: VehicleName("Röd Bil".into()) },
             CarCmd::KeyRemove { pub65: a_pub() },
+            CarCmd::ChargeScheduleAdd {
+                id: 1_765_000_000,
+                name: "Home".into(),
+                days: 62,
+                start: Some(1380),
+                end: None,
+                one_time: false,
+                enabled: true,
+                lat: 52.5,
+                lon: -13.25,
+            },
+            CarCmd::ChargeScheduleRemove { id: 1 },
+            CarCmd::PrecondScheduleAdd {
+                id: 7,
+                name: String::new(),
+                days: 0,
+                precondition_time: 420,
+                one_time: true,
+                enabled: false,
+                lat: 0.0,
+                lon: 0.0,
+            },
+            CarCmd::PrecondScheduleRemove { id: u64::MAX },
         ];
         for part in [ClosurePart::Trunk, ClosurePart::Tonneau] {
             for mv in [ClosureMove::Open, ClosureMove::Close, ClosureMove::Stop] {
@@ -1052,6 +1155,44 @@ mod tests {
 
     fn b(c: CarCmd) -> ActionPayload {
         c.build().unwrap()
+    }
+
+    #[test]
+    fn schedule_commands_build_the_sdk_actions_and_check_their_values() {
+        let add = CarCmd::ChargeScheduleAdd {
+            id: 9,
+            name: "Work".into(),
+            days: 1,
+            start: None,
+            end: Some(60),
+            one_time: false,
+            enabled: true,
+            lat: 1.5,
+            lon: 2.5,
+        };
+        match info(&b(add.clone())) {
+            Va::AddChargeScheduleAction(s) => {
+                assert_eq!((s.id, s.name.as_str(), s.days_of_week, s.start_enabled, s.end_enabled, s.end_time), (9, "Work", 1, false, true, 60));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(add.domain(), Domain::Infotainment);
+        assert_eq!(add.repeat(), Repeat::Safe, "an add with the same id replaces the schedule");
+        match info(&b(CarCmd::PrecondScheduleRemove { id: 4 })) {
+            Va::RemovePreconditionScheduleAction(r) => assert_eq!(r.id, 4),
+            other => panic!("{other:?}"),
+        }
+        let bad = [
+            CarCmd::ChargeScheduleRemove { id: 0 },
+            CarCmd::ChargeScheduleAdd { id: 1, name: String::new(), days: 1, start: None, end: None, one_time: false, enabled: true, lat: 0.0, lon: 0.0 },
+            CarCmd::PrecondScheduleAdd { id: 1, name: String::new(), days: 128, precondition_time: 1, one_time: false, enabled: true, lat: 0.0, lon: 0.0 },
+            CarCmd::PrecondScheduleAdd { id: 1, name: String::new(), days: 1, precondition_time: 1440, one_time: false, enabled: true, lat: 0.0, lon: 0.0 },
+            CarCmd::PrecondScheduleAdd { id: 1, name: "a\nb".into(), days: 1, precondition_time: 1, one_time: false, enabled: true, lat: 0.0, lon: 0.0 },
+            CarCmd::PrecondScheduleAdd { id: 1, name: String::new(), days: 1, precondition_time: 1, one_time: false, enabled: true, lat: f32::NAN, lon: 0.0 },
+        ];
+        for c in bad {
+            assert!(c.build().is_err(), "{c:?}");
+        }
     }
 
     #[test]

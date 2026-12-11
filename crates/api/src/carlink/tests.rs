@@ -198,8 +198,12 @@ pub(super) fn check_verbs(verbs: &[String]) {
     for v in ["door-open", "door-close"] {
         assert!(verbs.iter().any(|x| x == v), "{v} (E.3 door names, v1.2)");
     }
-    for v in ["nearby-chargers", "key-add", "key-temporary", "auto-secure", "sched-add", "warmup-set"] {
+    for v in ["nearby-chargers", "key-add", "key-temporary", "auto-secure", "charge-schedule-add", "scheduled-charging"] {
         assert!(!verbs.iter().any(|x| x == v), "{v}");
+    }
+    // Piece 4: the six S verbs.
+    for v in ["sched-add", "sched-edit", "sched-delete", "warmup-set", "warmup-test-start", "warmup-test-stop"] {
+        assert!(verbs.iter().any(|x| x == v), "{v}");
     }
 }
 
@@ -464,7 +468,7 @@ fn a_command_received_before_a_restart_gets_the_restart_answer() {
     {
         let dir = sentryusb_carlink::state::StateDir::new(&root, None).unwrap();
         let mut store = sentryusb_carlink::state::Store::open(dir, T0).unwrap();
-        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, control_on: true, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()) };
+        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, control_on: true, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()), groups_off: &[] };
         let out = sentryusb_carlink::check::check(&bytes, &mut store, sentryusb_carlink::check::Clock { now_ms: T0, synced: true }, &local).unwrap();
         assert!(matches!(out, sentryusb_carlink::check::Outcome::Accept(_)));
     }
@@ -1140,6 +1144,174 @@ async fn collect(c: &mut Conn<tokio::net::TcpStream>, n: usize) -> Vec<Pub> {
     v
 }
 
+/// P4.6 end to end: with the master switch and the `schedules` group on,
+/// the retained `sched` after the first status is shared and carries the Pi
+/// items; a Pi change makes one `sched` log entry and a new `sched` with a
+/// higher `ver` and `n`; the status names `sched_ver`.
+#[tokio::test]
+async fn a_shared_sched_follows_the_first_status_and_a_pi_change_is_logged_then_published() {
+    use sentryusb_carlink::{encoding::ItemId, payload::ItemBody};
+    let dir = tempfile::tempdir().unwrap();
+    let env = Arc::new(FakeEnv::new(T0));
+    let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
+    svc.pair(pair_req(&sm_key())).unwrap();
+    let u = SettingsUpdate { master_on: Some(true), groups: Some([("schedules".to_string(), true)].into()), ..Default::default() };
+    svc.set_settings(u).unwrap();
+    let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (_tx, rx) = watch::channel(Some(plain_cfg(port, "c1")));
+    let host: Arc<dyn Host> = Arc::new(HostRef(svc));
+    let task = tokio::spawn(link::run(rx, host, svc.outbox().clone(), fast()));
+    let mut c = accept(&l).await;
+    handshake(&mut c, 1).await;
+    let open_sched = |p: &Pub| -> serde_json::Value {
+        let o = envelope::open(&p.payload, Topic::Sched, &pk.kid(), &pk).unwrap();
+        serde_json::from_slice(&o.payload).unwrap()
+    };
+    let mut first = None;
+    while first.is_none() {
+        let p = next_pub(&mut c).await.unwrap();
+        c.puback(p.id).await;
+        if p.topic.ends_with("/sched") {
+            assert!(p.retain);
+            first = Some(open_sched(&p));
+        }
+    }
+    let first = first.unwrap();
+    assert_eq!(first["shared"], true);
+    assert_eq!(first["tz"], "Europe/Amsterdam");
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "wu");
+    let ver0 = first["ver"].as_u64().unwrap();
+    let n0 = first["n"].as_u64().unwrap();
+
+    // A Pi change (the battery-heat file gained a schedule).
+    let body = ItemBody::BatteryHeat { name: None, days: 2, start: 360, max_minutes: None, one_time: true, times: None, target_dc: None, start_below_dc: None, enabled: true };
+    svc.fake_sources.items.lock().unwrap().push((ItemId::BatteryHeat(1_765_000_000), body));
+    env.advance(3_000);
+    svc.sched_tick();
+    let mut sched = None;
+    let mut logged = None;
+    while sched.is_none() || logged.is_none() {
+        let p = next_pub(&mut c).await.unwrap();
+        c.puback(p.id).await;
+        match p.topic.rsplit('/').next().unwrap() {
+            "sched" => sched = Some(open_sched(&p)).filter(|v| v["ver"].as_u64() > Some(ver0)),
+            "log" => {
+                let b = open_log(&p.payload, &pk);
+                for i in 0..b.entries.len() {
+                    // Earlier `sched` entries (the pairing's sharing change) come first.
+                    if let LogKind::Sched { ver, origin, items_changed } = entry(&b, i).kind {
+                        if ver > ver0 {
+                            logged = Some((ver, origin, items_changed));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let sched = sched.unwrap();
+    let (ver, origin, items) = logged.unwrap();
+    assert_eq!(ver, ver0 + 1);
+    assert_eq!(origin, sentryusb_carlink::payload::Origin::Pi);
+    assert_eq!(items, vec!["bh-1765000000".to_string()]);
+    assert_eq!(sched["ver"].as_u64(), Some(ver0 + 1));
+    assert!(sched["n"].as_u64().unwrap() > n0);
+    assert_eq!(svc.sched.info().lock().unwrap().sched_ver, Some(ver0 + 1), "the status's sched_ver");
+    task.abort();
+}
+
+/// S.3 step 1/3 end to end: a `warmup-set` from Sentry Mate on the fake broker
+/// is `accepted`, then the new retained `sched` (with the edit, `origin:"sm"`)
+/// goes out before the final, whose `sched.ver` is that list's `ver`; the log
+/// has the `sched` entry before the command's `cmd` entry.
+#[tokio::test]
+async fn an_sm_edit_publishes_the_new_sched_before_its_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Arc::new(FakeEnv::new(T0));
+    let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
+    svc.pair(pair_req(&sm_key())).unwrap();
+    let u = SettingsUpdate { master_on: Some(true), groups: Some([("schedules".to_string(), true)].into()), ..Default::default() };
+    svc.set_settings(u).unwrap();
+    svc.sched_tick();
+    let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (_tx, rx) = watch::channel(Some(plain_cfg(port, "c1")));
+    let host: Arc<dyn Host> = Arc::new(HostRef(svc));
+    let task = tokio::spawn(link::run(rx, host, svc.outbox().clone(), fast()));
+    let mut c = accept(&l).await;
+    handshake(&mut c, 1).await;
+    let open_sched = |p: &Pub| -> serde_json::Value {
+        let o = envelope::open(&p.payload, Topic::Sched, &pk.kid(), &pk).unwrap();
+        serde_json::from_slice(&o.payload).unwrap()
+    };
+    let mut ver0 = None;
+    while ver0.is_none() {
+        let p = next_pub(&mut c).await.unwrap();
+        c.puback(p.id).await;
+        if p.topic.ends_with("/sched") {
+            ver0 = open_sched(&p)["ver"].as_u64();
+        }
+    }
+    let ver0 = ver0.unwrap();
+    let args = format!(
+        r#"{{"base_version":{ver0},"on":false,"mode":"once","low_dc":44,"high_dc":211,"target_dc":200,"how":"climate","start":300,"end":480,"days":127}}"#
+    );
+    let r = req(1, 1, "warmup-set", obj(&args), 1);
+    c.publish_in("sentrymate-cmd/c1/req", &seal_req(&r, &sm_key(), T0), 1).await;
+    let mut seen: Vec<(String, Option<serde_json::Value>, Option<Res>)> = Vec::new();
+    while !seen.iter().any(|(_, _, res)| res.as_ref().is_some_and(|x| x.fin.is_some())) {
+        let p = tokio::time::timeout(std::time::Duration::from_secs(10), next_pub(&mut c)).await.unwrap().unwrap();
+        c.puback(p.id).await;
+        let t = p.topic.rsplit('/').next().unwrap().to_string();
+        match t.as_str() {
+            "sched" => {
+                assert!(p.retain);
+                seen.push((t, Some(open_sched(&p)), None));
+            }
+            "res" => seen.push((t, None, Some(open_res(&p.payload, &pk)))),
+            "log" => {
+                let b = open_log(&p.payload, &pk);
+                for i in 0..b.entries.len() {
+                    let k = match entry(&b, i).kind {
+                        LogKind::Sched { .. } => "log:sched",
+                        LogKind::Cmd { .. } => "log:cmd",
+                        _ => "log",
+                    };
+                    seen.push((k.to_string(), None, None));
+                }
+            }
+            _ => seen.push((t, None, None)),
+        }
+    }
+    let fin_at = seen.iter().position(|(_, _, r)| r.as_ref().is_some_and(|x| x.fin.is_some())).unwrap();
+    let fin = seen[fin_at].2.clone().unwrap();
+    assert_eq!((fin.status, fin.code.as_str()), (ResStatus::Done, "ok"));
+    let rs = fin.sched.unwrap();
+    assert_eq!((rs.ver, rs.item), (ver0 + 1, sentryusb_carlink::encoding::ItemId::Warmup));
+    let sched_at = seen
+        .iter()
+        .position(|(_, s, _)| s.as_ref().is_some_and(|s| s["ver"].as_u64() == Some(ver0 + 1)))
+        .expect("the new sched");
+    assert!(sched_at < fin_at, "sched before the final: {:?}", seen.iter().map(|x| &x.0).collect::<Vec<_>>());
+    let s = seen[sched_at].1.clone().unwrap();
+    let wu = s["items"].as_array().unwrap().iter().find(|i| i["id"] == "wu").unwrap().clone();
+    assert_eq!((wu["origin"].as_str(), wu["how"].as_str(), wu["mode"].as_str()), (Some("sm"), Some("climate"), Some("once")));
+    assert_eq!(s["origin"], "sm");
+    let accepted_at = seen.iter().position(|(_, _, r)| r.as_ref().is_some_and(|x| x.status == ResStatus::Accepted)).unwrap();
+    assert!(accepted_at < sched_at);
+    let ls = seen.iter().position(|(t, _, _)| t == "log:sched");
+    let lc = seen.iter().position(|(t, _, _)| t == "log:cmd");
+    if let (Some(ls), Some(lc)) = (ls, lc) {
+        assert!(ls < lc, "the sched entry before the cmd entry");
+    }
+    task.abort();
+}
+
 /// End to end: the real service behind the link, a ping, a refused car
 /// verb and a forged envelope.
 #[tokio::test]
@@ -1165,6 +1337,17 @@ async fn end_to_end_ping_refusal_and_a_silent_drop() {
     let status = open_status(&st.payload, &pk);
     assert_eq!(status.conn, will.conn);
     assert!(!status.control_on);
+    // S.2/P4.6: the retained `sched` right after the first status; not shared
+    // while the master switch is off.
+    let sp = next_pub(&mut c).await.unwrap();
+    c.puback(sp.id).await;
+    assert_eq!(sp.topic, "sentrymate-cmd/c1/sched");
+    assert!(sp.retain, "sched is the only retained topic");
+    let o = envelope::open(&sp.payload, Topic::Sched, &pk.kid(), &pk).unwrap();
+    let sched: serde_json::Value = serde_json::from_slice(&o.payload).unwrap();
+    assert_eq!(sched["shared"], false);
+    assert_eq!(sched["items"], serde_json::json!([]));
+    assert_eq!((sched["n"].as_u64(), sched["ver"].as_u64()), (Some(1), Some(1)));
     let pair_log = next_pub(&mut c).await.unwrap();
     c.puback(pair_log.id).await;
     assert_eq!(pair_log.topic, "sentrymate-cmd/c1/log");
@@ -1279,7 +1462,7 @@ fn a_command_orphaned_by_a_restart_is_answered_and_logged_at_start() {
     {
         let dir = sentryusb_carlink::state::StateDir::new(&root, None).unwrap();
         let mut store = sentryusb_carlink::state::Store::open(dir, T0).unwrap();
-        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, control_on: true, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()) };
+        let local = sentryusb_carlink::check::Local { busy: false, sched_queue_full: false, control_on: true, supported: &|r| super::core::supported_this_build(r, &super::verbs::CarFacts::default()), groups_off: &[] };
         sentryusb_carlink::check::check(&bytes, &mut store, sentryusb_carlink::check::Clock { now_ms: T0, synced: true }, &local).unwrap();
     }
     let (core, boot) = Core::open(&root, &*env).unwrap();
@@ -1682,6 +1865,21 @@ fn the_outbox_sends_answers_and_statuses_before_logs() {
     assert_eq!(order, vec![b"R1".to_vec(), b"R2".to_vec(), b"S".to_vec(), b"L1".to_vec(), b"L2".to_vec()]);
     o.push(Msg::new(Topic::Log, b"L3".to_vec()));
     assert!(o.pop_for_tests(false).is_none(), "no log while one is in flight");
+}
+
+/// P4.6: an S command's `sched` leaves before its final (FIFO among `res`
+/// and `sched`), ahead of statuses and logs; one queued `sched` at most.
+#[test]
+fn sched_is_published_before_the_final_and_a_newer_sched_replaces_a_queued_one() {
+    let o = Outbox::default();
+    o.push(Msg::new(Topic::Log, b"L".to_vec()));
+    o.push(Msg { epoch: Some(1), ..Msg::new(Topic::Status, b"S".to_vec()) });
+    o.push(Msg::new(Topic::Sched, b"old".to_vec()));
+    o.push(Msg::new(Topic::Res, b"R1".to_vec()));
+    o.push(Msg::new(Topic::Sched, b"new".to_vec()));
+    o.push(Msg::new(Topic::Res, b"final".to_vec()));
+    let order: Vec<Vec<u8>> = std::iter::from_fn(|| o.pop_for_tests(true)).map(|m| m.bytes).collect();
+    assert_eq!(order, vec![b"R1".to_vec(), b"new".to_vec(), b"final".to_vec(), b"S".to_vec(), b"L".to_vec()]);
 }
 
 #[test]

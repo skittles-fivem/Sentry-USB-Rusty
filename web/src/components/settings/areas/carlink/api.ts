@@ -22,7 +22,7 @@ export const GROUPS: Record<GroupName, { label: string; hint: string }> = {
   admin: { label: "Admin", hint: "Keep accessory power, low power mode, speed limit, Valet Mode, the car's name and keys" },
   schedules: {
     label: "Schedules",
-    hint: "Schedule edits and the battery warm-up; also shares the schedules with Sentry Mate, in a later update",
+    hint: "Schedule edits and the battery warm-up from Sentry Mate; also shares the schedules with Sentry Mate",
   },
 }
 

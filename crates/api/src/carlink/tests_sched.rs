@@ -1,0 +1,648 @@
+//! Piece 4, the S verbs (design P4.7, P4.10): the schedule-store queue for
+//! Pi-only edits (any gear, FIFO, depth 8, deadline, cancel), the conflict
+//! rule, the car-item edits on the simulated car (Park gate, fresh read,
+//! B.1a id, read-back, unconfirmed write), the two warm-up test verbs, and
+//! `sched` published before the final on a fake broker.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use sentryusb_carlink::encoding::{ItemId, Ulid};
+use sentryusb_carlink::keys::{KeyRole, PublicKey};
+use sentryusb_carlink::payload::{How, ItemBody, LogEntry, LogKind, Origin, Res, ResStatus};
+use sentryusb_tesla_ble::carlink::cmd::CarCmd;
+use sentryusb_tesla_ble::carlink::read::{ChargingState, ShiftFull, Sleep};
+use sentryusb_tesla_ble::schedules::{ChargeScheduleJson, PreconditionScheduleJson};
+
+use super::env::{Env as _, FakeEnv};
+use super::sim::{SimCar, assert_fresh_reads};
+use super::tests::{T0, obj, open_res, pair_req, req, seal_req, sm_key};
+use super::ui::*;
+use super::{HostRef, Service, link::Host as _};
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    svc: &'static Service,
+    env: Arc<FakeEnv>,
+    car: SimCar,
+    n: u64,
+    pi: PublicKey,
+}
+
+fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ctl");
+    let env = Arc::new(FakeEnv::new(T0));
+    env.follow_tokio();
+    let car = SimCar::new(env.clone());
+    let flag = dir.path().join("keep_awake_sentry_hold");
+    let svc = Service::for_tests_with(&root, env.clone(), Arc::new(car.clone()), Some(flag));
+    let v = svc.pair(pair_req(&sm_key())).unwrap();
+    let pi = PublicKey::parse_text(&v.paired.unwrap().pi_key, KeyRole::Pi).unwrap();
+    let groups = sentryusb_carlink::registry::Group::SWITCHABLE.iter().map(|g| (g.as_str().to_string(), true)).collect();
+    svc.set_settings(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
+    // The service loop's 1 s tick: sharing on (a `pi` ver) before the tests start.
+    svc.sched_tick();
+    Rig { _dir: dir, svc, env, car, n: 0, pi }
+}
+
+const BH: &str = r#""type":"battery_heat","days":2,"start":360,"one_time":false,"enabled":true"#;
+const CH: &str = r#""type":"charge","days":62,"start":1380,"one_time":false,"enabled":true,"lat":52370216,"lon":4895168"#;
+const WU_ON: &str = r#""on":true,"mode":"range","low_dc":44,"high_dc":211,"target_dc":156,"how":"manual","start":300,"end":480,"days":127"#;
+const WU_OFF: &str = r#""on":false,"mode":"once","low_dc":44,"high_dc":211,"target_dc":200,"how":"climate","start":300,"end":480,"days":127"#;
+
+impl Rig {
+    fn send(&mut self, verb: &'static str, args: &str, tier: u64) -> Ulid {
+        self.n += 1;
+        let r = req(self.n, self.n, verb, obj(args), tier);
+        HostRef(self.svc).handle_req(seal_req(&r, &sm_key(), self.env.now_ms())).unwrap();
+        r.id
+    }
+
+    async fn settle_car(&self) {
+        for _ in 0..4000 {
+            if !self.svc.is_running() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the command did not finish");
+    }
+
+    async fn settle(&self) {
+        for _ in 0..4000 {
+            if !self.svc.is_running() && self.svc.sched_queue_len() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the command did not finish");
+    }
+
+    fn res(&self, id: Ulid) -> Vec<Res> {
+        self.svc
+            .outbox()
+            .snapshot()
+            .iter()
+            .filter(|m| m.t == sentryusb_carlink::envelope::Topic::Res)
+            .map(|m| open_res(&m.bytes, &self.pi))
+            .filter(|r| r.id == id)
+            .collect()
+    }
+
+    fn fin(&self, id: Ulid) -> Res {
+        self.res(id).into_iter().find(|r| r.fin.is_some()).unwrap_or_else(|| panic!("no final for {id:?}"))
+    }
+
+    fn log(&self) -> Vec<LogEntry> {
+        let p = self.svc.log_page(None, 500).unwrap();
+        p.entries.iter().map(|l| LogEntry::from_line(l.line.as_bytes()).unwrap()).collect()
+    }
+
+    fn ver(&self) -> u64 {
+        self.svc.sched.ver()
+    }
+
+    fn items(&self) -> Vec<(ItemId, ItemBody)> {
+        self.svc.fake_sources.items.lock().unwrap().clone()
+    }
+
+    fn origin(&self, id: ItemId) -> Option<&'static str> {
+        self.svc.sched.view().items.get(&id.to_string()).map(|m| m.origin)
+    }
+
+    fn sends(&self) -> Vec<CarCmd> {
+        self.car.sends().into_iter().filter_map(|e| e.cmd).collect()
+    }
+}
+
+fn sc(r: &Res) -> (ResStatus, &str) {
+    (r.status, r.code.as_str())
+}
+
+// ------------------------------------------------------------------ Pi-only edits
+
+#[tokio::test(start_paused = true)]
+async fn a_pi_only_add_applies_in_d_with_no_ble_logs_sched_then_cmd_and_answers_the_new_id() {
+    let mut r = rig();
+    r.car.set(|s| s.shift = Some(ShiftFull::D));
+    let before = r.ver();
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{before},{BH}}}"#), 0);
+    r.settle().await;
+    let res = r.res(id);
+    assert_eq!(res[0].status, ResStatus::Accepted);
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Done, "ok"));
+    let s = f.sched.expect("D.6 sched");
+    assert_eq!(s.ver, before + 1);
+    assert!(!s.read_back_failed);
+    let ItemId::BatteryHeat(n) = s.item else { panic!("{:?}", s.item) };
+    assert!(r.items().iter().any(|(i, _)| *i == ItemId::BatteryHeat(n)));
+    assert_eq!(r.origin(s.item), Some("sm"));
+    assert!(r.car.events().is_empty(), "a Pi-only edit never touches the car: {:?}", r.car.ops());
+    assert_eq!(f.fin.as_ref().unwrap().attempts, 0);
+    // The `sched` entry for the new ver, then the command's `cmd` entry.
+    let log = r.log();
+    let si = log.iter().find(|e| matches!(&e.kind, LogKind::Sched { ver, origin: Origin::Sm, .. } if *ver == before + 1)).unwrap();
+    let ci = log.iter().find(|e| matches!(&e.kind, LogKind::Cmd { id: x, .. } if *x == id)).unwrap();
+    assert!(si.n < ci.n, "sched entry before the cmd entry");
+    assert_eq!(f.fin.unwrap().log_n, ci.n);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_conflict_rule() {
+    let mut r = rig();
+    let v1 = r.ver();
+    // A Pi change to `wu` after v1 (the page).
+    {
+        let mut items = r.svc.fake_sources.items.lock().unwrap();
+        items.retain(|(i, _)| *i != ItemId::Warmup);
+        let mut wu = super::sched::FakeSources::wu();
+        if let ItemBody::Warmup { start, .. } = &mut wu {
+            *start = 330;
+        }
+        items.push((ItemId::Warmup, wu));
+    }
+    r.svc.sched.reconcile_pi(r.env.now_ms());
+    let v2 = r.ver();
+    assert_eq!(v2, v1 + 1);
+    let snapshot = r.items();
+    // An edit based on v1 of the changed item: changed_on_pi, nothing written.
+    let id = r.send("warmup-set", &format!(r#"{{"base_version":{v1},{WU_ON}}}"#), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Refused, "changed_on_pi"));
+    let s = f.sched.unwrap();
+    assert_eq!((s.ver, s.item), (v2, ItemId::Warmup));
+    assert_eq!(r.ver(), v2, "no new ver");
+    assert_eq!(r.items(), snapshot);
+    // base_version above the Pi's ver: bad_args.
+    let id = r.send("warmup-set", &format!(r#"{{"base_version":{},{WU_ON}}}"#, v2 + 5), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Refused, "bad_args"));
+    assert!(f.sched.is_none());
+    // An add based on v1 never conflicts; then an unrelated item edited after
+    // it does not conflict with an edit of the new item at its own ver.
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{v1},{BH}}}"#), 0);
+    r.settle().await;
+    let s = r.fin(id).sched.unwrap();
+    let id = r.send("warmup-set", &format!(r#"{{"base_version":{},{WU_OFF}}}"#, r.ver()), 1);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    let edit = format!(r#"{{"base_version":{},"item":"{}",{}}}"#, s.ver, s.item, BH.replace("360", "420"));
+    let id = r.send("sched-edit", &edit, 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"), "an unrelated change does not conflict");
+    // A deleted item conflicts.
+    let del = format!(r#"{{"base_version":{},"item":"{}"}}"#, r.ver(), s.item);
+    let id = r.send("sched-delete", &del, 1);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    assert!(!r.items().iter().any(|(i, _)| *i == s.item), "the deletion propagates");
+    assert!(!r.svc.sched.view().items.contains_key(&s.item.to_string()));
+    let id = r.send("sched-edit", &edit.replace(&format!(r#""base_version":{}"#, s.ver), &format!(r#""base_version":{}"#, r.ver())), 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Refused, "changed_on_pi"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_broker_precondition_and_too_many_schedules() {
+    let mut r = rig();
+    r.svc.fake_sources.broker.store(false, Ordering::SeqCst);
+    let v = r.ver();
+    let id = r.send("warmup-set", &format!(r#"{{"base_version":{v},{WU_ON}}}"#), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Refused, "precondition"));
+    assert_eq!(f.msg.as_deref(), Some("Set up the Sentry Mate connection on the Pi first"));
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH},"start_below_dc":10}}"#), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(f.msg.as_deref(), Some("Start-below needs the Sentry Mate connection on the Pi"));
+    // on:false is always accepted.
+    let id = r.send("warmup-set", &format!(r#"{{"base_version":{v},{WU_OFF}}}"#), 1);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    assert_eq!(r.ver(), v + 1);
+    // 20 battery-heat items: the 21st add is "Too many schedules".
+    {
+        let mut items = r.svc.fake_sources.items.lock().unwrap();
+        for k in 0..20u64 {
+            items.push((
+                ItemId::BatteryHeat(100 + k),
+                ItemBody::BatteryHeat { name: None, days: 1, start: 60, max_minutes: None, one_time: false, times: None, target_dc: None, start_below_dc: None, enabled: true },
+            ));
+        }
+    }
+    r.svc.sched.reconcile_pi(r.env.now_ms());
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{},{BH}}}"#, r.ver()), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((sc(&f), f.msg.as_deref()), ((ResStatus::Refused, "precondition"), Some("Too many schedules")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_queue_busy_expired_cancelled_and_dropped_at_unpair() {
+    let mut r = rig();
+    r.svc.hold_applier.store(true, Ordering::SeqCst);
+    let v = r.ver();
+    let mut ids = Vec::new();
+    for _ in 0..8 {
+        ids.push(r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0));
+    }
+    assert_eq!(r.svc.sched_queue_len(), 8);
+    let ninth = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0);
+    assert_eq!(sc(&r.fin(ninth)), (ResStatus::Refused, "busy"), "a full queue answers busy");
+    // A car command is not blocked by a full queue (separate from the executor).
+    let lock = r.send("lock", "{}", 0);
+    r.settle_car().await;
+    assert_eq!(r.fin(lock).status, ResStatus::Done);
+    // A cancel naming two queued edits: `cancelled`, nothing written, a kill entry.
+    let c = r.send("cancel", &format!(r#"{{"ids":["{}","{}"]}}"#, ids[0].as_str(), ids[1].as_str()), 0);
+    assert_eq!(r.fin(c).status, ResStatus::Done);
+    for id in &ids[..2] {
+        assert_eq!(sc(&r.fin(*id)), (ResStatus::Cancelled, "cancelled"));
+    }
+    assert!(r.log().iter().any(|e| matches!(&e.kind, LogKind::Kill { ids: k, .. } if k.contains(&ids[0]) && k.contains(&ids[1]))));
+    // Past the deadline: `expired` with nothing written.
+    r.env.advance(21_000);
+    r.svc.apply_queue();
+    for id in &ids[2..] {
+        assert_eq!(sc(&r.fin(*id)), (ResStatus::Expired, "expired"));
+    }
+    assert_eq!(r.ver(), v, "nothing written");
+    assert!(!r.items().iter().any(|(i, _)| matches!(i, ItemId::BatteryHeat(_))));
+    // Master off drops what is queued with `cancelled` (past the 10/min cap first).
+    r.env.advance(61_000);
+    let v = r.ver();
+    let a = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0);
+    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    assert_eq!(sc(&r.fin(a)), (ResStatus::Cancelled, "cancelled"));
+    assert_eq!(r.svc.sched_queue_len(), 0);
+    // Unpair drops the queue silently.
+    r.svc.set_settings(SettingsUpdate { master_on: Some(true), ..Default::default() }).unwrap();
+    let b = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0);
+    assert_eq!(r.svc.sched_queue_len(), 1);
+    let before = r.svc.outbox().snapshot().len();
+    r.svc.unpair().unwrap();
+    assert_eq!(r.svc.sched_queue_len(), 0);
+    assert!(r.res(b).iter().all(|x| x.fin.is_none()), "no final after unpair");
+    assert!(r.svc.outbox().snapshot().len() <= before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unnameable_zone_turns_the_schedules_group_off() {
+    let mut r = rig();
+    *r.svc.fake_sources.tz.lock().unwrap() = None;
+    r.svc.sched.set_sharing(false, None, r.env.now_ms());
+    let id = r.send("warmup-set", &format!(r#"{{"base_version":{},{WU_OFF}}}"#, r.ver()), 1);
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Refused, "group_off"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_view_names_why_the_list_is_not_shared() {
+    let r = rig();
+    let v = r.svc.sched_view();
+    assert!(v.shared && v.paired && v.not_shared.is_none(), "{v:?}");
+    let groups = [("schedules".to_string(), false)].into_iter().collect();
+    r.svc.set_settings(SettingsUpdate { groups: Some(groups), ..Default::default() }).unwrap();
+    r.svc.sched_tick();
+    assert_eq!(r.svc.sched_view().not_shared, Some("group_off"));
+    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.sched_tick();
+    assert_eq!(r.svc.sched_view().not_shared, Some("control_off"));
+    r.svc.unpair().unwrap();
+    r.svc.sched_tick();
+    let v = r.svc.sched_view();
+    assert!(!v.paired && !v.shared);
+    assert_eq!(v.not_shared, Some("unpaired"));
+    let json = serde_json::to_value(&v).unwrap();
+    assert_eq!(json["notShared"], "unpaired");
+    assert!(json.get("carRead").is_some() && json.get("sentMs").is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_view_says_tz_unknown_when_only_the_zone_blocks() {
+    let r = rig();
+    *r.svc.fake_sources.tz.lock().unwrap() = None;
+    r.env.advance(61_000);
+    r.svc.sched_tick();
+    let v = r.svc.sched_view();
+    assert!(!v.shared, "{v:?}");
+    assert_eq!(v.not_shared, Some("tz_unknown"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_apply_writes_nothing_and_is_failed() {
+    let mut r = rig();
+    r.svc.fake_sources.fail_apply.store(true, Ordering::SeqCst);
+    let v = r.ver();
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Failed, "internal"));
+    assert_eq!(r.ver(), v);
+}
+
+// ------------------------------------------------------------------ car items
+
+fn charge(id: u64, name: &str, start: i32) -> ChargeScheduleJson {
+    ChargeScheduleJson {
+        id,
+        name: name.into(),
+        days_of_week: 62,
+        start_enabled: true,
+        start_time: start,
+        enabled: true,
+        latitude: 52.370216,
+        longitude: 4.895168,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_car_add_reads_both_lists_picks_a_unique_id_writes_and_reads_back() {
+    let mut r = rig();
+    let now_s = r.env.now_ms() / 1000;
+    // The fresh read holds ids now_s (charge) and now_s+1 (precond, hidden in no list of the Pi's).
+    r.car.set(|s| {
+        s.charge_sched = vec![charge(now_s, "Home", 60)];
+        s.precond_sched = vec![PreconditionScheduleJson { id: now_s + 1, days_of_week: 0, precondition_time: 9999, ..Default::default() }];
+    });
+    let v = r.ver();
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{v},{CH}}}"#), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Done, "ok"), "{:?}", f.msg);
+    let s = f.sched.unwrap();
+    let new_id = now_s + 2;
+    assert_eq!(s.item, ItemId::Charge(new_id), "unique against both lists, hidden items included");
+    assert!(!s.read_back_failed);
+    // The fresh read found the car's own item first (a `car` ver), then the add.
+    assert_eq!(r.origin(ItemId::Charge(now_s)), Some("car"));
+    assert_eq!(r.origin(s.item), Some("sm"));
+    assert_eq!(s.ver, r.ver());
+    assert!(r.car.state().charge_sched.iter().any(|c| c.id == new_id && c.start_time == 1380 && c.name.is_empty()));
+    let ops = r.car.ops();
+    let send = ops.iter().position(|o| *o == "send").unwrap();
+    assert!(ops[..send].contains(&"drive"), "the Park gate before the write: {ops:?}");
+    assert!(ops[send..].contains(&"read"), "the read-back after it: {ops:?}");
+    assert_fresh_reads(&r.car);
+    assert!(f.fin.unwrap().before.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_car_edit_out_of_park_writes_nothing_and_pi_only_edits_still_apply() {
+    let mut r = rig();
+    r.car.set(|s| {
+        s.charge_sched = vec![charge(5, "Home", 60)];
+        s.shift = Some(ShiftFull::D);
+    });
+    let raw: Vec<_> = r.car.state().charge_sched.iter().map(crate::schedules::raw_charge).collect();
+    r.svc.sched.car_read(&raw, r.env.now_ms());
+    let v = r.ver();
+    let id = r.send("sched-edit", &format!(r#"{{"base_version":{v},"item":"ch-5",{}}}"#, CH.replace(r#""type":"charge","#, r#""type":"charge","name":"Home","#)), 0);
+    let wu = r.send("warmup-set", &format!(r#"{{"base_version":{v},{WU_OFF}}}"#), 1);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Refused, "not_in_park"));
+    assert!(r.sends().is_empty());
+    assert!(!r.car.ops().contains(&"read"), "no list read before the gate passed");
+    assert_eq!(sc(&r.fin(wu)), (ResStatus::Done, "ok"), "a Pi-only edit applies while driving");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_car_edit_keeps_the_raw_name_and_a_conflict_needs_no_car() {
+    let mut r = rig();
+    r.car.set(|s| s.charge_sched = vec![charge(5, "Home\u{200b}", 60)]);
+    let raw: Vec<_> = r.car.state().charge_sched.iter().map(crate::schedules::raw_charge).collect();
+    r.svc.sched.car_read(&raw, r.env.now_ms());
+    let v = r.ver();
+    let body = CH.replace(r#""type":"charge","#, r#""type":"charge","name":"Home","#);
+    let id = r.send("sched-edit", &format!(r#"{{"base_version":{v},"item":"ch-5",{body}}}"#), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Done, "ok"), "{:?}", f.msg);
+    assert_eq!(f.sched.unwrap().item, ItemId::Charge(5));
+    let sent = r.sends();
+    assert!(matches!(&sent[..], [CarCmd::ChargeScheduleAdd { id: 5, name, start: Some(1380), .. }] if name == "Home\u{200b}"), "{sent:?}");
+    // An edit based on an old ver of the (now changed) item: refused before
+    // any car contact.
+    let ops = r.car.events().len();
+    let id = r.send("sched-edit", &format!(r#"{{"base_version":{v},"item":"ch-5",{body}}}"#), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Refused, "changed_on_pi"));
+    assert_eq!(f.sched.unwrap().ver, r.ver());
+    assert_eq!(r.car.events().len(), ops, "the car is not touched for a conflict");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_fresh_read_writes_nothing() {
+    let mut r = rig();
+    r.car.set(|s| s.sched_reads_ok = Some(0));
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{},{CH}}}"#, r.ver()), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Failed, "timeout"));
+    assert!(r.sends().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_back_failure_is_done_with_the_old_ver_until_the_next_read() {
+    let mut r = rig();
+    // The fresh read (two lists) works, the read-back does not.
+    r.car.set(|s| s.sched_reads_ok = Some(2));
+    let v = r.ver();
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{v},{CH}}}"#), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((sc(&f), f.msg.as_deref()), ((ResStatus::Done, "ok"), Some("Sent; not read back yet")));
+    let s = f.sched.unwrap();
+    assert!(s.read_back_failed);
+    assert_eq!(s.ver, v, "the version before the write");
+    assert_eq!(r.ver(), v, "nothing recorded yet");
+    assert_eq!(r.svc.sched.view().unconfirmed.as_deref(), Some(s.item.to_string().as_str()));
+    // The next complete read shows exactly the write: recorded as `sm`.
+    let raw: Vec<_> = r.car.state().charge_sched.iter().map(crate::schedules::raw_charge).collect();
+    r.svc.sched.car_read(&raw, r.env.now_ms());
+    assert_eq!(r.origin(s.item), Some("sm"));
+    assert!(r.svc.sched.view().unconfirmed.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_car_that_does_not_keep_the_change_is_car_refused_with_a_car_ver() {
+    let mut r = rig();
+    // The car keeps a shorter name.
+    *r.car.0.on_send.lock().unwrap() = Some(Box::new(|s: &mut super::sim::CarState| {
+        for c in &mut s.charge_sched {
+            c.name.truncate(2);
+        }
+    }));
+    let v = r.ver();
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{v},"name":"Garage",{CH}}}"#), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((sc(&f), f.msg.as_deref()), ((ResStatus::Refused, "car_refused"), Some("The car did not keep the change")));
+    assert!(f.sched.is_none());
+    let id = r.car.state().charge_sched[0].id;
+    assert_eq!(r.origin(ItemId::Charge(id)), Some("car"));
+    assert_eq!(r.ver(), v + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_car_delete_is_recorded_from_the_read_back_and_a_sleeping_car_is_woken() {
+    let mut r = rig();
+    r.car.set(|s| s.charge_sched = vec![charge(5, "Home", 60)]);
+    let raw: Vec<_> = r.car.state().charge_sched.iter().map(crate::schedules::raw_charge).collect();
+    r.svc.sched.car_read(&raw, r.env.now_ms());
+    r.car.set(|s| s.sleep = Sleep::Asleep);
+    let id = r.send("sched-delete", &format!(r#"{{"base_version":{},"item":"ch-5"}}"#, r.ver()), 1);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Done, "ok"), "{:?}", f.msg);
+    assert!(f.fin.as_ref().unwrap().woke);
+    assert_eq!(f.sched.unwrap().ver, r.ver());
+    assert!(r.car.state().charge_sched.is_empty());
+    assert!(r.origin(ItemId::Charge(5)).is_none(), "the deletion propagates");
+    assert!(r.log().iter().any(|e| matches!(&e.kind, LogKind::Sched { origin: Origin::Sm, items_changed, .. } if items_changed == &vec!["ch-5".to_string()])));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_legacy_item_edit_is_changed_on_pi_without_touching_the_car() {
+    let mut r = rig();
+    let id = r.send("sched-edit", &format!(r#"{{"base_version":{},"item":"lc","type":"legacy_charge","enabled":true,"minutes":60}}"#, r.ver()), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Refused, "changed_on_pi"));
+    assert!(r.car.events().is_empty());
+}
+
+// ------------------------------------------------------------------ warm-up test verbs
+
+#[tokio::test(start_paused = true)]
+async fn warmup_test_start_is_park_gated_and_refused_when_positively_unplugged() {
+    let mut r = rig();
+    r.car.set(|s| s.charge.charging_state = Some(ChargingState::Disconnected));
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((sc(&f), f.msg.as_deref()), ((ResStatus::Refused, "precondition"), Some("Plug in the car first")));
+    r.car.set(|s| {
+        s.charge.charging_state = Some(ChargingState::Stopped);
+        s.shift = Some(ShiftFull::D);
+    });
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Refused, "not_in_park"));
+    assert!(r.sends().is_empty());
+    r.car.set(|s| s.shift = Some(ShiftFull::P));
+    r.svc.fake_warm.st.lock().unwrap().how = Some(How::Climate);
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Done, "ok"));
+    assert_eq!(r.sends(), vec![CarCmd::Climate { on: true }]);
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert_eq!((w.heating, w.test), (Some(How::Climate), Some(id)));
+    let fin = f.fin.unwrap();
+    assert_eq!(fin.before.get_opt("warmup_state").and_then(|v| v.as_str()), Some("off"));
+    assert_eq!(fin.after.get_opt("warmup_state").and_then(|v| v.as_str()), Some("heating"));
+    assert!(f.sched.is_none(), "the test verbs carry no sched");
+    // A second start while the test runs: already, nothing sent.
+    let id2 = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id2)), (ResStatus::Done, "already"));
+    assert_eq!(r.sends().len(), 1);
+    // A cancel naming the test ends it (and the kill entry lists it).
+    let c = r.send("cancel", &format!(r#"{{"ids":["{}"]}}"#, id.as_str()), 0);
+    assert_eq!(r.fin(c).status, ResStatus::Done);
+    assert!(r.svc.fake_warm.st.lock().unwrap().ending);
+    assert!(r.log().iter().any(|e| matches!(&e.kind, LogKind::Kill { ids, .. } if ids.contains(&id))));
+    assert_fresh_reads(&r.car);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_test_while_auto_heating_or_joining_battery_heat_sends_nothing() {
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().heating = Some(How::Manual);
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "already"));
+    assert!(r.svc.fake_warm.st.lock().unwrap().test.is_none(), "it stays automatic");
+    {
+        let mut w = r.svc.fake_warm.st.lock().unwrap();
+        w.heating = None;
+        w.bh_holds_manual = true;
+    }
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Done, "already"));
+    assert_eq!(f.fin.unwrap().attempts, 0);
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert!(w.joined && w.test == Some(id));
+    assert!(r.sends().is_empty());
+}
+
+/// A battery-heat runner holds the manual turn and waits for the BLE this
+/// job holds (a safety stop): the test verb gives up at once, sending nothing.
+#[tokio::test(start_paused = true)]
+async fn a_test_verb_does_not_hold_up_a_runner_that_has_the_manual_turn() {
+    let mut r = rig();
+    let turn = std::sync::Arc::clone(&r.svc.fake_warm.turn);
+    let held = turn.lock().await;
+    for verb in ["warmup-test-start", "warmup-test-stop"] {
+        let id = r.send(verb, "{}", 0);
+        r.settle().await;
+        let f = r.fin(id);
+        assert_eq!(sc(&f), (ResStatus::Refused, "busy"), "{verb}");
+    }
+    assert!(r.sends().is_empty());
+    drop(held);
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn warmup_test_stop_cases() {
+    let mut r = rig();
+    let id = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "already"));
+    {
+        let mut w = r.svc.fake_warm.st.lock().unwrap();
+        w.heating = Some(How::Manual);
+        w.bh_holds_manual = true;
+    }
+    let id = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((sc(&f), f.msg.as_deref()), ((ResStatus::Done, "ok"), Some("Heating continues for a battery-heat schedule")));
+    assert!(r.sends().is_empty());
+    {
+        let mut w = r.svc.fake_warm.st.lock().unwrap();
+        w.heating = Some(How::Max);
+        w.bh_holds_manual = false;
+    }
+    let id = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    assert_eq!(r.sends(), vec![CarCmd::DefrostMax { on: false }]);
+    assert_eq!(r.svc.fake_warm.st.lock().unwrap().stops, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn master_off_and_unpair_end_an_sm_test() {
+    let mut r = rig();
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    assert!(r.svc.fake_warm.st.lock().unwrap().ending);
+    assert!(r.log().iter().any(|e| matches!(&e.kind, LogKind::Kill { ids, .. } if ids.contains(&id))));
+    r.svc.fake_warm.st.lock().unwrap().ending = false;
+    r.svc.unpair().unwrap();
+    assert!(r.svc.fake_warm.st.lock().unwrap().ending);
+}

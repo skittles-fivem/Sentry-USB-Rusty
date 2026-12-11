@@ -77,6 +77,7 @@ where
         .route("/api/carlink/car-codes/{slot}", delete(cc_remove))
         .route("/api/carlink/log", get(log_page))
         .route("/api/carlink/log/verify", get(log_verify))
+        .route("/api/carlink/sched", get(get_sched))
         .layer(Extension(source))
 }
 
@@ -245,6 +246,13 @@ struct EnrolAnswer<'a> {
 async fn get_view(State(auth): State<AuthState>, Extension(src): Extension<Source>, req: Request) -> Response {
     let (svc, _) = gate!(auth, src, req, false);
     ok(&call!(move || svc.view()))
+}
+
+/// `GET /api/carlink/sched`: the schedule store's sync state for the Pi's
+/// Schedules page (list `ver`, publish counter, sharing, origins).
+async fn get_sched(State(auth): State<AuthState>, Extension(src): Extension<Source>, req: Request) -> Response {
+    let (svc, _) = gate!(auth, src, req, false);
+    ok(&call!(move || svc.sched_view()))
 }
 
 async fn preview(State(auth): State<AuthState>, Extension(src): Extension<Source>, req: Request) -> Response {

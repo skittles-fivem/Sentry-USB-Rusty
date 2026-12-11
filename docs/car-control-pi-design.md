@@ -2080,3 +2080,773 @@ New question: Q102 (`update_state` for the car's `Unknown`).
 - **Key-card refusal** not read yet: Q104; `key-add`/`key-temporary` stay unsupported.
 
 New questions: Q103, Q104.
+
+# Car control on the Pi: piece 4
+
+Piece 4 is section S on the Pi. It gives the Pi one schedule store, with the list version `ver` and the publish
+counter `n`. The car's schedules (read over BLE), the Pi's battery-heat schedules and the battery warm-up settings
+all become S.3 items in that store. The Pi publishes them as a signed, retained `t:"sched"` message. It applies
+Sentry Mate's six S verbs (`sched-add`, `sched-edit`, `sched-delete`, `warmup-set`, `warmup-test-start`,
+`warmup-test-stop`) and sends the status `warmup` block and `sched_ver`. It also routes every heating start and
+stop that the warm-up and battery-heat runners send through the E.2 gate and `park::heat_stop`.
+
+Contract: `docs/spec/car-control.md` v1.2, sections S.1 to S.7, D.6 `sched`, D.7 `warmup`/`sched_ver`, D.8 `sched`,
+D.9, E.1 "Pi-only", E.2 ("Pi-only edits while driving", the heat start/stop rules), E.3 S rows and notes, I.4, I.5
+(the schedule-store queue), I.7, I.8 (Schedules) and I.9. Answers Q2 to Q20, Q30 to Q32 and Q54 in
+`docs/spec/car-control-answers.md`. Vectors: `sched.json`, `park.json` `heat_stop` and `fresh`, and `registry.json`
+S rows (already passing through the crate helpers). New questions: Q105 to Q111 (P4.15).
+
+Owner rules that shape this piece (none may be weakened by an implementation choice):
+
+- **Off by default.** Nothing is published and no S verb runs until the owner pairs, turns on the master switch and
+  turns on the `schedules` group (and, for the two test verbs, `comfort`). The S verbs go through the normal I.3
+  pipeline: only Sentry-Mate-signed envelopes, silent drops, a duplicate id gets the cached result, refused until
+  NTP-synced, and the I.4 caps (S edits 30/h, `warmup-test-start` 6/h, already in `caps.rs`).
+- **The Pi's existing features keep working unchanged** for an owner who never pairs: the Schedules page, Winter
+  battery warm-up (Sentry Mate MQTT pack temperature, time window, keep in range / warm once, manual battery
+  preconditioning by default, never falls back to Climate, stops on unplug or out of Park, 2 h cap, Test now) and
+  battery-heat schedules (Run now, Stop, one-time, per-day times, start-below, target). Two changes are
+  deliberate, because the spec now requires them for every heating start and stop the Pi sends, paired or not:
+  unknown gear never starts heating, and Climate or Max that the Pi started is released instead of stopped when the
+  car is not positively in Park (P4.11).
+- **Car items:** Park gate on a fresh read, no BLE send started or retried after `exec_deadline_ms`, the car's
+  reply decides the result, and the Pi never writes a car list it has not just read.
+- **Pi-only items** (`battery_heat`, `wu`): no BLE, any gear (driving included), applied in FIFO order from the
+  schedule-store queue.
+- **Warm-up:** never heats unplugged, stops on unplug or out of Park (`heat_stop`), never falls back to Climate on
+  its own, and never wakes the car just to read a temperature.
+- **Append-only log:** one `sched` entry for each new `ver` while paired, written before that `ver` is published.
+
+## P4.1 Layout
+
+| File | New / changed | What |
+|---|---|---|
+| `crates/carlink/src/sched.rs` | changed | Pure helpers: ids, order, diff, car normalisation, float °F migration (P4.3, P4.4) |
+| `crates/carlink/vectors/pi-extra/sched.json`, `park.json` | changed | Pi-only cases (P4.13); the copied files are never edited |
+| `crates/tesla_ble/src/carlink/read.rs` | changed | `ReadWhat::ChargeSched`, `ReadWhat::PrecondSched`; legacy and manual-precondition fields in `ChargeSnap` |
+| `crates/tesla_ble/src/carlink/cmd.rs` | changed | Schedule builders (internal E.3 rows) |
+| `crates/tesla_ble/src/schedules.rs` | changed | `from_proto` raw values kept for the normaliser; no change to the JSON the page sees |
+| `crates/api/src/carlink/sched/mod.rs` | new | `SchedStore`: `sync.json`, the lock, `ver`/`n`, item meta, snapshot, `bh` mark, reconcile, `sched` build |
+| `crates/api/src/carlink/sched/car.rs` | new | Car reads, normalisation, diff, write + read-back, unconfirmed write |
+| `crates/api/src/carlink/sched/verbs.rs` | new | The S edit verbs (Pi-only and car items), conflict rule, results |
+| `crates/api/src/carlink/sched/queue.rs` | new | The schedule-store queue (FIFO, depth 8, in memory) and its applier task |
+| `crates/api/src/carlink/sched/tz.rs` | new | The Pi's IANA zone name, watched for changes |
+| `crates/api/src/carlink/heat.rs` | new | The heating gate (start) and `heat_stop` (stop) with the no-wake-loop limiter, used by both runners |
+| `crates/api/src/carlink/warmup.rs` | new | The status `warmup` block, and the two test verbs' executor plans |
+| `crates/api/src/carlink/{core,mod,link,exec,verbs,routes,ui}.rs` | changed | Routing, `Out::Sched`, retain, status, resets, sharing, the BLE slot, the page view |
+| `crates/api/src/winter_precondition.rs` | changed | dc settings and migration, the tracked test run, heat gate and `heat_stop`, live-status export |
+| `crates/api/src/battery_heat.rs` | changed | dc fields and migration, name cleanup, `bh` ids, heat gate and `heat_stop`, S apply, store hooks |
+| `crates/api/src/schedules.rs` | changed | Car edits from the Pi page go through the store (fresh read, B.1a ids, read-back, `origin:"pi"`) |
+| `web/src/lib/schedules.ts`, `web/src/pages/Schedules.tsx` (+ tests) | changed | dc fields, dc checks, the sync chip, origin badges, the tracked test |
+
+`supported_this_build` (core) lists the six PS rows only in a build that has this piece, so `registry::supported_v1`
+stays as it is for the vectors. While the Pi cannot name its zone, the `schedules` group counts as off (P4.6).
+
+## P4.2 The schedule store
+
+**One store, two places (I.9, Q18).** The owner's data stays where it is today and follows the normal backup:
+
+- warm-up settings in `sentryusb.conf`;
+- battery-heat schedules in `/mutable/sentryusb-battery-heat.json`;
+- the car's own lists in the car.
+
+The control folder (`carlink::state_root()`, not backed up, every write through `fsutil::write_atomic` with fsync)
+gets one new file, `sched/sync.json`, holding only the sync state:
+
+```json
+{"v":1,"ver":412,"n":231,"origin":"car","at_ms":1765389990000,"shared":true,"tz":"Europe/Amsterdam",
+ "bh_mark":1765380000,
+ "meta":{"ch-1765300000":{"ver":410,"origin":"car","at_ms":…},"bh-1765380000":{…},"wu":{…}},
+ "snapshot":{"bh-1765380000":{…wire fields…},"wu":{…wire fields…}},
+ "car":{"state":"asleep","ok_ms":…,"unaddressable":0,"truncated":false,
+        "items":{"ch-1765300000":{…normalised wire fields…},"ld":{…}},
+        "raw_ids":{"charge":[1765300000,…],"precond":[…]}},
+ "unconfirmed":null}
+```
+
+- `ver`: the list version (S.2). It goes up by 1 on every change to the store's item set or wire fields, from any
+  origin, whether sharing is on or off, and also on a sharing change and on a zone change. Invariant (checked
+  before every save): every `meta[id].ver` ≤ `ver`. `n`: increases by 1 on every `sched` publish. Both are only
+  ever written forward. The one exception is the reset below.
+- `meta`: per item `ver`/`origin`/`at_ms`. An item's `ver` is the list `ver` at which that item last changed.
+- `snapshot`: each Pi item's wire fields exactly as last recorded. This is the safety net of I.9: at start, and
+  again under the lock before every publish, `reconcile_pi` rebuilds the Pi items from the two data files. Any
+  difference from the snapshot is recorded as one new `ver` with `origin:"pi"`. That covers a crash between the
+  data write and the `sync.json` write, a restored backup, a hand edit and a load-time re-normalisation.
+- `car`: the car copy, as last read (S.2 normalised values), plus the raw ids of both lists (hidden items included)
+  for B.1a id uniqueness. `items` holds only addressable items.
+- `bh_mark`: the B.1a high-water mark. At every load it becomes max(stored, highest `bh` id in the battery-heat file).
+  Unpair and pairing keep it.
+- `unconfirmed`: at most one car write whose read-back failed (S.3 step 2): `{cmd: <ULID or "pi">, origin: "sm" |
+  "pi", item, op: "add" | "edit" | "delete", fields, written_ms, expires_mono_ms}`. It is persisted, and dropped
+  after the next complete read or after 30 min (monotonic).
+
+**Type and lock.** `pub(crate) struct SchedStore` lives in `crates/api/src/carlink/sched/mod.rs`, with a
+process-wide accessor `sched::store() -> &'static SchedStore` (a `OnceLock`, so it exists unpaired and in `--dev`). It
+holds the state behind a `tokio::sync::Mutex<StoreState>`. This is the single schedule-store lock of S.3 step 1:
+the Pi's Schedules page, the runners' Pi-item changes, the queue applier and the car-item S verbs all take it. Lock
+order is always store lock, then a runner's own lock (`battery_heat` `entries`, `winter` `runtime`), never the
+reverse. A runner never awaits the store lock while it holds its own lock.
+
+**Entry points** (all `async`, all under the store lock):
+
+```rust
+impl SchedStore {
+    /// Run `f` (which changes a Pi data file and fsyncs it), then record the
+    /// difference as one new `ver` with `origin` (S.3 step 1 / I.9 order: data,
+    /// counters, log, publish). Returns the new `ver`, or None when nothing changed.
+    pub(crate) async fn pi_change<T>(&self, origin: Origin, f: impl FnOnce() -> Result<T, E>) -> Result<(T, Option<u64>), E>;
+    /// Record a complete car read (P4.5): diff by id and field, `origin:"car"`
+    /// (or the unconfirmed write's origin when the read shows exactly that write).
+    pub(crate) async fn car_read(&self, read: CarReadResult) -> Option<u64>;
+    /// Counters only (I.9): `n` = 0 (next publish 1), `ver` = 1, every item `ver` 1,
+    /// `origin:"pi"`, `at_ms` now; `bh_mark`, the car copy and the data kept; `unconfirmed` dropped.
+    pub(crate) async fn reset_counters(&self, now_ms: u64);
+    /// Sharing or zone changed: `ver` + 1, `origin:"pi"` (zone: every Pi item takes that `ver`).
+    pub(crate) async fn set_sharing(&self, shared: bool, tz: Option<String>);
+    /// The next `sched` payload (P4.6), with `n` + 1 persisted before it is returned.
+    pub(crate) async fn build(&self, pi: &PiIds, now_ms: u64) -> Result<Sched, CoreError>;
+    pub(crate) async fn view(&self) -> SyncView;   // the Pi page (P4.12)
+}
+```
+
+`record(new_items, origin)` is the one private function that bumps `ver`. It runs when the item set differs from the
+current one, where "differs" compares wire fields, with `lat`/`lon` equal within 20 micro-degrees and the stored
+value kept inside that tolerance. It gives only the added and changed items the new `meta`, and drops the removed
+ids from `meta`, `snapshot` and `car.items` (the deletion propagates). It writes `sync.json` (fsync), then, while
+paired, appends the D.8 `sched` entry `{ver, origin, items_changed}` (ids in S.2 order, from
+`sched::items_changed`), then asks for a publish (P4.6). If the `sync.json` write fails, the change is not
+recorded. The data file is already written, so the next `reconcile_pi` records it.
+
+**First start of a build with this piece.** `sync.json` is absent, so the store starts at `ver` 1 with every item at
+`ver` 1, `origin:"pi"` and `n` 0. Sentry Mate has never had a `sched` from this Pi (`last_ver` 0), so this is valid
+even when the Pi is already paired.
+
+**Resets (I.9, Q31).** `Core::pair_commit` and `Core::unpair` call `reset_counters` after the existing wipe and
+before the first status of the new pairing. The list `ver` is never reset alone.
+
+## P4.3 Mapping to the S.3 items
+
+| Store source | S.2 type / id | Fields on the wire (S.3) | Notes |
+|---|---|---|---|
+| Car charge schedule (GVD 10, `ChargeSchedule`) | `charge` / `ch-<car id>` | `name`?, `days`, `start`?, `end`?, `one_time`, `enabled`, `lat`, `lon` | `start` only when `start_enabled`, `end` only when `end_enabled` (minutes, car time). `days` = `days_of_week` (identity, `sched::days_from_protocol`) |
+| Car precondition schedule (GVD 11) | `precond` / `pc-<car id>` | `name`?, `days`, `precondition_time`, `one_time`, `enabled`, `lat`, `lon` | |
+| GVD.Charge legacy scheduled charging | `legacy_charge` / `lc` | `enabled`, `minutes` | only when the car sends the fields (Q109). **Not in this build (Q114)** |
+| GVD.Charge legacy scheduled departure | `legacy_departure` / `ld` | `enabled`, `minutes`, `precond`, `off_peak`, `off_peak_end` | **Not in this build (Q114).** `precond`/`off_peak` from the `preconditioning_times` / `off_peak_charging_times` one-ofs (`all_week` → `all`, `weekdays` → `weekdays`, absent → `off`) |
+| `battery_heat.rs` `Schedule` | `battery_heat` / `bh-<id>` | `name`?, `days`, `start`, `max_minutes`?, `one_time`, `times`?, `target_dc`?, `start_below_dc`?, `enabled` | `id` → `bh-{id}` (`GET /api/battery-heat/{id}` maps 1:1). `days_of_week` → `days`; `start_time` → `start`; `times` keeps only `sun`..`sat` keys (canonical after the load-time `normalize`); empty name → no `name` |
+| `winter_precondition::Settings` | `warmup` / `wu` | `on`, `mode`, `low_dc`, `high_dc`, `target_dc`, `how`, `start`, `end`, `days` | `enabled` → `on`, `method` → `how`, `window_*` → `start`/`end`/`days`. The broker settings never appear (S.3) |
+
+- **Units.** Temperatures are integer deci-°C everywhere on the wire and in the stores after migration (P4.4).
+  Minutes are wall-clock minutes. Car items are in car time. `bh` and `wu` are in the Pi's zone, named in `tz`
+  (P4.6). Nobody converts times.
+- **Days.** Bit 0 = Sunday in all three sources (the car's `days_of_week`, `Schedule::days_of_week`,
+  `WINTER_PRECONDITION_WINDOW_DAYS`), so the map is the identity, as `days_to_protocol` already says. The B.1a
+  confirmation against vehicle-command's `days_of_week` is still owed: `tesla_ble/src/schedules.rs` already writes
+  that field with bit 0 = Sunday, and the field test (P4.14 step 6) checks one schedule set from the Tesla app.
+- **Names.**
+  - Car names: `sched::car_name` (S.2) when reading. The fresh read keeps the raw name, for the E.3 rule "write the
+    car's raw name back when the edit's name equals its normalised form".
+  - `bh` names: stored as received from an S command (never trimmed). The Pi page still trims what the owner types
+    (`Schedule::normalize`, only on the page path). Both go through the B.1a character rules.
+  - `wu` has no name.
+- **Car ids.** `ch-`/`pc-` carry the car's u64 unchanged. A car item with id 0, or one that still fails S.3 after
+  normalisation, is left out and counted in `car.unaddressable` (`sched::normalise_car_item` returns
+  `Err(Unaddressable)`).
+- **New ids (B.1a), before any write:**
+  - `sched::next_car_id(now_s, &raw_ids)`: Unix seconds, +1 while the id is in either raw list, never 0. Used by
+    `sched-add` and by the Pi page (this replaces `schedules::assign_id`).
+  - `sched::next_bh_id(now_s, mark, &in_use)`: max(now_s, mark + 1), +1 while in use, never 0. Used by `sched-add`
+    and by `battery_heat::upsert` (this replaces `now_unix.max(1)` + skip). Then `bh_mark` = the new id, saved
+    under the lock before the data write.
+- **Order and limits (S.2).** `sched::wire_rank(&ItemId)` sorts `ch-`, `pc-` (numerically), `lc`, `ld`, `bh-`
+  (numerically), `wu`. At most 20 `bh`, exactly one `wu`, and at most 64 items: Pi items are never cut, car items
+  fill up to 64 − Pi items, and `car_read.truncated` is set when car items were cut.
+
+New pure helpers in `crates/carlink/src/sched.rs` (unit tests; Pi-only vector cases where an op exists):
+
+```rust
+pub fn wire_rank(id: &ItemId) -> (u8, u64);
+pub fn items_changed(old: &[(ItemId, ItemBody)], new: &[(ItemId, ItemBody)]) -> Vec<ItemId>; // S.2 order
+pub fn body_equal(a: &ItemBody, b: &ItemBody) -> bool;          // lat/lon within 20 µdeg, else exact
+pub fn next_car_id(now_s: u64, raw: &[u64]) -> u64;
+pub fn next_bh_id(now_s: u64, mark: u64, in_use: &[u64]) -> u64;
+pub fn normalise_car_item(raw: &RawCarItem) -> Result<(ItemId, ItemBody), Unaddressable>;
+pub fn dc_from_f_float(f: f64) -> Option<i32>;                  // round_half_away((f − 32) × 50 / 9), finite only
+pub fn dc_from_c(c: f64) -> Option<i32>;                        // round_half_away(c × 10), status pack temps
+```
+
+## P4.4 Migration of the owner's stored data
+
+The migration runs at every load and is idempotent, so restoring an old backup migrates again (B.1a, Q6, Q10). No
+stored schedule or setting is dropped.
+
+**Warm-up (`winter_precondition.rs`).**
+- New keys `WINTER_PRECONDITION_LOW_DC`, `_HIGH_DC`, `_TARGET_DC` (integers). `Settings` gets `low_dc`,
+  `high_dc`, `target_dc: i32` in place of the `_f` floats.
+- `Settings::from_config`:
+  - any `_DC` key present: the `_DC` keys win and the `_F` keys are ignored;
+  - only `_F` keys present: each is converted with `dc_from_f_float`, and `migrated = true`.
+- Range check in dc after conversion: `low_dc` −289..=267, `high_dc` ≤ 378 and ≥ `low_dc` + 27, `target_dc`
+  0..=378, `start ≠ end`, `days` 1..=127. The old float ranges map inside these (−20..=80 °F → −289..=267, ≤ 100 °F
+  → ≤ 378, 32..=100 °F → 0..=378). The old `high_f ≥ low_f + 5.0` gives at least 27.78 dc before rounding and at
+  least 27 after, so every old valid setting stays valid. A hand-edited invalid value falls back as today: an
+  invalid value takes its default and an invalid combination turns the feature off.
+- `spawn()` writes the migrated keys once, through `store.pi_change(Origin::Pi, …)`: it writes the `_DC` keys,
+  removes the `_F` keys and `K_OLD_CHECK`, and fsyncs. `sentryusb_config::write_file` gets an fsync of the file and
+  its directory if it lacks one (I.9 write order).
+- `Inputs`/`decide` compare in dc: the pack temperature is `dc_from_c(min_c)`, with `AT_MARK_F` replaced by exact
+  integer comparison, so "at the mark" stays exact.
+- The API keeps `lowF`/`highF`/`targetF` in GET (derived with `f_from_dc`, display only) and adds `lowDc`/`highDc`/
+  `targetDc`. PUT accepts either. The new page sends dc; an old cached page's `_F` values are converted with
+  `dc_from_f_float`. `validate` switches to the dc rules (Q10), so the page never refuses a pair that `warmup-set`
+  accepts (33/38 °F).
+
+**Battery heat (`battery_heat.rs`).**
+- `Schedule` gets `target_dc`, `start_below_dc: Option<i32>` (serialised `targetDc`, `startBelowDc`). It keeps
+  `target_f`/`start_below_f` as deserialise-only legacy fields (`#[serde(default, skip_serializing)]`), so
+  `deny_unknown_fields` still accepts both the old file and an old page's POST.
+- `from_saved` migrates each entry. A dc value present wins; otherwise the `_f` value is converted with
+  `dc_from_f_float`.
+- Names: `encoding::sanitise_name(name, 40)` (removes Cc/Cf/U+2028/U+2029; empty or White_Space-only becomes
+  unnamed `""`).
+- `times`: `normalize_times()` (the existing `normalize` without the name trim). Only days in `days`, no value
+  equal to `start_time`, and an empty map becomes absent.
+- If anything changed, the file is rewritten once (fsync) under `store.pi_change(Origin::Pi, …)`.
+- A stored entry that still fails S.3 after this (a hand edit: `days` 0, `target_dc < start_below_dc`, a minute
+  over 1439) is kept in the file and shown on the page as "Needs fixing". It is not run, and it is not published
+  (Q108).
+- `validate` compares in dc. Runs use `dc_from_c(coldest)` against `target_dc`/`start_below_dc`. The live
+  `coldest_f` in the API stays (display), and `coldestDc` is added.
+- File writes use `write_atomic` (fsync) instead of `fs::write` + rename.
+
+**Runs survive the migration.** `SavedEntry.run` and `last_occurrence` are untouched, so a run in progress during
+the update ends by its own rules.
+
+## P4.5 Reading the car's schedules
+
+`sched/car.rs`:
+
+```rust
+pub(crate) struct CarReadResult { pub state: CarReadState, pub items: Vec<RawCarItem>, pub legacy: Option<Legacy>, pub finished_ms: u64 }
+pub(crate) async fn read_lists(lease: &mut dyn Lease, what: Lists) -> Result<CarReadResult, ReadFail>; // no wake, ever
+pub(crate) async fn reread_task(svc: &'static Service);   // the S.2 triggers
+```
+
+- **BLE.** New `ReadWhat::ChargeSched` (GVD 10) and `ReadWhat::PrecondSched` (GVD 11) return the raw lists
+  (`Snap::ChargeSched(Vec<RawCharge>)`, `Snap::PrecondSched(Vec<RawPrecond>)`), keeping the raw name and f32
+  `lat`/`lon`. `ChargeSnap` gains `legacy: Option<LegacySnap>` (scheduled charging mode, start minutes, departure
+  minutes, `preconditioning_times`, `off_peak_charging_times`, `off_peak_hours_end_time`) and
+  `precon_supported`/`precon_allowed`, which P4.11 uses.
+- **Never wakes.** Every read starts with `Op::Bcs`. If the car is asleep, the result is `state: asleep` with no
+  list read; `car_read.state` becomes `asleep` and the car items stay as last read. No BLE key or adapter gives
+  `no_ble`, a failed list read gives `failed`, and `ok` is set only when all three reads (10, 11, Charge) worked.
+- **Triggers** (`reread_task`, one task per service, unpaired too, so the Pi page benefits):
+  - every 10 min while the last BCS (executor cache or gate file) says awake and the BLE health check passes;
+  - within 30 s after a BCS asleep → awake edge;
+  - right before and after every car write (P4.7, P4.8);
+  - after a Pi-page `GET /api/schedules` that read the car anyway (that read is recorded; no second read).
+- **BLE slot.** Every API-side lease user takes `Service::ble_slot` (a `tokio::sync::Semaphore` of 1): the
+  executor, the re-read, the heating gate (P4.11) and Pi-page car edits. A re-read holds its lease with a cancel
+  flag. An executor job that wants the slot sets that flag, and the re-read ends without recording anything and is
+  retried 30 s later. A re-read therefore never causes an SM command's `busy`, and SM commands always win.
+- **Recording.** `SchedStore::car_read` normalises (S.2), keeps the raw ids, and compares with the car copy by id
+  and every field (`body_equal`). New, changed and missing items make one `ver` with `origin:"car"`; a missing item
+  is removed (the deletion propagates). Then `car_read`, `ok_ms` and `unaddressable` are updated and a publish is
+  asked for, which makes a new `n` even when `ver` did not change (S.2 "after every re-read").
+- **Unconfirmed write.** If `unconfirmed` is set and this complete read shows exactly the write (add or edit: the
+  item equals `fields`; delete: the id is absent), that item is recorded with the write's origin (`sm` or `pi`), and
+  anything else found in the same read gets a separate `origin:"car"` ver recorded first. Then `unconfirmed` is
+  cleared. If the read shows something else, all differences are `car`.
+
+## P4.6 Building and publishing `sched`
+
+- **Sharing** (`SchedStore::sharing(&Local)`): paired, master switch on, `schedules` group on, and `tz::name()`
+  returns a zone. `Core::set_settings` and the zone watcher call `set_sharing` when the result changes (`ver` + 1,
+  `origin:"pi"`). While sharing is off, the status `allow` omits `schedules`, the S verbs get `group_off` (through
+  the effective group set given to `check`), `warmup` and `sched_ver` are absent from the status, and the page says
+  "Set the Pi's time zone to share schedules" when the zone is the reason.
+- **Zone** (`sched/tz.rs`): `name()` reads `timedatectl show -p Timezone --value`, else `/etc/timezone`, else the
+  `/etc/localtime` symlink target under `zoneinfo/`. It accepts only an IANA-looking name (`payload::is_tz`, with no
+  POSIX `<…>`/offset strings), and `Etc/UTC`/`UTC` only when that is what the system says. Polled every 60 s and at
+  every publish; a change bumps `ver` with every Pi item taking that `ver` (S.2 `tz`).
+- **Build** (`SchedStore::build`): `reconcile_pi(Origin::Pi)` first. Then:
+  - shared: `items` in `wire_rank` order with the truncation rule, `car_read` from the car copy;
+  - not shared: `items: []`, no `car_read`.
+
+  `tz` is always present: the zone, or the last known one when the zone cannot be named (the schema requires it).
+  `Sched::validate()` runs, and so does the 64 KiB cap after sealing. A message that fails either is never
+  published: it is logged locally at most 1/min and the last good one stays retained.
+- **Triggers** (`Service`, coalesced to at most 1 per 2 s, always sending the latest state):
+  - on every connection, right after the first status (`Core::subscribed` queues it after the status);
+  - on every new `ver`;
+  - after every recorded car re-read;
+  - on a sharing change: the `shared:false` message goes out once, then only as the heartbeat;
+  - every 15 min as a heartbeat (`tokio::time::interval`, same `ver`, new `n`);
+  - **immediately, not coalesced:** the publish an S command needs before its final (S.3 step 3).
+    `Out::Sched { bytes, urgent: true }`.
+- **Link** (`link.rs`):
+  - `Out::Sched` is published QoS 1 with **retain 1**, the only retained topic (C.1). The `publish` helper gets a
+    `retain: bool` that is true only for `Topic::Sched`.
+  - The outbox keeps at most one queued `sched`; a newer one replaces an unsent one.
+  - In the priority pick, `Topic::Sched` joins `Res`/`Status`, in FIFO order among them, so an S command's
+    `sched` always leaves before its final (today `Res` would overtake it).
+  - The broker retains the latest copy in memory (C.1). The Pi never publishes a zero-length clear.
+- **Log** (D.8): `sched` entries come from `record` (P4.2), so every new `ver` while paired is in the chain before
+  its message goes out. The S command's own `cmd` entry follows the `sched` entry.
+- **Status** (D.7): `sched_ver` = the `ver` of the latest built `sched` while sharing. `warmup` comes from P4.9. Both
+  are added to `Core::status` and to `status_fingerprint` (temperatures excluded, S.5).
+
+## P4.7 The S verbs from Sentry Mate
+
+**Routing in `Core::handle_req`** (after I.3 and the caps; `registry::sched_args` already validates every arg rule,
+including canonical `times`, `unknown_field` and the type/id match):
+
+| Verb (args) | `Resolved.pi_only` | Goes to | Park gate | Wake |
+|---|---|---|---|---|
+| `sched-add` `type:"battery_heat"`; `sched-edit`/`sched-delete` on `bh-`; `warmup-set` | true | the schedule-store queue (`Out::SchedQueue(Job)`), `accepted` at once | none (any gear) | none |
+| `sched-add` `charge`/`precond`; `sched-edit` on `ch-`/`pc-`/`lc`/`ld`; `sched-delete` on `ch-`/`pc-` | false | the serial executor (`Out::Run`, `busy` if it is running) | E.2 | `if_asleep` |
+| `warmup-test-start`, `warmup-test-stop` | false | the serial executor | E.2 | `if_asleep` (Q110) |
+
+`check::Local.sched_queue_full` is set from `queue.len() >= 8`, so a full queue answers `busy` (I.5). The two SM
+endpoints (`…/commands`, `…/schedules/commands`) are SM's routing only. The Pi has one `req` topic and accepts the S
+verbs there like any other verb.
+
+**The schedule-store queue** (`sched/queue.rs`, in memory, FIFO, depth 8; separate from the executor, so a running
+car command never blocks it):
+
+- `Service::sched_queue: Mutex<VecDeque<Job>>`; one applier task, woken by `Notify`.
+- Per entry:
+  1. If `env.now_ms() > job.exec_deadline_ms`: final `expired`, nothing written.
+  2. Take the store lock.
+  3. **Conflict check** (below).
+  4. Precondition: `start_below_dc` on an add or edit, or `warmup-set on:true`, while `SENTRY_MATE_MQTT_URL` is
+     empty gives `refused`/`precondition` with the S.3 text. Nothing is written.
+  5. Apply through `pi_change(Origin::Sm, …)` (P4.8 explains the battery-heat and warm-up apply functions).
+  6. `record` makes the `sched` log entry, then the `cmd` entry.
+  7. Publish `sched` (urgent).
+  8. Final `done` with `sched:{ver, item}` and the `cmd` entry's `log_n`.
+- `cancel` naming queued ids (or `all:true`), master off and G.5 local off drop entries, each with one final
+  `cancelled`/`cancelled` and nothing written. An entry already being applied finishes with its own final. At unpair
+  the queue is dropped with nothing published (the id cache is wiped). The `Out::Stop(scope)` handling in `mod.rs`
+  drains matching queued entries through `Core::finish_dropped_sched`.
+- Restart: the queue is not resumed (D.3). A command interrupted mid-apply gets the existing restart answer, and the
+  snapshot reconcile at start records any half-applied change as `pi`.
+
+**Conflict rule** (`sched/verbs.rs`, `fn conflict(store, &SchedArgs) -> Result<(), Refusal>`), run under the lock:
+
+- `base_version > store.ver`: `refused`/`bad_args` (re-pair reset; SM reloads the dialog).
+- `sched-edit`/`sched-delete`: the item is missing, or `meta[item].ver > base_version`. This gives
+  `refused`/`changed_on_pi` with `sched:{ver: store.ver, item}`. Nothing is written.
+- `warmup-set`: `meta["wu"].ver > base_version` is the same conflict, with `item:"wu"`.
+- `sched-add`: never a version conflict. Too many items (21st `bh`, or 64 in all, counting the car copy) gives
+  `refused`/`precondition` "Too many schedules".
+- An unrelated change never conflicts.
+
+**Car items** (`sched/verbs.rs`, `async fn run_car(job, lease, env, store) -> CarResult`, called by `exec::run` for
+these verbs in place of the plain `send_loop`). It reuses the executor's wake, gate and `send_checked` machinery
+unchanged.
+
+1. Wake per `wake(verb, args)`, then the E.2 gate on fresh reads (the drive read started after the `accepted`
+   PUBLISH, `SentMark`). Refusal `not_in_park`/`gear_unknown`; nothing read or written.
+2. **Fresh read** of the item's list (`ChargeSched`, `PrecondSched`, or `Charge` for `lc`/`ld`), started after
+   `accepted`. A failure ends `failed` (`ble_error`, `timeout` or `no_session`) with nothing written.
+   `store.car_read` records any difference as `origin:"car"` and publishes.
+3. Take the store lock (held until the read-back is recorded) and run the conflict rule. `sched-add` chooses
+   `next_car_id` against the fresh raw ids.
+4. Build the internal row:
+   - `charge-schedule-add`/`precondition-schedule-add` with the id (add and edit), carrying `name` by the raw-name
+     rule (E.3 notes) and `lat`/`lon` µdeg → f32 degrees;
+   - `…-remove` for delete;
+   - `scheduled-charging`/`scheduled-departure` for `lc`/`ld`.
+
+   New `CarCmd::{ChargeScheduleAdd(ChargeSched), ChargeScheduleRemove{id}, PrecondScheduleAdd(PrecondSched),
+   PrecondScheduleRemove{id}, ScheduledCharging{enabled, minutes}, ScheduledDeparture{…}}` are all `Repeat::Safe`
+   (an add with the same id replaces the schedule). The gate re-runs before every try, and no try starts after
+   `exec_deadline_ms`. The car's reply decides: a refusal is `refused`/`car_refused` with the car's words.
+5. **Read-back** of the same list, which must finish within 15 s after the write. It may run past the deadline
+   because it is not a send.
+   - Shows the change (normalised, tolerance): `record` with `origin:"sm"`, the stored item taking the values read
+     back; publish (urgent); `done`/`ok` with `sched:{ver, item}`.
+   - Shows something else: record the differences as `origin:"car"` and publish, then `refused`/`car_refused`,
+     "The car did not keep the change" (also when the car kept a shorter name).
+   - Fails: persist `unconfirmed`, then `done`/`ok` with `sched:{ver: <before the write>, item, read_back:false}`,
+     "Sent; not read back yet". The next complete read decides (P4.5).
+6. `before`/`after` are `{}` (no state keys); `attempts` counts the builder's writes.
+
+**Deletions propagate** on all three paths:
+- a Pi-page or SM delete of a `bh` drops it from `items` at the new `ver` (a heating run is ended under the E.2 stop
+  rule, P4.11);
+- an SM delete of `ch-`/`pc-` is recorded from the read-back;
+- an item that vanished in the car or the Tesla app is removed at the next re-read with `origin:"car"`.
+
+`lc`, `ld` and `wu` are never deletable (`bad_args`, already in `sched_delete_parse`).
+
+**`warmup-test-start` / `warmup-test-stop`** run in the executor (`comfort` group, Park-gated, `if_asleep`) through
+`warmup::plan_test_start()`/`plan_test_stop()` (P4.10). Their result carries no `sched`.
+
+## P4.8 The Pi's own Schedules page and the runners
+
+The routes and their JSON shapes stay. Each change additionally goes through the store:
+
+- `battery_heat::save_schedule` / `delete_schedule` run their existing `change(…)` inside
+  `sched::store().pi_change(Origin::Pi, …)`. `upsert` takes `next_bh_id` for new ids and keeps its run rules
+  (`runs_differently` ends a run on anything but a rename; a delete of a running schedule keeps the hidden entry
+  until its stop went out, but the id leaves `items` at once).
+- New `battery_heat::apply_sm(args: &SchedArgs, sentry_mate: bool) -> Result<u64, Refusal>` maps an S.3
+  `BatteryHeat` body to `Schedule` (name stored exactly as received, `times` array → map, dc fields) and runs
+  `upsert`/`remove` without the page's trim. `Run now`/`Stop` stay Pi-local: they change no wire field, so they make
+  no `ver`.
+- The runner's one-time "turn itself off after the run" (`after_end`) no longer edits the schedule inside `tick`.
+  It queues `disable_after_run(id)`, which `tick` runs after dropping `entries`, through
+  `pi_change(Origin::Pi, …)`. The `enabled:false` is then a `pi` ver with its log entry (S.3). Run-state saves
+  (`SavedRun`) change no wire field and make no `ver`.
+- `winter_precondition::put` runs its config write inside `pi_change(Origin::Pi, …)`. A change of only the broker
+  settings changes no `wu` field and so makes no `ver`. New `winter::apply_warmup_set(body) -> Result<(), Refusal>`
+  writes the nine `wu` fields (and nothing else) to `sentryusb.conf`, fsync, then `reconfigure`.
+- **Car edits from the Pi page** (`schedules.rs` `save_charge`, `save_precondition`, `remove`) keep their URL and
+  JSON. Each now does the following:
+  1. Take `ble_slot` (wait at most 2 s, else 409 "The Pi is busy talking to the car; try again") and the store
+     lock.
+  2. Open a lease, wake as today (`actions::wakes_car_first`), and do a fresh read of the list.
+  3. Choose a new id by `next_car_id`.
+  4. Send the builder with `send_checked`.
+  5. Read back.
+  6. Record the result: read-back shows the change → `pi` ver; differs → `car` ver plus 502 "The car did not keep
+     the change"; read-back failed → `unconfirmed` with origin `pi` and the page shows "Sent; not read back yet".
+
+  Pi-page car edits are **not** Park-gated, as today. They are the owner's own local action, not a remote command
+  (Q106). `GET /api/schedules` still reads live (and with `wake=1` still wakes on the owner's click). The read is
+  recorded in the store, and the response gains `sync` (P4.12).
+
+## P4.9 The status `warmup` block
+
+`warmup.rs`: `pub(crate) fn live(now_ms: u64, now_mono: u64) -> Option<WarmupLive>` reads
+`winter_precondition::live_snapshot()`, a new `pub(crate)` copy of the runtime fields under its lock. It returns
+`None` unless sharing (D.7).
+
+| Field | From |
+|---|---|
+| `state` | the warm-up `State`, mapped hyphen → underscore to `payload::WarmupState` (11 states, Q13), with these wire rules: `heating` whenever a warm-up or test heating is ours (so a test while the warm-up is off is `heating`, and `off` means warm-up off **and** no test); a heating start refused by the gate (`not_in_park` or `gear_unknown`) shows `not_in_park` for that occurrence until a later start passes or the occurrence ends; a broker that is not usable (`MqttState::Error`, or no URL) is `not_configured` on the wire (S.3 "never part of wu"), while the Pi page keeps its own `error` + `mqttDetail`; `error` only for a failed or refused heating command within `ERROR_SHOWN_SECS` |
+| `msg` | only with `error`: fixed text plus the car's own words, e.g. "The car refused manual battery preconditioning: <car reason>" or "The car did not answer". It never contains helper output, the broker URL, host, user or a path; it is sanitised and cut like D.6 `msg` (≤ 200) |
+| `test` | a tracked test run (P4.10) is going |
+| `how` | the method of the heating that is ours, only while `state` is `heating` |
+| `pack_min_dc` / `pack_max_dc` | `dc_from_c(Readings.min_c / max_c)` while `can_live`, else `null` (the warm-up only uses live readings) |
+| `in_window` | `Settings::occurrence(local_now()).is_some()`, computed even while off |
+| `plugged_in` | `Plug::Yes` → true, `Plug::Unplugged` → false, `LastKnown`/`Unknown` → `null` (Q107) |
+| `since_ms` | Pi wall time when the wire `state` last changed (tracked in `warmup.rs`, not persisted; a restart restamps) |
+| `age_ms` | `pi_ms` − the wall time of the pack reading, absent while there is none |
+
+A change of `state`, `test`, `in_window` or `plugged_in` triggers a status (at most 1 per 2 s). Each runner pass
+updates `winter::LIVE_TX: watch::Sender<LiveKey>`, the service's status loop selects on it, and
+`Core::status_fingerprint` covers those four fields.
+
+## P4.10 Test runs: one tracked run for Sentry Mate and the Pi page
+
+`winter_precondition.rs` gets a tracked test in its `Control`:
+
+```rust
+pub(crate) struct TestRun { from: TestFrom /* PiPage | Sm(Ulid) */, how: Method, since: u64 /* mono */,
+                            joined_bh: bool, ending: bool }
+pub(crate) enum TestPlan { Already { test: bool }, Join, Start(Method), Refuse(&'static str) }
+pub(crate) fn plan_test_start(method: Option<Method>) -> TestPlan;   // saved `how` for SM; the page may pick one
+pub(crate) fn test_started(from: TestFrom, how: Method, joined: bool);
+pub(crate) enum StopPlan { NotHeating, SharedWithBatteryHeat, Stop(Method) }
+pub(crate) fn plan_test_stop() -> StopPlan;
+pub(crate) fn stopped_by_request(how: Method);
+pub(crate) fn end_sm_tests(scope: &StopScope);   // master off, unpair, cancel id / all, D.3 stop flag
+```
+
+**`warmup-test-start`** (executor):
+1. Wake (`if_asleep`).
+2. Pre-read GVD.Charge. `charging_state` `Disconnected` (or the warm-up's live `Plug::Unplugged`) gives
+   `refused`/`precondition` "Plug in the car first". An unknown plug does not refuse.
+3. `plan_test_start(None)`:
+   - automatic heating already ours: `done`/`already`, nothing sent, stays automatic (`test:false`);
+   - a test already running: `done`/`already`, keeps its 30-min end;
+   - a battery-heat run holds `manual` and the saved `how` is `manual`: `test_started(Sm, Manual, joined: true)`,
+     `done`/`already`, `test:true`, nothing sent;
+   - otherwise `Start(how)`: the E.2 gate, then `CarCmd::BatteryPrecondition{on:true}` / `Climate{on:true}` /
+     `DefrostMax{on:true}` with `send_checked`. On `ok`, `test_started(Sm(id), how, false)`. Under the
+     `manual_turn` for `manual`, the sharing rule still holds.
+4. The run's end is the runner's job, not the command's: the command ends `done` once the start is sent.
+
+**The Pi page's Test now** (`POST /api/winter-precondition/test` `{"action":"start","method"?}`) uses the same
+`plan_test_start(method)` and sends through `heat::start` (P4.11). The page still chooses a method locally (S.3), and
+the route still answers with the first start's outcome. The difference is that the test is now tracked, where today
+it is a one-shot send.
+
+**Test end** (in the warm-up `decide`, before the automatic rules, at the first of these):
+- the saved mode's stop temperature on a live reading (`high_dc` for range, `target_dc` for once);
+- 30 min on the monotonic clock;
+- a positive unplug;
+- leaving P;
+- `ending` set by `end_sm_tests` (SM-started tests only: master off, unpair, a cancel of its id or `all`, the D.3 stop
+  flag).
+
+At the end, no further start is sent and the heating is stopped once through `heat::stop` (P4.11): `manual` is
+stopped, `climate`/`max` are released when not positively parked. A joined test only releases its claim and sends
+no stop while the battery-heat run still holds `manual`. `Core::stop_flags`, the master-off path, unpair and
+`cancel` call `end_sm_tests`; the `kill` entry already lists the running id.
+
+**`warmup-test-stop`** (executor, Park-gated, `if_asleep`), via `plan_test_stop()`:
+- `NotHeating` (including when only a battery-heat run heats): `done`/`already`;
+- `SharedWithBatteryHeat`: release the claim, `done`/`ok` "Heating continues for a battery-heat schedule", nothing
+  sent;
+- `Stop(how)`: send the off for that method (`send_checked`). On `ok`, `stopped_by_request(how)` ends the test or
+  the automatic heating, as the page's Stop does. The page's `{"action":"stop"}` uses the same plan.
+
+Whether automatic heating may restart in the same window occurrence is Q111. Until it is answered, it does not.
+
+## P4.11 The heating gate and `park::heat_stop` in both runners
+
+`crates/api/src/carlink/heat.rs` is the only way either runner (and the Pi page's Test now) sends a heating start or
+stop. It is used whether or not Sentry Mate is paired.
+
+```rust
+pub(crate) enum HeatKey { Window(i32 /* local day */), BatteryHeat { id: u64, occurrence: Option<i32> }, Test(u64) }
+pub(crate) enum StartOutcome { Sent(Outcome, Option<String>), NotInPark, GearUnknown, NoWake /* limiter */, Busy }
+pub(crate) enum StopOutcome { Sent(Outcome, Option<String>), Released, NothingToStop }
+pub(crate) async fn start(how: How, key: HeatKey) -> StartOutcome;
+pub(crate) async fn stop(how: How) -> StopOutcome;
+pub(crate) fn non_waking_gear(shift: Option<Shift>, at_mono: u64);   // CAN DI_gear, gate file, GVD read while awake
+```
+
+**`start`.**
+1. Take `ble_slot` (wait ≤ 5 s, else `Busy` and the runner retries next pass) and open a lease.
+2. `Op::Bcs`. If asleep: wake only if the limiter allows (below), else `NoWake`.
+3. BCS read ≤ 2 s old, then a GVD.Drive read started after this decision (`decided_mono`, the stand-in for
+   `accepted`).
+4. `park::gate` with the registry row of the method's verb (`battery-precondition`/`climate-on`/`precondition-max-on`)
+   and the freshness of `park::fresh` on the monotonic clock. This reuses `exec`'s gate helpers (`read_bcs`,
+   `read_drive`, the post-wake re-read rule), moved into a `GateReader` that both use.
+5. The send. For `manual`, the `precon_supported`/`precon_allowed` flags of a GVD.Charge pre-read replace the
+   helper's old check, with "no" → `Outcome::Refused` and the car's words, and `precon_status` feeds
+   `manualPreconStatus`.
+
+Unknown gear never starts heating.
+
+**No-wake-loop limiter** (E.2, Q16; in memory, keyed by `HeatKey`): after a start for a key failed the gate, no
+further wake for that key until `non_waking_gear` reports P after the failure, and in any case at most one wake per
+10 min per key. Without a wake, a start may still be tried whenever the car is awake anyway.
+
+**`stop`.** Not gated and never wakes.
+1. Take `ble_slot`; safety stops wait up to 30 s.
+2. `Op::Bcs`. If awake, GVD.Drive. Both reads must finish ≤ 2 s before the send.
+3. `park::heat_stop(how, bcs, drive)`:
+   - `Send`: send the off with `send_checked`.
+   - `Release`: nothing is sent. The runner records the heating as no longer its own, and the page shows "Climate
+     was left on because the car is not in Park".
+   - BCS asleep: Q105 (the Pi sends nothing; `NothingToStop`, recorded as ended).
+
+**Runner wiring.**
+
+`winter_precondition.rs`:
+- `tick` calls `heat::start`/`heat::stop` instead of `run_command`, with `HeatKey::Window(occurrence)` (or
+  `Test`).
+- `NotInPark`/`GearUnknown`: the pass records `State::NotInPark` and a `gate_refused` occurrence.
+- `Released`: `c.heating = None` with `last_action = "released"`. For warm-once, `ends_occurrence` still applies.
+- The decide rules stay. `out_of_park` still triggers a safety stop on a current reading, but which stop
+  (send/release) is now `heat_stop`'s.
+- The 20-min re-send is a `start` (gated). The method never falls back on its own: `MethodChange` happens only on
+  the owner's setting.
+- Feed `non_waking_gear` from `on_mqtt_event` (`DI_gear`) and from the gate file.
+
+`battery_heat.rs`:
+- `tick` calls `heat::start(How::Manual, HeatKey::BatteryHeat{…})`/`heat::stop(How::Manual)`.
+- `waiting_for` drops "or the gear is unknown": a start is only tried when no current reading says R/N/D, and the
+  gate decides.
+- `manual` stops always go out (`heat_stop` = `Send`).
+- The shared-manual rule (`manual_turn`, `others_hold`) is unchanged and is taken around `heat::*`.
+
+`run_command` (the `sentryusb-ble-action <verb>` path) leaves every heating path. The page's explicit
+`{"action":"stop","method":…}` becomes `heat::stop(method)`, so nothing heats or stops outside this module.
+
+## P4.12 The web Schedules page
+
+- **Unchanged:** the sections, the editors and the routes. Battery heat stays "on the Pi" with Run now/Stop.
+- **Units:**
+  - `lib/schedules.ts` gains `fFromDc`, `dcFromF` (B.1a: `Math.sign(x) * Math.round(Math.abs(x))`) and
+    `cFromDc`.
+  - `BatteryHeatSchedule.targetDc`/`startBelowDc` and `WinterSettings.lowDc`/`highDc`/`targetDc`.
+  - A field the owner did not touch is sent back with its original dc value (no drift).
+  - `validateWinter` uses the dc rules ("High must be at least 5 °F (2.7 °C) above Low", `high ≥ low + 27`), and
+    `validateBatteryHeat` uses 0..=378 dc and `target ≥ start below`.
+- **Sync chip** (new `SyncChip` at the top), from `sync` in `GET /api/schedules`, `GET /api/battery-heat` and
+  `GET /api/winter-precondition`, or from `GET /api/carlink/sched` (new route, `SchedStore::view`):
+  - "Shared with Sentry Mate · list v412 · sent 12 s ago";
+  - "Not shared: turn on Schedules in Settings › Sentry Mate control";
+  - "Set the Pi's time zone to share schedules";
+  - "Sentry Mate control is off";
+  - hidden when not paired.
+
+  Plus "Car copy as of 14:02 (car asleep)" from `car_read`, and "N schedules in the car can't be shown in Sentry
+  Mate" when `unaddressable`.
+- **Origin badges** per row, from `sync.items[id]`: "Set from Sentry Mate", "Changed in the car or Tesla app",
+  "Set here", each with its time. A row with an unconfirmed write shows "Sent; not read back yet".
+- **Warm-up card:**
+  - the live state shows "Test (from Sentry Mate)" or "Test" with its end time;
+  - `released` shows "Climate was left on because the car is not in Park";
+  - `not_in_park` explains that a start waits for Park.
+- **Edits while driving:** nothing changes on the page; Pi items were always editable.
+- **No echo:** the page sends only on a click, as today.
+- **Tests** (`Schedules.test.tsx`):
+  - the chip states;
+  - an untouched °F field round-trips its dc;
+  - 33/38 °F accepted and a 4 °F gap refused;
+  - badges;
+  - the tracked test text;
+  - a migrated response with only `lowF` still renders.
+
+## P4.13 Tests
+
+Rust (`cargo test --workspace --locked`). New `crates/api/src/carlink/tests_sched.rs` on the existing `sim` (fake
+lease, fake car, `TestEnv` clocks) and the fake TLS broker of `tests.rs`, plus tests in the runner modules:
+
+- **Counters:** `ver_and_n_survive_a_restart_and_never_go_back`;
+  `a_repair_sets_the_list_and_every_item_ver_to_1_and_an_edit_at_base_version_1_succeeds` (and `bh_mark` kept);
+  `sharing_off_on_and_a_zone_change_each_bump_ver`; `an_unnameable_zone_is_group_off_and_shared_false`.
+- **Version conflict:**
+  - `an_edit_with_an_old_base_version_on_a_changed_item_is_changed_on_pi_and_writes_nothing`, with `sched:{ver,
+    item}`, no new `ver` and no BLE write;
+  - `an_edit_of_another_item_after_base_version_succeeds`;
+  - `base_version_above_ver_is_bad_args`;
+  - `a_deleted_item_is_changed_on_pi`;
+  - `warmup_set_conflicts_on_the_wu_ver`;
+  - `a_fresh_read_that_finds_a_car_change_records_car_then_conflicts`.
+- **Delete propagation:**
+  - `a_pi_page_bh_delete_gives_a_pi_ver_without_the_item`;
+  - `a_car_reread_missing_a_schedule_removes_it_with_origin_car`;
+  - `an_sm_delete_of_a_car_item_is_recorded_from_the_read_back`;
+  - `deleting_a_heating_bh_ends_its_run_with_a_manual_stop`;
+  - `a_tesla_app_add_shows_with_origin_car`.
+- **Driving edits:**
+  - `pi_only_edits_apply_with_the_car_in_d_and_while_a_car_command_runs`;
+  - `a_car_item_edit_in_d_is_not_in_park_and_writes_nothing`;
+  - `a_ninth_queued_edit_is_busy`;
+  - `a_queued_edit_past_its_deadline_is_expired_with_nothing_written`;
+  - `cancel_and_master_off_drop_queued_edits_as_cancelled`;
+  - `unpair_drops_the_queue_silently`.
+- **Car items:**
+  - `a_failed_fresh_read_writes_nothing`;
+  - `read_back_shows_the_change_gives_an_sm_ver_with_the_read_back_values`;
+  - `read_back_differs_is_car_refused_and_a_car_ver`;
+  - `read_back_failure_is_done_read_back_false_with_the_old_ver` and its resolution by the next read (`sm`) or
+    after 30 min;
+  - `the_raw_car_name_is_written_back_when_unchanged`;
+  - `a_new_car_id_is_unique_against_both_lists_and_hidden_items`;
+  - `float_noise_in_lat_makes_no_new_ver`;
+  - `no_read_wakes_a_sleeping_car`;
+  - `sched_is_published_before_the_final`, checked on the outbox order;
+  - `too_many_schedules_is_precondition`.
+- **Store safety:**
+  - `a_crash_between_the_data_write_and_the_counters_is_one_pi_change_at_start`;
+  - `a_restored_backup_is_one_pi_change`;
+  - `a_one_time_run_turning_itself_off_is_a_pi_ver_with_a_log_entry`.
+- **Migration:**
+  - `old_f_keys_migrate_to_dc_and_heat_the_same` (the defaults give 44/211/156, `−40 °F` and the range ends,
+    non-integer °F floats);
+  - `only_f_keys_after_a_restore_migrate_again`;
+  - `dc_keys_win_over_f_keys`;
+  - `bh_targetF_startBelowF_migrate_and_names_are_cleaned`;
+  - `times_are_renormalised_at_load`;
+  - `a_hand_broken_bh_item_is_kept_not_run_not_published`.
+- **Warm-up status:**
+  - `all_11_states_map_with_underscores`;
+  - `how_only_while_heating`;
+  - `an_unusable_broker_is_not_configured_and_msg_never_has_the_url`;
+  - `warmup_and_sched_ver_absent_while_not_sharing`;
+  - `a_state_change_publishes_a_status_temperatures_alone_do_not`.
+- **Tests and heat:**
+  - `warmup_test_start_is_park_gated_and_refused_when_positively_unplugged`;
+  - `a_test_while_auto_heating_is_already_and_stays_automatic`;
+  - `a_test_while_bh_holds_manual_joins_and_sends_nothing`;
+  - `a_test_with_climate_while_bh_holds_manual_starts_climate`;
+  - `a_test_ends_at_high_dc_or_target_dc_after_30_min_on_unplug_and_on_leaving_p`;
+  - `master_off_unpair_cancel_and_the_stop_flag_end_an_sm_test_with_one_stop`;
+  - `warmup_test_stop_with_bh_on_the_same_method_sends_nothing`;
+  - `warmup_test_stop_when_not_heating_is_already`.
+- **`heat_stop` wiring** (both runners, through `heat::stop` on the fake lease):
+  - `out_of_park_stops_manual_and_releases_climate_and_max`;
+  - `gear_unknown_or_a_failed_drive_read_sends_the_manual_stop_and_releases_climate`;
+  - `a_stop_never_wakes_the_car`;
+  - every `park.json` `heat_stop` case replayed through `heat::stop`'s decision.
+- **Heating starts:**
+  - `every_automation_start_is_park_gated_and_unknown_gear_never_starts`;
+  - `a_failed_start_does_not_wake_again_until_a_non_waking_p_reading_or_10_min`;
+  - `the_20_min_resend_is_gated`;
+  - `winter_never_falls_back_to_climate`;
+  - `winter_never_wakes_the_car_to_read_a_temperature`.
+- **Fake broker** (`tls_broker`):
+  - `sched_is_published_retained_right_after_the_first_status`;
+  - `sched_publishes_are_coalesced_to_one_per_2_s_with_the_latest_state`;
+  - `a_heartbeat_goes_every_15_min_with_the_same_ver_and_a_new_n`;
+  - `sharing_off_publishes_one_retained_shared_false`;
+  - `only_sched_is_retained`.
+- **Crate** (`crates/carlink`): unit tests for every P4.3 helper.
+- **`vectors/pi-extra/sched.json`:** `sched_message` cases built by the Pi's builder:
+  - the `wu` defaults item;
+  - a migrated `bh` item with canonical `times`;
+  - a truncated list keeping every Pi item;
+  - `shared:false` with `tz`;
+  - the 64-item worst case.
+- **`pi-extra/park.json`:** more `heat_stop` cases (`max` with a failed BCS read, `climate` with SNA and speed 0).
+- **The existing tests** of `battery_heat.rs` and `winter_precondition.rs` keep passing; their °F fixtures become
+  dc.
+
+Checks: `cargo clippy --workspace --all-targets --locked -- -D warnings -A unknown-lints`;
+`cd web && npx tsc -b && npm run -s lint && npm test`. Shell tests: none expected. If `sentryusb-ble-action`'s lease
+gains the new ops through `run/` scripts, the matching `test/*.test.sh` are run.
+
+## P4.14 Build plan
+
+1. **Crate helpers and BLE** (`carlink::sched` helpers; `tesla_ble` reads and builders with their response decoding
+   and unit tests).
+2. **Heat gate first** (safety-relevant, independent of pairing):
+   - `heat.rs`, the `GateReader` refactor of `exec.rs` and `ble_slot`;
+   - both runners on `heat::start`/`heat::stop`;
+   - the tracked test;
+   - the dc migration of both stores.
+
+   Shippable alone, with the S verbs not yet in `verbs`.
+3. **Store** (`sched/mod.rs`, `tz.rs`, `car.rs`, the re-read task), Pi-page hooks and migration writes. No publish
+   yet.
+4. **Publish and status:** `Out::Sched`, retain, outbox priority, triggers, `warmup`, `sched_ver`, resets and
+   sharing.
+5. **S verbs:** the queue, `sched/verbs.rs`, the two test verbs in the executor; add the PS rows to `verbs`.
+6. **Web page**, then a field test on the owner's car:
+   - a schedule set from the Tesla app appears with `origin:"car"` within 30 s of the wake;
+   - the `days` bit order (B.1a) is confirmed;
+   - an SM edit is read back;
+   - a warm-up test in P starts and stops;
+   - a drive with the test on releases Climate and stops manual;
+   - an edit while driving applies to `bh`/`wu` only.
+
+## P4.15 New questions (added to `docs/car-control-questions.md`)
+
+- **Q105.** `heat_stop` answers `send` when BCS says asleep, but a stop never wakes the car, and every heating off
+  is an infotainment send. Proposal: a stop that finds the car asleep sends nothing and records the heating as
+  ended ("a sleeping car is not heating"), for `manual` too.
+- **Q106.** Pi-page car-schedule edits. S.3/E.2 gate Sentry Mate's commands; the Pi page is the owner's local
+  action and is not gated today. Proposal: keep Pi-page car edits ungated, but do the fresh read, B.1a id,
+  read-back and `unconfirmed` (origin `pi`) as S.3 step 2. Also confirm that the page's explicit "Wake and load"
+  is allowed: "never wakes the car just to read" applies to the Pi's own re-reads.
+- **Q107.** Status `warmup.plugged_in` when the warm-up holds only an old ("last known") plug reading. Proposal:
+  `null` (unknown), since the warm-up does not act on it.
+- **Q108.** A stored battery-heat schedule that fails S.3 after migration (a hand edit) cannot be in `items` (one bad
+  item drops the message), and `unaddressable` counts only car items. Proposal: keep it on the Pi, never run it, and
+  leave it out of `items`. Either document only that, or add an optional top-level `pi_invalid` count (≥ 1, like
+  `unaddressable`) so that SM can say "N battery-heat schedules on the Pi need fixing".
+- **Q109.** `lc`/`ld` share one car field (scheduled charging mode Off/StartAt/DepartBy): enabling one disables the
+  other. Proposal: the read-back compares the edited item, and the change it causes to the other legacy item is
+  recorded in the same `origin:"sm"` `ver` (still "exactly one new ver"). Also define "the car reports them" as
+  "GVD.Charge carries the scheduled-charging fields".
+- **Q110.** `warmup-test-start`/`-stop` answers that come from the Pi's own record (`already`; the join;
+  "Heating continues for a battery-heat schedule") need no car read. Proposal: decide them before the wake (no BLE
+  at all), so a sleeping car is not woken to answer `already`.
+- **Q111.** After "Stop heating" (`warmup-test-stop`, or the page's Stop) of the **automatic** heating, may the
+  automation start again in the same window occurrence (keep in range would restart within one pass when the pack
+  is still at or below `low_dc`)? Proposal: no new automatic start until the next window occurrence; the test
+  verbs and the page's Test now still work. Until answered the Pi does this (`// SPEC-Q111`).
+- **Q112.** Car-item S verbs run the conflict rule before the wake (`// SPEC-Q112`); see the questions file.
+- **Q113.** `tz` when the Pi has never named its zone: `Etc/UTC` with `shared:false` (`// SPEC-Q113`).
+- **Q114.** `lc`/`ld` are not in this build: not read, published or written; an edit of them is `changed_on_pi`.

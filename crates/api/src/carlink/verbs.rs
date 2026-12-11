@@ -4,7 +4,7 @@
 
 use sentryusb_carlink::encoding;
 use sentryusb_carlink::json::{Obj, Value};
-use sentryusb_carlink::registry::{Phase, Resolved, Row};
+use sentryusb_carlink::registry::{Resolved, Row};
 use sentryusb_tesla_ble::carlink::cmd::{
     AddableRole, CarCmd, ClosureMove, ClosurePart, CopLevel, FrontSeat, HeatSeat, KeeperMode, KeyForm, Pin4, Pub65,
     SunroofMove, VehicleName, WindowMove,
@@ -37,8 +37,9 @@ impl CarFacts {
     }
 }
 
-/// The rows this build answers: the system verbs and every non-S car verb
-/// with a typed command (P3.2).
+/// The rows this build answers: the system verbs, every car verb with a
+/// typed command (P3.2), and the six S verbs (piece 4: the schedule store,
+/// the car-item builders and the tracked warm-up test).
 pub(crate) fn supported_this_build(row: &Row, car: &CarFacts) -> bool {
     if row.internal {
         return false;
@@ -46,9 +47,7 @@ pub(crate) fn supported_this_build(row: &Row, car: &CarFacts) -> bool {
     if row.is_system() {
         return true;
     }
-    row.phase != Phase::PS
-        && !UNSUPPORTED_THIS_BUILD.contains(&row.verb)
-        && (row.verb != "auto-secure" || car.model_x) // SPEC-Q77
+    !UNSUPPORTED_THIS_BUILD.contains(&row.verb) && (row.verb != "auto-secure" || car.model_x) // SPEC-Q77
 }
 
 /// Where `before`/`after` come from.
@@ -551,9 +550,11 @@ mod tests {
                 assert!(sup);
                 continue;
             }
-            let expect = row.phase != Phase::PS && !UNSUPPORTED_THIS_BUILD.contains(&row.verb);
+            let expect = !UNSUPPORTED_THIS_BUILD.contains(&row.verb);
             assert_eq!(sup, expect, "{}", row.verb);
-            if sup && row.verb != "homelink" {
+            // The S verbs are run by the schedule store and `exec`'s S path,
+            // not by `plan` (piece 4).
+            if sup && row.verb != "homelink" && !row.s_verb() {
                 // A sample of args per verb is planned in exec tests; here the
                 // no-arg rows must plan with `{}`.
                 if row.check_args(&Obj::new()).is_ok() {

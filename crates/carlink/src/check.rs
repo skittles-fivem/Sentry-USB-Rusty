@@ -48,6 +48,9 @@ pub struct Local<'a> {
     /// build can make a row depend on the paired car (piece 3: `auto-secure`
     /// only on a Model X, SPEC-Q77).
     pub supported: &'a dyn Fn(&Row) -> bool,
+    /// Groups that count as off whatever the owner's switches say (piece 4:
+    /// `schedules` while the Pi cannot name its zone, P4.6).
+    pub groups_off: &'a [Group],
 }
 
 impl std::fmt::Debug for Local<'_> {
@@ -459,7 +462,7 @@ pub fn check(bytes: &[u8], store: &mut Store, clock: Clock, local: &Local<'_>) -
     let Some(pairing) = store.pairing().cloned() else { return Ok(Outcome::Drop(DropReason::NotPaired)) };
     let sm_kid = pairing.sm_kid();
     let settings = store.settings().clone();
-    let allow: Vec<Group> = settings.groups.iter().copied().collect();
+    let allow: Vec<Group> = settings.groups.iter().copied().filter(|g| !local.groups_off.contains(g)).collect();
     let view = View {
         sm_kid: &sm_kid,
         sm_pub: &pairing.sm_pub,

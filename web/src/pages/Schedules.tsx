@@ -28,6 +28,13 @@ import {
   batteryHeatLimitText,
   batteryHeatStatusText,
   batteryHeatTimes,
+  carCopyText,
+  lastActionText,
+  originBadgeText,
+  syncChipText,
+  syncId,
+  unaddressableText,
+  winterTestText,
   splitDayTimes,
   startOn,
   validateBatteryHeat,
@@ -73,6 +80,7 @@ import {
   type WinterMode,
   type WinterResponse,
   type WinterSettings,
+  type SyncView,
 } from "@/lib/schedules"
 
 const inputClass =
@@ -123,8 +131,10 @@ export default function Schedules() {
   const [editor, setEditor] = useState<EditorTarget | null>(null)
   const [deleting, setDeleting] = useState<Deleting | null>(null)
   const battery = useBatteryHeat()
+  const { sync, refresh: refreshSync } = useSync()
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   // Only the newest load may write the list, so a slow earlier answer can't
   // bring back a schedule that was just deleted.
   const loadSeq = useRef(0)
@@ -144,8 +154,10 @@ export default function Schedules() {
       if (seq === loadSeq.current) setList({ kind: "error", message: "Couldn't reach the Pi. Try again." })
     } finally {
       if (seq === loadSeq.current) setRefreshing(false)
+      // A car read is recorded in the store: show its versions and origins.
+      void refreshSync()
     }
-  }, [])
+  }, [refreshSync])
 
   useEffect(() => {
     const first = setTimeout(() => void load(false), 0)
@@ -161,6 +173,7 @@ export default function Schedules() {
       })
       const body = await readBody(res)
       if (!res.ok || body.ok === false) return errorText(body, `Couldn't save the schedule (${res.status}).`)
+      if (body.readBack === false) setNotice("Sent; not read back yet. The Pi checks it at the next read of the car.")
       return null
     } catch {
       return "Couldn't reach the Pi. Try again."
@@ -171,6 +184,7 @@ export default function Schedules() {
     const key = `${kind}-${schedule.id}`
     setBusyKey(key)
     setActionError(null)
+    setNotice(null)
     const failure = await save(kind, { ...schedule, enabled: !schedule.enabled })
     setBusyKey(null)
     if (failure) setActionError(failure)
@@ -188,12 +202,13 @@ export default function Schedules() {
       const body = await readBody(res)
       if (!res.ok || body.ok === false) setActionError(errorText(body, `Couldn't delete the schedule (${res.status}).`))
       else if (kind === "battery-heat") battery.adopt(body as unknown as BatteryHeatResponse)
+      else if (body.readBack === false) setNotice("Sent; not read back yet. The Pi checks it at the next read of the car.")
     } catch {
       setActionError("Couldn't reach the Pi. Try again.")
     }
     setBusyKey(null)
     setDeleting(null)
-    if (kind === "battery-heat") void battery.reload()
+    if (kind === "battery-heat") { void battery.reload(); void refreshSync() }
     else void load(false)
   }
 
@@ -210,6 +225,7 @@ export default function Schedules() {
       setActionError("Couldn't reach the Pi. Try again.")
     }
     setBusyKey(null)
+    void refreshSync()
   }
 
   const saveBattery = async (schedule: BatteryHeatSchedule): Promise<string | null> => {
@@ -222,6 +238,7 @@ export default function Schedules() {
       const body = await readBody(res)
       if (!res.ok || body.ok === false) return errorText(body, `Couldn't save the schedule (${res.status}).`)
       battery.adopt(body as unknown as BatteryHeatResponse)
+      void refreshSync()
       return null
     } catch {
       return "Couldn't reach the Pi. Try again."
@@ -244,6 +261,8 @@ export default function Schedules() {
           Refresh
         </button>
       </div>
+
+      <SyncChip sync={sync} />
 
       {list.kind === "loading" && (
         <div className="glass-card flex items-center gap-2 p-4 text-sm text-slate-400">
@@ -274,6 +293,12 @@ export default function Schedules() {
         <div className="glass-card p-4 text-sm text-red-300" role="alert">{list.message}</div>
       )}
 
+      {notice && (
+        <div className="rounded-lg border border-sky-500/20 bg-sky-500/10 px-3 py-2 text-sm text-sky-300" role="status">
+          {notice}
+        </div>
+      )}
+
       {actionError && (
         <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
           {actionError}
@@ -290,7 +315,7 @@ export default function Schedules() {
             empty="No charge schedules."
           >
             {data.charge.map(s => (
-              <ScheduleRow key={`charge-${s.id}`} kind="charge" schedule={s} times={chargeTimes(s)}
+              <ScheduleRow key={`charge-${s.id}`} kind="charge" schedule={s} times={chargeTimes(s)} sync={sync}
                 busy={busyKey === `charge-${s.id}`}
                 onToggle={() => void toggleEnabled("charge", s)}
                 onEdit={() => setEditor({ kind: "charge", schedule: s })}
@@ -305,7 +330,7 @@ export default function Schedules() {
             empty="No precondition schedules."
           >
             {data.precondition.map(s => (
-              <ScheduleRow key={`precondition-${s.id}`} kind="precondition" schedule={s} times={preconditionTimes(s)}
+              <ScheduleRow key={`precondition-${s.id}`} kind="precondition" schedule={s} times={preconditionTimes(s)} sync={sync}
                 busy={busyKey === `precondition-${s.id}`}
                 onToggle={() => void toggleEnabled("precondition", s)}
                 onEdit={() => setEditor({ kind: "precondition", schedule: s })}
@@ -317,6 +342,7 @@ export default function Schedules() {
 
       <BatteryHeatSection
         state={battery.state}
+        sync={sync}
         busyKey={busyKey}
         onToggle={s => void batteryAction(`battery-heat-${s.id}`, "/api/battery-heat", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...s, enabled: !s.enabled }),
@@ -337,7 +363,7 @@ export default function Schedules() {
         </div>
       )}
 
-      <WinterCard />
+      <WinterCard sync={sync} onChanged={() => void refreshSync()} />
 
       {editor && (
         <ScheduleEditor
@@ -373,6 +399,72 @@ export default function Schedules() {
   )
 }
 
+/** The schedule store's sync state: who changed what, and what Sentry Mate
+ *  was sent. `now` is the browser's clock when it was read, for "ago" texts. */
+interface SyncState {
+  view: SyncView | null
+  now: number
+}
+
+function useSync() {
+  const [state, setState] = useState<SyncState>({ view: null, now: 0 })
+  const seq = useRef(0)
+
+  const refresh = useCallback(async () => {
+    const mine = ++seq.current
+    try {
+      const res = await fetch("/api/carlink/sched", { cache: "no-store" })
+      const body = await readBody(res)
+      if (mine !== seq.current) return
+      // Not running (an older Pi, or control failed): no chip, no badges.
+      setState({ view: res.ok && typeof body.ver === "number" ? body as unknown as SyncView : null, now: Date.now() })
+    } catch {
+      if (mine === seq.current) setState({ view: null, now: Date.now() })
+    }
+  }, [])
+
+  useEffect(() => {
+    const first = window.setTimeout(() => void refresh(), 0)
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh()
+    }, POLL_MS)
+    return () => {
+      window.clearTimeout(first)
+      window.clearInterval(timer)
+    }
+  }, [refresh])
+
+  return { sync: state, refresh }
+}
+
+/** "Shared with Sentry Mate · list v412 · sent 12 s ago", hidden when not paired. */
+function SyncChip({ sync }: { sync: SyncState }) {
+  const chip = syncChipText(sync.view, sync.now)
+  if (!chip) return null
+  const copy = carCopyText(sync.view)
+  const hidden = unaddressableText(sync.view)
+  return (
+    <div className="flex flex-col gap-1" data-testid="sync-chip">
+      <span className={cn("inline-flex w-fit items-center rounded-full border px-2.5 py-1 text-xs",
+        chip.tone === "ok" ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-300"
+          : chip.tone === "warn" ? "border-amber-500/20 bg-amber-500/10 text-amber-300"
+            : "border-white/10 bg-white/5 text-slate-400")}>
+        {chip.text}
+      </span>
+      {copy && <span className="t-xs">{copy}</span>}
+      {hidden && <span className="t-xs text-amber-300">{hidden}</span>}
+    </div>
+  )
+}
+
+/** Who changed a row last ("Set from Sentry Mate · 2 min ago"). */
+function OriginBadge({ sync, id }: { sync: SyncState; id: string }) {
+  const text = originBadgeText(sync.view, id, sync.now)
+  if (!text) return null
+  const fromSm = sync.view?.items[id]?.origin === "sm" && sync.view.unconfirmed !== id
+  return <div className={cn("t-xs mt-0.5", fromSm ? "text-sky-300" : "text-slate-500")}>{text}</div>
+}
+
 function ScheduleSection({ title, icon, count, max, empty, children }: {
   title: string
   icon: ReactNode
@@ -392,10 +484,11 @@ function ScheduleSection({ title, icon, count, max, empty, children }: {
   )
 }
 
-function ScheduleRow({ kind, schedule, times, busy, onToggle, onEdit, onDelete }: {
+function ScheduleRow({ kind, schedule, times, sync, busy, onToggle, onEdit, onDelete }: {
   kind: ScheduleKind
   schedule: AnySchedule
   times: string
+  sync: SyncState
   busy: boolean
   onToggle: () => void
   onEdit: () => void
@@ -407,6 +500,7 @@ function ScheduleRow({ kind, schedule, times, busy, onToggle, onEdit, onDelete }
       <div className={cn("min-w-0 flex-1", !schedule.enabled && "opacity-60")}>
         <div className="t-md truncate">{title}</div>
         <div className="t-xs mt-0.5">{daySummary(schedule.daysOfWeek, schedule.oneTime)} · {times}</div>
+        <OriginBadge sync={sync} id={syncId(kind, schedule.id)} />
       </div>
       <input type="checkbox" className="toggle-switch" checked={schedule.enabled} disabled={busy}
         aria-label={`${title} enabled`} onChange={onToggle} />
@@ -891,8 +985,9 @@ function useBatteryHeat() {
   return { state, reload, adopt }
 }
 
-function BatteryHeatSection({ state, busyKey, onToggle, onEdit, onDelete, onRun, onStop, onAdd }: {
+function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, onRun, onStop, onAdd }: {
   state: BatteryListState
+  sync: SyncState
   busyKey: string | null
   onToggle: (s: BatteryHeatSchedule) => void
   onEdit: (s: BatteryHeatSchedule) => void
@@ -926,7 +1021,7 @@ function BatteryHeatSection({ state, busyKey, onToggle, onEdit, onDelete, onRun,
       )}
       {data && data.items.length > 0 && (
         <ul className="divide-y divide-white/5">
-          {data.items.map(({ schedule: s, status }) => {
+          {data.items.map(({ schedule: s, status, needsFixing }) => {
             const title = s.name.trim() || "Battery heat"
             const busy = busyKey === `battery-heat-${s.id}`
             const running = status.state === "heating" || status.state === "waiting" || (status.state === "error" && status.at == null)
@@ -945,6 +1040,10 @@ function BatteryHeatSection({ state, busyKey, onToggle, onEdit, onDelete, onRun,
                   <div className={cn("t-xs mt-0.5", status.state === "error" ? "text-red-300" : status.state === "heating" ? "text-orange-300" : "text-slate-400")}>
                     {batteryHeatStatusText(status)}{next}
                   </div>
+                  {needsFixing && (
+                    <div className="t-xs mt-0.5 text-amber-300">Needs fixing: edit and save it. Until then it doesn't run and isn't shared with Sentry Mate.</div>
+                  )}
+                  <OriginBadge sync={sync} id={syncId("battery-heat", s.id)} />
                 </div>
                 {running ? (
                   <button type="button" className={secondaryButton} disabled={busy} onClick={() => onStop(s)} aria-label={`Stop ${title}`}>
@@ -995,7 +1094,7 @@ const POLL_MS = 15_000
 
 /** Sends one start or stop now, ignoring the window and temperatures, so a
  *  heat method can be tried by hand. */
-function WinterTest({ savedMethod }: { savedMethod: WinterMethod }) {
+function WinterTest({ savedMethod, onDone }: { savedMethod: WinterMethod; onDone: () => void }) {
   const [method, setMethod] = useState<WinterMethod>(savedMethod)
   const [busy, setBusy] = useState<"start" | "stop" | null>(null)
   const [result, setResult] = useState<{ ok: boolean, text: string } | null>(null)
@@ -1011,7 +1110,12 @@ function WinterTest({ savedMethod }: { savedMethod: WinterMethod }) {
       })
       const body = await readBody(res)
       if (!res.ok) { setResult({ ok: false, text: errorText(body, `Failed (${res.status}).`) }); return }
-      setResult({ ok: true, text: action === "start" ? "Started. The car accepted it." : "Stopped. The car accepted it." })
+      // "Already", a joined test, a release or shared heating: the Pi's own words.
+      const special = body.already === true || body.released === true || body.verb === "test" ||
+        (action === "stop" && typeof body.message === "string" && body.message.startsWith("Heating continues"))
+      if (special && typeof body.message === "string") setResult({ ok: true, text: body.message })
+      else setResult({ ok: true, text: action === "start" ? "Started. The car accepted it. It stops by itself within 30 minutes." : "Stopped. The car accepted it." })
+      onDone()
     } catch {
       setResult({ ok: false, text: "Couldn't reach the Pi. Try again." })
     } finally {
@@ -1022,7 +1126,7 @@ function WinterTest({ savedMethod }: { savedMethod: WinterMethod }) {
   return (
     <div className="space-y-2 rounded-lg border border-white/5 bg-white/[0.02] p-3">
       <p className="text-sm font-medium text-slate-200">Test now</p>
-      <p className="text-xs text-slate-500">Starts or stops heating right away, ignoring the time window and temperatures. Wakes the car if needed. Remember to stop it.</p>
+      <p className="text-xs text-slate-500">Starts or stops heating right away, ignoring the time window. Wakes the car if needed. The car must be in Park. A test stops by itself at the warm-up's stop temperature, after 30 minutes, when unplugged or when the car leaves Park.</p>
       <SegPicker<WinterMethod>
         value={method}
         onChange={setMethod}
@@ -1041,7 +1145,7 @@ function WinterTest({ savedMethod }: { savedMethod: WinterMethod }) {
   )
 }
 
-function WinterCard() {
+function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => void }) {
   const { tempF } = useUnits()
   const [server, setServer] = useState<WinterResponse | null>(null)
   const [draft, setDraft] = useState<WinterSettings>(WINTER_DEFAULTS)
@@ -1139,6 +1243,7 @@ function WinterCard() {
       setPass("")
       setClearPass(false)
       adopt(reply as unknown as WinterResponse, true)
+      onChanged()
     } catch {
       setSaveError("Couldn't reach the Pi. Try again.")
     } finally {
@@ -1301,7 +1406,11 @@ function WinterCard() {
           {status && (
             <dl className="grid grid-cols-1 gap-x-4 gap-y-0.5 rounded-lg sm:grid-cols-[auto_1fr] sm:gap-y-1.5 [&>dd]:mb-1.5 sm:[&>dd]:mb-0 border border-white/5 bg-white/[0.02] p-3 text-sm">
               <dt className="text-slate-500">Status</dt>
-              <dd className="text-slate-200">{winterStateText(status, tempF)}</dd>
+              <dd className="text-slate-200">
+                {winterStateText(status, tempF)}
+                {winterTestText(status) && <span className="text-orange-300"> · {winterTestText(status)}</span>}
+                {status.state === "not-in-park" && <span className="text-slate-500"> · heating starts only once the car is in Park</span>}
+              </dd>
               <dt className="text-slate-500">Mode</dt>
               <dd className="text-slate-200">
                 {winterModeText(status.mode ?? server.settings.mode)}
@@ -1350,7 +1459,7 @@ function WinterCard() {
               {status.lastAction && <>
                 <dt className="text-slate-500">Last action</dt>
                 <dd className="text-slate-200">
-                  {status.lastAction}{status.lastActionAt != null && <span className="text-slate-500"> · {formatUnixClock(status.lastActionAt)}</span>}
+                  {lastActionText(status.lastAction)}{status.lastActionAt != null && <span className="text-slate-500"> · {formatUnixClock(status.lastActionAt)}</span>}
                 </dd>
               </>}
               {status.lastError && <>
@@ -1360,7 +1469,9 @@ function WinterCard() {
             </dl>
           )}
 
-          {saved && <WinterTest savedMethod={saved.method} />}
+          <OriginBadge sync={sync} id="wu" />
+
+          {saved && <WinterTest savedMethod={saved.method} onDone={() => { void fetchState(); onChanged() }} />}
         </>
       )}
     </section>

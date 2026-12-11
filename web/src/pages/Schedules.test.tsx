@@ -527,3 +527,79 @@ test("Add schedule while the car's schedules load says so, then uses the car's l
     await page.cleanup()
   }
 })
+
+test("the sync chip, origin badges, needs fixing and a test from Sentry Mate show", async () => {
+  const sentMs = Date.now() - 12_000
+  const sync = {
+    ver: 412, n: 231, shared: true, tz: "Europe/Amsterdam", tzUnknown: false, sentMs,
+    carRead: { state: "asleep", okMs: Date.now() - 60_000, unaddressable: 1 },
+    items: {
+      "ch-7": { ver: 410, origin: "car", atMs: Date.now() - 120_000 },
+      "bh-1700000000": { ver: 412, origin: "sm", atMs: Date.now() - 30_000 },
+      "wu": { ver: 411, origin: "sm", atMs: Date.now() - 30_000 },
+    },
+    unconfirmed: null, origin: "sm", atMs: Date.now() - 30_000, paired: true,
+  }
+  const winter = {
+    ...WINTER,
+    status: { ...WINTER.status, state: "heating", heating: true, heatingMethod: "climate", test: true, testFrom: "sentry-mate", testEndsInSecs: 1500, lastAction: "released" },
+  }
+  const battery = { ...BATTERY, items: [{ ...BATTERY.items[0], needsFixing: true }] }
+  const page = await mount(call => {
+    if (call.path === "/api/carlink/sched") return Response.json(sync)
+    if (call.path.includes("/api/winter-precondition")) return Response.json(winter)
+    if (call.path.startsWith("/api/battery-heat")) return Response.json(battery)
+    return undefined
+  })
+  try {
+    for (let i = 0; i < 50 && !/Shared with Sentry Mate/.test(page.container.textContent ?? ""); i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    }
+    const text = page.container.textContent ?? ""
+    assert.match(text, /Shared with Sentry Mate · list v412 · sent 1\d s ago/)
+    assert.match(text, /Car copy as of .*\(car asleep\)/)
+    assert.match(text, /1 schedule in the car can't be shown in Sentry Mate/)
+    assert.match(text, /Changed in the car or Tesla app · 2 min ago/)
+    assert.match(text, /Set from Sentry Mate · 30 s ago/)
+    assert.match(text, /Needs fixing/)
+    assert.match(text, /Test \(from Sentry Mate\) · ends in 25 min at the latest/)
+    assert.match(text, /Climate was left on because the car is not in Park/)
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("not paired hides the chip; a group switched off says how to share", async () => {
+  const base = {
+    ver: 3, n: 0, shared: false, tz: "Europe/Amsterdam", tzUnknown: false, sentMs: null,
+    carRead: { state: "never", okMs: null, unaddressable: 0 }, items: {}, unconfirmed: null, origin: "pi", atMs: 0,
+  }
+  let sync: Record<string, unknown> = { ...base, paired: false, notShared: "unpaired" }
+  const page = await mount(call => call.path === "/api/carlink/sched" ? Response.json(sync) : undefined)
+  try {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+    assert.equal(page.container.querySelector('[data-testid="sync-chip"]'), null)
+    sync = { ...base, paired: true, notShared: "group_off" }
+    await act(async () => page.button("Refresh")!.click())
+    for (let i = 0; i < 50 && !page.container.querySelector('[data-testid="sync-chip"]'); i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    }
+    assert.match(page.container.textContent ?? "", /Not shared: turn on Schedules in Settings › Sentry Mate control/)
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("a car edit not read back yet says so", async () => {
+  const page = await mount(call => call.method === "POST" && call.path === "/api/schedules/charge"
+    ? Response.json({ ok: true, id: 7, readBack: false, message: "Sent; not read back yet" }) : undefined)
+  try {
+    for (let i = 0; i < 50 && !page.container.querySelector('[aria-label="Charge enabled"]'); i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    }
+    await act(async () => page.container.querySelector<HTMLInputElement>('[aria-label="Charge enabled"]')!.click())
+    assert.match(page.container.textContent ?? "", /Sent; not read back yet\. The Pi checks it at the next read of the car\./)
+  } finally {
+    await page.cleanup()
+  }
+})

@@ -15,6 +15,8 @@ use sentryusb_tesla_ble::carlink::read::{
     LocationSnap, LockState, MediaSnap, ReadWhat, SentryState, ShiftFull, Sleep, Snap, SwUpdateSnap, WhitelistEntry,
 };
 
+use sentryusb_tesla_ble::schedules::{ChargeScheduleJson, PreconditionScheduleJson};
+
 use super::env::{CarView, Env as _, FakeEnv};
 use super::port::{BoxFut, CarPort, Cancel, Lease, PortError};
 
@@ -53,6 +55,11 @@ pub(crate) struct CarState {
     /// Fail the next n non-drive GVD reads.
     pub read_fail: u32,
     pub lease_fail: bool,
+    /// The car's two schedule lists (piece 4).
+    pub charge_sched: Vec<ChargeScheduleJson>,
+    pub precond_sched: Vec<PreconditionScheduleJson>,
+    /// Fail the schedule-list reads after the next n succeed (None: never).
+    pub sched_reads_ok: Option<u32>,
 }
 
 impl Default for CarState {
@@ -83,6 +90,8 @@ impl Default for CarState {
                 latch: Some(LatchState::Engaged),
                 precon_status: None,
                 plugged: Some(true),
+                precon_supported: None,
+                precon_allowed: None,
             },
             climate: ClimateSnap {
                 is_climate_on: Some(false),
@@ -117,6 +126,9 @@ impl Default for CarState {
             drive_fail: 0,
             read_fail: 0,
             lease_fail: false,
+            charge_sched: Vec::new(),
+            precond_sched: Vec::new(),
+            sched_reads_ok: None,
         }
     }
 }
@@ -244,6 +256,37 @@ fn apply(cmd: &CarCmd, st: &mut CarState) {
         CarCmd::Sentry { on } => st.closures_gvd.sentry = Some(if *on { SentryState::Armed } else { SentryState::Off }),
         CarCmd::Climate { on } => st.climate.is_climate_on = Some(*on),
         CarCmd::RemoteDrive => st.closures_gvd.remote_start = Some(true),
+        CarCmd::ChargeScheduleAdd { id, name, days, start, end, one_time, enabled, lat, lon } => {
+            st.charge_sched.retain(|c| c.id != *id);
+            st.charge_sched.push(ChargeScheduleJson {
+                id: *id,
+                name: name.clone(),
+                days_of_week: i32::from(*days),
+                start_enabled: start.is_some(),
+                start_time: start.map_or(0, i32::from),
+                end_enabled: end.is_some(),
+                end_time: end.map_or(0, i32::from),
+                one_time: *one_time,
+                enabled: *enabled,
+                latitude: *lat,
+                longitude: *lon,
+            });
+        }
+        CarCmd::PrecondScheduleAdd { id, name, days, precondition_time, one_time, enabled, lat, lon } => {
+            st.precond_sched.retain(|c| c.id != *id);
+            st.precond_sched.push(PreconditionScheduleJson {
+                id: *id,
+                name: name.clone(),
+                days_of_week: i32::from(*days),
+                precondition_time: i32::from(*precondition_time),
+                one_time: *one_time,
+                enabled: *enabled,
+                latitude: *lat,
+                longitude: *lon,
+            });
+        }
+        CarCmd::ChargeScheduleRemove { id } => st.charge_sched.retain(|c| c.id != *id),
+        CarCmd::PrecondScheduleRemove { id } => st.precond_sched.retain(|c| c.id != *id),
         _ => {}
     }
 }
@@ -293,7 +336,14 @@ impl SimLease {
                 } else if what != ReadWhat::Drive && st.read_fail > 0 {
                     st.read_fail -= 1;
                     Reply::Err { kind: ErrKind::Unreadable, msg: "bad reply".into() }
+                } else if matches!(what, ReadWhat::ChargeSched | ReadWhat::PrecondSched) && st.sched_reads_ok == Some(0) {
+                    Reply::Err { kind: ErrKind::Timeout, msg: "no answer".into() }
                 } else {
+                    if matches!(what, ReadWhat::ChargeSched | ReadWhat::PrecondSched)
+                        && let Some(n) = st.sched_reads_ok.as_mut()
+                    {
+                        *n -= 1;
+                    }
                     Reply::Read(match what {
                         ReadWhat::Drive => Snap::Drive(DriveSnap { shift: st.shift, speed: st.speed }),
                         ReadWhat::Charge => Snap::Charge(st.charge),
@@ -302,6 +352,8 @@ impl SimLease {
                         ReadWhat::Location => Snap::Location(st.location),
                         ReadWhat::Media => Snap::Media(MediaSnap { volume: Some(5.0) }),
                         ReadWhat::SwUpdate => Snap::SwUpdate(SwUpdateSnap { status: None }),
+                        ReadWhat::ChargeSched => Snap::ChargeSched(st.charge_sched.clone()),
+                        ReadWhat::PrecondSched => Snap::PrecondSched(st.precond_sched.clone()),
                     })
                 }
             }

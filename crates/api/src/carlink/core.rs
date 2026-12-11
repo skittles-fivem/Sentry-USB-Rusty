@@ -25,8 +25,8 @@ use sentryusb_carlink::json::Value;
 use sentryusb_carlink::keys::{self, KeyError, KeyRole, PiKey, PublicKey};
 use sentryusb_carlink::log::{CmdLog, LogError};
 use sentryusb_carlink::payload::{
-    CarCodeWhat, FinalInfo, KillWhat, LogBatch, LogEntry, LogKind, PairWhat, RelockDropped, RelockWhy, Res, ResStatus,
-    Status, Will,
+    CarCodeWhat, FinalInfo, KillWhat, LogBatch, LogEntry, LogKind, Origin, PairWhat, RelockDropped, RelockWhy, Res,
+    ResStatus, Status, Will,
 };
 use sentryusb_carlink::registry::{self, Group, Row};
 use sentryusb_carlink::state::{Pairing, PendingCmd, Settings, StateDir, StateError, Store};
@@ -156,6 +156,12 @@ pub(crate) enum Out {
     /// Master off or unpair: every relock watch ends with no send (its
     /// `relock` `dropped` entry is already written).
     DropWatches,
+    /// Sealed `t:"sched"` (S.2): published retained; a newer one replaces an
+    /// unsent one in the outbox.
+    Sched(Vec<u8>),
+    /// A Pi-only S edit joined the schedule-store queue (S.3 step 1, E.2):
+    /// wake the queue's applier.
+    SchedQueued,
 }
 
 /// What one connection to the broker needs.
@@ -397,7 +403,20 @@ pub(crate) struct Core {
     watches: Vec<WatchSlot>,
     /// The newest readings any lease made (status, P3.6).
     cache: Arc<Mutex<CarCache>>,
+    /// The schedule store's part of the status (`sched_ver`, `warmup`, the
+    /// zone), a leaf lock shared with the store (piece 4).
+    sched_info: Arc<Mutex<super::sched::SchedInfo>>,
+    /// The schedule-store queue (E.2 "Pi-only edits while driving": FIFO,
+    /// depth 8, in memory, lost at a restart, D.3), and the entry being
+    /// applied now.
+    sched_queue: std::collections::VecDeque<Job>,
+    sched_applying: Option<encoding::Ulid>,
+    /// The warm-up, for `cancel`, master off and unpair (an SM test run ends).
+    warm: Option<Arc<dyn super::warmup::WarmupCtl>>,
 }
+
+/// The schedule-store queue's depth (E.2).
+pub(crate) const SCHED_QUEUE_MAX: usize = 8;
 
 /// One running relock watch, as the core knows it.
 pub(crate) struct WatchSlot {
@@ -450,6 +469,10 @@ impl Core {
             running: None,
             watches: Vec::new(),
             cache: Arc::new(Mutex::new(CarCache::default())),
+            sched_info: Arc::new(Mutex::new(super::sched::SchedInfo::default())),
+            sched_queue: std::collections::VecDeque::new(),
+            sched_applying: None,
+            warm: None,
         };
         let mut out = Vec::new();
         if core.store.pairing().is_some() {
@@ -641,7 +664,16 @@ impl Core {
         // I.1, answer Q43: every verb but the switch-exempt system verbs is
         // `control_off` while the BLE key's VIN is not the paired car's.
         let vin_mismatch = self.vin_mismatch(env);
-        let local = Local { busy: self.running.is_some(), sched_queue_full: false, control_on: !vin_mismatch, supported: &supported };
+        // P4.6: without a zone the Pi can name, the `schedules` group is off.
+        let tz_unknown = self.sched_info.lock().unwrap_or_else(|e| e.into_inner()).tz_unknown;
+        let groups_off: &[Group] = if tz_unknown { &[Group::Schedules] } else { &[] };
+        let local = Local {
+            busy: self.running.is_some(),
+            sched_queue_full: self.sched_queue.len() >= SCHED_QUEUE_MAX,
+            control_on: !vin_mismatch,
+            supported: &supported,
+            groups_off,
+        };
         let mut out = Vec::new();
         // SPEC-Q62: once the receipt is saved, a final is owed. Any failure from
         // there on stops the service, so the next start owes the D.3 restart
@@ -720,6 +752,22 @@ impl Core {
                     actor: encoding::is_actor(&req.actor).then(|| req.actor.clone()),
                     cc_slot: req.cc.as_ref().map(|c| c.slot.clone()),
                 };
+                if a.resolved.row.s_verb() && a.resolved.pi_only {
+                    // E.2, S.3 step 1: Pi-only edits go to the schedule-store
+                    // queue (any gear, no BLE); its applier gives the final.
+                    self.sched_queue.push_back(Job {
+                        head,
+                        resolved: a.resolved,
+                        args: req.args.clone(),
+                        receipt_ms: receipt,
+                        deadline_ms: req.exec_deadline_ms,
+                        accepted_mono: env.mono_ms(),
+                        accepted_sent: sent,
+                        cancel: Cancel::new(),
+                    });
+                    out.push(Out::SchedQueued);
+                    return Ok(());
+                }
                 if a.resolved.touches_car() {
                     // I.5: one car verb at a time; its final comes from the executor.
                     let cancel = Cancel::new();
@@ -804,8 +852,74 @@ impl Core {
         let scope = if all { StopScope::All } else { StopScope::Ids(stopped.clone()) };
         self.stop_flags(&scope);
         out.extend(self.append(env.now_ms(), kill(KillWhat::Cancel, stopped))?);
-        out.push(Out::Stop(scope));
+        // S.3: a cancel naming an SM test run (or `all`) ends it.
+        if let Some(w) = self.warm.as_ref() {
+            w.end_sm_tests(if all { None } else { Some(&named) });
+        }
+        out.push(Out::Stop(scope.clone()));
+        self.drop_queued(&scope, env, out)?;
         Ok(())
+    }
+
+    /// Queued Pi-only edits in `scope` end `cancelled`/`cancelled` with
+    /// nothing written (`cancel`, master off). One being applied finishes
+    /// with its own final.
+    fn drop_queued(&mut self, scope: &StopScope, env: &dyn Env, out: &mut Vec<Out>) -> Result<(), CoreError> {
+        let (drop, keep): (Vec<Job>, Vec<Job>) = std::mem::take(&mut self.sched_queue).into_iter().partition(|j| match scope {
+            StopScope::All => true,
+            StopScope::Ids(ids) => ids.contains(&j.head.id),
+        });
+        self.sched_queue = keep.into();
+        for j in drop {
+            self.finish(&j.head, ResStatus::Cancelled, "cancelled", None, j.receipt_ms, env, out)?;
+        }
+        Ok(())
+    }
+
+    /// The warm-up the core ends SM test runs on (set by the service).
+    pub(crate) fn set_warm(&mut self, w: Arc<dyn super::warmup::WarmupCtl>) {
+        self.warm = Some(w);
+    }
+
+    /// The next queued Pi-only edit, now being applied.
+    pub(crate) fn sched_next(&mut self) -> Option<Job> {
+        if self.sched_applying.is_some() {
+            return None;
+        }
+        let j = self.sched_queue.pop_front()?;
+        self.sched_applying = Some(j.head.id);
+        Some(j)
+    }
+
+    /// The schedule-store queue now (queued, and the one being applied).
+    #[cfg(test)]
+    pub(crate) fn sched_queue_len(&self) -> usize {
+        self.sched_queue.len() + usize::from(self.sched_applying.is_some())
+    }
+
+    /// The final of a Pi-only edit (S.3 step 1, after its `sched` entry and
+    /// publish), or of a car-item S verb from the executor: D.6 `sched`
+    /// included. Nothing is published once the Pi is unpaired.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_sched(
+        &mut self,
+        job: &Job,
+        status: ResStatus,
+        code: &str,
+        msg: Option<&str>,
+        sched: Option<sentryusb_carlink::payload::ResSched>,
+        env: &dyn Env,
+    ) -> Result<Vec<Out>, CoreError> {
+        if self.sched_applying == Some(job.head.id) {
+            self.sched_applying = None;
+        }
+        if self.pairing().is_none() || self.key.is_none() {
+            return Ok(Vec::new());
+        }
+        let extra = FinExtra { sched, ..FinExtra::default() };
+        let mut out = Vec::new();
+        self.finish_with(&job.head, status, code, msg, job.receipt_ms, extra, env, &mut out)?;
+        Ok(out)
     }
 
     /// Master off and unpair (I.6, G.5): every relock watch ends with no
@@ -870,10 +984,17 @@ impl Core {
         }
     }
 
-    /// What a kill ends: the running command (piece 4 adds queued Pi-only
-    /// edits and SM test runs). Never a watch (D.8).
+    /// What a kill ends: the running command, the queued Pi-only edits and
+    /// an SM test run (piece 4). Never a watch (D.8).
     fn stoppable(&self) -> Vec<encoding::Ulid> {
-        self.running.iter().map(|r| r.id).collect()
+        let mut v: Vec<encoding::Ulid> = self.running.iter().map(|r| r.id).collect();
+        v.extend(self.sched_queue.iter().map(|j| j.head.id));
+        if let Some(id) = self.warm.as_ref().and_then(|w| w.sm_test_id())
+            && !v.contains(&id)
+        {
+            v.push(id);
+        }
+        v
     }
 
     /// The executor's result for `job` (P3.6): piece 2's final sequence with
@@ -891,6 +1012,7 @@ impl Core {
             attempts: r.attempts,
             before: super::exec::only_keys(&r.before, keys),
             after: super::exec::only_keys(&r.after, keys),
+            sched: r.sched.clone(),
         };
         let mut out = Vec::new();
         self.finish_with(&job.head, r.status, &r.code, r.msg.as_deref(), job.receipt_ms, extra, env, &mut out)?;
@@ -989,7 +1111,7 @@ impl Core {
                 after: extra.after,
                 log_n: n,
             }),
-            sched: None,
+            sched: extra.sched,
         };
         let sealed = envelope::seal(key, Topic::Res, &res.to_bytes()?)?;
         let kind = LogKind::Cmd {
@@ -1094,6 +1216,10 @@ impl Core {
         let (session_vcsec, session_infotainment) = cache.session(mono);
         let settings = self.store.settings();
         let sm_kid = p.sm_kid();
+        let info = self.sched_info.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // P4.6: sharing needs the `schedules` group and a zone the Pi can name;
+        // without a zone the group counts as off (`allow` omits it).
+        let sharing = self.sharing_on() && !info.tz_unknown;
         Some(Status {
             car: p.car.clone(),
             vin_h: p.vin_h.clone(),
@@ -1107,7 +1233,11 @@ impl Core {
             // I.1, answer Q43: off while the BLE key's VIN is not the paired car's.
             control_on: settings.master_on && !self.vin_mismatch(env),
             // SPEC-Q48: only the switched-on groups, in I.7 order.
-            allow: Group::SWITCHABLE.iter().filter(|g| settings.groups.contains(g)).map(|g| g.as_str().to_string()).collect(),
+            allow: Group::SWITCHABLE
+                .iter()
+                .filter(|g| settings.groups.contains(g) && !(**g == Group::Schedules && info.tz_unknown))
+                .map(|g| g.as_str().to_string())
+                .collect(),
             ble: car.ble,
             rssi: car.rssi,
             // SPEC-Q49: from the last lease's hello and the newest readings.
@@ -1120,8 +1250,9 @@ impl Core {
             car_code_slots: self.store.carcodes().slots().len() as u64,
             car_code_required: self.store.carcodes().required,
             verbs: supported_verbs(&self.facts),
-            warmup: None,
-            sched_ver: None,
+            // D.7: both only while sharing.
+            warmup: info.warmup.filter(|_| sharing),
+            sched_ver: info.sched_ver.filter(|_| sharing),
             version: env.version(),
             log_n: self.log.head().n,
             relock_s: Some(u64::from(settings.relock_s)),
@@ -1134,6 +1265,13 @@ impl Core {
         let mut s = self.status_payload(env, env.now_ms(), 1)?;
         s.pi_ms = 0;
         s.vehicle.gear_age_ms = None;
+        // S.5: the warm-up's temperatures and ages alone never make a status.
+        if let Some(w) = s.warmup.as_mut() {
+            w.pack_min_dc = None;
+            w.pack_max_dc = None;
+            w.age_ms = None;
+            w.since_ms = 0;
+        }
         if let Some(b) = s.vehicle.bcs.as_mut() {
             b.age_ms = 0;
         }
@@ -1372,6 +1510,12 @@ impl Core {
         self.link = None;
         self.conn = None;
         let ids = self.stoppable();
+        // The queue is dropped with nothing published (the id cache is wiped);
+        // an SM test run ends (S.3).
+        self.sched_queue.clear();
+        if let Some(w) = self.warm.as_ref() {
+            w.end_sm_tests(None);
+        }
         if !ids.is_empty() {
             self.append(env.now_ms(), kill(KillWhat::Unpaired, ids))?;
         }
@@ -1392,6 +1536,59 @@ impl Core {
 
     pub(crate) fn is_paired(&self) -> bool {
         self.pairing().is_some()
+    }
+
+    // ------------------------------------------------------------ schedules (piece 4)
+
+    pub(crate) fn set_sched_info(&mut self, info: Arc<Mutex<super::sched::SchedInfo>>) {
+        self.sched_info = info;
+    }
+
+    /// Paired, the master switch on and the `schedules` group on (the zone is
+    /// the service's part of the sharing rule, P4.6).
+    pub(crate) fn sharing_on(&self) -> bool {
+        let s = self.store.settings();
+        self.pairing().is_some() && s.master_on && s.groups.contains(&Group::Schedules)
+    }
+
+    /// Why the schedule list is not shared (the zone aside), or None when the
+    /// core's part of the sharing rule holds (P4.12 page chip).
+    pub(crate) fn sharing_blocker(&self) -> Option<&'static str> {
+        let s = self.store.settings();
+        if self.pairing().is_none() {
+            Some("unpaired")
+        } else if !s.master_on {
+            Some("control_off")
+        } else if !s.groups.contains(&Group::Schedules) {
+            Some("group_off")
+        } else {
+            None
+        }
+    }
+
+    /// What a `sched` names (None while unpaired).
+    pub(crate) fn sched_ident(&self) -> Option<super::sched::Ident> {
+        let (p, key) = (self.pairing()?, self.key.as_ref()?);
+        Some(super::sched::Ident { car: p.car.clone(), vin_h: p.vin_h.clone(), pi_kid: key.public().kid() })
+    }
+
+    /// D.8: one `sched` entry for each new list version while paired.
+    pub(crate) fn log_sched(&mut self, ver: u64, origin: Origin, items: &[encoding::ItemId], at_ms: u64) -> Result<Vec<Out>, CoreError> {
+        if self.pairing().is_none() {
+            return Ok(Vec::new());
+        }
+        let kind = LogKind::Sched { ver, origin, items_changed: items.iter().map(ToString::to_string).collect() };
+        Ok(self.append(at_ms, kind)?.into_iter().collect())
+    }
+
+    /// Seal a `sched` (64 KiB cap after sealing, S.2). None while unpaired.
+    pub(crate) fn seal_sched(&self, s: &sentryusb_carlink::payload::Sched) -> Result<Option<Out>, CoreError> {
+        let Some(key) = self.key.as_ref().filter(|_| self.pairing().is_some()) else { return Ok(None) };
+        let bytes = envelope::seal(key, Topic::Sched, &s.to_bytes()?)?;
+        if bytes.len() > 64 * 1024 {
+            return Err(CoreError::other("the schedule list is over 64 KiB"));
+        }
+        Ok(Some(Out::Sched(bytes)))
     }
 
     /// B.3 broker login change. Returns the new link configuration.
@@ -1478,6 +1675,10 @@ impl Core {
             let ids = self.stoppable();
             out.extend(self.append(env.now_ms(), kill(KillWhat::MasterOff, ids))?);
             out.extend(self.drop_watches(RelockDropped::MasterOff, env)?);
+            if let Some(w) = self.warm.as_ref() {
+                w.end_sm_tests(None);
+            }
+            self.drop_queued(&StopScope::All, env, &mut out).map_err(UiError::from)?;
             out.push(Out::Stop(StopScope::All));
             out.push(Out::DropWatches);
         }
@@ -1608,6 +1809,8 @@ struct FinExtra {
     attempts: u64,
     before: sentryusb_carlink::json::Obj,
     after: sentryusb_carlink::json::Obj,
+    /// D.6 `sched` (S verbs only).
+    sched: Option<sentryusb_carlink::payload::ResSched>,
 }
 
 /// SPEC-Q64: the owner's local reset when the state cannot be opened. Removes

@@ -1298,3 +1298,123 @@ Entries Q91 to Q98 come from the review of piece 3.
   `CommandStatus` ERROR or a `NominalError` → `refused`/`car_refused`; WAIT, OK or nothing → keep polling", which
   the Pi would verify on a car before enabling the verbs, or (b) drop "the car's refusal → `car_refused`" for these
   two verbs.
+
+## Q105. A heating stop when BCS says the car is asleep
+
+- **Section:** E.2 (stop rule), `park.json` `heat_stop`, S.3 test end.
+- **Issue:** `heat_stop` answers `send` when BCS says asleep, but "a stop of heating the Pi itself started ... never
+  wakes the car". Every heating off (`manual-precondition-stop`, `climate-off`, `precondition-max-off`) is an
+  infotainment send, which needs the car awake.
+- **What the Pi does:** a stop that finds the car asleep sends nothing and records the heating as ended.
+- **Proposal:** E.2: "a stop that finds BCS asleep sends nothing; a sleeping car is not heating, so the heating is
+  recorded as ended" (`heat_stop` keeps `send` for asleep, meaning "nothing to release").
+
+## Q106. Car-schedule edits made on the Pi's own Schedules page
+
+- **Section:** S.3 step 2, E.2, I.9 ("no write of the car without a fresh read"), S.2 ("never wakes the car just to
+  read").
+- **Issue:** S.3 and E.2 describe Sentry Mate's commands. The Pi page's car edits are the owner's local action and
+  are not Park-gated today. The page also has an explicit "Wake and load" button.
+- **What the Pi does:** Pi-page car edits stay ungated. They take the BLE slot (at most 2 s, else 409) and the
+  store lock, then do the fresh read (it wakes the car, as a page edit always has; a failed read sends nothing), the
+  B.1a new id against that read, the read-back and an unconfirmed write (origin `pi`) exactly as S.3 step 2. The
+  page's explicit wake stays. A list read the page takes without the store lock is not recorded when a car write
+  started after it began.
+- **Proposal:** I.9: "edits from the Pi's own page are not Park-gated; they follow S.3 step 2 otherwise, with
+  `origin:"pi"`"; S.2: "never wakes the car just to read" applies to the Pi's own re-reads, not to an owner's
+  explicit wake on the Pi page.
+
+## Q107. `warmup.plugged_in` with only an old plug reading
+
+- **Section:** S.5.
+- **Issue:** the warm-up distinguishes a current plug reading, a last-known one (too old to act on) and none.
+  S.5 says `null` when unknown.
+- **What the Pi does:** `true`/`false` only from a current reading; a last-known reading is `null`.
+- **Proposal:** S.5: "`plugged_in` is `null` unless the reading is current enough for the warm-up to act on".
+
+## Q108. A stored battery-heat schedule that fails S.3 after migration
+
+- **Section:** S.2 (`items`, G.6 strictness), I.9, B.1a.
+- **Issue:** a hand-edited entry (`days` 0, `target_dc < start_below_dc`, a minute over 1439) cannot be published:
+  one bad item drops the whole message. `unaddressable` counts only car items.
+- **What the Pi does:** it keeps the entry in the file, never runs it, leaves it out of `items` and shows it on its
+  page as "Needs fixing".
+- **Proposal:** S.2: "a Pi item that fails S.3 is left out of `items`". Optionally add a top-level `pi_invalid`
+  count (≥ 1 when present, like `unaddressable`), so SM can say "N battery-heat schedules on the Pi need fixing".
+
+## Q109. `lc` and `ld` share one car field
+
+- **Section:** S.1, S.3 step 2, E.3 `scheduled-charging`/`scheduled-departure`.
+- **Issue:** the car keeps one scheduled-charging mode (Off, StartAt, DepartBy). Enabling `lc` disables `ld` and the
+  other way round, so the read-back of an `lc` edit also shows a changed `ld`. S.3 says a command makes exactly one
+  new `ver`, and does not say whether the other item's change is `sm` or `car`. "Present only when the car reports
+  them" is also not defined.
+- **What the Pi does (this build):** nothing yet: `lc`/`ld` are not read, published or written (see Q114). The
+  design for when they are built: compare only the edited item for success, record the change to the other legacy
+  item in the same `origin:"sm"` `ver`, and treat `lc`/`ld` as present when GVD.Charge carries the
+  scheduled-charging fields.
+- **Proposal:** S.3: "a legacy edit's effect on the other legacy item is part of the same `sm` version"; S.1: "the
+  legacy items are present when GVD.Charge carries the scheduled-charging fields".
+
+## Q110. Test-verb answers that need no car read
+
+- **Section:** E.3 `warmup-test-start`/`-stop` (wake `if_asleep`), E.2 "Order on the Pi", S.3.
+- **Issue:** `done`/`already` (warm-up heating or a test already running, the warm-up not heating), the join with a
+  battery-heat run, and "Heating continues for a battery-heat schedule" are decided from the Pi's own record. By the
+  order wake → pre-reads → gate → action, the Pi would wake a sleeping car just to answer `already`.
+- **What the Pi does (provisional, `// SPEC-Q110`):** it follows the spec order (wake first).
+- **Proposal:** E.3: "answers decided from the Pi's own heating record are given before the wake, with nothing sent
+  (`woke:false`, `attempts:0`)".
+
+## Q111. Automatic heating after "Stop heating"
+
+- **Section:** S.3 `warmup-test-stop` ("Automatic heating may start again at its next trigger under the Pi's own
+  rules").
+- **Issue:** in keep-in-range mode the next trigger is "pack at or below `low_dc`", which may still hold at the next
+  30 s pass, so a Stop could be undone within a minute. Today the page's Stop is a one-shot send and the automation
+  re-sends its start within 20 min.
+- **What the Pi does (provisional, `// SPEC-Q111`):** after a Stop of automatic heating, no new automatic start
+  until the window's next occurrence. Test runs and the page's Test now still work.
+- **Proposal:** S.3: "a Stop ends automatic heating for the current window occurrence".
+
+## Q112. Car-item S verbs: the conflict check before the wake
+
+- **Section:** S.3 step 2 (wake, Park gate, fresh read, then the conflict rule under the store lock), E.2 "Order on
+  the Pi", E.3 S rows (wake `if_asleep`).
+- **Issue:** by the spec order a `sched-edit`/`sched-delete` of a car item whose `meta[item].ver` is already above
+  `base_version` (or which is no longer in the store) wakes a sleeping car, reads its list, and only then answers
+  `changed_on_pi`. That answer cannot change because of the read: a read only records new versions, all above
+  `base_version`, so the car is woken for nothing. The same holds for "Too many schedules" on `sched-add`, except
+  that a fresh read could have shown that the car or the Tesla app deleted a schedule meanwhile.
+- **What the Pi does (provisional, `// SPEC-Q112` in `crates/api/src/carlink/exec.rs`):** it runs the conflict rule
+  and the item limits against the store before the wake. A conflict or "Too many schedules" ends there, with nothing
+  read or sent and `sched:{ver, item}` on a conflict. If the check passes, it follows the spec order and runs the
+  conflict rule again under the store lock after the fresh read.
+- **Proposal:** S.3 step 2: "a conflict found from the Pi's own record before the wake is answered at once, with no
+  BLE"; also say whether "Too many schedules" may be answered before the fresh read, or must wait for it.
+
+## Q113. `tz` when the Pi has never been able to name its zone
+
+- **Section:** S.2 (`tz` required even when `shared` is false; "Etc/UTC only when the zone really is UTC").
+- **Issue:** a Pi with no `timedatectl` zone, no `/etc/timezone` and no named `/etc/localtime` link cannot name its
+  zone. It never shares then (`group_off`, `shared:false`), but S.2 still requires a valid `tz`, and the only
+  values allowed are real zone names.
+- **What the Pi does (provisional, `// SPEC-Q113` in `crates/api/src/carlink/sched/mod.rs`):** it sends the last
+  zone it knew; with none ever known it sends `tz:"Etc/UTC"` with `shared:false`. SM never uses `tz` for an
+  unshared list, so nothing is computed from it.
+- **Proposal:** S.2: "`tz` is required; while `shared` is false it may be a placeholder (`Etc/UTC`) when the Pi
+  cannot name its zone, and SM ignores it", or make `tz` optional while `shared` is false.
+
+## Q114. This build has no legacy scheduled charging/departure (`lc`/`ld`)
+
+- **Section:** S.1 ("present only when the car reports them"), S.2 re-read (GVD.Charge for `lc`/`ld`), S.3 step 2
+  (`scheduled-charging`/`scheduled-departure`), I.9.
+- **Issue:** reading `lc`/`ld` needs the scheduled-charging fields of GVD.Charge in every read path, including the
+  Pi page's read through `sentryusb-ble-action schedules` (a path without them would remove the items again at each
+  page read), plus the two builders and Q109's rule. None of this is in this build.
+- **What the Pi does:** `sched` never carries `lc`/`ld`, so SM's mirror never shows them and SM never sends an
+  edit of them; a `sched-edit` of `lc`/`ld` that still arrives is answered `changed_on_pi` (the item is not in the
+  Pi's list) with nothing read or sent. Cars whose firmware still has VA#41/42 cannot see or change these two items
+  from SM yet (the car and the Tesla app still can).
+- **Proposal:** accept this for the first schedules release, and add `lc`/`ld` in a later Pi update once Q109 is
+  answered (no protocol change: their absence is already valid, S.1).
