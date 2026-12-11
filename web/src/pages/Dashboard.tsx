@@ -26,6 +26,8 @@ import { useAwayMode } from "@/hooks/useAwayMode"
 import { useUpdateAvailable } from "@/hooks/useUpdateAvailable"
 import { useWifiFirmware } from "@/hooks/useWifiFirmware"
 import { useStorageHealth } from "@/hooks/useStorageHealth"
+import { DriveHealthLine } from "@/components/storage/DriveHealth"
+import { footageDrive, type DriveHealthInfo } from "@/components/storage/diskHealth"
 import { WifiFirmwareModal } from "@/components/dashboard/WifiFirmwareModal"
 import { fetchCurrentCharge } from "@/api/charging"
 import type { CurrentCharge } from "@/types/charging"
@@ -603,7 +605,7 @@ export default function Dashboard() {
       <div className="dashboard-status-grid grid items-stretch gap-3 md:grid-cols-2 xl:grid-cols-3">
         <SystemTile status={status} uptime={uptime} useFahrenheit={systemUseFahrenheit} keepAwakeIdle={keepAwakeMode === ""} />
         <NetworkTile status={status} />
-        <StorageTile status={status} breakdown={storageBreakdown} />
+        <StorageTile status={status} breakdown={storageBreakdown} drive={footageDrive(storageHealth.disk)} />
         {isAwayActive && <AwayModeTile />}
       </div>
 
@@ -824,9 +826,12 @@ function NetworkTile({ status }: { status: PiStatus }) {
 function StorageTile({
   status,
   breakdown,
+  drive,
 }: {
   status: PiStatus
   breakdown: StorageBreakdown | null
+  /** The footage drive's health percentage, once checked. */
+  drive: DriveHealthInfo | null
 }) {
   const totalSpace = parseInt(status.total_space)
   const freeSpace = parseInt(status.free_space)
@@ -863,6 +868,7 @@ function StorageTile({
         <summary className="cursor-pointer py-1">{status.storage_health?.message ?? "Storage managed automatically"}</summary>
         <p className="mt-1">Older snapshots are released when recording needs space. High usage is expected.</p>
       </details>
+      {drive && <DriveHealthLine drive={drive} compact />}
       {breakdown && segments.length > 0 ? (
         <>
           <div className="seg-bar">

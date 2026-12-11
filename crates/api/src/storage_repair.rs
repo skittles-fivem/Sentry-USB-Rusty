@@ -840,10 +840,21 @@ struct StorageHealth {
     last_repair_log: Option<String>,
     /// The footage-drive health monitor (crate::storage_health).
     monitor: serde_json::Value,
+    /// Drive wear / SMART health (crate::storage_health::disk_wear).
+    disk_health: serde_json::Value,
 }
 
-/// GET /api/storage/health
-pub async fn storage_health() -> (StatusCode, Json<serde_json::Value>) {
+/// GET /api/storage/health. `?refresh_disk=1` starts reading the drives'
+/// health again in the background (at most once a minute) and answers at
+/// once; `disk_health.refreshing` says when it is still running.
+pub async fn storage_health(
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use crate::storage_health::disk_wear;
+    if q.get("refresh_disk").is_some_and(|v| v == "1") || disk_wear::current().checked_at == 0 {
+        // Asked for, or never checked (the first minutes after the first start).
+        disk_wear::start_refresh();
+    }
     let device = resolve_backing_device().await;
     let mounts = read_proc_mounts().await;
     let mounted = resolve_mount_source(&mounts, BACKINGFILES).is_some();
@@ -897,6 +908,7 @@ pub async fn storage_health() -> (StatusCode, Json<serde_json::Value>) {
         dmesg_errors,
         last_repair_log: latest_repair_log(),
         monitor: crate::storage_health::status_json(),
+        disk_health: disk_wear::status_json(),
     };
     (
         StatusCode::OK,

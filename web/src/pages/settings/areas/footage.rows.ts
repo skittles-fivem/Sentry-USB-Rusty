@@ -43,6 +43,7 @@ export const rows: SearchRow[] = [
   { id: "storage-space", label: "Space", group: STORAGE, keywords: "free used full disk" },
   { id: "storage-snapshots", label: "Snapshots", group: STORAGE },
   { id: "storage-health", label: "Health", group: STORAGE, keywords: "storage xfs" },
+  { id: "storage-drive-health", label: "Drive health", group: STORAGE, keywords: "smart wear life ssd nvme emmc disk health percent" },
   { id: "repair-storage", label: "Repair Storage", group: STORAGE, keywords: "storage health check auto repair at boot force fix destructive xfs reboot" },
 
   { id: "SNAPSHOT_INTERVAL", label: "Snapshot interval", hint: "About 2 min shorter than the car's Recent Clips retention", group: ADVANCED },

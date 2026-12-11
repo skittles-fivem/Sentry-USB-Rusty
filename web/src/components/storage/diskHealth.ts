@@ -1,0 +1,82 @@
+/** One drive's health (GET /api/storage/health → `disk_health.drives[]`). */
+export interface DriveHealthInfo {
+  device: string
+  /** "footage" (holds the car's drive images) and/or "system". */
+  roles: string[]
+  kind: "nvme" | "ssd" | "hdd" | "emmc" | "sd" | "unknown" | string
+  transport: string
+  model: string | null
+  /** Whether the drive gave a health reading at all. */
+  available: boolean
+  /** Life left, 0–100, when the drive reports wear. */
+  health_percent: number | null
+  source: string | null
+  level: "ok" | "warning" | "failed" | "unknown" | string
+  smart_passed: boolean | null
+  power_on_hours: number | null
+  warnings: string[]
+  reason: string | null
+  checked_at: number
+}
+
+export interface DiskHealth {
+  checked_at: number | null
+  /** A check is running on the server (newer servers only). */
+  refreshing?: boolean
+  drives: DriveHealthInfo[]
+}
+
+/** Whether to ask again shortly: never checked yet, or a check is running. */
+export function needsRecheck(disk: DiskHealth | null): boolean {
+  return disk != null && (disk.refreshing === true || disk.checked_at == null || disk.drives.length === 0)
+}
+
+/** `disk_health` from a /api/storage/health body; null on older servers. */
+export function diskHealthOf(body: unknown): DiskHealth | null {
+  const d = (body as { disk_health?: DiskHealth } | null)?.disk_health
+  return d && Array.isArray(d.drives) ? d : null
+}
+
+/** The drive that holds the car's footage, if it was checked. */
+export function footageDrive(disk: DiskHealth | null): DriveHealthInfo | null {
+  return disk?.drives.find((d) => d.roles.includes("footage")) ?? null
+}
+
+const KIND: Record<string, string> = {
+  nvme: "NVMe SSD",
+  ssd: "SSD",
+  hdd: "Hard drive",
+  emmc: "eMMC",
+  sd: "SD card",
+}
+
+export function kindLabel(d: DriveHealthInfo): string {
+  const kind = KIND[d.kind] ?? "Drive"
+  return d.transport === "usb" && d.kind !== "sd" ? `${kind} (USB)` : kind
+}
+
+function sourceLabel(source: string): string {
+  if (source === "nvme-percentage-used") return "NVMe Percentage Used"
+  if (source === "emmc-life-time") return "eMMC life-time estimate (10% steps)"
+  const attr = /^ata-attr-(\d+)$/.exec(source)
+  return attr ? `SMART attribute ${attr[1]}` : source
+}
+
+/** Source, power-on hours and warnings, as one line. */
+export function detailsLine(d: DriveHealthInfo): string {
+  const parts: string[] = []
+  if (d.source) parts.push(`From ${sourceLabel(d.source)}`)
+  if (d.smart_passed != null) parts.push(`SMART ${d.smart_passed ? "passed" : "FAILED"}`)
+  if (d.power_on_hours != null) parts.push(`${d.power_on_hours.toLocaleString("en-US")} h powered on`)
+  parts.push(...d.warnings)
+  return parts.join(" · ")
+}
+
+/** The headline: "87%", "SMART passed", or why there's no reading. */
+export function headline(d: DriveHealthInfo): string {
+  if (d.health_percent != null) return `${d.health_percent}%`
+  if (!d.available) return d.reason ?? "Drive doesn't report health"
+  if (d.smart_passed === false) return "SMART: failing"
+  if (d.smart_passed === true) return "SMART: passed"
+  return "No wear reading"
+}

@@ -21,6 +21,8 @@
 //! It never runs checks of its own on the drive (no `xfs_scrub`): the car's
 //! reads and writes on the same disk always come first.
 
+pub mod disk_wear;
+
 use std::io::BufRead;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -319,6 +321,33 @@ pub fn report(sev: Severity, reason: &str, line: &str) {
     }
 }
 
+/// A finding that keeps its own once-only dedup (drive wear and SMART, in
+/// disk_wear): recorded for the banner like any other, but its alert is sent
+/// even when an earlier finding already alerted this boot or today, since
+/// the caller sends each condition once. Returns whether the alert was
+/// handed to the notifier.
+pub fn report_condition(sev: Severity, reason: &str, line: &str) -> bool {
+    let device = {
+        let Ok(mut h) = state().lock() else { return false };
+        let _ = h.record(sev, reason, line, now_unix());
+        // record() keeps the first reason of an ongoing incident; the banner
+        // shows this one instead, since it is alerted on its own.
+        if h.state == sev {
+            h.reason = reason.to_string();
+        }
+        save(&h);
+        h.device.clone().unwrap_or_else(|| "footage drive".into())
+    };
+    tracing::warn!("[storage-health] {reason}: {line}");
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!("[storage-health] no runtime to send the alert: {reason}");
+        return false;
+    };
+    let (message, summary) = alert_text(sev, reason, &device);
+    rt.spawn(async move { send(&message, &summary).await });
+    true
+}
+
 fn alert_text(sev: Severity, reason: &str, device: &str) -> (String, String) {
     match sev {
         Severity::Failed => (
@@ -404,6 +433,7 @@ pub fn spawn() {
                 let _guard = rt.enter();
                 watch_kmsg(&p, &d);
             });
+        tokio::spawn(disk_wear::run());
         probe_loop().await;
     });
 }
@@ -522,6 +552,9 @@ pub fn device_status_value() -> serde_json::Value {
         if let Some(l) = &h.first_line {
             m.insert("first_line".into(), clip(l).into());
         }
+    }
+    if let Some(d) = disk_wear::device_status_value() {
+        m.insert("drive_health".into(), d);
     }
     serde_json::Value::Object(m)
 }

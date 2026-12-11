@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react"
+import { diskHealthOf, type DiskHealth } from "@/components/storage/diskHealth"
 
 /** The footage-drive health monitor (GET /api/storage/health → `monitor`). */
 export interface StorageMonitor {
@@ -12,16 +13,21 @@ export interface StorageMonitor {
 }
 
 /**
- * Polls the footage-drive monitor once a minute for the dashboard banner.
+ * Polls the footage-drive monitor once a minute for the dashboard banner,
+ * and the drives' health percentage for the Storage tile.
  * Older servers have no `monitor` field: the hook then reports nothing.
  */
-export function useStorageHealth(): { monitor: StorageMonitor | null; dismiss: () => void } {
+export function useStorageHealth(): { monitor: StorageMonitor | null; disk: DiskHealth | null; dismiss: () => void } {
   const [monitor, setMonitor] = useState<StorageMonitor | null>(null)
+  const [disk, setDisk] = useState<DiskHealth | null>(null)
 
   const refresh = useCallback(() => {
     fetch("/api/storage/health")
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => setMonitor((d?.monitor as StorageMonitor | undefined) ?? null))
+      .then((d) => {
+        setMonitor((d?.monitor as StorageMonitor | undefined) ?? null)
+        setDisk(diskHealthOf(d))
+      })
       .catch(() => {})
   }, [])
 
@@ -37,5 +43,5 @@ export function useStorageHealth(): { monitor: StorageMonitor | null; dismiss: (
       .catch(() => {})
   }, [refresh])
 
-  return { monitor, dismiss }
+  return { monitor, disk, dismiss }
 }
