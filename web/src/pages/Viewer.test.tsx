@@ -156,9 +156,12 @@ test('Viewer plays every camera on a wide screen, and the cameras button switche
     assert.deepEqual(playing(), ['front', 'back'])
     // Tapping a playing camera enlarges it; Escape brings the grid back.
     await act(async () => (container.querySelector('[data-camera="back"]') as HTMLElement).click())
-    assert.deepEqual([...container.querySelectorAll('[data-camera]')].map(t => t.getAttribute('data-camera')), ['back'])
+    // The others are hidden, not removed, so they keep playing in step.
+    const shown = () => [...container.querySelectorAll('[data-camera]')].filter(t => !t.classList.contains('hidden')).map(t => t.getAttribute('data-camera'))
+    assert.deepEqual(shown(), ['back'])
+    assert.deepEqual(playing(), ['front', 'back'])
     await act(async () => { window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })) })
-    assert.equal(container.querySelectorAll('[data-camera]').length, 6)
+    assert.equal(shown().length, 6)
   }) } finally { globalThis.fetch = oldFetch }
 })
 
@@ -194,5 +197,37 @@ test('Viewer shows no archiving notice when the Pi is idle', async () => {
   }
   try { await mount(async container => {
     assert.ok(!container.textContent?.includes('archiving'))
+  }) } finally { globalThis.fetch = oldFetch }
+})
+
+test('Enlarging a camera keeps the other cameras playing, so they stay in step when the grid comes back', async () => {
+  const oldFetch = globalThis.fetch
+  const both = (date: string) => ({ date, path: `/mutable/TeslaCam/RecentClips/${date}`, files: [`${date}_00-front.mp4`, `${date}_00-back.mp4`] })
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url.startsWith('/api/clips?')) return Response.json([{ name: new URL(url, 'http://localhost').searchParams.get('category'), clips: [both('first')] }])
+    if (url.includes('telemetry')) return Response.json({ frames: [] })
+    return Response.json({})
+  }
+  try { await mount(async container => {
+    const button = (text: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.includes(text))!
+    await act(async () => button('first').click())
+    const tile = (cam: string) => container.querySelector(`[data-camera="${cam}"]`) as HTMLElement
+    // Start the rear camera if it is not playing yet.
+    if (!tile('back').querySelector('video')) await act(async () => tile('back').click())
+    const frontVideos = [...tile('front').querySelectorAll('video')]
+    const backVideos = [...tile('back').querySelectorAll('video')]
+    assert.equal(frontVideos.length, 2)
+    assert.equal(backVideos.length, 2)
+
+    await act(async () => tile('back').click())
+    assert.ok(tile('front').classList.contains('hidden'), 'the front camera is hidden, not removed')
+    assert.ok(!tile('back').classList.contains('hidden'))
+    assert.deepEqual([...tile('front').querySelectorAll('video')], frontVideos, 'the front videos keep playing')
+
+    await act(async () => tile('back').click())
+    assert.ok(!tile('front').classList.contains('hidden'))
+    assert.deepEqual([...tile('front').querySelectorAll('video')], frontVideos, 'the same front videos, not reloaded')
+    assert.deepEqual([...tile('back').querySelectorAll('video')], backVideos)
   }) } finally { globalThis.fetch = oldFetch }
 })

@@ -100,7 +100,12 @@ const CameraVideo = memo(function CameraVideo({ cam, slot, src, shown, register,
 interface CameraGridProps {
   player: ClipPlayer
   clipSets: ClipSet[]
-  /** Cameras on screen: the whole grid, or the one enlarged camera. */
+  /**
+   * Every camera in the grid. While one is enlarged the others stay mounted
+   * but hidden, so their videos keep playing in step with it: taking them
+   * off the page (the lead camera included) and loading them again on the
+   * way back left every camera at a different moment.
+   */
   cameras: string[]
   fit: GridFit
   gap: number
@@ -138,7 +143,9 @@ export default function CameraGrid({ player, clipSets, cameras, fit, gap, trigge
             className={cn(
               "relative cursor-pointer overflow-hidden rounded-md bg-black outline-none focus-visible:ring-2 focus-visible:ring-blue-400",
               isTriggered && !isFocused && "ring-1 ring-amber-500/70",
+              focused !== null && !isFocused && "hidden",
             )}
+            aria-hidden={focused !== null && !isFocused ? true : undefined}
             onClick={() => {
               if (!isActive && hasFile) player.activate(cam)
               else player.setFocused(isFocused ? null : cam)
