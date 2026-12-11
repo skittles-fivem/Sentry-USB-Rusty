@@ -47,12 +47,13 @@ export const LOCAL_UI_ACTIONS: Record<string, UiAction> = {
   "open-diagnostics-log": {
     kind: "navigate", label: "Open Diagnostics", path: "/logs?tab=diagnostics",
   },
-  // ── Settings: the nine areas, and groups inside them (?area= and ?row=) ──
+  // ── Settings: the ten areas, and groups inside them (?area= and ?row=) ──
   "open-settings-footage": settings("Open Footage & Archive settings", { area: "footage" }),
   "open-settings-car": settings("Open Car settings", { area: "car" }),
   "open-settings-network": settings("Open Network & Remote Access settings", { area: "network" }),
   "open-settings-notifications": settings("Open Notification settings", { area: "notifications" }),
   "open-settings-integrations": settings("Open Integrations settings", { area: "integrations" }),
+  "open-settings-sentry-mate-control": settings("Open Sentry Mate control settings", { area: "sentry-mate-control" }),
   "open-settings-display": settings("Open Display & Units settings", { area: "display" }),
   "open-settings-updates": settings("Open Updates", { area: "updates" }),
   "open-settings-security": settings("Open Security & Privacy settings", { area: "security" }),

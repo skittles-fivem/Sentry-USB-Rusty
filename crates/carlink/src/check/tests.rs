@@ -1064,10 +1064,12 @@ fn pairing_turns_master_off() {
     let other = PiKey::from_seed(&[9; 32]);
     f.store.set_pairing(Some(Pairing { car: CAR.into(), vin_h: VIN_H.into(), sm_pub: other.public() })).unwrap();
     assert!(!f.store.settings().master_on);
-    // SPEC-Q42: the groups and the opening cap are kept.
-    assert_eq!(f.store.settings().groups, all_groups().groups);
+    // SPEC-Q63: every group goes off too; the opening cap is kept.
+    assert!(f.store.settings().groups.is_empty());
+    assert_eq!(f.store.settings().opening_per_h, all_groups().opening_per_h);
     f.reopen();
     assert!(!f.store.settings().master_on);
+    assert!(f.store.settings().groups.is_empty());
 }
 
 /// SPEC-Q41: a clock that stepped back does not lock the owner out until the

@@ -1,0 +1,460 @@
+//! The local page's routes behind the real auth middleware (design P2.11 B2).
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request};
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use sentryusb_carlink::keys::{KeyRole, PiKey};
+use tower::ServiceExt;
+
+use super::{Source, routes_from};
+use crate::auth::AuthState;
+use crate::carlink::Service;
+use crate::carlink::core::totp_now;
+use crate::carlink::env::FakeEnv;
+
+const T0: u64 = 1_765_390_000_000;
+const PASS: &str = "broker-pass-7f1c9e2a";
+const SESSION_COOKIE: &str = "sentryusb_session";
+
+fn app(auth: &AuthState, svc: Option<&'static Service>) -> Router {
+    routes_from(svc.map(Source::Fixed).unwrap_or(Source::Running))
+        .with_state(auth.clone())
+        .layer(axum::middleware::from_fn_with_state(auth.clone(), crate::auth::auth_middleware))
+}
+
+struct Call {
+    method: &'static str,
+    path: String,
+    cookie: Option<String>,
+    body: Option<String>,
+    content_type: Option<&'static str>,
+    site: Option<&'static str>,
+    peer: &'static str,
+}
+
+fn call(method: &'static str, path: &str) -> Call {
+    Call {
+        method,
+        path: path.into(),
+        cookie: None,
+        body: None,
+        content_type: None,
+        site: None,
+        peer: "192.168.50.2:5000",
+    }
+}
+
+impl Call {
+    fn session(mut self, token: &str) -> Self {
+        self.cookie = Some(format!("{SESSION_COOKIE}={token}"));
+        self
+    }
+    fn json(mut self, body: Value) -> Self {
+        self.body = Some(body.to_string());
+        self.content_type = Some("application/json");
+        self
+    }
+    fn raw(mut self, body: &str, content_type: Option<&'static str>) -> Self {
+        self.body = Some(body.into());
+        self.content_type = content_type;
+        self
+    }
+    fn site(mut self, site: &'static str) -> Self {
+        self.site = Some(site);
+        self
+    }
+    fn peer(mut self, peer: &'static str) -> Self {
+        self.peer = peer;
+        self
+    }
+
+    async fn send(self, auth: &AuthState, svc: Option<&'static Service>) -> (StatusCode, Value, String) {
+        let mut b = Request::builder().method(self.method).uri(&self.path);
+        if let Some(c) = &self.cookie {
+            b = b.header("cookie", c);
+        }
+        if let Some(t) = self.content_type {
+            b = b.header("content-type", t);
+        }
+        if let Some(s) = self.site {
+            b = b.header("sec-fetch-site", s);
+        }
+        let mut req = b.body(self.body.map(Body::from).unwrap_or_else(Body::empty)).unwrap();
+        req.extensions_mut().insert(ConnectInfo::<std::net::SocketAddr>(self.peer.parse().unwrap()));
+        let res = app(auth, svc).oneshot(req).await.unwrap();
+        let status = res.status();
+        let cache = res.headers().get("cache-control").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // Every answer of these routes (errors included) is never cached. The
+        // auth middleware's own 401 (before the routes) is the one exception.
+        let from_middleware = status == StatusCode::UNAUTHORIZED && !text.contains("\"code\"");
+        if status != StatusCode::METHOD_NOT_ALLOWED && !from_middleware {
+            assert_eq!(cache, "no-store", "{} {}: {status} {text}", self.method, self.path);
+        }
+        // The broker password never comes back, whatever the route.
+        assert!(!text.contains(PASS), "{} {} leaked the broker password", self.method, self.path);
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body, text)
+    }
+}
+
+struct Pi {
+    _dir: tempfile::TempDir,
+    env: Arc<FakeEnv>,
+    svc: &'static Service,
+    auth: AuthState,
+    token: String,
+}
+
+impl Pi {
+    fn new() -> Pi {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Arc::new(FakeEnv::new(T0));
+        let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
+        let auth = AuthState::for_tests("admin", "secret", false);
+        let token = auth.create_session().unwrap();
+        Pi { _dir: dir, env, svc, auth, token }
+    }
+
+    async fn send(&self, c: Call) -> (StatusCode, Value) {
+        let (s, v, _) = c.session(&self.token).send(&self.auth, Some(self.svc)).await;
+        (s, v)
+    }
+}
+
+fn sm() -> PiKey {
+    PiKey::from_seed(&[9; 32])
+}
+
+fn sm2() -> PiKey {
+    PiKey::from_seed(&[10; 32])
+}
+
+fn pair_body(k: &PiKey) -> Value {
+    let pk = k.public();
+    json!({
+        "broker_url": "mqtts://sm.example.com:443",
+        "user": "carlink-c1-0123abcd",
+        "pass": PASS,
+        "car": "c1",
+        "sm_key": pk.to_text(KeyRole::SentryMate),
+        "fingerprint": pk.fingerprint(),
+        "confirm": true,
+    })
+}
+
+/// RFC 4648 base32 (upper case, no padding), as the enrolment shows it.
+fn base32(s: &str) -> Vec<u8> {
+    let mut bits = 0u32;
+    let mut n = 0;
+    let mut out = Vec::new();
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => panic!("not base32: {s}"),
+        };
+        bits = (bits << 5) | v as u32;
+        n += 5;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn no_web_login_refuses_everything_with_login_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = Service::for_tests(&dir.path().join("ctl"), Arc::new(FakeEnv::new(T0)));
+    let auth = AuthState::for_tests("", "", false);
+    for c in [
+        call("GET", "/api/carlink"),
+        call("POST", "/api/carlink/pair").json(pair_body(&sm())),
+        call("PUT", "/api/carlink/settings").json(json!({"master_on": true})),
+        call("GET", "/api/carlink/log"),
+        call("GET", "/api/carlink/log?bad=1"),
+        call("POST", "/api/carlink/car-codes").json(json!({"label": "Anna"})).peer("127.0.0.1:4000"),
+    ] {
+        let (s, v, _) = c.send(&auth, Some(svc)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(v["code"], "login_required");
+    }
+    assert!(svc.view().paired.is_none(), "nothing was paired");
+}
+
+#[tokio::test]
+async fn a_session_is_needed_even_from_loopback() {
+    let pi = Pi::new();
+    for peer in ["127.0.0.1:4000", "192.168.50.2:5000"] {
+        let (s, v, _) = call("GET", "/api/carlink").peer(peer).send(&pi.auth, Some(pi.svc)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{peer}");
+        assert!(v["error"].is_string());
+        let (s, _, _) =
+            call("POST", "/api/carlink/pair").json(pair_body(&sm())).peer(peer).send(&pi.auth, Some(pi.svc)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{peer}");
+    }
+    let (s, _, _) = call("GET", "/api/carlink").session("not-a-session").peer("127.0.0.1:1").send(&pi.auth, Some(pi.svc)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Signed in from loopback is fine.
+    let (s, v) = pi.send(call("GET", "/api/carlink").peer("127.0.0.1:4000")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["state"], "ok");
+    assert!(v["paired"].is_null());
+    assert_eq!(v["control_on"], false);
+    assert_eq!(v["verbs"], json!(["ping", "cancel", "log-sync", "rotate-key"]));
+    assert!(v["groups"].as_array().unwrap().iter().all(|g| g["on"] == false));
+}
+
+#[tokio::test]
+async fn changes_need_json_and_the_same_site() {
+    let pi = Pi::new();
+    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").raw(r#"{"opening_per_h":1}"#, None)).await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{v}");
+    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").raw(r#"{"opening_per_h":1}"#, Some("text/plain"))).await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"opening_per_h": 1})).site("cross-site")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"opening_per_h": 1})).site("same-origin")).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = pi
+        .send(call("PUT", "/api/carlink/settings").raw(r#"{"opening_per_h":1}"#, Some("application/json; charset=utf-8")))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // Unknown fields and broken JSON are refused.
+    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"master": true}))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_request")));
+    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").raw("{", Some("application/json"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn without_the_service_every_route_is_not_running() {
+    let auth = AuthState::for_tests("admin", "secret", false);
+    let token = auth.create_session().unwrap();
+    let (s, v, _) = call("GET", "/api/carlink").session(&token).send(&auth, None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(v["code"], "not_running");
+}
+
+#[tokio::test]
+async fn pairing_needs_the_tick_a_fresh_fingerprint_and_a_replace_tick() {
+    let pi = Pi::new();
+    // Preview: the fingerprint, kid and vin_h; a Pi key is refused.
+    let (s, v) = pi
+        .send(call("POST", "/api/carlink/pair/preview").json(json!({"sm_key": sm().public().to_text(KeyRole::SentryMate)})))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["fingerprint"], sm().public().fingerprint());
+    assert_eq!(v["kid"], sm().public().kid());
+    assert!(v["vin_h"].is_string());
+    let (s, _) = pi
+        .send(call("POST", "/api/carlink/pair/preview").json(json!({"sm_key": sm().public().to_text(KeyRole::Pi)})))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let mut b = pair_body(&sm());
+    b["confirm"] = json!(false);
+    let (s, v) = pi.send(call("POST", "/api/carlink/pair").json(b)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let mut b = pair_body(&sm());
+    b["fingerprint"] = json!(sm2().public().fingerprint());
+    let (s, _) = pi.send(call("POST", "/api/carlink/pair").json(b)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a stale fingerprint");
+    let mut b = pair_body(&sm());
+    b["extra"] = json!(1);
+    let (s, _) = pi.send(call("POST", "/api/carlink/pair").json(b)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unknown fields");
+    assert!(pi.svc.view().paired.is_none());
+
+    let (s, v) = pi.send(call("POST", "/api/carlink/pair").json(pair_body(&sm()))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["paired"]["car"], "c1");
+    assert_eq!(v["paired"]["sm_fingerprint"], sm().public().fingerprint());
+    assert!(v["paired"]["pi_key"].as_str().unwrap().starts_with("spk1:"));
+    assert_eq!(v["link"]["user"], "carlink-c1-0123abcd");
+    assert_eq!(v["control_on"], false, "pairing turns nothing on");
+
+    // A re-pair without the replace tick is refused; with it, it goes.
+    let (s, v) = pi.send(call("POST", "/api/carlink/pair").json(pair_body(&sm2()))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let mut b = pair_body(&sm2());
+    b["replace_fingerprint"] = json!(sm().public().fingerprint());
+    b["replace_confirm"] = json!(true);
+    let (s, v) = pi.send(call("POST", "/api/carlink/pair").json(b)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["paired"]["sm_fingerprint"], sm2().public().fingerprint());
+
+    // Link update, then unpair (needs its confirm).
+    let (s, v) = pi.send(call("PUT", "/api/carlink/link").json(json!({"pass": "another-broker-pass"}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = pi.send(call("POST", "/api/carlink/pi-key").json(json!({}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "New Pi key needs its confirm");
+    let old = v["paired"]["pi_key"].clone();
+    let (s, v) = pi.send(call("POST", "/api/carlink/pi-key").json(json!({"confirm": true}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(v["paired"]["pi_key"], old);
+    let (s, _) = pi.send(call("DELETE", "/api/carlink/pair").json(json!({}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = pi.send(call("DELETE", "/api/carlink/pair").json(json!({"confirm": true}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["paired"].is_null());
+    assert!(v["link"].is_null());
+}
+
+#[tokio::test]
+async fn settings_round_trip_and_need_a_pairing_for_the_master_switch() {
+    let pi = Pi::new();
+    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"master_on": true}))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("not_paired")));
+    pi.send(call("POST", "/api/carlink/pair").json(pair_body(&sm()))).await;
+    let (s, v) = pi
+        .send(call("PUT", "/api/carlink/settings").json(json!({
+            "master_on": true, "groups": {"charging": true, "alerts": true}, "opening_per_h": 2,
+        })))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["control_on"], true);
+    assert_eq!(v["opening_per_h"], 2);
+    let on: Vec<&str> = v["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["on"] == true)
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(on, ["charging", "alerts"]);
+    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"opening_per_h": 4}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "never above 3");
+    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"groups": {"basic": true}}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "only the switchable groups");
+    let (_, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"master_on": false}))).await;
+    assert_eq!(v["control_on"], false);
+    let (_, v) = pi.send(call("GET", "/api/carlink")).await;
+    assert_eq!(v["opening_per_h"], 2);
+}
+
+#[tokio::test]
+async fn car_codes_enrol_with_a_real_code_and_guard_the_last_slot() {
+    let pi = Pi::new();
+    let (s, start) = pi.send(call("POST", "/api/carlink/car-codes").json(json!({"label": "Anna"}))).await;
+    assert_eq!(s, StatusCode::OK, "{start}");
+    assert!(start["uri"].as_str().unwrap().starts_with("otpauth://totp/"));
+    let svg = start["qr_svg"].as_str().unwrap();
+    assert!(svg.starts_with("<svg ") && svg.contains("<path"));
+    let secret_text = start["secret"].as_str().unwrap().to_string();
+    let secret = base32(&secret_text);
+    let token = start["token"].as_str().unwrap();
+    let slot = start["slot"].as_str().unwrap().to_string();
+
+    // Finishing needs a synced clock.
+    pi.env.set_synced(false);
+    let code = totp_now(&secret, T0);
+    let (s, v) = pi.send(call("POST", "/api/carlink/car-codes/finish").json(json!({"token": token, "code": code}))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("clock_unsynced")));
+    pi.env.set_synced(true);
+    let (s, v) = pi.send(call("POST", "/api/carlink/car-codes/finish").json(json!({"token": token, "code": code}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["car_codes"]["slots"][0]["id"], slot.as_str());
+    assert_eq!(v["car_codes"]["slots"][0]["label"], "Anna");
+    assert!(!v.to_string().contains(&secret_text), "the secret is shown once");
+
+    let (s, v) = pi.send(call("PUT", "/api/carlink/car-codes/required").json(json!({"on": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["car_codes"]["required"], true);
+    let (s, v) = pi.send(call("DELETE", &format!("/api/carlink/car-codes/{slot}")).json(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    pi.send(call("PUT", "/api/carlink/car-codes/required").json(json!({"on": false}))).await;
+    // No body at all is fine for a removal, but it still has to say JSON.
+    let (s, _) = pi.send(call("DELETE", &format!("/api/carlink/car-codes/{slot}"))).await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let (s, v) = pi.send(call("DELETE", &format!("/api/carlink/car-codes/{slot}")).raw("", Some("application/json"))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["car_codes"]["slots"], json!([]));
+}
+
+#[tokio::test]
+async fn the_log_pages_newest_first_and_verifies() {
+    let pi = Pi::new();
+    pi.send(call("POST", "/api/carlink/pair").json(pair_body(&sm()))).await;
+    pi.send(call("PUT", "/api/carlink/settings").json(json!({"master_on": true}))).await;
+    pi.send(call("PUT", "/api/carlink/settings").json(json!({"master_on": false}))).await;
+    let (s, v) = pi.send(call("GET", "/api/carlink/log")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let entries = v["entries"].as_array().unwrap();
+    assert!(entries.len() >= 2);
+    let head = v["head_n"].as_u64().unwrap();
+    assert_eq!(entries[0]["n"].as_u64().unwrap(), head);
+    assert_eq!(entries[0]["kind"], "kill");
+    let (_, v) = pi.send(call("GET", &format!("/api/carlink/log?before={head}&limit=1"))).await;
+    let page = v["entries"].as_array().unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0]["n"].as_u64().unwrap(), head - 1);
+    for bad in ["?limit=x", "?before=-1", "?what=1", "?limit"] {
+        let (s, _) = pi.send(call("GET", &format!("/api/carlink/log{bad}"))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let (s, v) = pi.send(call("GET", "/api/carlink/log/verify")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["entries"].as_u64().unwrap(), head);
+}
+
+#[tokio::test]
+async fn enrolment_failures_lock_out_after_five_wrong_codes_and_tokens_must_match() {
+    let pi = Pi::new();
+    let (_, start) = pi.send(call("POST", "/api/carlink/car-codes").json(json!({"label": "Anna"}))).await;
+    let token = start["token"].as_str().unwrap().to_string();
+    let secret = base32(start["secret"].as_str().unwrap());
+    // A wrong token never counts as the enrolment.
+    let (s, _) = pi.send(call("POST", "/api/carlink/car-codes/finish").json(json!({"token": "0".repeat(32), "code": totp_now(&secret, T0)}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let right = totp_now(&secret, T0);
+    let wrong = if right == "000000" { "111111" } else { "000000" };
+    for i in 0..5 {
+        let (s, v) = pi.send(call("POST", "/api/carlink/car-codes/finish").json(json!({"token": token, "code": wrong}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "try {i}: {v}");
+    }
+    // The fifth wrong code ended it: the right code is too late now.
+    let (s, _) = pi.send(call("POST", "/api/carlink/car-codes/finish").json(json!({"token": token, "code": right}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    // A new enrolment expires after 10 minutes.
+    let (_, start) = pi.send(call("POST", "/api/carlink/car-codes").json(json!({"label": "Ben"}))).await;
+    let secret = base32(start["secret"].as_str().unwrap());
+    pi.env.advance(10 * 60_000 + 1);
+    let code = totp_now(&secret, T0 + 10 * 60_000 + 1);
+    let (s, _) = pi.send(call("POST", "/api/carlink/car-codes/finish").json(json!({"token": start["token"], "code": code}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn unpair_new_pi_key_and_reset_need_confirm_true() {
+    let pi = Pi::new();
+    pi.send(call("POST", "/api/carlink/pair").json(pair_body(&sm()))).await;
+    for path in ["/api/carlink/pi-key", "/api/carlink/reset"] {
+        for body in [json!({}), json!({"confirm": false})] {
+            let (s, _) = pi.send(call("POST", path).json(body.clone())).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{path} {body}");
+        }
+    }
+    for body in [json!({}), json!({"confirm": false})] {
+        let (s, _) = pi.send(call("DELETE", "/api/carlink/pair").json(body.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (_, v) = pi.send(call("GET", "/api/carlink")).await;
+    assert!(v["paired"].is_object(), "nothing changed");
+    // Reset only while the state cannot be opened.
+    let (s, v) = pi.send(call("POST", "/api/carlink/reset").json(json!({"confirm": true}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (s, v) = pi.send(call("POST", "/api/carlink/pi-key").json(json!({"confirm": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = pi.send(call("DELETE", "/api/carlink/pair").json(json!({"confirm": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["paired"].is_null());
+}

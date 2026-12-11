@@ -506,6 +506,21 @@ pub(crate) fn charging_controls_health_is_green(
     )
 }
 
+/// The same gate as `charging_controls_health_is_green`, opening its own
+/// read-only connection to the telemetry database (for callers without the
+/// drive store, such as the car-control status). Blocking; false when the
+/// database cannot be opened.
+pub(crate) fn controls_health_is_green_blocking(now_ts: i64) -> bool {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match rusqlite::Connection::open_with_flags(sentryusb_drives::DEFAULT_DB_PATH, flags) {
+        Ok(conn) => {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+            charging_controls_health_is_green(&conn, now_ts)
+        }
+        Err(_) => false,
+    }
+}
+
 /// Like `ble_health_allows_controls`, for commands whose sender wakes the
 /// car itself (charge limit, climate). Green needs an authenticated reply
 /// within 60 s, which a parked car polled every 180 s, or a sleeping one,
@@ -679,6 +694,24 @@ fn read_gate_status() -> GateStatus {
 }
 
 const DASHBOARD_SHIFT_FRESH_SECS: i64 = 120;
+
+/// The gear in the telemetry daemon's gate file and the reading's age in
+/// seconds, when it is P, R, N or D (anything else, an unreadable file or a
+/// negative age is no reading). Blocking. For the car-control status, which
+/// reports the age itself (no freshness cut here).
+pub(crate) fn gate_gear(now_ts: i64) -> Option<(String, i64)> {
+    gate_gear_from(&read_gate_status(), now_ts)
+}
+
+fn gate_gear_from(gate: &GateStatus, now_ts: i64) -> Option<(String, i64)> {
+    let gear = gate.shift_state.as_deref().filter(|g| matches!(*g, "P" | "R" | "N" | "D"))?;
+    let age = gate
+        .updated
+        .and_then(|updated| now_ts.checked_sub(updated))
+        .and_then(|file_age| file_age.checked_add(gate.shift_state_age_s.unwrap_or(0)))
+        .filter(|a| *a >= 0)?;
+    Some((gear.to_string(), age))
+}
 
 /// The gear to report and how old the reading is. The daemon holds the last
 /// gear a drive poll reported and writes its age; the reading's age is the
@@ -1536,4 +1569,18 @@ mod tests {
         let c = cfg(&[("TESLA_BLE_VIN", "5YJ3E1EA4JF000001")]);
         assert_eq!(conflicting_keep_awake_provider(&c), None);
     }
+
+    #[test]
+    fn gate_gear_reads_p_r_n_d_with_its_age() {
+        let g = parse_gate_status("shift_state=P\nshift_state_age_s=5\nupdated=100\n");
+        assert_eq!(gate_gear_from(&g, 110), Some(("P".into(), 15)));
+        for other in ["unknown", "absent", "SNA", ""] {
+            let g = parse_gate_status(&format!("shift_state={other}\nupdated=100\n"));
+            assert_eq!(gate_gear_from(&g, 110), None, "{other}");
+        }
+        // No timestamp, or one in the future: no reading.
+        assert_eq!(gate_gear_from(&parse_gate_status("shift_state=D\n"), 110), None);
+        assert_eq!(gate_gear_from(&parse_gate_status("shift_state=D\nupdated=200\n"), 110), None);
+    }
+
 }

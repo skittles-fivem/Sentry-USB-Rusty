@@ -151,12 +151,12 @@ test("rows show their setting's tags and staged mark, and groups count the rows 
   assert.equal(counted, 1)
 }))
 
-test("an old tab link opens the area that took its place, beside the list of nine", async () => page(1400, async (dom) => {
+test("an old tab link opens the area that took its place, beside the list of ten", async () => page(1400, async (dom) => {
   await dom.render(settings("/settings?tab=Notifications+%26+Community"))
   const nav = [...dom.container.querySelectorAll("nav button")]
   assert.deepEqual(nav.map(button => button.querySelector("span span")?.textContent), [
-    "Footage & Archive", "Car", "Network & Remote Access", "Notifications", "Integrations", "Display & Units", "Updates",
-    "Security & Privacy", "System & Maintenance",
+    "Footage & Archive", "Car", "Network & Remote Access", "Notifications", "Integrations", "Sentry Mate control",
+    "Display & Units", "Updates", "Security & Privacy", "System & Maintenance",
   ])
   assert.equal(nav.find(button => button.getAttribute("aria-current") === "page")?.textContent?.startsWith("Integrations"), true)
   assert.equal(dom.container.querySelector("#settings-area-title")?.textContent, "Integrations")
@@ -196,14 +196,14 @@ test("with no area in the link a wide screen opens the first one, and a narrow o
     await dom.render(settings("/settings"))
     assert.equal(dom.container.querySelector("h1")?.textContent, "Settings")
     assert.equal(dom.container.querySelector("#settings-area-title"), null)
-    assert.equal(dom.container.querySelectorAll("nav button").length, 9)
+    assert.equal(dom.container.querySelectorAll("nav button").length, 10)
 
     await dom.click("IntegrationsHome Assistant off")
     assert.equal(dom.container.querySelector("#settings-area-title")?.textContent, "Integrations")
     assert.equal(dom.container.querySelector("nav"), null, "the area opens over the list")
     await dom.click("Settings")
     assert.equal(dom.container.querySelector("#settings-area-title"), null)
-    assert.equal(dom.container.querySelectorAll("nav button").length, 9)
+    assert.equal(dom.container.querySelectorAll("nav button").length, 10)
   })
 })
 
@@ -239,7 +239,7 @@ test("staged changes wait in the pending bar, and the review shows what applying
   assert.ok(bar.textContent?.startsWith("2 changes to applyThe Pi restarts to apply them."))
   assert.deepEqual([...bar.querySelectorAll("button")].map(button => button.textContent?.trim()), ["Discard", "Review & apply"])
   const badges = [...dom.container.querySelectorAll("nav button")].map(button => button.querySelector("[aria-label$='to apply']")?.textContent ?? "")
-  assert.deepEqual(badges, ["1", "", "", "", "", "1", "", "", ""], "each area shows how many of its settings are waiting")
+  assert.deepEqual(badges, ["1", "", "", "", "", "", "1", "", "", ""], "each area shows how many of its settings are waiting")
   assert.deepEqual(dom.writes, [], "nothing is sent yet")
 
   // A drive size is among them: the data-loss confirmation, with its three ways out.

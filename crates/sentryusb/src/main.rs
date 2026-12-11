@@ -249,6 +249,10 @@ async fn main() {
         // Battery heat schedules (Schedules page): heat only the battery at
         // the owner's times while plugged in. Idle with none set.
         sentryusb_api::battery_heat::spawn();
+        // Sentry Mate car control (Settings > Sentry Mate control). Connects
+        // only once the owner paired this Pi on its own page; commands stay
+        // refused until the owner turns them on there.
+        sentryusb_api::carlink::spawn();
     }
 
     // Drive store (SQLite)

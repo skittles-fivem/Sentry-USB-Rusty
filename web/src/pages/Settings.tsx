@@ -24,7 +24,7 @@ import { useRowLink } from "./settings/useRowLink"
 import { useWideLayout } from "./settings/useWideLayout"
 
 /**
- * Settings: the nine areas on the left with search above them, the open
+ * Settings: the ten areas on the left with search above them, the open
  * area on the right. On a narrow screen the list is the first screen and
  * an area opens over it. The open area lives in the link (`?area=`).
  */

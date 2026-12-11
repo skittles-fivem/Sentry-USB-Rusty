@@ -14,16 +14,14 @@
 //! SHA-256 is accepted, which is how a self-signed home broker is trusted.
 //! Plain mqtt:// is only used when the owner allowed it.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::WebPkiSupportedAlgorithms;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::watch;
+
+pub use crate::mqtt_wire::{BrokerUrl, parse_broker_url};
+#[cfg(test)]
+use crate::mqtt_wire::{packet, put_len, put_str};
+use crate::mqtt_wire::{Stream, Verify, connack_error, pingreq_packet, puback_packet, send};
 
 /// Seconds between PINGREQs the broker should expect from us.
 const KEEPALIVE_SECS: u16 = 30;
@@ -39,59 +37,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// always drops us (an oversized retained message, an ACL that disconnects)
 /// would otherwise be redialled every second forever.
 const HEALTHY_AFTER: Duration = Duration::from_secs(60);
-
-/// Where the broker is, parsed from mqtts://host[:port] or mqtt://host[:port].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BrokerUrl {
-    pub tls: bool,
-    /// Without brackets, also for IPv6.
-    pub host: String,
-    pub port: u16,
-}
-
-/// Parse a broker URL. Plain mqtt:// is refused unless `allow_plain`: the
-/// broker password and the car's data would otherwise cross the network
-/// unencrypted.
-pub fn parse_broker_url(url: &str, allow_plain: bool) -> Result<BrokerUrl, String> {
-    let url = url.trim();
-    let (tls, rest) = if let Some(rest) = url.strip_prefix("mqtts://") {
-        (true, rest)
-    } else if let Some(rest) = url.strip_prefix("mqtt://") {
-        if !allow_plain {
-            return Err("mqtt:// is not encrypted. Use mqtts://, or allow unencrypted MQTT".into());
-        }
-        (false, rest)
-    } else {
-        return Err("The broker address must start with mqtts:// (or mqtt://)".into());
-    };
-    let default_port = if tls { 8883 } else { 1883 };
-    let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
-        let (host, after) = v6.split_once(']').ok_or("Missing ] in the broker address")?;
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err("The broker's IPv6 address is not valid".into());
-        }
-        (host, after.strip_prefix(':').map(Some).unwrap_or(if after.is_empty() { None } else { Some("") }))
-    } else {
-        match rest.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (rest, None),
-        }
-    };
-    let host_ok = !host.is_empty()
-        && host.len() <= 253
-        && (host.contains(':') || host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
-    if !host_ok {
-        return Err("The broker address needs a host name and nothing after the port".into());
-    }
-    let port = match port {
-        None => default_port,
-        Some(p) => match p.parse::<u16>() {
-            Ok(p) if p > 0 => p,
-            _ => return Err("The broker port must be a number from 1 to 65535".into()),
-        },
-    };
-    Ok(BrokerUrl { tls, host: host.to_string(), port })
-}
 
 /// Normalize a certificate SHA-256 pin to `AA:BB:...` (the form `openssl x509
 /// -fingerprint -sha256` prints). Empty stays empty (no pin).
@@ -138,7 +83,7 @@ pub enum MqttEvent {
     Message { topic: String, payload: Vec<u8> },
 }
 
-// ---- Packets ---------------------------------------------------------------
+// ---- Packets (the shared codec in `mqtt_wire`, in this client's shape) -----
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Packet {
@@ -150,260 +95,42 @@ pub(crate) enum Packet {
     Other(u8),
 }
 
-fn put_len(mut n: usize, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (n % 128) as u8;
-        n /= 128;
-        if n > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if n == 0 {
-            break;
-        }
-    }
-}
-
-fn put_str(s: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
-    out.extend_from_slice(s);
-}
-
-fn packet(header: u8, body: Vec<u8>) -> Vec<u8> {
-    let mut out = vec![header];
-    put_len(body.len(), &mut out);
-    out.extend(body);
-    out
-}
-
-/// CONNECT with a clean session. MQTT 3.1.1 allows a password only with a
-/// user name, so a password alone goes out with an empty user name.
+/// CONNECT with a clean session and no will.
 pub(crate) fn connect_packet(client_id: &str, user: &str, pass: &str, keepalive: u16) -> Vec<u8> {
-    let mut body = Vec::new();
-    put_str(b"MQTT", &mut body);
-    body.push(4); // protocol level 3.1.1
-    let mut flags = 0x02; // clean session
-    if !user.is_empty() || !pass.is_empty() {
-        flags |= 0x80;
-    }
-    if !pass.is_empty() {
-        flags |= 0x40;
-    }
-    body.push(flags);
-    body.extend_from_slice(&keepalive.to_be_bytes());
-    put_str(client_id.as_bytes(), &mut body);
-    if flags & 0x80 != 0 {
-        put_str(user.as_bytes(), &mut body);
-    }
-    if flags & 0x40 != 0 {
-        put_str(pass.as_bytes(), &mut body);
-    }
-    packet(0x10, body)
+    crate::mqtt_wire::connect_packet(client_id, user, pass, keepalive, None)
 }
 
+/// SUBSCRIBE at QoS 0.
 pub(crate) fn subscribe_packet(id: u16, topics: &[String]) -> Vec<u8> {
-    let mut body = id.to_be_bytes().to_vec();
-    for topic in topics {
-        put_str(topic.as_bytes(), &mut body);
-        body.push(0); // QoS 0
-    }
-    packet(0x82, body)
+    crate::mqtt_wire::subscribe_packet(id, topics, 0)
 }
 
-pub(crate) fn pingreq_packet() -> Vec<u8> {
-    vec![0xC0, 0]
-}
-
-pub(crate) fn puback_packet(id: u16) -> Vec<u8> {
-    let [hi, lo] = id.to_be_bytes();
-    vec![0x40, 2, hi, lo]
-}
-
-/// Take one complete packet off the front of `buf`. Ok(None) means more
-/// bytes are needed; Err means the stream is broken and must be dropped.
+/// Take one complete packet off the front of `buf` (at most 64 KiB).
 pub(crate) fn take_packet(buf: &mut Vec<u8>) -> Result<Option<Packet>, String> {
-    if buf.is_empty() {
-        return Ok(None);
-    }
-    let mut len = 0usize;
-    let mut i = 1;
-    loop {
-        if i > 4 {
-            return Err("the broker sent a packet length longer than 4 bytes".into());
-        }
-        let Some(&byte) = buf.get(i) else { return Ok(None) };
-        len |= ((byte & 0x7f) as usize) << (7 * (i - 1));
-        i += 1;
-        if byte & 0x80 == 0 {
-            break;
-        }
-    }
-    if len > MAX_PACKET {
-        return Err(format!("the broker sent a {len}-byte packet (limit {MAX_PACKET})"));
-    }
-    if buf.len() < i + len {
-        return Ok(None);
-    }
-    let header = buf[0];
-    let body: Vec<u8> = buf[i..i + len].to_vec();
-    buf.drain(..i + len);
-    let short = || format!("the broker sent a short packet (type {})", header >> 4);
-    let parsed = match header >> 4 {
-        2 => {
-            if body.len() != 2 {
-                return Err(short());
-            }
-            Packet::ConnAck { code: body[1] }
-        }
-        3 => {
-            let qos = (header >> 1) & 3;
-            if qos == 3 {
-                return Err("the broker sent a PUBLISH with QoS 3".into());
-            }
-            if body.len() < 2 {
-                return Err(short());
-            }
-            let topic_len = u16::from_be_bytes([body[0], body[1]]) as usize;
-            let mut at = 2 + topic_len;
-            if body.len() < at {
-                return Err(short());
-            }
-            let topic = String::from_utf8(body[2..at].to_vec())
-                .map_err(|_| "the broker sent a topic that is not UTF-8".to_string())?;
-            let id = if qos > 0 {
-                if body.len() < at + 2 {
-                    return Err(short());
-                }
-                let id = u16::from_be_bytes([body[at], body[at + 1]]);
-                at += 2;
-                Some(id)
-            } else {
-                None
-            };
-            Packet::Publish { topic, payload: body[at..].to_vec(), qos, id }
-        }
-        9 => {
-            if body.len() < 3 {
-                return Err(short());
-            }
-            Packet::SubAck { id: u16::from_be_bytes([body[0], body[1]]), codes: body[2..].to_vec() }
-        }
-        13 => Packet::PingResp,
-        other => Packet::Other(other),
-    };
-    Ok(Some(parsed))
-}
-
-/// CONNACK refusal codes in the owner's words.
-pub(crate) fn connack_error(code: u8) -> String {
-    match code {
-        1 => "The broker does not speak MQTT 3.1.1".into(),
-        2 => "The broker rejected the client id".into(),
-        3 => "The broker is not available right now".into(),
-        4 => "Wrong MQTT user name or password".into(),
-        5 => "The broker says this user is not allowed".into(),
-        other => format!("The broker refused the connection (code {other})"),
-    }
-}
-
-// ---- TLS -------------------------------------------------------------------
-
-/// Accepts exactly one leaf certificate, by SHA-256, whatever its name or
-/// issuer. The handshake signature is still checked, so a server that only
-/// copied the certificate (without its key) can't pass.
-#[derive(Debug)]
-struct PinnedVerifier {
-    pin: [u8; 32],
-    algorithms: WebPkiSupportedAlgorithms,
-}
-
-impl ServerCertVerifier for PinnedVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let digest = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
-        if digest.as_ref() == self.pin {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General("the broker's certificate does not match the pin".into()))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algorithms.supported_schemes()
-    }
-}
-
-fn tls_config(pin: Option<[u8; 32]>) -> Result<Arc<ClientConfig>, String> {
-    sentryusb_tls::ensure_provider();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let algorithms = provider.signature_verification_algorithms;
-    let builder = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS setup failed: {e}"))?;
-    let config = match pin {
-        Some(pin) => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedVerifier { pin, algorithms }))
-            .with_no_client_auth(),
-        None => {
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            builder.with_root_certificates(roots).with_no_client_auth()
-        }
-    };
-    Ok(Arc::new(config))
+    use crate::mqtt_wire::Packet as W;
+    Ok(crate::mqtt_wire::take_packet(buf, MAX_PACKET)?.map(|p| match p {
+        W::ConnAck { code } => Packet::ConnAck { code },
+        W::SubAck { id, codes } => Packet::SubAck { id, codes },
+        W::Publish { topic, payload, qos, id, .. } => Packet::Publish { topic, payload, qos, id },
+        W::PubAck { .. } => Packet::Other(4),
+        W::PingResp => Packet::PingResp,
+        W::Other(t) => Packet::Other(t),
+    }))
 }
 
 // ---- Connection ------------------------------------------------------------
 
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
-
 async fn open(broker: &BrokerUrl, pin: Option<[u8; 32]>) -> Result<Box<dyn Stream>, String> {
-    let where_ = format!("{}:{}", broker.host, broker.port);
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((broker.host.as_str(), broker.port)))
-        .await
-        .map_err(|_| format!("No answer from {where_}"))?
-        .map_err(|e| format!("Could not reach {where_}: {e}"))?;
-    let _ = tcp.set_nodelay(true);
-    if !broker.tls {
-        return Ok(Box::new(tcp));
-    }
-    let config = tls_config(pin)?;
-    let name = ServerName::try_from(broker.host.clone()).map_err(|_| format!("{} is not a valid host name", broker.host))?;
-    let tls = tokio::time::timeout(CONNECT_TIMEOUT, tokio_rustls::TlsConnector::from(config).connect(name, tcp))
-        .await
-        .map_err(|_| format!("TLS handshake with {where_} timed out"))?
-        .map_err(|e| format!("TLS with {where_} failed: {e}"))?;
-    Ok(Box::new(tls))
+    let verify = match pin {
+        Some(pin) => Verify::CertSha256(pin),
+        None => Verify::WebPki,
+    };
+    crate::mqtt_wire::open(broker, verify, CONNECT_TIMEOUT).await
 }
 
 /// Read until one whole packet is buffered. Cancel-safe: bytes stay in `buf`.
 async fn next_packet(stream: &mut Box<dyn Stream>, buf: &mut Vec<u8>) -> Result<Packet, String> {
+    use tokio::io::AsyncReadExt as _;
     loop {
         if let Some(p) = take_packet(buf)? {
             return Ok(p);
@@ -415,11 +142,6 @@ async fn next_packet(stream: &mut Box<dyn Stream>, buf: &mut Vec<u8>) -> Result<
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-}
-
-async fn send(stream: &mut Box<dyn Stream>, bytes: &[u8]) -> Result<(), String> {
-    stream.write_all(bytes).await.map_err(|e| format!("Connection to the broker failed: {e}"))?;
-    stream.flush().await.map_err(|e| format!("Connection to the broker failed: {e}"))
 }
 
 /// One connection, until it fails. Sets `subscribed` to when the broker
@@ -538,7 +260,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 

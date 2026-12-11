@@ -1,0 +1,99 @@
+import { useEffect, useState } from "react"
+import { RowButton, RowError, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
+import { carlink, parseLogPage, parseLogVerify, piTime, type LogEntryView, type LogVerify } from "./api"
+
+const PAGE = 50
+
+/** An entry's own fields, without the ones every entry has. */
+function fields(line: string): string {
+  try {
+    const entry = JSON.parse(line) as Record<string, unknown>
+    return Object.entries(entry)
+      .filter(([key, value]) => !["n", "prev", "at_ms", "kind"].includes(key) && value !== null)
+      .map(([key, value]) => `${key} ${typeof value === "string" ? value : JSON.stringify(value)}`)
+      .join(" · ")
+  } catch {
+    return ""
+  }
+}
+
+/** The Pi's append-only command log (D.8), newest first, and its chain check. */
+export function PiLogCard({ headN }: { headN: number }) {
+  const [entries, setEntries] = useState<LogEntryView[]>([])
+  const [more, setMore] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [verify, setVerify] = useState<LogVerify | null>(null)
+
+  // The newest page again whenever the log grows.
+  useEffect(() => {
+    let current = true
+    carlink("GET", `/log?limit=${PAGE}`, parseLogPage)
+      .then((page) => {
+        if (!current) return
+        setEntries(page.entries)
+        setMore(page.more)
+        setError(null)
+      })
+      .catch((err: unknown) => { if (current) setError(err instanceof Error ? err.message : String(err)) })
+    return () => { current = false }
+  }, [headN])
+
+  async function older() {
+    const last = entries.at(-1)
+    if (!last) return
+    setLoading(true)
+    try {
+      const page = await carlink("GET", `/log?before=${last.n}&limit=${PAGE}`, parseLogPage)
+      setEntries((shown) => [...shown, ...page.entries.filter((entry) => entry.n < last.n)])
+      setMore(page.more)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function check() {
+    setVerify(null)
+    try {
+      setVerify(await carlink("GET", "/log/verify", parseLogVerify))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  return (
+    <SettingsGroup title="Pi log">
+      <SettingRow id="carlink-log" label="Every command and change, kept on this Pi"
+        hint="Unpairing keeps it. Sentry Mate gets a copy of each entry."
+        below={<div className="space-y-2">
+          {verify && (verify.ok
+            ? <p className="text-xs text-accent">Chain intact ({verify.entries} entries)</p>
+            : <RowError>Chain broken: {verify.error ?? "unknown error"}</RowError>)}
+          {error && <RowError>{error}</RowError>}
+          {entries.length === 0 && !error && <p className="t-xs">Nothing logged yet.</p>}
+          {entries.length > 0 && (
+            <ul aria-label="Pi log" className="divide-y divide-white/[0.06] overflow-hidden rounded-[10px] border border-white/[0.06]">
+              {entries.map((entry) => (
+                <li key={entry.n} className="px-3 py-1.5">
+                  <details>
+                    <summary className="cursor-pointer text-xs text-slate-300">
+                      <span className="font-mono text-slate-500">#{entry.n}</span>{" "}
+                      {piTime(entry.at_ms)} · <b className="font-semibold text-slate-200">{entry.kind}</b>
+                      {fields(entry.line) && <span className="text-slate-400"> · {fields(entry.line)}</span>}
+                    </summary>
+                    <code className="mt-1 block break-all font-mono text-[11px] text-slate-400">{entry.line}</code>
+                  </details>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="flex flex-wrap gap-2">
+            {more && <RowButton disabled={loading} onClick={() => { void older() }}>{loading ? "Loading..." : "Older"}</RowButton>}
+            <RowButton onClick={() => { void check() }}>Check the chain</RowButton>
+          </div>
+        </div>} />
+    </SettingsGroup>
+  )
+}

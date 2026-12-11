@@ -383,7 +383,10 @@ pub fn build_router(state: AppState) -> Router {
         // connections. The auth middleware gates `/api/integration/*`.
         .route(crate::integration::STATUS_PATH, get(crate::integration::status))
         .route(crate::integration::control::COMMAND_PATH, post(crate::integration::control::command))
-        .merge(crate::integration::routes());
+        .merge(crate::integration::routes())
+        // Sentry Mate car control's local page (design P2.8): its own login
+        // checks, never reachable over MQTT.
+        .merge(crate::carlink::routes::routes());
 
     api.with_state(state)
 }

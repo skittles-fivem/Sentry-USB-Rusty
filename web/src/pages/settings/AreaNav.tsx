@@ -18,7 +18,7 @@ interface Props {
   searchOnly?: boolean
 }
 
-/** The left pane: the search box and the nine areas. */
+/** The left pane: the search box and the ten areas. */
 export function AreaNav({ selected, summaries, pendingCounts, query, onQuery, onSelect, searchRef, searchOnly }: Props) {
   return (
     <nav aria-label="Settings areas" className="flex flex-col gap-[3px]">

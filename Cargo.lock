@@ -2413,6 +2413,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "263a3f48f01e7309e857138bd47f785585b4a005e8e56c6d2824ce91195999c3"
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2849,12 +2855,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "chrono",
  "crc32fast",
  "futures-util",
+ "getrandom 0.3.4",
  "hex",
  "libc",
  "portable-pty",
+ "qrcodegen",
  "rand 0.10.4",
  "rcgen",
  "regex",
@@ -2862,7 +2871,9 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustls",
+ "rustls-webpki",
  "sentryusb-ble-health",
+ "sentryusb-carlink",
  "sentryusb-cloud-uploader",
  "sentryusb-config",
  "sentryusb-drives",
@@ -2885,6 +2896,7 @@ dependencies = [
  "tower",
  "tracing",
  "webpki-roots",
+ "zeroize",
  "zip",
 ]
 

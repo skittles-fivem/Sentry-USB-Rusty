@@ -9,11 +9,11 @@ import { HIDDEN_VALUE, SETTINGS_META, displayValue, settingMeta } from "./meta.t
 import { highlightParts, searchRows } from "./search.ts"
 import { areaSummaries } from "./summaries.ts"
 
-test("the nine areas keep the page's order and names, and old tab links land in one of them", () => {
-  assert.deepEqual([...AREA_IDS], ["footage", "car", "network", "notifications", "integrations", "display", "updates", "security", "system"])
+test("the ten areas keep the page's order and names, and old tab links land in one of them", () => {
+  assert.deepEqual([...AREA_IDS], ["footage", "car", "network", "notifications", "integrations", "sentry-mate-control", "display", "updates", "security", "system"])
   assert.deepEqual(AREA_IDS.map((id) => AREA_NAMES[id]), [
-    "Footage & Archive", "Car", "Network & Remote Access", "Notifications", "Integrations", "Display & Units",
-    "Updates", "Security & Privacy", "System & Maintenance",
+    "Footage & Archive", "Car", "Network & Remote Access", "Notifications", "Integrations", "Sentry Mate control",
+    "Display & Units", "Updates", "Security & Privacy", "System & Maintenance",
   ])
   assert.equal(isAreaId("car"), true)
   assert.equal(isAreaId("Car"), false)
@@ -487,6 +487,7 @@ test("each area's one-line summary is made from what the page already knows", ()
     network: "Wi-Fi 5 GHz, -62 dBm",
     notifications: "Mobile push, Discord · 9 of 11 events",
     integrations: "Home Assistant on",
+    "sentry-mate-control": "",
     display: "°C · km · psi",
     updates: "v2026.49.4 · up to date",
     security: "Web login on · device counting on",
@@ -498,7 +499,7 @@ test("each area's one-line summary is made from what the page already knows", ()
     units: { tempF: true, systemTempF: true, km: false, pressureBar: true },
   })
   assert.deepEqual(bare, {
-    footage: "No archive", car: "Keep awake off", network: "", notifications: "Off", integrations: "Home Assistant off",
+    footage: "No archive", car: "Keep awake off", network: "", notifications: "Off", integrations: "Home Assistant off", "sentry-mate-control": "",
     display: "°F · mi · bar", updates: "", security: "No web login · device counting off", system: "",
   })
 

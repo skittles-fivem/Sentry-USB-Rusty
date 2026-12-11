@@ -434,6 +434,13 @@ fn is_loopback(req: &Request) -> bool {
         .is_some_and(|addr| addr.ip().to_canonical().is_loopback())
 }
 
+/// A web login is set and the request carries a valid session cookie. Unlike
+/// `require_login`, loopback is not trusted (the Bluetooth bridge relays phone
+/// requests through loopback) and the integration access key never counts.
+pub(crate) fn has_session(auth: &AuthState, req: &Request) -> bool {
+    auth.auth_required() && has_valid_session(auth, req)
+}
+
 fn has_valid_session(auth: &AuthState, req: &Request) -> bool {
     let cookie_header = req
         .headers()

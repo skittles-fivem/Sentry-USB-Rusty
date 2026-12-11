@@ -63,6 +63,8 @@ pub enum StateError {
     Log(#[from] LogError),
     #[error("cached final for log entry {want} cannot be logged: the log's next entry is {next}")]
     LogGap { want: u64, next: u64 },
+    #[error("not paired")]
+    NotPaired,
 }
 
 /// Runs before every write (for `remountfs_rw`).
@@ -539,15 +541,14 @@ impl Store {
 
     /// Pair (B.2), or unpair with `None` (the same as [`Store::unpair`]).
     /// A new pairing restarts `seq` for that SM key (D.2 "Starts at 1 after
-    /// pairing") and leaves the master switch **off** (B.2 step 2), whatever it
-    /// was before.
-    // SPEC-Q42: a pairing turns the master switch off but keeps the groups, the
-    // opening cap, the car-code slots and the id cache of an earlier pairing.
+    /// pairing") and leaves the master switch and every group **off** (B.2
+    /// step 2, I.7), whatever they were before.
+    // SPEC-Q42, SPEC-Q63: a pairing turns the master switch and every group off
+    // but keeps the opening cap, the car-code slots and the id cache of an
+    // earlier pairing.
     pub fn set_pairing(&mut self, p: Option<Pairing>) -> Result<(), StateError> {
         let Some(p) = p else { return self.unpair() };
-        if self.settings.master_on {
-            self.set_settings(Settings { master_on: false, ..self.settings.clone() })?;
-        }
+        self.switches_off()?;
         self.dir.write(PAIRING, &p.to_bytes())?;
         let mut next = self.st.clone();
         next.last_seq.insert(p.sm_kid(), 0);
@@ -559,8 +560,9 @@ impl Store {
     /// I.1 unpair: wipe `sm_pub`, `sm_kid`, `car`, `vin_h`, `last_seq`, the id
     /// cache (and every cached result), the `idem` map, the car-code slots
     /// (and so the car-code switch, which needs a slot) and their use, and
-    /// turn the master switch off. The log is not touched (it lives elsewhere).
-    // SPEC-Q42: the I.4 cap counters, the groups, the opening cap and the Pi key
+    /// turn the master switch and every group off. The log is not touched (it
+    /// lives elsewhere).
+    // SPEC-Q42, SPEC-Q63: the I.4 cap counters, the opening cap and the Pi key
     // are kept.
     pub fn unpair(&mut self) -> Result<(), StateError> {
         self.dir.write(UNPAIR_MARK, b"{}")?;
@@ -575,9 +577,7 @@ impl Store {
         remove_if_present(&root.join(PAIRING))?;
         crate::fsutil::fsync_dir(&root)?;
         self.pairing = None;
-        if self.settings.master_on {
-            self.set_settings(Settings { master_on: false, ..self.settings.clone() })?;
-        }
+        self.switches_off()?;
         self.dir.before_write()?;
         remove_if_present(&root.join(CARCODES))?;
         crate::fsutil::fsync_dir(&root)?;
@@ -595,6 +595,39 @@ impl Store {
         remove_if_present(&root.join(UNPAIR_MARK))?;
         crate::fsutil::fsync_dir(&root)?;
         Ok(())
+    }
+
+    /// The master switch and every group off (the opening cap is kept).
+    fn switches_off(&mut self) -> Result<(), StateError> {
+        if self.settings.master_on || !self.settings.groups.is_empty() {
+            self.set_settings(Settings { master_on: false, groups: BTreeSet::new(), ..self.settings.clone() })?;
+        }
+        Ok(())
+    }
+
+    /// B.3 `rotate-key`: pin `new` as the SM key. Three writes, in an order
+    /// that leaves a usable state after a crash at any point: `state.json` with
+    /// `last_seq` 0 for the new kid (the old kid's kept), then `pairing.json`
+    /// with the new key, then `state.json` without the old kid. Only the pinned
+    /// key is ever accepted, so a leftover `last_seq` entry is harmless.
+    /// The master switch, groups, opening cap, car codes, `idem` and the id
+    /// cache are kept. The same key is a no-op.
+    // SPEC-Q52
+    pub fn rotate_sm_key(&mut self, new: PublicKey) -> Result<(), StateError> {
+        let Some(old) = self.pairing.clone() else { return Err(StateError::NotPaired) };
+        if old.sm_pub == new {
+            return Ok(());
+        }
+        let (old_kid, new_kid) = (old.sm_kid(), new.kid());
+        let mut next = self.st.clone();
+        next.last_seq.insert(new_kid, 0);
+        self.commit_state(next, Vec::new())?;
+        let p = Pairing { sm_pub: new, ..old };
+        self.dir.write(PAIRING, &p.to_bytes())?;
+        self.pairing = Some(p);
+        let mut next = self.st.clone();
+        next.last_seq.remove(&old_kid);
+        self.commit_state(next, Vec::new())
     }
 
     pub fn settings(&self) -> &Settings {
@@ -686,6 +719,12 @@ impl Store {
                 IdState::Received
             }
         })
+    }
+
+    /// The ids received in an earlier run with no final (the D.3 restart
+    /// answer is owed), in receive order.
+    pub fn orphaned_ids(&self) -> Vec<Ulid> {
+        self.st.ids.iter().filter(|e| e.orphaned && !e.has_final).map(|e| e.id).collect()
     }
 
     pub fn id_count(&self) -> usize {
@@ -918,6 +957,55 @@ mod tests {
         assert_eq!(st.ids.len(), ID_CACHE_HARD);
         // The in-process one (no final, not orphaned) is never evicted.
         assert_eq!(st.ids[0].id, ulid(0));
+    }
+
+    #[test]
+    fn rotate_sm_key_survives_a_crash_at_every_write() {
+        let old = crate::keys::PiKey::from_seed(&[1; 32]).public();
+        let new = crate::keys::PiKey::from_seed(&[2; 32]).public();
+        let pairing = Pairing { car: "c1".into(), vin_h: "0123456789abcdef".into(), sm_pub: old };
+        // Fail the 1st, 2nd and 3rd write of the rotation, then reopen.
+        for fail_at in 1..=4usize {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("c");
+            let mut s = Store::open(StateDir::new(&root, None).unwrap(), 0).unwrap();
+            s.set_pairing(Some(pairing.clone())).unwrap();
+            s.set_settings(Settings { master_on: true, ..Settings::default() }).unwrap();
+            s.record_received(&old.kid(), ulid(1), 7, 10, None, None).unwrap();
+            drop(s);
+            // A plain reopen first, so the hooked one below writes nothing itself.
+            drop(Store::open(StateDir::new(&root, None).unwrap(), 20).unwrap());
+            let writes = Arc::new(AtomicUsize::new(0));
+            let w = writes.clone();
+            let hook: PreWrite = Arc::new(move || {
+                if w.fetch_add(1, Ordering::SeqCst) + 1 == fail_at { Err(io::Error::other("crash")) } else { Ok(()) }
+            });
+            let mut s = Store::open(StateDir::new(&root, Some(hook)).unwrap(), 20).unwrap();
+            let r = s.rotate_sm_key(new);
+            assert_eq!(r.is_ok(), fail_at == 4, "fail_at {fail_at}");
+            drop(s);
+            let s = Store::open(StateDir::new(&root, None).unwrap(), 30).unwrap();
+            let p = s.pairing().unwrap();
+            // Whatever is pinned has a last_seq; the rest of the state is kept.
+            let pinned = p.sm_kid();
+            assert!(s.st.last_seq.contains_key(&pinned), "fail_at {fail_at}");
+            assert_eq!(p.sm_pub == new, fail_at >= 3, "fail_at {fail_at}");
+            if p.sm_pub == new {
+                assert_eq!(s.last_seq(&pinned), 0);
+            } else {
+                assert_eq!(s.last_seq(&pinned), 7);
+            }
+            assert_eq!(s.st.last_seq.contains_key(&old.kid()), fail_at < 4);
+            assert!(s.settings().master_on);
+            assert_eq!(s.id_state(&ulid(1)), Some(IdState::Orphaned));
+        }
+        // The same key changes nothing; unpaired is refused.
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(StateDir::new(d.path().join("c"), None).unwrap(), 0).unwrap();
+        assert!(matches!(s.rotate_sm_key(new), Err(StateError::NotPaired)));
+        s.set_pairing(Some(pairing.clone())).unwrap();
+        s.rotate_sm_key(old).unwrap();
+        assert_eq!(s.pairing().unwrap().sm_pub, old);
     }
 
     #[test]

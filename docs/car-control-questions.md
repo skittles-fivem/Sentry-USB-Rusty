@@ -558,9 +558,263 @@ precondition schedules), `crates/tesla_ble/src/actions.rs` (wake rules).
 - **What the Pi does (conservative):** unpair wipes the pairing, `last_seq`, the id cache with its cached results,
   the `idem` records, every car-code slot (secrets included), the car-code switch (it needs a slot) and the
   car-code failure counters and locks, and turns the master switch off. It keeps the log, the Pi key, the I.4 cap
-  counters (so unpair and re-pair cannot reset a rate limit), the groups and the opening cap. Every pairing (B.2
-  step 2) turns the master switch off, so a new SM never inherits an earlier "on"; the groups, the opening cap and
-  anything else not listed are kept. The wipe is crash-safe: a marker file is written first and an interrupted wipe
+  counters (so unpair and re-pair cannot reset a rate limit) and the opening cap. Unpair and every pairing (B.2
+  step 2) turn the master switch **and every group** off, so a new SM never inherits an earlier "on" (see Q63, which
+  replaced the earlier "groups are kept"); the opening cap and anything else not listed are kept. The wipe is crash-safe: a marker file is written first and an interrupted wipe
   is finished on the next start before anything else is read.
 - **Proposal:** list in I.1 exactly what unpair wipes and keeps, and in B.2 step 2 say "the master switch is set
   off".
+
+## Q43. Where the Pi gets the VIN at pairing
+
+- **Section:** B.2 step 2 ("The Pi reads the VIN from the car (BLE) and shows `vin_h`").
+- **Issue:** the BLE protocol has no plain "read VIN" step before a session; the Pi's car key is paired for one
+  VIN (`TESLA_BLE_VIN` in its config), and every authenticated session is bound to that VIN.
+- **What the Pi does (conservative):** computes `vin_h` from its configured BLE VIN and refuses pairing when none is
+  set ("Set up Bluetooth with the car first"). If the configured VIN later changes, the local page says the pairing
+  no longer matches and asks for a re-pair; the stored `vin_h` is never changed silently.
+- **Proposal:** B.2: "The Pi computes `vin_h` from the VIN its car key is paired with".
+
+## Q44. The car slug is not in B.2's list of pasted values
+
+- **Section:** B.2 step 2 ("pastes the broker URL, username, password and `smk1:` text"; the Pi "stores `{sm_pub,
+  sm_kid, car, vin_h, …}`").
+- **Issue:** the Pi must store `car` (topics, envelopes), but step 2 does not list it among the pasted values. It
+  appears inside the login name `carlink-<car>-<8 hex>`, which B.2 does not make normative.
+- **What the Pi does:** the owner types the car slug shown in SM's dialog; the page pre-fills it from a user name of
+  the form `carlink-<car>-<8 hex>`. The slug must match B.1a.
+- **Proposal:** add the car slug to step 2's list (or make the login name format normative).
+
+## Q45. The TLS pin: format and meaning
+
+- **Section:** B.2 step 1 ("the TLS SPKI SHA-256 of SM's certificate, for an optional pin"), I.2 ("System trust by
+  default; optional SPKI pin").
+- **Issue:** the text format (hex, colon hex, base64 as in HPKP) is not given, nor whether a pin replaces CA and
+  name validation (needed for a self-signed SM) or is checked in addition.
+- **What the Pi does:** accepts 64 hex digits (colons and spaces ignored) or base64 of 32 bytes and stores lowercase
+  hex. With a pin it accepts only a leaf certificate whose DER SubjectPublicKeyInfo hashes to the pin, whatever its
+  name or issuer (the TLS handshake signature is still verified). Without a pin it uses its bundled web PKI roots
+  and checks the host name.
+- **Proposal:** fix one text format in B.2 (the Pi suggests lowercase hex) and say that a pin replaces CA and name
+  checks.
+
+## Q46. "Resend on DUP" with `clean_session=1`
+
+- **Section:** I.2 ("Publish res/status/log/sched QoS 1 with PUBACK and resend on DUP"), C.2 ("Clean session is
+  already forced").
+- **Issue:** MQTT 3.1.1 redelivery with DUP is defined for sessions that survive a reconnect; with a clean session
+  the broker forgets in-flight packet ids. It is not said whether the Pi resends within a connection, what it
+  resends after a reconnect, or for how long it keeps unacknowledged messages.
+- **What the Pi does (conservative):** no resend within a connection; a PUBACK missing for 30 s closes the
+  connection. On the next connection it re-publishes the unacknowledged `res` and `log` messages, in order, with
+  DUP = 1 and new packet ids. Unacknowledged statuses are not re-sent (each connection signs its own, with its
+  `conn`). The outbox is memory only, bounded to 64 messages or 512 KiB (oldest `log` dropped first, then oldest
+  `res`), and does not survive a Pi restart. SM never re-publishes a `req` (A) and the broker keeps no session, so
+  no duplicate id would ever fetch a lost final from the D.5 cache: the Pi itself re-publishes, at its next start,
+  every cached final the broker had not acknowledged (Q59). Log entries are recovered through `log-sync`.
+- **Proposal:** state those rules in I.2, or the ones SM prefers.
+
+## Q47. A command whose receipt cannot be saved
+
+- **Section:** D.3 (persist `last_seq` and the `received` entry in one fsynced write before acting), I.2.
+- **Issue:** not said what the Pi does on the broker side when that write fails (full or failing storage).
+- **What the Pi does:** publishes nothing for it, does not send the PUBACK, closes the connection and reconnects with
+  backoff; the local page shows the storage error. It never acts on an envelope it could not record.
+- **Proposal:** add to D.3: "If the write fails the Pi neither answers nor acknowledges the PUBLISH."
+
+## Q48. Which names the status `allow` lists
+
+- **Section:** D.7 (`allow`), I.7 ("Group names are the E.4 names exactly; status `allow` uses them"), E.4
+  (`basic` is derived, `system` is always allowed).
+- **Issue:** not said whether `allow` lists the derived `basic` and the always-on `system`.
+- **What the Pi does:** lists only the switchable groups the owner turned on (`charging`, `comfort`, `security`,
+  `access`, `alerts`, `media`, `software`, `admin`, `schedules`), in that order; never `basic` or `system`.
+- **Proposal:** say so in D.7 (SM derives `basic` by the E.4 rule for display).
+
+## Q49. Status fields a Pi build without the BLE executor cannot fill
+
+- **Section:** D.7 (`ble`, `session`, `vehicle`), I.0.
+- **Issue:** a build that answers only system verbs (the Pi's piece 2) has no command session and does not read
+  BCS itself. D.7 has no value for "not read" in `ble` or `session`.
+- **What the Pi does:** `session` both `false`; `ble` = `no_key` without a usable car key, `connected` when the
+  Pi's BLE health check for its existing controls passes, else `error`; `rssi` absent; `vehicle` carries only `gear`
+  and `gear_age_ms` from the Pi's telemetry when it has a P/R/N/D reading, and omits `asleep`, `user_present` and
+  `bcs`. `verbs` lists only the system verbs, so SM shows no car command for it.
+- **Proposal:** state in D.7 that `vehicle` members are absent when the Pi has not read them.
+
+## Q50. How often the Pi writes a `dropped` entry
+
+- **Section:** I.3 ("drops are silent, with a local log at most 1/min"), D.8 (`dropped` is a "counted summary").
+- **Issue:** the pace of `dropped` entries (which are also published on `…/log`) is not given.
+- **What the Pi does:** at most one `dropped` entry per minute, only when something was dropped, with the counts by
+  reason since the previous one; the same summary is its local log line.
+- **Proposal:** state the pace in D.8.
+
+## Q51. A `log-sync` while another is still sending
+
+- **Section:** D.8, Q29.
+- **Issue:** with the Pi pacing batches (Q29), a second `log-sync` can arrive before the first finished.
+- **What the Pi does:** answers each with its own final; the newest request replaces the batches still owed to the
+  older one.
+- **Proposal:** add to D.8 or Q29's answer.
+
+## Q52. `rotate-key` details
+
+- **Section:** B.3, D.2 (`rotate-key`), Q23.
+- **Issue:** not said what the Pi does when `new_pub` is the key it already trusts, what happens to the old kid's
+  `last_seq`, and whether a rotation touches the master switch, the groups, car codes, `idem` or the id cache.
+- **What the Pi does:** the same key → `done`/`already`, nothing changed. Otherwise it writes `last_seq` 0 for the
+  new kid, then pins the new key, then forgets the old kid's `last_seq` (only the pinned key is ever accepted); it
+  keeps the master switch, groups, opening cap, car codes, `idem` records and the id cache; it appends a `rotate`
+  entry, then the command's `cmd` entry and final. Once the new key is pinned, a redelivery of the `rotate-key`
+  envelope (signed with the old key) is dropped silently at the `kid` check, before the id is looked up, so no
+  restart answer or cached `done` can be fetched that way. A crash after the pin is covered by the Pi's own
+  answers at start instead (Q58 for a missing final, Q59 for an unacknowledged one); see Q60.
+- **Proposal:** adopt in B.3.
+
+## Q53. "NTPSynchronized = yes since boot"
+
+- **Section:** D.4.
+- **Issue:** "since boot" can mean "has been synced at least once since boot" or "is synced now". The Pi's telemetry
+  steps the system clock from the car's clock when they differ by more than 5 minutes (no internet), which clears
+  the kernel's synced flag until NTP syncs again.
+- **What the Pi does (conservative):** reads the kernel NTP state for every envelope and every status, by the
+  rule `timedatectl show -p NTPSynchronized` uses (Q61), so it refuses `clock_unsynced` whenever the clock is not
+  synced now, including after such a step.
+- **Proposal:** D.4: "until the clock is synced (`NTPSynchronized=yes`), checked for each envelope".
+
+## Q54. The link and status while the master switch is off
+
+- **Section:** B.2 steps 2 and 4, G.5, I.7.
+- **Issue:** B.2 needs a connection and a `ping` while the master switch is still off; the spec does not say
+  whether the Pi stays connected (and publishes status) whenever it is paired, or only while the switch is on.
+- **What the Pi does:** connects whenever it is paired; with the master switch off it publishes status
+  (`control_on:false`) and answers only `ping`, `cancel` and `log-sync` (Q23). Unpaired, it never connects.
+- **Proposal:** I.7: "While paired, the Pi stays connected; the master switch governs commands only."
+
+## Q55. The Pi key at a repeat pairing
+
+- **Section:** B.2 step 2 ("On save, the Pi generates its key"), B.3 (New Pi key), I.1, Q42 (unpair keeps the key).
+- **Issue:** read literally, every pairing save makes a new Pi key; B.3 has a separate "New Pi key" action and Q42
+  keeps the key across unpair.
+- **What the Pi does:** creates the key on the first pairing and keeps it on later pairings; the owner replaces it
+  with New Pi key.
+- **Proposal:** B.2: "On save, the Pi generates its key if it has none".
+
+## Q56. No single pairing text to paste
+
+- **Section:** B.2 steps 1 and 2 (SM's dialog shows the broker URL, user name, password, car slug, `vin_h`, `smk1:`
+  text, fingerprint and SPKI SHA-256; the owner "pastes the broker URL, username, password and `smk1:` text").
+- **Issue:** the spec defines no combined text (one blob holding every value) that SM could offer for a single paste;
+  each value is shown and pasted on its own.
+- **What the Pi does:** its page has one field per value (broker URL, user name, password, car slug per Q44, the
+  `smk1:` key, the optional pin per Q45) and accepts nothing else; it fills in the car slug from a `carlink-<car>-<8
+  hex>` user name. It invents no combined format.
+- **Proposal:** keep separate values, or define one text format (prefix, field order, encoding) in B.2 that both sides
+  parse with the B.1a rules.
+
+## Q57. Which `conn` becomes the next `prev_conn`
+
+- **Section:** C.2 (a replaced connection is a reconnect when the new connection's first verified status names it
+  as `prev_conn`), D.7 (`prev_conn` "the `conn` of this Pi's previous connection").
+- **Issue:** SM learns a connection's `conn` only from a verified status. A connection that subscribed but died
+  before its first status reached the broker (a flapping uplink) has a `conn` SM never saw. If the Pi names it as
+  the next `prev_conn`, SM cannot match it to anything and counts a takeover; three in 10 minutes set `auto_off`.
+  D.7 does not say whether "previous connection" means the last attempt, the last subscribed connection or the last
+  one SM could have seen.
+- **What the Pi does:** saves a connection's `conn` as the next `prev_conn` only once the broker acknowledged
+  (PUBACK) that connection's first status; until then the earlier one stays. So `prev_conn` is always a `conn` whose
+  signed status reached the broker. Nothing else depends on it.
+- **Proposal:** D.7: "`prev_conn`: the `conn` of this Pi's latest connection whose first status the broker
+  acknowledged". SM should match `prev_conn` against the last `conn` it verified for the car, not the replaced TCP
+  connection's (which it may never have heard from).
+
+## Q58. The D.3 restart answer when SM never sends the id again
+
+- **Section:** D.3 ("An `id` found as `received` with no final (the Pi restarted mid-command) is answered with a
+  signed final `failed`/`internal`"), A ("SM never re-publishes a `req`"), D.8 (`cmd`: exactly one per verified
+  command id).
+- **Issue:** D.3 is written as an answer to a repeat of the id, which A rules out (and the broker keeps no
+  session). Read that way, a command the Pi received just before a restart never gets a final, and never a `cmd`
+  entry in the log.
+- **What the Pi does (conservative):** at start, after repairing its log and before taking any request, it decides
+  the D.3 restart answer for every id received in an earlier run with no final: `failed`/`internal`, msg "Pi
+  restarted during the command; it may have happened", signed, cached, logged as its `cmd` entry, and published on
+  the first connection. A later repeat of the id gets that cached final (D.5). Its `at_ms` is the Pi's clock at
+  start, which may not be synced yet.
+- **Proposal:** D.3: "At start, the Pi answers every id it received with no final with the restart answer, without
+  waiting for a repeat."
+
+## Q59. Finals that were never acknowledged before a restart
+
+- **Section:** I.2 ("resend on DUP"), C.1 (`res`: "plus cached re-sends (D.5)"), D.6 ("After `accepted`, exactly one
+  final follows"), Q46.
+- **Issue:** with a clean session and no `req` re-publish, a final still in the Pi's outbox (or sent but not
+  acknowledged) when the Pi loses power is lost for good, although it is cached on disk. For `rotate-key` SM then
+  never learns that the Pi pinned the new key (B.3).
+- **What the Pi does:** keeps a mark per cached final until the broker's PUBACK for it arrives. At start it
+  re-publishes, oldest first and with DUP = 1, every cached final (still inside the D.5 window) whose mark is still
+  there, verbatim from the cache. A new Pi key, a new pairing and unpair forget the marks (those finals must not go
+  out again). SM ignores an identical repeat (D.5).
+- **Proposal:** add to I.2: "A cached final whose PUBACK did not arrive is re-published after a restart".
+
+## Q60. How SM learns a rotation it never got the `done` for
+
+- **Section:** B.3 ("SM keeps the old key until every paired car has acknowledged … A car that never acknowledges
+  must be re-paired locally"), D.2 `rotate-key`, Q52.
+- **Issue:** after the Pi pins the new key, it drops every envelope signed with the old key at the `kid` check,
+  including SM's own resend of the `rotate-key` request. If the `done` is lost, SM's only other evidence is the
+  status: its `sm_kid` is the new kid from then on.
+- **What the Pi does:** re-publishes an unacknowledged `done` at its next start (Q59) and reports `sm_kid` in every
+  status; nothing else.
+- **Proposal:** B.3: "SM also treats a verified status whose `sm_kid` is the new kid as the car's acknowledgement."
+
+## Q61. Which kernel state is "NTPSynchronized", and the Pi's hourly clock step
+
+- **Section:** D.4 ("until `timedatectl show -p NTPSynchronized` = `yes` since boot"), Q53.
+- **Issue:** systemd (239 and later) reports `NTPSynchronized=yes` when `adjtimex()` succeeds and the kernel's
+  maximum error is below 16 s; it ignores `STA_UNSYNC`. Any step of the clock (`settimeofday`) sets the maximum error
+  to 16 s until the NTP daemon next disciplines the clock, which can take up to its longest poll (about 17 minutes
+  with `ntpd`). This image runs `ntpd`, and its archive loop also steps the clock with `ntpdig -S` once an hour
+  whenever a time server answers, so the Pi can count as not synced for minutes of every hour.
+- **What the Pi does (conservative):** uses exactly systemd's rule (call worked, maximum error < 16 s), read for
+  every envelope and every status, and refuses `clock_unsynced` whenever it fails; the local page says the clock
+  was just set and waits for NTP. Not changed here: the archive loop's hourly step (a separate fix should skip
+  `ntpdig -S` while `ntpd` runs, or slew instead).
+- **Proposal:** D.4: name the rule ("the kernel's maximum error is below 16 s, as `timedatectl` reports") and say
+  whether a short loss after a step is expected.
+
+## Q62. A storage failure after the receipt is saved
+
+- **Section:** D.3 (persist the receipt before acting), D.6 ("After `accepted`, exactly one final follows"), Q47.
+- **Issue:** Q47 covers a receipt that cannot be saved. Not said: what the Pi does when a later write fails (the
+  cached `accepted`, the final, the key pin of `rotate-key`) after the receipt was saved, so a final is owed.
+- **What the Pi does:** stops car control at once (the link closes, nothing more is answered) and tries to open its
+  state again every minute; the next successful start answers the id with the D.3 restart answer (Q58). It never
+  answers it twice and never runs it again.
+- **Proposal:** add to D.3: "A write failure after the receipt is treated like a restart."
+
+## Q63. Group switches after unpair or a new pairing
+
+- **Section:** I.7 ("Settings for groups … all default off"), I.1 (unpair), B.2 step 2, Q42.
+- **Issue:** Q42 first kept the groups across unpair and re-pair. A pairing with another SM (or the same one later)
+  then started with groups on from before, which the page did not show while unpaired, and turning one off needed
+  the master switch on first.
+- **What the Pi does (conservative):** unpair and every pairing turn the master switch and every group off; the
+  opening cap and the I.4 counters are kept. A group can always be turned off on the page, master on or not.
+- **Proposal:** I.1 and B.2 step 2: "Unpair and pairing set the master switch and every group off."
+
+## Q64. A control state that cannot be read
+
+- **Section:** I.1 (state in a persistent folder; "New Pi key. Unpair" are local actions), P2.4 (fail closed).
+- **Issue:** not said what the owner can do when the Pi's control state is damaged (an SD card after a power cut):
+  with the state unreadable, Unpair and New Pi key cannot run either.
+- **What the Pi does:** stays off (fail closed) and tries to open the state again every minute. Its page offers a
+  confirmed, login-only "Reset Sentry Mate control" while the state cannot be opened: it removes the pairing, the
+  broker login, every switch (back to defaults, all off), the car codes, the command records and their cached
+  results, then opens the state again, unpaired. The log and the Pi key stay; either is renamed aside (never
+  deleted) if it cannot be read. The reset is logged as an unpair. The I.4 counters are lost with the damaged
+  `state.json`.
+- **Proposal:** I.1: "A local reset is available when the state cannot be read; it is an unpair plus a reset of the
+  switches."
+

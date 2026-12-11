@@ -1,6 +1,6 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from "react"
 import {
-  ArchiveIcon, DirectionsCarIcon, DownloadIcon, ElectricalServicesIcon, LockIcon, MemoryIcon, NotificationsIcon,
+  ArchiveIcon, DirectionsCarIcon, DownloadIcon, ElectricalServicesIcon, KeyIcon, LockIcon, MemoryIcon, NotificationsIcon,
   StraightenIcon, WifiIcon,
 } from "@/components/icons"
 import type { Halo } from "@/components/ui/StatusTile"
@@ -13,6 +13,7 @@ import { rows as integrationsRows } from "./areas/integrations.rows"
 import { rows as networkRows } from "./areas/network.rows"
 import { rows as notificationsRows } from "./areas/notifications.rows"
 import { rows as securityRows } from "./areas/security.rows"
+import { rows as sentryMateControlRows } from "./areas/carlink.rows"
 import { rows as systemRows } from "./areas/system.rows"
 import { rows as updatesRows } from "./areas/updates.rows"
 
@@ -37,13 +38,14 @@ function area(
   return { id, name: AREA_NAMES[id], icon, halo, rows, Component: lazy(load) }
 }
 
-/** The nine areas, in the page's order. */
+/** The ten areas, in the page's order. */
 export const AREAS: AreaDef[] = [
   area("footage", ArchiveIcon, "accent", footageRows, () => import("./areas/FootageArea")),
   area("car", DirectionsCarIcon, "blue", carRows, () => import("./areas/CarArea")),
   area("network", WifiIcon, "violet", networkRows, () => import("./areas/NetworkArea")),
   area("notifications", NotificationsIcon, "amber", notificationsRows, () => import("./areas/NotificationsArea")),
   area("integrations", ElectricalServicesIcon, "rose", integrationsRows, () => import("./areas/IntegrationsArea")),
+  area("sentry-mate-control", KeyIcon, "blue", sentryMateControlRows, () => import("./areas/CarlinkArea")),
   area("display", StraightenIcon, "violet", displayRows, () => import("./areas/DisplayArea")),
   area("updates", DownloadIcon, "accent", updatesRows, () => import("./areas/UpdatesArea")),
   area("security", LockIcon, "slate", securityRows, () => import("./areas/SecurityArea")),

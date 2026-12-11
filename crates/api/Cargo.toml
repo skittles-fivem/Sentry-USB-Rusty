@@ -51,6 +51,16 @@ sentryusb-ble-health = { path = "../ble_health", package = "sentryusb-ble-health
 # the BLE key-validity check (keys::key_is_usable) uses the real loader
 # instead of a duplicated, weaker "file exists" test.
 sentryusb-tesla-ble = { path = "../tesla_ble", package = "sentryusb-tesla-ble" }
+# Sentry Mate car control (carlink/): the contract library, zeroized secrets,
+# random connection ids and car-code secrets, and the broker certificate's
+# SubjectPublicKeyInfo for the optional SPKI pin.
+sentryusb-carlink = { path = "../carlink", package = "sentryusb-carlink" }
+zeroize = "1"
+base64 = "0.23"
+getrandom = "0.3"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
+# The car-code enrolment QR (otpauth URI rendered as SVG on the Pi).
+qrcodegen = "1.8"
 
 [dev-dependencies]
 tempfile = "3"
