@@ -252,16 +252,16 @@ export function CarStatusCard({
         <Link
           to="/community?view=chimes"
           title={`Active lock chime: ${lockChimeName}`}
-          className="absolute right-3 top-3 inline-flex max-w-[120px] items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/15 sm:max-w-[180px]"
+          className="absolute right-3 top-3 inline-flex max-w-[45%] items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/15 sm:max-w-[180px]"
         >
           <MusicNoteIcon className="h-3 w-3 shrink-0" />
-          <span className="truncate">{lockChimeName}</span>
+          <span className="truncate">{lockChimeName.replace(/\.wav$/i, "")}</span>
           <ChevronRightIcon className="h-3 w-3 shrink-0 text-emerald-400/60" />
         </Link>
       )}
 
       {/* Right padding reserves space for the optional chime chip. */}
-      <div className={"flex items-center gap-3 " + (lockChimeName ? "pr-32 sm:pr-48" : "")}>
+      <div className={"flex items-center gap-3 " + (lockChimeName ? "pr-[47%] sm:pr-48" : "")}>
         <span className={`tile-icon ${statusHalo}`}>
           {showHealthWarning ? (
             <WarningIcon className="h-4 w-4" />

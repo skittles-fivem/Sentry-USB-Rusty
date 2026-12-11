@@ -46,7 +46,7 @@ export function DrivesToolbar(props: DrivesToolbarProps) {
       />
       {/* Hide inline stats while bulk actions own the row. */}
       {!props.selectMode && (
-        <div className="ml-3 min-w-0 flex-1">
+        <div className="order-last min-w-0 basis-full sm:order-none sm:ml-3 sm:basis-auto sm:flex-1">
           <DrivesSummaryStrip
             stats={props.filteredStats}
             loading={props.loading}

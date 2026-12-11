@@ -70,7 +70,7 @@ export function SpeedTestModal({ onClose }: { onClose: () => void }) {
       title={
         <span className="flex items-center gap-2">
           <SpeedIcon className="h-4 w-4 text-blue-400" />
-          <span>Speed Test</span>
+          <span>Speed test</span>
         </span>
       }
       onClose={() => {

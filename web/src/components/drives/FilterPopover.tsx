@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { FilterAltIcon } from "@/components/icons"
 import { DROPDOWN_SURFACE } from "@/components/ui/dropdownStyles"
 import { SelectMenu } from "@/components/ui/SelectMenu"
@@ -22,6 +22,16 @@ interface FilterPopoverProps {
 export function FilterPopover({ drives, tags: allTags, filters, onChange, metric }: FilterPopoverProps) {
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
+  // Shift the popover left when it would run past the screen's right edge
+  // (the Filter button sits mid-row on a phone).
+  const [shift, setShift] = useState(0)
+  useLayoutEffect(() => {
+    if (!open || !wrapRef.current) return
+    const gutter = 16
+    const left = wrapRef.current.getBoundingClientRect().left
+    const width = Math.min(288, window.innerWidth - gutter * 2)
+    setShift(Math.min(0, window.innerWidth - gutter - width - left))
+  }, [open])
   const [draft, setDraft] = useState<DrivesFilters>(filters)
 
   /* eslint-disable-next-line react-hooks/set-state-in-effect */
@@ -91,7 +101,7 @@ export function FilterPopover({ drives, tags: allTags, filters, onChange, metric
         )}
       </button>
       {open && (
-        <div className={cn(DROPDOWN_SURFACE, "absolute left-0 top-full z-50 mt-2 w-72 max-w-[calc(100vw-2rem)] p-3")}>
+        <div style={{ left: shift }} className={cn(DROPDOWN_SURFACE, "absolute top-full z-50 mt-2 w-72 max-w-[calc(100vw-2rem)] p-3")}>
           <Select
             label="Tag"
             value={draft.tag ?? ""}

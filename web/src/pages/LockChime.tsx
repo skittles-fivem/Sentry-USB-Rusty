@@ -539,7 +539,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
       const res = await fetch(`${API_BASE}/lockchime/${endpoint}/${encodeURIComponent(name)}`, { method: "POST" })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-      const targetLabel = target === "summon" ? "ASS chime" : "lock chime"
+      const targetLabel = target === "summon" ? "Summon chime" : "lock chime"
       showToast(
         data.usb_rebound
           ? `"${name}" set as the ${targetLabel} — USB re-enumerated`
@@ -565,7 +565,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
         const data = await res.json().catch(() => ({}))
         throw new Error(data.error || `HTTP ${res.status}`)
       }
-      showToast(isSummon ? "Active ASS chime cleared" : "Active Lock Chime cleared", "success")
+      showToast(isSummon ? "Active Summon chime cleared" : "Active Lock Chime cleared", "success")
       await fetchSounds()
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : "Failed to clear", "error")
@@ -682,7 +682,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
               <BoltIcon className={`h-4.5 w-4.5 ${assActiveSet ? "text-emerald-400" : "text-slate-600"}`} />
             </div>
             <div className="min-w-0">
-              <p className="text-sm font-medium text-slate-200">Active ASS Chime</p>
+              <p className="text-sm font-medium text-slate-200">Active Summon Chime</p>
               <p className="text-xs text-slate-400 truncate">
                 {assActiveSet && assActiveName ? assActiveName : "Not configured"}
               </p>
@@ -769,16 +769,19 @@ function MyLibraryTab({ volume }: { volume: number }) {
                             : "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-white"
                         }`}
                         title={isPlaying ? "Pause" : "Play"}
+                        aria-label={isPlaying ? `Pause ${sound.name}` : `Play ${sound.name}`}
                       >
                         {isPlaying ? <PauseIcon className="h-4 w-4" /> : <PlayArrowIcon className="h-4 w-4 translate-x-0.5" />}
                       </button>
 
-                      <div className="min-w-0 flex-1">
+                      {/* min width so the actions wrap under the name on phones
+                          instead of squeezing it to a single letter */}
+                      <div className="min-w-[9rem] flex-1">
                         <p className="truncate text-sm font-medium text-slate-200">{sound.name}</p>
-                        <p className="text-xs text-slate-500">{formatSize(sound.size)}</p>
+                        <p className="whitespace-nowrap text-xs text-slate-500">{formatSize(sound.size)}</p>
                       </div>
 
-                      <div className="flex w-[4.75rem] shrink-0 justify-center">
+                      <div className="ml-auto flex w-[5.75rem] shrink-0 justify-center">
                         {isActive && !lockNeedsReapply && (
                           <span className="flex shrink-0 items-center gap-1 rounded-full bg-violet-500/20 px-2 py-0.5 text-xs font-medium text-violet-300">
                             <CheckCircleIcon className="h-3 w-3" />
@@ -808,11 +811,11 @@ function MyLibraryTab({ volume }: { volume: number }) {
                         )}
                       </div>
 
-                      <div className="flex w-[4.75rem] shrink-0 justify-center">
+                      <div className="flex w-[5.75rem] shrink-0 justify-center">
                         {isAssActive && !assNeedsReapply && (
                           <span className="flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-xs font-medium text-emerald-300">
                             <CheckCircleIcon className="h-3 w-3" />
-                            ASS
+                            Summon
                           </span>
                         )}
 
@@ -823,7 +826,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
                             className="flex shrink-0 items-center gap-1 rounded-lg border border-amber-500/40 px-3 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/10 disabled:opacity-50"
                           >
                             <WarningIcon className="h-3 w-3" />
-                            {isActivatingAss ? "Applying..." : "Apply ASS"}
+                            {isActivatingAss ? "Applying..." : "Apply Summon"}
                           </button>
                         )}
 
@@ -833,7 +836,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
                             disabled={isActivatingAss || isDeleting}
                             className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs text-slate-400 transition-colors hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-50"
                           >
-                            {isActivatingAss ? "Setting..." : "Set ASS"}
+                            {isActivatingAss ? "Setting..." : "Set Summon"}
                           </button>
                         )}
                       </div>
@@ -844,6 +847,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
                           gainDb !== 0 ? "text-violet-400 hover:text-violet-300" : "text-slate-600 hover:text-slate-300"
                         }`}
                         title="Adjust volume"
+                        aria-label={`Adjust volume of ${sound.name}`}
                       >
                         <VolumeUpIcon className="h-4 w-4" />
                       </button>
@@ -870,6 +874,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
                           disabled={isDeleting}
                           className="shrink-0 rounded-lg p-1.5 text-slate-600 transition-colors hover:text-red-400 disabled:opacity-50"
                           title="Delete"
+                          aria-label={`Delete ${sound.name}`}
                         >
                           <DeleteIcon className="h-4 w-4" />
                         </button>
@@ -1677,6 +1682,7 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
                       : "bg-violet-500/10 text-violet-400 hover:bg-violet-500/20"
                   }`}
                   title={playingCode === sound.code ? "Stop" : "Preview"}
+                  aria-label={playingCode === sound.code ? `Stop ${sound.name}` : `Preview ${sound.name}`}
                 >
                   {playingCode === sound.code ? <PauseIcon className="h-4 w-4" /> : <PlayArrowIcon className="h-4 w-4 translate-x-0.5" />}
                 </button>
@@ -1700,12 +1706,14 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
                   <>
                     <button
                       onClick={() => setEditingSound(sound)}
+                      aria-label={`Edit ${sound.name}`}
                       className="rounded-lg border border-white/10 p-2 text-slate-500 transition-colors hover:text-slate-300"
                     >
                       <EditIcon className="h-3 w-3" />
                     </button>
                     <button
                       onClick={() => setDeletingSound(sound)}
+                      aria-label={`Delete ${sound.name}`}
                       className="rounded-lg border border-white/10 p-2 text-slate-500 transition-colors hover:text-red-400"
                     >
                       <DeleteIcon className="h-3 w-3" />

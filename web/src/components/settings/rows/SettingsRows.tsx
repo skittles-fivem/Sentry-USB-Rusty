@@ -64,8 +64,9 @@ export function SettingsGroup({ title, children }: GroupProps) {
   const { filter } = useAreaScope()
   const [count, register] = useRowCount()
   return (
-    <section className={cn(filter ? "mt-1.5 first:mt-0" : "mt-[18px]", count === 0 && "hidden")}>
-      {!filter && <h3 className="section-label mb-1.5">{title}</h3>}
+    <section className={cn(filter ? "mt-2.5 first:mt-0" : "mt-[18px]", count === 0 && "hidden")}>
+      {/* Kept in search results too, so each box says which group it is from. */}
+      <h3 className={cn("section-label", filter ? "mb-1" : "mb-1.5")}>{title}</h3>
       <div className={ROWS_BOX}>
         <GroupContext.Provider value={register}>{children}</GroupContext.Provider>
       </div>
@@ -84,7 +85,8 @@ export function AdvancedGroup({ children }: { children: ReactNode }) {
   const open = opened || !!filter
   const bodyId = useId()
   return (
-    <section className={cn(filter ? "mt-1.5 first:mt-0" : "mt-3.5", count === 0 && "hidden")}>
+    <section className={cn(filter ? "mt-2.5 first:mt-0" : "mt-3.5", count === 0 && "hidden")}>
+      {filter && <h3 className="section-label mb-1">Advanced</h3>}
       {!filter && (
         <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpened((value) => !value)}
           className="flex items-center gap-2 px-0.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-300">
@@ -181,7 +183,11 @@ function RowBody({ id, label, hint, tags, changed, below, children }: RowProps) 
             {tags}
             {hint && <span className="t-xs mt-px block text-[11.5px]"><Marked text={hint} /></span>}
           </div>
-          {children && <div className="flex flex-wrap items-center justify-end gap-2">{children}</div>}
+          {children && (
+            <div className="flex flex-wrap items-center justify-end gap-2 max-sm:has-[.row-input-wide]:basis-full max-sm:has-[.row-input-wide]:flex-nowrap">
+              {children}
+            </div>
+          )}
         </>
       ) : (
         <div className="min-w-0 basis-full">{children}</div>

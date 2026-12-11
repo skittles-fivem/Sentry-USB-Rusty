@@ -42,7 +42,7 @@ export default function NetworkArea() {
         <SettingsBlock id="sentry-cloud">
           {/* The pairing card, drawn flat inside the group's box. */}
           <div className="settings-flat">
-            <CloudPairingSection />
+            <CloudPairingSection bare />
           </div>
         </SettingsBlock>
       </SettingsGroup>

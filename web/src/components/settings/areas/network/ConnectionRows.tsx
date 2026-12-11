@@ -10,13 +10,13 @@ import { fieldClass } from "./fieldStyles"
 type Adapter = NonNullable<PiStatus["wifi_adapters"]>[number]
 
 function Details({ children }: { children: ReactNode }) {
-  return <div className="grid gap-x-6 gap-y-0.5 sm:grid-cols-2">{children}</div>
+  return <div className="grid max-w-md gap-x-6 gap-y-0.5 sm:grid-cols-2">{children}</div>
 }
 
 function AdapterDetails({ adapter }: { adapter: Adapter }) {
   return (
     <div>
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center gap-2">
         <span className="t-xs font-medium text-slate-300">
           {adapter.device === "wlan0" ? "Internal Wi-Fi" : "USB Wi-Fi"} ({adapter.device})
         </span>
@@ -52,7 +52,7 @@ export function WifiRow({ status }: { status: PiStatus | null }) {
     )
   }
   return (
-    <SettingRow id="wifi" label="Wi-Fi" hint="WiFi is configured during SD card imaging" below={below}>
+    <SettingRow id="wifi" label="Wi-Fi" hint="Wi-Fi is configured during SD card imaging" below={below}>
       {/* Each adapter listed below says whether it is connected. */}
       {status && !adapters?.length && <Pill kind={connected ? "accent" : "slate"}>{connected ? "Connected" : "Not connected"}</Pill>}
     </SettingRow>
@@ -113,12 +113,12 @@ export function HostnameRow() {
             Now at <a className="text-blue-400 hover:text-blue-300" href={`http://${renamed}.local`}>{renamed}.local</a>
           </p>
         )}>
-      <span className="flex items-center gap-1.5">
+      <span className="flex items-center gap-1.5 max-sm:w-full">
         <input type="text" aria-label="Device hostname" value={shown} placeholder="sentryusb" disabled={!hostname.ready}
           autoComplete="off" spellCheck={false} aria-invalid={bad || undefined}
           onChange={(event) => setTyping(event.target.value)} onBlur={commit}
           onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur() }}
-          className={fieldClass(bad, "w-[160px]")} />
+          className={fieldClass(bad, "w-[160px] max-sm:min-w-0 max-sm:flex-1")} />
         <span className="t-xs">.local</span>
       </span>
     </SettingRow>

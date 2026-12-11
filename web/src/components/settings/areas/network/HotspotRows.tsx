@@ -7,7 +7,7 @@ import { fieldClass } from "./fieldStyles"
 /** The name a newly turned-on access point gets, as in the setup wizard. */
 export const DEFAULT_AP_SSID = "SENTRYUSB WIFI"
 
-/** The Pi's own WiFi network: on/off, name, password and address. */
+/** The Pi's own Wi-Fi network: on/off, name, password and address. */
 export function HotspotRows() {
   const { draft, stageMany } = useConfigDraft()
   const enabled = useSetting("_AP_ENABLED")
@@ -19,8 +19,8 @@ export function HotspotRows() {
 
   return (
     <>
-      <SettingRow id="hotspot" settingKey="_AP_ENABLED" label="WiFi access point">
-        <RowSwitch label="WiFi access point" checked={on} disabled={!enabled.ready}
+      <SettingRow id="hotspot" settingKey="_AP_ENABLED" label="Wi-Fi access point">
+        <RowSwitch label="Wi-Fi access point" checked={on} disabled={!enabled.ready}
           onChange={(next) => {
             if (next) ssid.set(DEFAULT_AP_SSID)
             else stageMany({ AP_SSID: "", AP_PASS: "", AP_IP: "" })

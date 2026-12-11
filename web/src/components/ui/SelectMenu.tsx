@@ -2,12 +2,14 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import { createPortal } from "react-dom"
 import { CheckIcon, ExpandMoreIcon } from "@/components/icons"
 import { cn } from "@/lib/utils"
-import { DROPDOWN_OPTION, DROPDOWN_SURFACE, DROPDOWN_TRIGGER } from "./dropdownStyles"
+import { DROPDOWN_OPTION, DROPDOWN_SURFACE, DROPDOWN_TRIGGER, DROPDOWN_TRIGGER_ROW } from "./dropdownStyles"
 
 interface Option { value: string; label: string; group?: string; disabled?: boolean }
 interface Props {
   label: string; value: string; onChange: (value: string) => void; options: Option[]; align?: "start" | "end"
   disabled?: boolean; className?: string; fullWidth?: boolean; searchable?: boolean; searchPlaceholder?: string
+  /** "row" matches a settings row's text box instead of the full-size pill. */
+  size?: "default" | "row"
 }
 
 function controlDisabled(button: HTMLButtonElement | null): boolean {
@@ -22,7 +24,7 @@ function controlDisabled(button: HTMLButtonElement | null): boolean {
   return false
 }
 
-export function SelectMenu({ label, value, onChange, options, align = "start", disabled, className, fullWidth, searchable, searchPlaceholder }: Props) {
+export function SelectMenu({ label, value, onChange, options, align = "start", disabled, className, fullWidth, searchable, searchPlaceholder, size = "default" }: Props) {
   const id = useId()
   const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -80,7 +82,13 @@ export function SelectMenu({ label, value, onChange, options, align = "start", d
   function show(index = selectedIndex) {
     typed.current = { text: "", at: 0 }
     if (disabled || controlDisabled(trigger.current) || !options.some(option => !option.disabled)) return
-    setPortalTarget(root.current?.closest<HTMLElement>('[role="dialog"]') ?? document.body)
+    // Inside a dialog or a fullscreen player the menu must render within it to be visible.
+    const fullscreen = document.fullscreenElement as HTMLElement | null
+    setPortalTarget(
+      root.current?.closest<HTMLElement>('[role="dialog"]')
+        ?? (fullscreen && root.current && fullscreen.contains(root.current) ? fullscreen : null)
+        ?? document.body,
+    )
     setQuery("")
     setActive(index)
     setOpen(true)
@@ -160,8 +168,8 @@ export function SelectMenu({ label, value, onChange, options, align = "start", d
       aria-haspopup="listbox" aria-expanded={expanded} aria-controls={expanded ? id : undefined}
       aria-activedescendant={expanded && focused !== undefined ? `${id}-${focused}` : undefined}
       onClick={() => expanded ? close() : show()} onKeyDown={onKey}
-      className={cn(DROPDOWN_TRIGGER, "min-w-0 max-w-full", fullWidth && "w-full", expanded && "border-emerald-400/40 bg-emerald-400/10", className)}>
-      <span className="min-w-0 truncate">{selected?.label ?? (value || label)}</span><ExpandMoreIcon className="h-4 w-4 shrink-0 text-slate-400" />
+      className={cn(DROPDOWN_TRIGGER, size === "row" && DROPDOWN_TRIGGER_ROW, "min-w-0 max-w-full", fullWidth && "w-full", expanded && "border-emerald-400/40 bg-emerald-400/10", className)}>
+      <span className="min-w-0 truncate">{selected?.label ?? (value || label)}</span><ExpandMoreIcon className={cn("shrink-0 text-slate-400", size === "row" ? "h-3.5 w-3.5" : "h-4 w-4")} />
     </button>
     {expanded && createPortal(<div ref={popup} data-select-popup="" data-select-menu-popup="" data-select-owner={`${id}-trigger`} style={position}
       className={cn(DROPDOWN_SURFACE, "fixed z-[3000] overflow-y-auto p-1.5")}>

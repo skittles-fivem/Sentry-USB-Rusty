@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 interface BarItem {
   label: string
@@ -27,26 +27,41 @@ export default function BarChart({
   onBarClick,
 }: BarChartProps) {
   const [hovered, setHovered] = useState<number | null>(null)
+  // Draw in real pixels so the 9-10px labels stay readable on a phone
+  // instead of being scaled down with a fixed 600-unit viewBox.
+  const boxRef = useRef<HTMLDivElement>(null)
+  const [boxWidth, setBoxWidth] = useState(0)
+  useEffect(() => {
+    const el = boxRef.current
+    if (!el) return
+    const update = () => setBoxWidth(el.clientWidth)
+    update()
+    if (typeof ResizeObserver === "undefined") return
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
   const maxValue = maxValueProp ?? Math.max(...data.map((d) => d.value), 1)
-  const labelHeight = 24
+  const hasSub = data.some((d) => d.subLabel)
+  const labelHeight = hasSub ? 30 : 24
   const valueHeight = showValues ? 18 : 0
   const chartHeight = height - labelHeight - valueHeight
 
   if (!data.length) return null
 
-  const vbWidth = 600
+  const vbWidth = boxWidth > 0 ? boxWidth : 600
   const barSlot = vbWidth / data.length
   const scaledPad = Math.min(barSlot * 0.1, 8)
 
   return (
-    <div className={className}>
+    <div ref={boxRef} className={className}>
       <svg width="100%" height={height} viewBox={`0 0 ${vbWidth} ${height}`}>
         {data.map((item, i) => {
           const barH = maxValue > 0 ? (item.value / maxValue) * chartHeight : 0
           const x = i * barSlot + scaledPad
           const w = barSlot - scaledPad * 2
           const y = valueHeight + chartHeight - barH
-          const color = item.color || "#3b82f6"
+          const color = item.color || "var(--color-accent)"
           const isHovered = hovered === i
 
           return (
@@ -63,7 +78,7 @@ export default function BarChart({
                 width={w}
                 height={Math.max(barH, item.value > 0 ? 2 : 0)}
                 rx={4}
-                fill={color}
+                style={{ fill: color }}
                 opacity={isHovered ? 1 : 0.85}
                 className="transition-opacity duration-200"
               />
@@ -96,7 +111,7 @@ export default function BarChart({
               {item.subLabel && (
                 <text
                   x={x + w / 2}
-                  y={height - 14}
+                  y={height - 17}
                   textAnchor="middle"
                   fill="#ef4444"
                   fontSize="9"

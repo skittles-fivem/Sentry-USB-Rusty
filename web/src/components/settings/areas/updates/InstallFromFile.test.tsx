@@ -91,7 +91,7 @@ test('a staged file is shown on load with its details, a caution when it is not 
     assert.ok(page.button('Install'))
     await act(async () => page.button('Discard')!.click())
     assert.ok(page.calls.includes('DELETE /api/system/update-file'))
-    assert.match(page.container.textContent, /Drop an update \.zip/)
+    assert.match(page.container.textContent, /Choose an update \.zip/)
     assert.equal(page.button('Install'), undefined)
   } finally {
     await page.close()
@@ -101,7 +101,7 @@ test('a staged file is shown on load with its details, a caution when it is not 
 test('a chosen file uploads as the raw body with progress; a refusal shows the server sentence, then a good one is staged', async () => {
   const page = await setup({ 'GET /api/system/update-file': () => Response.json({ staged: null }) })
   try {
-    assert.match(page.container.textContent, /Drop an update \.zip/)
+    assert.match(page.container.textContent, /Choose an update \.zip/)
     const input = page.container.querySelector('input[type="file"]') as unknown as HTMLInputElement
     assert.equal(input.getAttribute('accept'), '.zip,application/zip')
     const choose = async (file: File) => {

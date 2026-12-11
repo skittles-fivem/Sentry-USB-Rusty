@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { CheckCircleIcon, CancelIcon, CloseIcon, WarningIcon } from "@/components/icons"
+import { CheckCircleIcon, CancelIcon, ChevronRightIcon, CloseIcon, WarningIcon } from "@/components/icons"
 import { cn } from "@/lib/utils"
 
 export interface NotificationEvent {
@@ -68,8 +68,11 @@ export function NotificationHistoryItem({
               </span>
             ))}
           </div>
-          <details className="mt-2 text-xs text-slate-400">
-            <summary className="w-fit cursor-pointer rounded py-1 text-slate-300 focus-visible:outline-2 focus-visible:outline-blue-400">Details</summary>
+          <details className="group/details mt-2 text-xs text-slate-400">
+            <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded py-1 text-slate-300 focus-visible:outline-2 focus-visible:outline-blue-400 [&::-webkit-details-marker]:hidden">
+              <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 transition-transform group-open/details:rotate-90" />
+              Details
+            </summary>
             <div className="mt-2 space-y-2 border-t border-white/10 pt-2">
               <p className="break-words font-medium">{event.title}</p>
               <time dateTime={validDate ? date.toISOString() : undefined}>{absoluteTime}</time>

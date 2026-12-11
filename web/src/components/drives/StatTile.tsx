@@ -36,9 +36,9 @@ export function StatTile({ label, value, icon, info, star, size = "section" }: S
                 onMouseEnter={() => setTipOpen(true)}
                 onMouseLeave={() => setTipOpen(false)}
                 onClick={() => setTipOpen((o) => !o)}
-                className="inline-flex h-3 w-3 items-center justify-center text-slate-600 hover:text-slate-400"
+                className="-mx-2 -my-2.5 inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-500 hover:text-slate-300"
               >
-                <InfoIcon className="h-3 w-3" />
+                <InfoIcon className="h-3.5 w-3.5" />
               </button>
               {tipOpen && (
                 <span className="absolute left-1/2 top-full z-50 mt-1 w-48 -translate-x-1/2 rounded-md border border-white/10 bg-slate-900/95 px-2 py-1 text-[11px] normal-case tracking-normal text-slate-300 shadow-2xl">
@@ -62,8 +62,8 @@ export function StatTile({ label, value, icon, info, star, size = "section" }: S
   )
 }
 
-export function SectionHeading({ children }: { children: React.ReactNode }) {
+export function SectionHeading({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
-    <h2 className="mt-8 mb-3 text-lg font-semibold text-slate-100">{children}</h2>
+    <h2 className={cn("mt-8 mb-3 text-lg font-semibold text-slate-100 first:mt-0", className)}>{children}</h2>
   )
 }

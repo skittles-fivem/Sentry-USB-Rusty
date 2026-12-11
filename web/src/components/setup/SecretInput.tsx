@@ -15,7 +15,7 @@ export function SecretInput({ id, label, readOnly, value, onChange, placeholder,
   const [visible, setVisible] = useState(false)
 
   return (
-    <div className="relative">
+    <div className="relative max-sm:has-[.row-input-wide]:w-full">
       <input
         id={id}
         aria-label={label}

@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
-import { ArrowBackIcon, ExpandMoreIcon, ConversionPathIcon, DataUsageIcon } from "@/components/icons"
+import { ExpandMoreIcon, ConversionPathIcon, DataUsageIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import type { SafetyAnalytics as SafetyAnalyticsData, SafetyDayStats, SafetyScoreBreakdown } from "@/lib/api"
 import { fetchDrivePage } from "@/api/drives"
 import type { DriveSummary } from "@/types/drives"
+import { PageHeader } from "@/components/ui/PageHeader"
 import { cn } from "@/lib/utils"
 import { formatDistance, formatDuration } from "@/lib/drive-format"
 import {
@@ -115,7 +116,7 @@ function normalizeSafety(raw: any): SafetyAnalyticsData | null {
 }
 
 function fmtDateLong(iso: string): string {
-  const d = new Date(iso + "T00:00:00")
+  const d = new Date(iso.length === 10 ? iso + "T00:00:00" : iso)
   return isNaN(d.getTime()) ? iso : d.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" })
 }
 
@@ -161,7 +162,7 @@ export default function SafetyScore() {
 
   if (loading) {
     return (
-      <div className="mx-auto w-full max-w-2xl space-y-6 p-4 sm:p-6">
+      <div className="mx-auto w-full max-w-2xl space-y-6">
         <div className="mx-auto h-6 w-40 animate-pulse rounded bg-white/5" />
         <div className="mx-auto h-52 w-72 animate-pulse rounded-xl bg-white/5" />
         <div className="h-72 animate-pulse rounded-xl bg-white/5" />
@@ -271,17 +272,13 @@ export default function SafetyScore() {
     : []
 
   return (
-    <div className="mx-auto w-full max-w-2xl p-4 pb-10 sm:p-6">
-      {/* Header — centered title, Tesla-app style */}
-      <div className="relative flex items-center justify-center py-2">
-        <button
-          onClick={() => navigate("/drives")}
-          className="absolute left-0 rounded-lg p-2 text-slate-400 transition-colors hover:bg-white/5 hover:text-slate-200"
-        >
-          <ArrowBackIcon className="h-5 w-5" />
-        </button>
-        <h1 className="text-xl font-semibold text-slate-100">Tesla v2.2 Estimate</h1>
-        <div className="absolute right-0 flex items-center gap-1 rounded-full border border-white/10 bg-white/5 p-0.5">
+    <div className="mx-auto w-full max-w-2xl pb-10">
+      <PageHeader
+        title="Safety Score"
+        subtitle="Tesla v2.2 estimate"
+        back={{ to: "/drives", label: "Back to drives" }}
+        actions={
+        <div className="flex items-center gap-1 rounded-full border border-white/10 bg-white/5 p-0.5">
           {(["day", "week", "month", "all"] as SafetyPeriod[]).map((p) => (
             <button
               key={p}
@@ -291,7 +288,7 @@ export default function SafetyScore() {
                 saveSafetyPeriod(browserSafetyPeriodStorage(), p)
               }}
               className={cn(
-                "rounded-full px-2 py-1 text-[10px] font-medium transition-colors",
+                "rounded-full px-3 py-1 text-xs font-medium transition-colors",
                 period === p ? "bg-white/10 text-slate-100" : "text-slate-500 hover:text-slate-300"
               )}
             >
@@ -299,7 +296,8 @@ export default function SafetyScore() {
             </button>
           ))}
         </div>
-      </div>
+        }
+      />
 
       {data.totalDrives === 0 || !score ? (
         <div className="mt-6 rounded-xl border border-white/10 bg-white/[0.03] p-10 text-center">

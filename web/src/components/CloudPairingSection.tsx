@@ -8,6 +8,9 @@ import {
   UploadIcon,
 } from "@/components/icons"
 import { cn } from "@/lib/utils"
+import { RowButton } from "@/components/settings/rows/SettingsRows"
+import { rowInputClass } from "@/components/settings/rows/rowInputClass"
+import { Pill } from "@/components/ui/Pill"
 import { wsClient } from "@/lib/ws"
 import { cloudSyncNotice } from "@/lib/cloud-sync-status"
 import type { MutableSyncStatus } from "@/lib/cloud-sync-status"
@@ -32,9 +35,11 @@ type CloudStatus = {
 
 type Props = {
   compact?: boolean
+  /** Inside a settings group: no card header (the group is titled), row padding. */
+  bare?: boolean
 }
 
-export default function CloudPairingSection({ compact = false }: Props) {
+export default function CloudPairingSection({ compact = false, bare = false }: Props) {
   const [status, setStatus] = useState<CloudStatus | null>(null)
   const [statusUnavailable, setStatusUnavailable] = useState(false)
   const [code, setCode] = useState("")
@@ -204,28 +209,34 @@ export default function CloudPairingSection({ compact = false }: Props) {
 
   return (
     <div className="glass-card overflow-hidden">
-      <div className="flex items-center gap-3 border-b border-white/5 px-3 py-2.5">
+      {!bare && <div className="flex items-center gap-3 border-b border-white/5 px-3.5 py-2.5">
         <div
           className={cn(
             "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
-            paired ? "bg-emerald-500/15" : "bg-sky-500/15",
+            paired ? "bg-emerald-500/15" : "bg-blue-500/15",
           )}
         >
           {paired ? (
             <CloudIcon className="h-4 w-4 text-emerald-400" />
           ) : (
-            <CloudOffIcon className="h-4 w-4 text-sky-400" />
+            <CloudOffIcon className="h-4 w-4 text-blue-400" />
           )}
         </div>
-        <h3 className="text-sm font-semibold text-slate-200">SentryCloud</h3>
+        <h3 className="text-sm font-semibold text-slate-200">Sentry Cloud</h3>
         {paired && (
           <span className="ml-auto rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
             PAIRED
           </span>
         )}
-      </div>
+      </div>}
 
-      <div className="space-y-3 p-3">
+      <div className="space-y-3 px-3.5 py-2.5">
+        {bare && paired && (
+          <div className="flex items-center justify-between gap-3">
+            <span className="t-md font-medium">Status</span>
+            <Pill kind="accent">Paired</Pill>
+          </div>
+        )}
         {!paired && !inFlight && (
           <>
             <p className="text-xs text-slate-400">
@@ -233,7 +244,7 @@ export default function CloudPairingSection({ compact = false }: Props) {
               <span className="font-mono text-slate-300">sentryusb.com</span>.
               Pair with the 6-digit code from your account's Settings → Devices.
             </p>
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-stretch">
+            <div className="flex items-center gap-2">
               <input
                 type="text"
                 inputMode="numeric"
@@ -244,16 +255,16 @@ export default function CloudPairingSection({ compact = false }: Props) {
                 onKeyDown={(e) => { if (e.key === "Enter" && code.length === 6) startPairing() }}
                 placeholder="000000"
                 aria-label="6-digit pairing code"
-                className="font-mono w-full sm:w-44 rounded-lg border border-white/10 bg-slate-950/40 px-4 py-3 text-center text-2xl font-semibold tracking-[0.35em] text-slate-100 placeholder:text-slate-700 focus:border-sky-400/60 focus:outline-none focus:ring-2 focus:ring-sky-500/20 transition"
+                className={rowInputClass({ className: "w-[140px] max-sm:w-[140px] text-center font-mono text-sm tracking-widest" })}
               />
-              <button
+              <RowButton
+                kind="solid"
                 onClick={startPairing}
                 disabled={submitting || code.length !== 6}
-                className="flex items-center justify-center gap-2 rounded-lg bg-sky-500 px-5 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {submitting ? <ProgressActivityIcon className="h-4 w-4 animate-spin" /> : <CloudIcon className="h-4 w-4" />}
+                {submitting ? <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> : <CloudIcon className="h-3.5 w-3.5" />}
                 {submitting ? "Pairing…" : "Pair"}
-              </button>
+              </RowButton>
             </div>
             {error && (
               <p className="text-xs text-red-400">{error}</p>
@@ -262,9 +273,9 @@ export default function CloudPairingSection({ compact = false }: Props) {
         )}
 
         {!paired && inFlight && (
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2.5">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-blue-500/20 bg-blue-500/5 px-3 py-2.5">
             <div className="flex items-center gap-2">
-              <ProgressActivityIcon className="h-4 w-4 animate-spin text-sky-400" />
+              <ProgressActivityIcon className="h-4 w-4 animate-spin text-blue-400" />
               <p className="text-xs text-slate-300">
                 {pairingState === "handshaking"
                   ? "Connecting to cloud…"
@@ -289,9 +300,9 @@ export default function CloudPairingSection({ compact = false }: Props) {
         {paired && status && (
           <>
             {uploadProgress && (
-              <div className="rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2.5">
+              <div className="rounded-lg border border-blue-500/20 bg-blue-500/5 px-3 py-2.5">
                 <div className="mb-2 flex items-center justify-between gap-2 text-[11px]">
-                  <div className="flex items-center gap-1.5 text-sky-300">
+                  <div className="flex items-center gap-1.5 text-blue-300">
                     <UploadIcon className="h-3.5 w-3.5 animate-pulse" />
                     <span className="font-medium">Uploading</span>
                   </div>
@@ -301,7 +312,7 @@ export default function CloudPairingSection({ compact = false }: Props) {
                 </div>
                 <div className="h-1.5 overflow-hidden rounded-full bg-slate-900/60">
                   <div
-                    className="h-full rounded-full bg-sky-400 transition-[width] duration-300"
+                    className="h-full rounded-full bg-blue-400 transition-[width] duration-300"
                     style={{ width: `${uploadProgress.pct}%` }}
                   />
                 </div>

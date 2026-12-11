@@ -141,7 +141,8 @@ test("rows show their setting's tags and staged mark, and groups count the rows 
   assert.deepEqual([...dom.container.querySelectorAll("[role=group]")].map(item => item.textContent),
     ["Snapshot intervalAbout 2 min shorter than the car's Recent Clips retention"])
   assert.equal(dom.container.querySelector("mark")?.textContent, "Snap")
-  assert.equal(dom.container.querySelector("h3"), null, "no group titles")
+  assert.deepEqual([...dom.container.querySelectorAll("h3")].filter(heading => !heading.closest(".hidden")).map(heading => heading.textContent), ["Advanced"],
+    "only groups with a result show their title")
   assert.equal([...dom.container.querySelectorAll("button")].some(button => button.textContent?.includes("Advanced")), false)
   assert.ok(dom.container.textContent?.includes("A whole card"))
   assert.equal(counted, 2, "each drawn row counts as a result")
@@ -216,7 +217,8 @@ test("search shows the matching rows under their area's name, and / focuses it",
   await dom.settle()
   const results = dom.container.querySelector("[aria-label='Search results']")!
   assert.equal(results.querySelector("h2")?.textContent, "1 result")
-  assert.deepEqual([...results.querySelectorAll("h3")].filter(heading => !heading.classList.contains("hidden")).map(heading => heading.textContent), ["Integrations"])
+  assert.deepEqual([...results.querySelectorAll("h3")].filter(heading => !heading.closest(".hidden")).map(heading => heading.textContent), ["Integrations", "Community"],
+    "each result box keeps its group's title")
   assert.ok(results.textContent?.includes("Lock Chimes"))
   assert.equal(dom.container.querySelector("#settings-area-title"), null)
   assert.equal(dom.container.querySelector("nav [aria-current]"), null, "no area is marked open while searching")

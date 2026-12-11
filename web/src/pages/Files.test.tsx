@@ -95,12 +95,19 @@ test("failed deletion keeps the item selected and explains the failure", async (
     return Response.json({ entries: [entry("keep.wav", "/mutable/LockChime/keep.wav")] })
   }
   try {
-    await mount(async (container) => {
+    await mount(async (container, win) => {
       const selected = container.querySelector<HTMLInputElement>('[aria-label="Select keep.wav"]')!
       await act(async () => selected.click())
       await act(async () =>
         [...container.querySelectorAll("button")].find((b) => b.textContent === "Delete")!.click(),
       )
+      // The in-app confirm dialog is portalled into <body>.
+      const confirmButton = [...win.document.body.querySelectorAll("button")].find(
+        (b) => b.textContent === "Delete permanently",
+      )
+      assert.ok(confirmButton, "delete asks for confirmation in an app dialog")
+      await act(async () => (confirmButton as unknown as HTMLButtonElement).click())
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 20)))
       assert.ok(
         container.querySelector('[role="alert"]')?.textContent?.includes("Read-only filesystem"),
       )

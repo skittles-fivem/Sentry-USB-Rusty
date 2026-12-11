@@ -40,7 +40,7 @@ export function DrivesSummaryStrip({
   }
 
   return (
-    <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+    <div className="grid grid-cols-3 items-center gap-x-3 gap-y-2 sm:flex sm:flex-wrap sm:gap-x-5">
       <StatCell
         icon={<SpeedIcon className="h-3.5 w-3.5" />}
         label="Distance"

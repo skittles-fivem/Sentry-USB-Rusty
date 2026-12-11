@@ -207,7 +207,7 @@ function ChargeSessionDetail({ id }: { id: string | undefined }) {
       : null
 
   return (
-    <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
+    <div className="mx-auto w-full max-w-3xl">
       <Link
         to="/charging"
         className="mb-4 inline-flex items-center gap-1.5 text-sm text-slate-400 hover:text-slate-200"
@@ -232,7 +232,7 @@ function ChargeSessionDetail({ id }: { id: string | undefined }) {
         <div className="space-y-6">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <h1 className="text-2xl font-semibold text-slate-100">
+              <h1 className="text-2xl font-bold text-slate-100">
                 {formatDateTime(session.startMs)}
               </h1>
               <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-slate-500">

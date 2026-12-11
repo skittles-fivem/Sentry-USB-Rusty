@@ -1,6 +1,6 @@
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { CheckCircleIcon, DeleteIcon, ErrorIcon, HardDriveIcon, ProgressActivityIcon, ScheduleIcon } from "@/components/icons"
+import { CheckCircleIcon, ChevronRightIcon, DeleteIcon, ErrorIcon, HardDriveIcon, ProgressActivityIcon, ScheduleIcon } from "@/components/icons"
 import { Modal } from "@/components/ui/Modal"
 import type { ManagedStorageHealth } from "@/lib/api"
 import { responseError } from "@/lib/file-upload"
@@ -54,7 +54,9 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 ** unit).toFixed(unit ? 1 : 0)} ${["B", "KB", "MB", "GB"][unit]}`
 }
 function formatDate(unix: number) {
-  return unix ? new Date(unix * 1000).toLocaleString() : "Unknown date"
+  return unix
+    ? new Date(unix * 1000).toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })
+    : "Unknown date"
 }
 
 const tagClass = "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
@@ -482,7 +484,7 @@ export default function Snapshots() {
         ? "bg-amber-400"
         : "bg-emerald-400"
   return (
-    <div className="mx-auto max-w-5xl space-y-5">
+    <div className="space-y-5">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold text-slate-100">Snapshots</h1>
         <button
@@ -502,7 +504,7 @@ export default function Snapshots() {
           <div>
             <h2 className="flex items-center gap-2 font-medium text-slate-200">
               <HardDriveIcon className="h-4 w-4" />
-              {health?.message ?? "Storage managed automatically"}
+              {health?.message || "Storage managed automatically"}
             </h2>
             <p className="mt-1 text-sm text-slate-400">
               {snapshots.length} snapshots · {formatBytes(allocated)} allocated
@@ -532,8 +534,11 @@ export default function Snapshots() {
             {formatDate(oldest[oldest.length - 1].created_unix)}
           </p>
         )}
-        <details className="text-sm text-slate-400">
-          <summary className="cursor-pointer text-slate-300">How shared storage works</summary>
+        <details className="group text-sm text-slate-400">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 py-1 text-slate-300 [&::-webkit-details-marker]:hidden">
+            <ChevronRightIcon className="h-4 w-4 transition-transform group-open:rotate-90" />
+            How shared storage works
+          </summary>
           <p className="mt-2">
             Old snapshots are removed automatically when space is needed. Snapshots share blocks, so
             removing one may free very little. The estimate below applies to deleting that snapshot
@@ -551,7 +556,7 @@ export default function Snapshots() {
       )}
       <div className={`sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-3 py-2 backdrop-blur ${preview ? "border-red-400/30 bg-[#20151b]" : "border-transparent bg-[#0a1117]/95"}`}>
         <p id="snapshot-delete-preview" role="status" aria-live="polite" className={`text-sm ${preview ? "text-red-200" : "text-slate-400"}`}>
-          {preview ? `${preview.entries.length} ${preview.entries.length === 1 ? "snapshot" : "snapshots"} would be deleted${preview.estimate === null ? " · space estimate unavailable" : ` · ~${formatBytes(preview.estimate)} freed`}` : "Estimated space freed by deleting this and older"}
+          {preview ? `${preview.entries.length} ${preview.entries.length === 1 ? "snapshot" : "snapshots"} would be deleted${preview.estimate === null ? " · space estimate unavailable" : ` · ~${formatBytes(preview.estimate)} freed`}` : "Sizes show the space freed by deleting a snapshot and everything older"}
         </p>
         <SelectMenu label="Sort snapshots" value={sort} onChange={value => { setHoverPreview(null); setFocusPreview(null); setSort(value) }} align="end" options={[{ value: "oldest", label: "Oldest first" }, { value: "newest", label: "Newest first" }]} />
       </div>
@@ -588,7 +593,7 @@ export default function Snapshots() {
                     : `~${formatBytes(s.cumulative_reclaim_bytes)} for this + ${s.older_count} older`}
                 </p>
               </div>
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap gap-2 max-sm:w-full">
                 <button
                   className={buttonClass}
                   disabled={deleting}
@@ -601,7 +606,8 @@ export default function Snapshots() {
                   onClick={() => askDelete(s, false)}
                 >
                   <DeleteIcon className="h-4 w-4" />
-                  Delete only this
+                  <span className="sm:hidden">Delete</span>
+                  <span className="hidden sm:inline">Delete only this</span>
                 </button>
                 {s.older_count > 0 && (
                   <button
@@ -615,7 +621,8 @@ export default function Snapshots() {
                     onBlur={() => setFocusPreview(null)}
                     onClick={() => askDelete(s, true)}
                   >
-                    Delete through this date
+                    <span className="sm:hidden">Delete + older</span>
+                    <span className="hidden sm:inline">Delete through this date</span>
                   </button>
                 )}
               </div>

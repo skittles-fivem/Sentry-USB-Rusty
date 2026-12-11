@@ -42,7 +42,7 @@ export function KeepAwakeRows() {
     <>
       <SettingRow id="car-keep-awake-method" settingKey="_KEEP_AWAKE_METHOD" label="While archiving"
         below={errorFor("_KEEP_AWAKE_METHOD") && <RowError>{errorFor("_KEEP_AWAKE_METHOD")}</RowError>}>
-        <SelectMenu label="While archiving" value={current} options={METHOD_OPTIONS} align="end" disabled={!method.ready}
+        <SelectMenu size="row" label="While archiving" value={current} options={METHOD_OPTIONS} align="end" disabled={!method.ready}
           onChange={(next) => stageMany(methodPatch(next, draft))} />
       </SettingRow>
       {current === "teslafi" && (
@@ -66,7 +66,7 @@ export function KeepAwakeRows() {
             : current === "ble" && sentryCase.value === "3"
               ? <p role="note" className="text-xs text-amber-400">{CASE3_BLE_WARNING}</p>
               : undefined}>
-          <SelectMenu label="Sentry Mode" value={sentryCase.value} options={sentryCaseOptions(current)} align="end"
+          <SelectMenu size="row" label="Sentry Mode" value={sentryCase.value} options={sentryCaseOptions(current)} align="end"
             disabled={!sentryCase.ready} onChange={sentryCase.set} />
         </SettingRow>
       )}
@@ -91,7 +91,7 @@ export function WebAppKeepAwakeRow() {
           {mode === null && <RowButton onClick={() => void reloadPreferences()}>Retry</RowButton>}
         </div>
       )}>
-      <SelectMenu label="While using this web app" value={mode ?? ""} options={WEB_APP_OPTIONS} align="end"
+      <SelectMenu size="row" label="While using this web app" value={mode ?? ""} options={WEB_APP_OPTIONS} align="end"
         disabled={pending || mode === null} onChange={(next) => void updateMode(next)} />
     </SettingRow>
   )

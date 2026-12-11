@@ -1,4 +1,5 @@
 import { useState, useRef, useCallback } from "react"
+import { TabBar } from "@/components/ui/TabBar"
 import {
   BrushIcon,
   CloseIcon,
@@ -69,7 +70,7 @@ export default function Community() {
             <GroupIcon className="h-5 w-5 text-slate-500" />
           </div>
           <div>
-            <h1 className="text-xl font-semibold text-slate-100">Community</h1>
+            <h1 className="text-2xl font-bold text-slate-100">Community</h1>
             <p className="text-xs text-slate-500">Disabled</p>
           </div>
         </div>
@@ -124,7 +125,7 @@ export default function Community() {
           </div>
           <div>
             <h1
-              className="cursor-default select-none text-xl font-semibold text-slate-100"
+              className="cursor-default select-none text-2xl font-bold text-slate-100"
               onClick={handleHeadingClick}
             >{headingTitle}</h1>
             <p className="text-xs text-slate-500">{headingSubtitle}</p>
@@ -143,30 +144,16 @@ export default function Community() {
 
       {/* Toggle Switch — only visible when both features are enabled */}
       {mode === "both" && (
-        <div className="flex items-center gap-1 rounded-lg bg-white/[0.03] border border-white/10 p-1 w-fit">
-          <button
-            onClick={() => setView("wraps")}
-            className={`flex items-center gap-2 rounded-md px-4 py-2 text-sm font-medium transition-colors ${
-              view === "wraps"
-                ? "bg-blue-500/15 text-blue-400"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <BrushIcon className="h-4 w-4" />
-            Wraps
-          </button>
-          <button
-            onClick={() => setView("chimes")}
-            className={`flex items-center gap-2 rounded-md px-4 py-2 text-sm font-medium transition-colors ${
-              view === "chimes"
-                ? "bg-blue-500/15 text-blue-400"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <VolumeUpIcon className="h-4 w-4" />
-            Chimes
-          </button>
-        </div>
+        <TabBar
+          label="Community section"
+          className="w-fit"
+          tabs={["wraps", "chimes"] as const}
+          active={view}
+          onSelect={setView}
+          renderLabel={(t) => t === "wraps"
+            ? <><BrushIcon className="h-4 w-4" />Wraps</>
+            : <><VolumeUpIcon className="h-4 w-4" />Chimes</>}
+        />
       )}
 
       {/* Content */}

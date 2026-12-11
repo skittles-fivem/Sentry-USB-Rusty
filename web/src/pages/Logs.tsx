@@ -9,6 +9,8 @@ import {
   ReceiptLongIcon,
 } from "@/components/icons"
 import { boundLogWindow, type LogWindow } from "@/components/logs/logBuffer"
+import { TabBar } from "@/components/ui/TabBar"
+import { PAGE_ACTION_BUTTON } from "@/components/ui/PageHeader"
 import { cn } from "@/lib/utils"
 
 const logTabs = [
@@ -205,7 +207,7 @@ const levelColors: Record<LogLevel, { text: string; tag: string }> = {
   error:   { text: "text-red-400",    tag: "text-red-500"    },
   warning: { text: "text-amber-400",  tag: "text-amber-500"  },
   success: { text: "text-emerald-400", tag: "text-emerald-500" },
-  info:    { text: "text-blue-400",   tag: "text-blue-500"   },
+  info:    { text: "text-sky-400",    tag: "text-sky-500"   },
   debug:   { text: "text-slate-500",  tag: "text-slate-600"  },
   default: { text: "text-slate-300",  tag: "text-slate-500"  },
 }
@@ -214,7 +216,9 @@ function LogLine({ parsed }: { parsed: ParsedLine }) {
   const colors = levelColors[parsed.level]
 
   return (
-    <span className="block">
+    // On phones lines wrap; the hanging indent keeps continuation lines
+    // clear of the timestamp column ("HH:MM:SS  " is 10 characters).
+    <span className={cn("block", parsed.time && "max-sm:pl-[10ch] max-sm:-indent-[10ch]")}>
       {parsed.time && (
         <span className="text-slate-500 select-none">{parsed.time}  </span>
       )}
@@ -337,9 +341,10 @@ export default function Logs() {
     setSearchParams(next, { replace: true })
   }
 
-  // Format archiveloop and setup logs (same timestamp format).
-  // Diagnostics is a structured system-info dump — keep it raw.
-  const shouldFormat = activeTab === "archiveloop" || activeTab === "setup"
+  // Format archiveloop, setup and Bluetooth logs (same timestamp format;
+  // lines without one render as they are). Diagnostics is a structured
+  // system-info dump — keep it raw.
+  const shouldFormat = activeTab === "archiveloop" || activeTab === "setup" || activeTab === "bluetooth"
 
   // With flex-direction: column-reverse, scrollTop is 0 at the bottom
   // and becomes negative as you scroll up.
@@ -560,7 +565,7 @@ export default function Logs() {
             <button
               onClick={handleRefreshDiagnostics}
               disabled={loading || capturingDiagnostics}
-              className="glass-card glass-card-hover flex items-center gap-1.5 px-3 py-1.5 text-sm text-slate-400 transition-colors hover:text-slate-200 disabled:opacity-50"
+              className={PAGE_ACTION_BUTTON}
             >
               <CachedIcon
                 className={cn("h-4 w-4", loading && "animate-spin")}
@@ -578,7 +583,7 @@ export default function Logs() {
                 ? "Downloads a comprehensive BLE diagnostic bundle: full journal, sysfs LE params, hciconfig, rfkill, pairing state, dmesg, and the full per-minute history file."
                 : undefined
             }
-            className="glass-card glass-card-hover flex items-center gap-1.5 px-3 py-1.5 text-sm text-slate-400 transition-colors hover:text-slate-200 disabled:opacity-50"
+            className={PAGE_ACTION_BUTTON}
           >
             {capturingDiagnostics ? <ProgressActivityIcon className="h-4 w-4 animate-spin" /> : <DownloadIcon className="h-4 w-4" />}
             {capturingDiagnostics ? "Capturing…" : activeTab === "diagnostics" ? "Capture & download" : activeTab === "bluetooth" ? "Download bundle" : "Download"}
@@ -595,30 +600,20 @@ export default function Logs() {
       )}
 
       {/* Tab bar */}
-      <div className="flex flex-wrap gap-1" role="tablist" aria-label="Log source">
-        {logTabs.map((tab) => (
-          <button
-            key={tab.id}
-            role="tab"
-            aria-selected={activeTab === tab.id}
-            onClick={() => setActiveTab(tab.id)}
-            className={cn(
-              "rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
-              activeTab === tab.id
-                ? "bg-blue-500/15 text-blue-400"
-                : "text-slate-500 hover:bg-white/5 hover:text-slate-300"
-            )}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
+      <TabBar
+        label="Log source"
+        tabs={logTabs.map((tab) => tab.id)}
+        active={activeTab}
+        onSelect={setActiveTab}
+        renderLabel={(id) => logTabs.find((tab) => tab.id === id)!.label}
+        scrollable
+      />
 
       <div className="flex flex-wrap items-center gap-2">
-        {activeTab !== "diagnostics" && <button className="rounded-lg border border-white/10 px-3 py-2 text-sm text-slate-200" aria-pressed={live} onClick={() => { if (live) pauseLive(); else resumeLive() }}>{live ? "Pause live" : "Resume live"}</button>}
-        <input aria-label="Search log entries" placeholder="Search loaded entries" value={search} onChange={e => setSearch(e.target.value)} className="min-w-40 flex-1 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-slate-200" />
+        {activeTab !== "diagnostics" && <button className="min-h-10 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm text-slate-200 hover:bg-white/10" aria-pressed={live} onClick={() => { if (live) pauseLive(); else resumeLive() }}>{live ? "Pause live" : "Resume live"}</button>}
+        <input aria-label="Search log entries" placeholder="Search loaded entries" value={search} onChange={e => setSearch(e.target.value)} className="min-h-10 min-w-40 flex-1 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm text-slate-200 outline-none focus:border-blue-500/50" />
         <SelectMenu label="Log level" value={level} onChange={setLevel} align="end" options={[{ value: "all", label: "All levels" }, { value: "error", label: "Errors" }, { value: "warning", label: "Warnings" }, { value: "success", label: "Success" }, { value: "info", label: "Info" }]} />
-        {before !== null && <button disabled={loadingOlder} onClick={() => void loadOlder()} className="rounded-lg border border-white/10 px-3 py-2 text-sm text-slate-200 disabled:opacity-50">{loadingOlder ? "Loading…" : "Load older"}</button>}
+        {before !== null && <button disabled={loadingOlder} onClick={() => void loadOlder()} className="min-h-10 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm text-slate-200 hover:bg-white/10 disabled:opacity-50">{loadingOlder ? "Loading…" : "Load older"}</button>}
       </div>
       {error && <p role="alert" className="text-sm text-amber-300">{error}</p>}
       <p className="text-xs text-slate-400">{live && activeTab !== "diagnostics" ? "Live" : "Paused"} · Up to 2,000 loaded lines · Download includes the unfiltered log tail</p>
@@ -627,7 +622,7 @@ export default function Logs() {
         <pre
           ref={preRef}
           onScroll={handleScroll}
-          className="flex h-full flex-col-reverse overflow-auto p-4 font-mono text-xs leading-relaxed text-slate-300"
+          className="flex h-full flex-col-reverse overflow-auto p-4 font-mono text-xs leading-relaxed text-slate-300 max-sm:whitespace-pre-wrap max-sm:break-words"
         >
           <div>
             {loading && !content ? (

@@ -54,7 +54,7 @@ export default function ClipsPanel({
   return (
     <section
       aria-label="Clips"
-      className="absolute left-2 top-2 z-30 flex max-h-[calc(100%-1rem)] w-60 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-xl border border-white/10 bg-slate-950/85 shadow-2xl backdrop-blur-md"
+      className="absolute left-2 top-2 z-30 flex max-h-[calc(100%-1rem)] w-60 max-w-[calc(100%-1rem)] max-md:bottom-2 max-md:right-2 max-md:w-auto flex-col overflow-hidden rounded-xl border border-white/10 bg-slate-950/85 shadow-2xl backdrop-blur-md"
     >
       <div className="flex items-center gap-1.5 px-2.5 pb-1.5 pt-2">
         <MovieIcon className="h-4 w-4 text-blue-400" aria-hidden="true" />

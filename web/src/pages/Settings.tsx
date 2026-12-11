@@ -175,7 +175,7 @@ export default function Settings() {
           </div>
         ) : (
           <div>
-            <h1 className="mb-3 text-xl font-semibold tracking-[-0.01em] text-slate-100">Settings</h1>
+            <h1 className="mb-3 text-2xl font-bold text-slate-100">Settings</h1>
             {nav}
           </div>
         )}

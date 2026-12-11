@@ -1,7 +1,5 @@
 import { useEffect, useState } from "react"
-import { useNavigate } from "react-router-dom"
 import {
-  ArrowBackIcon,
   BoltIcon,
   CalendarMonthIcon,
   ChevronLeftIcon,
@@ -11,6 +9,7 @@ import {
 } from "@/components/icons"
 import { api } from "@/lib/api"
 import type { FSDAnalytics as FSDAnalyticsData } from "@/lib/api"
+import { PageHeader } from "@/components/ui/PageHeader"
 import { cn } from "@/lib/utils"
 import RadialProgress from "@/components/charts/RadialProgress"
 import BarChart from "@/components/charts/BarChart"
@@ -75,14 +74,13 @@ function normalizeFsdAnalytics(raw: any): FSDAnalyticsData | null {
 // fallback for analytics JSON cached by older backends.
 const gradeConfig: Record<string, { color: string; bgClass: string; ringColor: string }> = {
   Great: { color: "text-emerald-400", bgClass: "border-emerald-500/20 bg-emerald-500/5", ringColor: "#34d399" },
-  Good: { color: "text-blue-400", bgClass: "border-blue-500/20 bg-blue-500/5", ringColor: "#60a5fa" },
+  Good: { color: "text-sky-400", bgClass: "border-sky-500/20 bg-sky-500/5", ringColor: "#38bdf8" },
   Okay: { color: "text-amber-400", bgClass: "border-amber-500/20 bg-amber-500/5", ringColor: "#fbbf24" },
   Bad: { color: "text-red-400", bgClass: "border-red-500/20 bg-red-500/5", ringColor: "#f87171" },
   "Needs Improvement": { color: "text-amber-400", bgClass: "border-amber-500/20 bg-amber-500/5", ringColor: "#fbbf24" },
 }
 
 export default function FSDAnalytics() {
-  const navigate = useNavigate()
   const [data, setData] = useState<FSDAnalyticsData | null>(null)
   const [period, setPeriod] = useState<Period>("week")
   const [loading, setLoading] = useState(true)
@@ -128,7 +126,7 @@ export default function FSDAnalytics() {
 
   if (loading) {
     return (
-      <div className="space-y-4 p-4 sm:p-6">
+      <div className="space-y-4">
         <div className="flex items-center gap-3">
           <div className="h-8 w-8 animate-pulse rounded-lg bg-white/5" />
           <div className="h-6 w-40 animate-pulse rounded bg-white/5" />
@@ -194,7 +192,7 @@ export default function FSDAnalytics() {
       return {
         label,
         value: Math.round(avg),
-        color: avg >= 90 ? "#34d399" : avg >= 60 ? "#60a5fa" : "#fbbf24",
+        color: avg >= 90 ? "#34d399" : avg >= 60 ? "#38bdf8" : "#fbbf24",
         subLabel: totalDisengagements > 0 ? `${totalDisengagements}` : undefined,
       }
     })
@@ -212,7 +210,7 @@ export default function FSDAnalytics() {
       return {
         label: `${day.dayName ?? ""} ${parseInt(d) || ""}`.trim(),
         value: Math.round(pct),
-        color: pct >= 90 ? "#34d399" : pct >= 60 ? "#60a5fa" : "#fbbf24",
+        color: pct >= 90 ? "#34d399" : pct >= 60 ? "#38bdf8" : "#fbbf24",
         subLabel: dis > 0 ? `${dis}` : undefined,
       }
     })
@@ -225,7 +223,7 @@ export default function FSDAnalytics() {
       return {
         label: day.dayName ?? "",
         value: Math.round(pct),
-        color: pct >= 90 ? "#34d399" : pct >= 60 ? "#60a5fa" : "#fbbf24",
+        color: pct >= 90 ? "#34d399" : pct >= 60 ? "#38bdf8" : "#fbbf24",
         subLabel: dis > 0 ? `${dis}` : undefined,
       }
     })
@@ -244,27 +242,19 @@ export default function FSDAnalytics() {
   const bestDayPct = data.best_day_percent ?? 0
 
   return (
-    <div className="space-y-4 p-4 sm:p-6">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <button onClick={() => navigate("/drives")} className="rounded-lg border border-white/10 bg-white/5 p-2 text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-200">
-            <ArrowBackIcon className="h-4 w-4" />
-          </button>
-          <div>
-            <h1 className="text-lg font-semibold text-slate-100">FSD Analytics</h1>
-            <p className="text-xs text-slate-500">
-              {period === "day" ? "Today" : period === "week" ? `${data.period_start} — Today` : "All Time"}
-            </p>
-          </div>
-        </div>
+    <div className="space-y-4">
+      <PageHeader
+        title="FSD Analytics"
+        subtitle={period === "day" ? "Today" : period === "week" ? `${fmtPeriodStart(data.period_start)} – today` : "All time"}
+        back={{ to: "/drives", label: "Back to drives" }}
+        actions={
         <div className="flex items-center gap-1 rounded-full border border-white/10 bg-white/5 p-0.5">
           {(["day", "week", "all"] as Period[]).map((p) => (
             <button
               key={p}
               onClick={() => { if (p !== period) setLoading(true); setPeriod(p); setSelectedMonth(null) }}
               className={cn(
-                "rounded-full px-3 py-1 text-xs font-medium transition-colors",
+                "whitespace-nowrap rounded-full px-3 py-1 text-xs font-medium transition-colors",
                 period === p ? "bg-white/10 text-slate-100" : "text-slate-500 hover:text-slate-300"
               )}
             >
@@ -272,7 +262,8 @@ export default function FSDAnalytics() {
             </button>
           ))}
         </div>
-      </div>
+        }
+      />
 
       {data.total_drives === 0 ? (
         // No drives logged in this period — the backend still grades the
@@ -325,13 +316,13 @@ export default function FSDAnalytics() {
           icon={BoltIcon}
           label="Today"
           value={`${Math.round(todayPct)}%`}
-          color={todayPct >= 90 ? "emerald" : todayPct >= 60 ? "blue" : "amber"}
+          color={todayPct >= 90 ? "emerald" : todayPct >= 60 ? "sky" : "amber"}
         />
         <StatCard
           icon={TrendingUpIcon}
           label={period === "day" ? "Day" : period === "week" ? "Week" : "All Time"}
           value={`${Math.round(fsdPct)}%`}
-          color={fsdPct >= 90 ? "emerald" : fsdPct >= 60 ? "blue" : "amber"}
+          color={fsdPct >= 90 ? "emerald" : fsdPct >= 60 ? "sky" : "amber"}
         />
         <StatCard
           icon={CalendarMonthIcon}
@@ -375,7 +366,7 @@ export default function FSDAnalytics() {
           />
           <div className="mt-2 flex items-center gap-4 text-[10px] text-slate-500">
             <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-emerald-400" /> 90%+</span>
-            <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-blue-400" /> 60%+</span>
+            <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-sky-400" /> 60%+</span>
             <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-amber-400" /> &lt;60%</span>
             {barData.some((d) => d.subLabel) && (
               <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-red-400" /> disengagements</span>
@@ -445,6 +436,7 @@ function StatCard({
   const colorMap: Record<string, string> = {
     emerald: "text-emerald-400",
     blue: "text-blue-400",
+    sky: "text-sky-400",
     amber: "text-amber-400",
     red: "text-red-400",
   }
@@ -458,4 +450,11 @@ function StatCard({
       {sub && <p className="text-[10px] text-slate-500">{sub}</p>}
     </div>
   )
+}
+
+/** "2026-12-04" (or a full ISO timestamp) -> "Dec 4". */
+function fmtPeriodStart(raw: string): string {
+  if (!raw) return ""
+  const d = new Date(raw.length === 10 ? `${raw}T00:00` : raw)
+  return Number.isNaN(d.getTime()) ? raw : d.toLocaleDateString(undefined, { month: "short", day: "numeric" })
 }

@@ -5,7 +5,6 @@ import { Callout, RowButton, SettingRow } from "@/components/settings/rows/Setti
 import { LiveDot, Pill } from "@/components/ui/Pill"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
 import { useAwayMode, type AwayModeKind } from "@/hooks/useAwayMode"
-import { cn } from "@/lib/utils"
 import { fieldClass } from "./fieldStyles"
 
 const AWAY_PRESETS = [
@@ -22,15 +21,6 @@ const MODE_OPTIONS: { value: AwayModeKind; label: string }[] = [
 
 /** Where Automatic mode's home area is edited: the Car area's home location row. */
 export const HOME_LOCATION_LINK = "/settings?area=car&row=car-home-location"
-
-function choiceClass(active: boolean) {
-  return cn(
-    "rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors",
-    active
-      ? "border-blue-500/40 bg-blue-500/10 text-blue-400"
-      : "border-white/5 bg-white/[0.02] text-slate-400 hover:bg-white/[0.05]",
-  )
-}
 
 function formatRemaining(sec: number) {
   const h = Math.floor(sec / 3600)
@@ -76,7 +66,7 @@ export function AwayModeRows() {
   if (!apConfigured) {
     return (
       <SettingRow id="away-mode">
-        <p className="t-xs">Turn on the WiFi access point first</p>
+        <p className="t-xs">Turn on the Wi-Fi access point first</p>
       </SettingRow>
     )
   }
@@ -195,7 +185,7 @@ export function AwayModeRows() {
               {confirmOpen && (
                 <Callout tone="amber" title="You may lose connection to this page">
                   <p>
-                    Enabling Away Mode will start the WiFi hotspot and disconnect from your home network.
+                    Enabling Away Mode will start the Wi-Fi hotspot and disconnect from your home network.
                     {status.ap_ssid && <> To continue using the web UI, connect your device to <b className="font-medium">"{status.ap_ssid}"</b></>}
                     {status.ap_ip && <> and navigate to <b className="font-medium">http://{status.ap_ip}</b></>}
                     .
@@ -208,14 +198,15 @@ export function AwayModeRows() {
               )}
             </div>
           )}>
-          {AWAY_PRESETS.map((preset) => (
-            <button key={preset.value} type="button" aria-pressed={!useCustom && selectedDuration === preset.value}
-              className={choiceClass(!useCustom && selectedDuration === preset.value)}
-              onClick={() => { setSelectedDuration(preset.value); setUseCustom(false) }}>
-              {preset.label}
-            </button>
-          ))}
-          <button type="button" aria-pressed={useCustom} className={choiceClass(useCustom)} onClick={() => setUseCustom(true)}>Custom</button>
+          <RowSegmented
+            label="Turn on for"
+            value={useCustom ? "custom" : String(selectedDuration)}
+            options={[...AWAY_PRESETS.map((preset) => ({ value: String(preset.value), label: preset.label })), { value: "custom", label: "Custom" }]}
+            onChange={(next) => {
+              if (next === "custom") setUseCustom(true)
+              else { setSelectedDuration(Number(next)); setUseCustom(false) }
+            }}
+          />
           <RowButton kind="primary" onClick={() => setConfirmOpen(true)}
             disabled={enabling || status.ap_starting || (useCustom && customTotal() <= 0)}>
             {enabling || status.ap_starting ? "Starting..." : "Enable"}
@@ -229,8 +220,8 @@ export function AwayModeRows() {
             ? "Connect to this network to reach the UI from inside the car."
             : "Bringing up the access point…"
           : mode === "auto"
-            ? "While you’re away, the Pi broadcasts its own WiFi network. The SSID and IP to join will appear here."
-            : "Once Away Mode is on, the Pi broadcasts its own WiFi network. The SSID and IP to join will appear here."}>
+            ? "While you’re away, the Pi broadcasts its own Wi-Fi network. The SSID and IP to join will appear here."
+            : "Once Away Mode is on, the Pi broadcasts its own Wi-Fi network. The SSID and IP to join will appear here."}>
         {apUp && (status.ap_ssid || status.ap_ip) && (
           <span className="flex flex-col items-end text-xs">
             {status.ap_ssid && <span className="font-medium text-slate-200">{status.ap_ssid}</span>}

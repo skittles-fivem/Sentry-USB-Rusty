@@ -109,7 +109,8 @@ export function MobileNav({ open, onClose }: MobileNavProps) {
           </div>
           <button
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-white/5 hover:text-slate-300"
+            aria-label="Close menu"
+            className="rounded-lg p-2 text-slate-500 hover:bg-white/5 hover:text-slate-300"
           >
             <CloseIcon className="h-5 w-5" />
           </button>
@@ -135,9 +136,6 @@ export function MobileNav({ open, onClose }: MobileNavProps) {
               >
                 <span className="relative shrink-0">
                   <item.icon className="h-5 w-5" />
-                  {showBadge && (
-                    <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-amber-400" />
-                  )}
                 </span>
                 <span className="flex flex-1 items-center justify-between">
                   {item.label}
@@ -225,7 +223,7 @@ export function MobileNav({ open, onClose }: MobileNavProps) {
         {authRequired && (
           <button
             onClick={() => { logout(); onClose() }}
-            className="mx-2 mb-4 flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-slate-600 transition-colors hover:bg-white/5 hover:text-slate-400"
+            className="mx-2 mb-4 flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-slate-400 transition-colors hover:bg-white/5 hover:text-slate-200"
           >
             <LogoutIcon className="h-3.5 w-3.5" />
             <span>Logout</span>
