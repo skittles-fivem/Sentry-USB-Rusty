@@ -17,7 +17,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # A GitHub wiki has no git repository until its first page is made on
+      # the website, so a fork that never set one up would fail here. Skip
+      # (with a note) instead.
+      - name: Check the wiki exists
+        id: wiki
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+              ls-remote "https://github.com/${{ github.repository }}.wiki.git" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::This repository's wiki has not been created yet (make its first page on GitHub to turn on syncing); skipping."
+          fi
+
       - name: Push wiki/ to GitHub wiki
+        if: steps.wiki.outputs.exists == 'true'
         uses: Andrew-Chen-Wang/github-wiki-action@1bbb4280446f9630e8e21a18012cbacf3b0f992e # v5
         with:
           path: wiki/
