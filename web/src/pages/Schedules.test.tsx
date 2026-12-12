@@ -102,6 +102,30 @@ test("a sleeping car offers to wake, then lists and toggles schedules", async ()
   }
 })
 
+test("a car schedule change sends the page's list version; a stale page reloads and says why (Q106)", async () => {
+  const sync = { ver: 12, n: 3, shared: false, tz: null, tzUnknown: false, sentMs: null,
+    carRead: { state: "ok", okMs: 1, unaddressable: 0 }, items: {}, unconfirmed: null, origin: "pi", atMs: 1, paired: false }
+  const page = await mount(call => {
+    if (call.path === "/api/schedules") return Response.json({ ...SCHEDULES, sync })
+    if (call.method === "POST" && call.path === "/api/schedules/charge") {
+      return Response.json({ error: "changed", changed: true, ver: 13 }, { status: 409 })
+    }
+    if (call.method === "DELETE") return Response.json({ error: "Car schedules can be changed only in Park", notInPark: true }, { status: 409 })
+    return undefined
+  })
+  try {
+    const loads = () => page.calls.filter(c => c.path === "/api/schedules").length
+    const before = loads()
+    await act(async () => page.container.querySelector<HTMLInputElement>('[aria-label="Charge enabled"]')!.click())
+    const post = page.calls.find(c => c.method === "POST")
+    assert.deepEqual(post?.body, { ...SCHEDULES.charge[0], enabled: false, ver: 12 })
+    assert.match(page.container.textContent ?? "", /changed on the Pi or in the car since the page loaded/)
+    assert.ok(loads() > before, "the list is reloaded")
+  } finally {
+    await page.cleanup()
+  }
+})
+
 test("Bluetooth not ready points to pairing in Settings", async () => {
   const page = await mount(call => call.path.startsWith("/api/schedules")
     ? Response.json({ error: "Bluetooth isn't paired." }, { status: 409 }) : undefined)
@@ -567,7 +591,13 @@ test("the sync chip, origin badges, needs fixing and a test from Sentry Mate sho
     ...WINTER,
     status: { ...WINTER.status, state: "heating", heating: true, heatingMethod: "climate", test: true, testFrom: "sentry-mate", testEndsInSecs: 1500, lastAction: "released" },
   }
-  const battery = { ...BATTERY, items: [{ ...BATTERY.items[0], needsFixing: true }] }
+  const battery = {
+    ...BATTERY,
+    items: [
+      { ...BATTERY.items[0], needsFixing: true },
+      { ...BATTERY.items[0], schedule: { ...BATTERY.items[0].schedule, id: 1700000001, name: "Extra" }, overLimit: true },
+    ],
+  }
   const page = await mount(call => {
     if (call.path === "/api/carlink/sched") return Response.json(sync)
     if (call.path.includes("/api/winter-precondition")) return Response.json(winter)
@@ -585,6 +615,7 @@ test("the sync chip, origin badges, needs fixing and a test from Sentry Mate sho
     assert.match(text, /Changed in the car or Tesla app · 2 min ago/)
     assert.match(text, /Set from Sentry Mate · 30 s ago/)
     assert.match(text, /Needs fixing/)
+    assert.match(text, /Over the limit of \d+: delete another schedule/)
     assert.match(text, /Test \(from Sentry Mate\) · ends in 25 min at the latest/)
     assert.match(text, /Climate was left on because the car is not in Park/)
   } finally {

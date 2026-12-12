@@ -1276,7 +1276,7 @@ static ROWS: &[Row] = &[
     row!("sched-delete", Schedules, 1, IfAsleep, 75, [], PS, NO_ARGS, sched_delete, SchedDelete),
     row!("warmup-set", Schedules, 1, None, 25, [], PS, NO_ARGS, warmup_set, WarmupSet),
     row!("warmup-test-start", Comfort, 0, IfAsleep, 75, ["warmup_state"], PS, NO_ARGS, none),
-    row!("warmup-test-stop", Comfort, 0, IfAsleep, 40, ["warmup_state"], PS, NO_ARGS, none),
+    row!("warmup-test-stop", Comfort, 0, NoneAlreadyIfAsleep, 40, ["warmup_state"], PS, NO_ARGS, none),
     row!("ping", System, 0, NotApplicable, 25, [], P1, NO_ARGS, none),
     row!("cancel", System, 0, NotApplicable, 25, [], P1, &[o("ids"), o("all")], cancel),
     row!("log-sync", System, 0, NotApplicable, 25, [], P1, &[a("from_n")], log_sync),

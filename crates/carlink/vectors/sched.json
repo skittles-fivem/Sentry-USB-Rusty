@@ -1,5 +1,5 @@
 {
-  "about": "sched_message: the S.2 schema of a sched payload (after D.1); any invalid item drops the whole message. days_active: whether a window is active at a weekday (0 = Sunday) and minute in the item's zone; the day bit names the day the window starts, start is inside, end is not. days_to_protocol: the protocol's days_of_week. f_from_dc / dc_from_f: round half away from zero (JS: Math.sign(x) * Math.round(Math.abs(x))). micro_degrees: the car's f32 (given by its bits) widened to f64, x 1e6, rounded half away. latlon_equal: within 20 micro-degrees (inclusive). mirror: SM's S.4 action. car_name: the Pi's normalisation of a car schedule name (S.2): Cc, Cf, U+2028, U+2029 removed, cut to 40, null (no name key) when nothing or only White_Space is left.",
+  "about": "sched_message: the S.2 schema of a sched payload (after D.1); any invalid item drops the whole message (the Pi leaves its own invalid items out and counts them in pi_invalid). days_active: whether a window is active at a weekday (0 = Sunday) and minute in the item's zone; the day bit names the day the window starts, start is inside, end is not. days_to_protocol: the protocol's days_of_week. f_from_dc / dc_from_f: round half away from zero (JS: Math.sign(x) * Math.round(Math.abs(x))). micro_degrees: the car's f32 (given by its bits) widened to f64, x 1e6, rounded half away. latlon_equal: within 20 micro-degrees (inclusive). mirror: SM's S.4 action. car_name: the Pi's normalisation of a car schedule name (S.2): Cc, Cf, U+2028, U+2029 removed, cut to 40, null (no name key) when nothing or only White_Space is left.",
   "cases": [
     {
       "in": {
@@ -87,6 +87,74 @@
         "field": "car_read.unaddressable",
         "result": "refused",
         "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_invalid\":2,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "pi_invalid 2 (Pi schedules left out of items)",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_invalid\":null,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "pi_invalid null is absent",
+      "op": "sched_message",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_invalid\":0,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "pi_invalid 0 (must be absent)",
+      "op": "sched_message",
+      "out": {
+        "field": "pi_invalid",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_invalid\":-1,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "pi_invalid negative",
+      "op": "sched_message",
+      "out": {
+        "field": "pi_invalid",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":{\"ok_ms\":1765386400000,\"state\":\"asleep\"},\"items\":[{\"at_ms\":1765380000000,\"days\":62,\"enabled\":true,\"end\":360,\"id\":\"ch-1765300000\",\"lat\":37774899,\"lon\":-122419403,\"name\":\"Home\",\"one_time\":false,\"origin\":\"car\",\"start\":120,\"type\":\"charge\",\"ver\":410},{\"at_ms\":1765381000000,\"days\":1,\"enabled\":false,\"end\":300,\"id\":\"ch-18446744073709551615\",\"lat\":-33868800,\"lon\":151209300,\"one_time\":true,\"origin\":\"app\",\"type\":\"charge\",\"ver\":411},{\"at_ms\":1765370000000,\"days\":62,\"enabled\":true,\"id\":\"pc-1765300500\",\"lat\":37774899,\"lon\":-122419403,\"one_time\":false,\"origin\":\"sm\",\"precondition_time\":450,\"type\":\"precond\",\"ver\":398},{\"at_ms\":1765000000000,\"enabled\":false,\"id\":\"ld\",\"minutes\":420,\"off_peak\":\"off\",\"off_peak_end\":360,\"origin\":\"car\",\"precond\":\"off\",\"type\":\"legacy_departure\",\"ver\":12},{\"at_ms\":1765375000000,\"days\":127,\"enabled\":true,\"id\":\"bh-1765380000\",\"max_minutes\":60,\"name\":\"Night\",\"one_time\":false,\"origin\":\"pi\",\"start\":1380,\"start_below_dc\":0,\"target_dc\":100,\"times\":{\"sat\":420,\"sun\":420},\"type\":\"battery_heat\",\"ver\":405},{\"at_ms\":1765389990000,\"days\":127,\"end\":420,\"high_dc\":50,\"how\":\"manual\",\"id\":\"wu\",\"low_dc\":-50,\"mode\":\"range\",\"on\":true,\"origin\":\"pi\",\"start\":240,\"target_dc\":156,\"type\":\"warmup\",\"ver\":412}],\"n\":231,\"origin\":\"car\",\"pi_invalid\":\"2\",\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":true,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "pi_invalid not an integer",
+      "op": "sched_message",
+      "out": {
+        "field": "pi_invalid",
+        "result": "refused",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"at_ms\":1765389990000,\"car\":\"c1\",\"car_read\":null,\"items\":[],\"n\":231,\"origin\":\"car\",\"pi_invalid\":1,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"shared\":false,\"tz\":\"Europe/Amsterdam\",\"v\":1,\"ver\":412,\"vin_h\":\"79f68468e28241b9\"}"
+      },
+      "name": "sharing off with pi_invalid",
+      "op": "sched_message",
+      "out": {
+        "field": "pi_invalid",
+        "result": "refused",
+        "why": "present_while_not_shared"
       }
     },
     {
@@ -3582,7 +3650,7 @@
       }
     }
   ],
-  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "contract": "docs/car-control.md v1.3 2026-12-11",
   "file": "sched.json",
   "fixtures": {},
   "sections": "S.2 to S.4, B.1a"

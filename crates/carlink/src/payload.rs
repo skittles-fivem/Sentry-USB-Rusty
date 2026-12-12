@@ -684,6 +684,9 @@ pub struct WarmupLive {
     pub pack_max_dc: Option<i32>,
     pub in_window: bool,
     pub plugged_in: Option<bool>,
+    /// S.5 v1.3 (Q111): a Stop holds automatic heating back until the next
+    /// window. Sent only while true (absent, or `false`/`null`, otherwise).
+    pub held: bool,
     pub since_ms: u64,
     pub age_ms: Option<u64>,
 }
@@ -879,6 +882,9 @@ impl Status {
             if let Some(p) = w.plugged_in {
                 wo.push_bool("plugged_in", p);
             }
+            if w.held {
+                wo.push_bool("held", true);
+            }
             wo.push_u64("since_ms", w.since_ms);
             if let Some(a) = w.age_ms {
                 wo.push_u64("age_ms", a);
@@ -947,6 +953,7 @@ impl Status {
                     pack_max_dc: dc("pack_max_dc")?,
                     in_window: w.bool("in_window")?,
                     plugged_in: w.opt_bool("plugged_in")?,
+                    held: w.opt_bool("held")?.unwrap_or(false),
                     since_ms: w.u64("since_ms")?,
                     age_ms: w.opt_u64("age_ms")?,
                 })
@@ -1841,6 +1848,10 @@ pub struct Sched {
     pub tz: String,
     pub car_read: Option<CarRead>,
     pub items: Vec<SchedItem>,
+    /// S.2 v1.3 (Q108): how many of the Pi's own battery-heat schedules fail
+    /// S.3 and were left out of `items`. 0 is sent as absent; it must be 0
+    /// while not shared.
+    pub pi_invalid: u64,
 }
 
 /// S.2 `tz`: `^[A-Za-z0-9_+/-]{1,64}$`.
@@ -1874,8 +1885,8 @@ impl Sched {
             }
         }
         if !self.shared {
-            if !self.items.is_empty() || self.car_read.is_some() {
-                return Err(Rule("shared:false carries no items and no car_read"));
+            if !self.items.is_empty() || self.car_read.is_some() || self.pi_invalid > 0 {
+                return Err(Rule("shared:false carries no items, no car_read and no pi_invalid"));
             }
             return Ok(());
         }
@@ -1923,6 +1934,9 @@ impl Sched {
         o.push_u64("at_ms", self.at_ms);
         o.push_bool("shared", self.shared);
         o.push_str("tz", &self.tz);
+        if self.pi_invalid > 0 {
+            o.push_u64("pi_invalid", self.pi_invalid);
+        }
         if let Some(cr) = &self.car_read {
             let mut c = Obj::new();
             c.push_str("state", cr.state.as_str());
@@ -2006,6 +2020,7 @@ impl Sched {
             tz: f.str("tz")?.to_string(),
             car_read,
             items,
+            pi_invalid: f.opt_u64("pi_invalid")?.unwrap_or(0),
         };
         s.validate()?;
         Ok(s)
@@ -2238,6 +2253,7 @@ mod tests {
                 pack_max_dc: Some(-40),
                 in_window: true,
                 plugged_in: Some(true),
+                held: false,
                 since_ms: 1_765_389_000_000,
                 age_ms: Some(12_000),
             }),
@@ -2265,6 +2281,14 @@ mod tests {
         // Explicit nulls from another sender are accepted as absent.
         let with_null = String::from_utf8(b2).unwrap().replace("\"vehicle\":{", "\"vehicle\":{\"gear\":null,");
         assert_eq!(Status::from_bytes(with_null.as_bytes()).unwrap(), s2);
+        // S.5 v1.3 (Q111): `held` is sent only while true.
+        assert!(!String::from_utf8(b.clone()).unwrap().contains("\"held\""));
+        let mut s3 = s.clone();
+        s3.warmup.as_mut().unwrap().held = true;
+        let b3 = s3.to_bytes().unwrap();
+        assert!(String::from_utf8(b3.clone()).unwrap().contains("\"held\":true"));
+        assert_eq!(Status::from_bytes(&b3).unwrap(), s3);
+        crate::schema::check_status(&s3.to_obj().unwrap()).unwrap();
     }
 
     #[test]
@@ -2374,6 +2398,7 @@ mod tests {
                 }),
                 it("wu", 412, Origin::Pi, warmup(-50, 50)),
             ],
+            pi_invalid: 0,
         }
     }
 
@@ -2413,6 +2438,16 @@ mod tests {
         assert!(off.to_bytes().is_ok());
         let off_items = Sched { shared: false, car_read: None, ..s.clone() };
         assert!(off_items.to_bytes().is_err());
+
+        // pi_invalid (v1.3, Q108): absent when 0, sent and read back when set,
+        // never while not shared.
+        assert!(!String::from_utf8(b.clone()).unwrap().contains("pi_invalid"));
+        let hidden = Sched { pi_invalid: 2, ..s.clone() };
+        let hb = hidden.to_bytes().unwrap();
+        assert!(String::from_utf8(hb.clone()).unwrap().contains("\"pi_invalid\":2"));
+        assert_eq!(Sched::from_bytes(&hb).unwrap(), hidden);
+        let off_hidden = Sched { shared: false, car_read: None, items: vec![], pi_invalid: 1, ..s.clone() };
+        assert!(off_hidden.to_bytes().is_err());
 
         let mut gap = s.clone();
         gap.items[4].body = warmup(-50, -24);

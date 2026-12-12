@@ -1944,7 +1944,7 @@
       }
     }
   ],
-  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "contract": "docs/car-control.md v1.3 2026-12-11",
   "file": "checks.json",
   "fixtures": {
     "keys": {

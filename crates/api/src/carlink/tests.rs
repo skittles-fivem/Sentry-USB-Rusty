@@ -1224,6 +1224,62 @@ async fn a_shared_sched_follows_the_first_status_and_a_pi_change_is_logged_then_
     task.abort();
 }
 
+/// S.2 v1.3 (Q108) on the fake broker: when the count of hidden battery-heat
+/// schedules changes, a fresh `sched` goes out with `pi_invalid`, the same
+/// `ver` and a new `n`; back to 0 it is absent again.
+#[tokio::test]
+async fn a_change_of_pi_invalid_alone_publishes_with_the_same_ver() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let env = Arc::new(FakeEnv::new(T0));
+    let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
+    svc.pair(pair_req(&sm_key())).unwrap();
+    let u = SettingsUpdate { master_on: Some(true), groups: Some([("schedules".to_string(), true)].into()), ..Default::default() };
+    svc.set_settings(u).unwrap();
+    svc.sched_tick();
+    let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (_tx, rx) = watch::channel(Some(plain_cfg(port, "c1")));
+    let host: Arc<dyn Host> = Arc::new(HostRef(svc));
+    let task = tokio::spawn(link::run(rx, host, svc.outbox().clone(), fast()));
+    let mut c = accept(&l).await;
+    handshake(&mut c, 1).await;
+    let open_sched = |p: &Pub| -> serde_json::Value {
+        let o = envelope::open(&p.payload, Topic::Sched, &pk.kid(), &pk).unwrap();
+        serde_json::from_slice(&o.payload).unwrap()
+    };
+    let mut first = None;
+    while first.is_none() {
+        let p = next_pub(&mut c).await.unwrap();
+        c.puback(p.id).await;
+        if p.topic.ends_with("/sched") {
+            first = Some(open_sched(&p));
+        }
+    }
+    let first = first.unwrap();
+    assert!(first.get("pi_invalid").is_none(), "absent rather than 0");
+    let (ver0, n0) = (first["ver"].as_u64().unwrap(), first["n"].as_u64().unwrap());
+    for (count, want) in [(2u64, Some(2u64)), (0, None)] {
+        svc.fake_sources.invalid.store(count, Ordering::SeqCst);
+        env.advance(3_000);
+        svc.sched_tick();
+        let mut next = None;
+        while next.is_none() {
+            let p = next_pub(&mut c).await.unwrap();
+            c.puback(p.id).await;
+            if p.topic.ends_with("/sched") {
+                next = Some(open_sched(&p));
+            }
+        }
+        let next = next.unwrap();
+        assert_eq!(next["pi_invalid"].as_u64(), want);
+        assert_eq!(next["ver"].as_u64(), Some(ver0), "the count alone keeps ver");
+        assert!(next["n"].as_u64().unwrap() > n0);
+    }
+    task.abort();
+}
+
 /// S.3 step 1/3 end to end: a `warmup-set` from Sentry Mate on the fake broker
 /// is `accepted`, then the new retained `sched` (with the edit, `origin:"sm"`)
 /// goes out before the final, whose `sched.ver` is that list's `ver`; the log
@@ -1309,6 +1365,75 @@ async fn an_sm_edit_publishes_the_new_sched_before_its_final() {
     if let (Some(ls), Some(lc)) = (ls, lc) {
         assert!(ls < lc, "the sched entry before the cmd entry");
     }
+    task.abort();
+}
+
+/// S.3 step 2/3, I.8 on the fake broker: a car-item edit (`sched-add` on the
+/// simulated car) publishes the new `sched` (the item with `origin:"sm"`)
+/// before its final, whose `sched.ver` is that list's `ver`.
+#[tokio::test]
+async fn a_car_item_edit_publishes_the_new_sched_before_its_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Arc::new(FakeEnv::new(T0));
+    env.follow_tokio();
+    let car = super::sim::SimCar::new(env.clone());
+    *car.0.read_ms.lock().unwrap() = 5;
+    *car.0.send_ms.lock().unwrap() = 5;
+    let svc = Service::for_tests_with(&dir.path().join("ctl"), env.clone(), Arc::new(car.clone()), None);
+    svc.pair(pair_req(&sm_key())).unwrap();
+    let groups = sentryusb_carlink::registry::Group::SWITCHABLE.iter().map(|g| (g.as_str().to_string(), true)).collect();
+    svc.set_settings(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
+    svc.sched_tick();
+    let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (_tx, rx) = watch::channel(Some(plain_cfg(port, "c1")));
+    let host: Arc<dyn Host> = Arc::new(HostRef(svc));
+    let task = tokio::spawn(link::run(rx, host, svc.outbox().clone(), fast()));
+    let mut c = accept(&l).await;
+    handshake(&mut c, 1).await;
+    let open_sched = |p: &Pub| -> serde_json::Value {
+        let o = envelope::open(&p.payload, Topic::Sched, &pk.kid(), &pk).unwrap();
+        serde_json::from_slice(&o.payload).unwrap()
+    };
+    let mut ver0 = None;
+    while ver0.is_none() {
+        let p = next_pub(&mut c).await.unwrap();
+        c.puback(p.id).await;
+        if p.topic.ends_with("/sched") {
+            ver0 = open_sched(&p)["ver"].as_u64();
+        }
+    }
+    let ver0 = ver0.unwrap();
+    let args = format!(
+        r#"{{"base_version":{ver0},"type":"charge","days":62,"start":1380,"one_time":false,"enabled":true,"lat":52370216,"lon":4895168}}"#
+    );
+    let r = req(1, 1, "sched-add", obj(&args), 0);
+    c.publish_in("sentrymate-cmd/c1/req", &seal_req(&r, &sm_key(), T0), 1).await;
+    let mut seen: Vec<(Option<serde_json::Value>, Option<Res>)> = Vec::new();
+    while !seen.iter().any(|(_, res)| res.as_ref().is_some_and(|x| x.fin.is_some())) {
+        let p = tokio::time::timeout(Duration::from_secs(20), next_pub(&mut c)).await.unwrap();
+        let p = p.unwrap_or_else(|| panic!("the link ended: {seen:?}"));
+        c.puback(p.id).await;
+        match p.topic.rsplit('/').next().unwrap() {
+            "sched" => seen.push((Some(open_sched(&p)), None)),
+            "res" => seen.push((None, Some(open_res(&p.payload, &pk)))),
+            _ => {}
+        }
+    }
+    let fin_at = seen.iter().position(|(_, r)| r.as_ref().is_some_and(|x| x.fin.is_some())).unwrap();
+    let fin = seen[fin_at].1.clone().unwrap();
+    assert_eq!((fin.status, fin.code.as_str()), (ResStatus::Done, "ok"), "{:?}", fin.msg);
+    let rs = fin.sched.unwrap();
+    let sched_at = seen
+        .iter()
+        .position(|(s, _)| s.as_ref().is_some_and(|s| s["ver"].as_u64() == Some(rs.ver)))
+        .expect("the new sched");
+    assert!(sched_at < fin_at, "sched before the final");
+    let s = seen[sched_at].0.clone().unwrap();
+    let id = rs.item.to_string();
+    let item = s["items"].as_array().unwrap().iter().find(|i| i["id"] == id.as_str()).unwrap().clone();
+    assert_eq!(item["origin"], "sm");
     task.abort();
 }
 

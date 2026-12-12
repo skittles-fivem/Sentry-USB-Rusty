@@ -1245,6 +1245,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   an ignored test run while re-copying, so a hand edit of a vector file fails CI.
 - **Proposal:** settled by the direct comparison above, as `vectors/README.md` asks; nothing is needed from Sentry
   Mate. (A `vectors/SHA256SUMS` from Sentry Mate is no longer needed.)
+- **Answered in v1.3:** the repository is public, so CI compares with the `SOURCE` commit itself, and the commit must be on Sentry Mate's `main`; SM also publishes `vectors/SHA256SUMS`. The Pi checks the copy three ways: `vectors_match_sha256sums` (every copied file against `SHA256SUMS`), `vectors_match_source` (the copied files, `SHA256SUMS` included, against `tests/vectors.sha256` with the `SOURCE` commit) and `tools/check-carlink-vectors.sh` (the bytes, and the commit on `main`).
 
 ## Q100. `registry.json` `verb` keys that only describe Sentry Mate
 
@@ -1258,6 +1259,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   through the `args` cases. It does not compare `can`, `evidence`, `was` or `rule`.
 - **Proposal:** README: mark `can`, `evidence`, `was` and `args[].rule` as informative (like `message` and
   `field`/`why`).
+- **Answered in v1.3:** accepted; `can`, `evidence`, `was` and `args[].rule` are informative (`vectors/README.md` "Informative keys"). The Pi's runner leaves them out, as before.
 
 ## Q101. Copying the Pi's `pi-extra/` cases into Sentry Mate
 
@@ -1275,6 +1277,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Proposal:** once the Pi commit that adds them lands, Sentry Mate opens the PR that copies `pi-extra/*.json` (and
   the README section listing them) into its `vectors/pi-extra/` and reports any case its implementation answers
   differently.
+- **Answered in v1.3:** SM copied 727 cases from `8756fd7` and all agree; the Pi repo stays the source of `pi-extra/`, and a re-copy leaves it out. Five Pi cases changed with v1.3 (Q105, Q110; listed in `pi-extra/README.md`).
 
 ## Q102. `update_state` when the car answers `Unknown`
 
@@ -1286,6 +1289,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **What the Pi does:** no status field → `none`; the car's `Unknown` → null (the Pi read the car but cannot say
   what the state is, so it does not claim "no update").
 - **Proposal:** E.3: "the car's `Unknown` status is null".
+- **Answered in v1.3:** `null`, as the Pi does; `none` only when the read worked and carries no status.
 
 ## Q103. The `control_off` text when the Pi has no BLE car key at all
 
@@ -1299,6 +1303,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   shows the same text.
 - **Proposal:** I.1: "With no BLE VIN at all the same gate applies, msg 'The Pi has no BLE car key; set one up for
   this car'".
+- **Answered in v1.3:** accepted, with msg "The Pi has no BLE car key; set one up for this car" (the Pi already sends it).
 
 ## Q104. Reading the car's answer to the unsigned key-card request
 
@@ -1315,6 +1320,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   `CommandStatus` ERROR or a `NominalError` → `refused`/`car_refused`; WAIT, OK or nothing → keep polling", which
   the Pi would verify on a car before enabling the verbs, or (b) drop "the car's refusal → `car_refused`" for these
   two verbs.
+- **Answered in v1.3:** option (b), the whitelist alone decides and `car_refused` is dropped for `key-add`/`key-temporary`. Applies when the verbs are built; they stay off in this build.
 
 ## Q105. A heating stop when BCS says the car is asleep
 
@@ -1325,6 +1331,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **What the Pi does:** a stop that finds the car asleep sends nothing and records the heating as ended.
 - **Proposal:** E.2: "a stop that finds BCS asleep sends nothing; a sleeping car is not heating, so the heating is
   recorded as ended" (`heat_stop` keeps `send` for asleep, meaning "nothing to release").
+- **Answered in v1.3:** accepted. `park::heat_stop` has a third answer, `nothing`, for a positive ASLEEP read, for every method; UNKNOWN or a failed read is not asleep. The Pi's heating stops send nothing then, never wake, and end every heating on record.
 
 ## Q106. Car-schedule edits made on the Pi's own Schedules page
 
@@ -1340,6 +1347,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Proposal:** I.9: "edits from the Pi's own page are not Park-gated; they follow S.3 step 2 otherwise, with
   `origin:"pi"`"; S.2: "never wakes the car just to read" applies to the Pi's own re-reads, not to an owner's
   explicit wake on the Pi page.
+- **Answered in v1.3:** not as proposed. Car-schedule edits on the Pi's own page are Park-gated, follow S.3 step 2 with the page's `ver` and a 75 s deadline; "Wake and load" stays. The Pi does this now: the page sends its list `ver`, and `schedules::edit_car` checks it before the wake and after the fresh read, gates on fresh reads and sends nothing after 75 s.
 
 ## Q107. `warmup.plugged_in` with only an old plug reading
 
@@ -1348,6 +1356,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   S.5 says `null` when unknown.
 - **What the Pi does:** `true`/`false` only from a current reading; a last-known reading is `null`.
 - **Proposal:** S.5: "`plugged_in` is `null` unless the reading is current enough for the warm-up to act on".
+- **Answered in v1.3:** accepted; `null` unless the reading is current (the Pi already does this).
 
 ## Q108. A stored battery-heat schedule that fails S.3 after migration
 
@@ -1358,6 +1367,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   page as "Needs fixing".
 - **Proposal:** S.2: "a Pi item that fails S.3 is left out of `items`". Optionally add a top-level `pi_invalid`
   count (≥ 1 when present, like `unaddressable`), so SM can say "N battery-heat schedules on the Pi need fixing".
+- **Answered in v1.3:** accepted; the count is required as top-level `pi_invalid` (at least 1, absent rather than 0, absent while not shared), hidden schedules count towards the limit of 20. The Pi sends it, publishes a fresh `sched` (same `ver`) when only the count changes, and counts hidden schedules in the add limit.
 
 ## Q109. `lc` and `ld` share one car field
 
@@ -1372,6 +1382,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   scheduled-charging fields.
 - **Proposal:** S.3: "a legacy edit's effect on the other legacy item is part of the same `sm` version"; S.1: "the
   legacy items are present when GVD.Charge carries the scheduled-charging fields".
+- **Answered in v1.3:** accepted, plus one conflict rule for the pair and both published together or not at all. Applies when `lc`/`ld` are built (not in this build, Q114).
 
 ## Q110. Test-verb answers that need no car read
 
@@ -1382,6 +1393,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **What the Pi does (provisional, `// SPEC-Q110`):** it follows the spec order (wake first).
 - **Proposal:** E.3: "answers decided from the Pi's own heating record are given before the wake, with nothing sent
   (`woke:false`, `attempts:0`)".
+- **Answered in v1.3:** accepted with a guard. With heating on record the Pi reads BCS first (never wakes): asleep ends every heating on record (a Stop is `done`/`already`, a start goes on as a new start); a failed read is `gear_unknown`. A Stop with no warm-up heating on record is answered from the record before the Bluetooth check. `warmup-test-stop`'s wake rule is now `none_already_if_asleep`; both verbs always report `warmup_state`.
 
 ## Q111. Automatic heating after "Stop heating"
 
@@ -1393,6 +1405,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **What the Pi does (provisional, `// SPEC-Q111`):** after a Stop of automatic heating, no new automatic start
   until the window's next occurrence. Test runs and the page's Test now still work.
 - **Proposal:** S.3: "a Stop ends automatic heating for the current window occurrence".
+- **Answered in v1.3:** accepted and made stricter: the hold lasts until the window's next occurrence, also for test runs, from the moment the Stop is taken, across a restart; status `warmup.held`. The Pi saves the hold (fsync) right after `accepted` (on the page: at the click), also when a cancel or kill switch ends a test run, blocks automatic starts and re-sends until the next occurrence, keeps a failed Stop's state `heating`, and sends `warmup.held`.
 
 ## Q112. Car-item S verbs: the conflict check before the wake
 
@@ -1409,6 +1422,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   conflict rule again under the store lock after the fresh read.
 - **Proposal:** S.3 step 2: "a conflict found from the Pi's own record before the wake is answered at once, with no
   BLE"; also say whether "Too many schedules" may be answered before the fresh read, or must wait for it.
+- **Answered in v1.3:** accepted (the conflict, "Too many schedules" and a `base_version` above the Pi's `ver` before the wake, checked again after the fresh read). The Pi already does this.
 
 ## Q113. `tz` when the Pi has never been able to name its zone
 
@@ -1421,6 +1435,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   unshared list, so nothing is computed from it.
 - **Proposal:** S.2: "`tz` is required; while `shared` is false it may be a placeholder (`Etc/UTC`) when the Pi
   cannot name its zone, and SM ignores it", or make `tz` optional while `shared` is false.
+- **Answered in v1.3:** accepted; while not shared `tz` is a placeholder SM ignores (the last known zone, or `Etc/UTC`).
 
 ## Q114. This build has no legacy scheduled charging/departure (`lc`/`ld`)
 
@@ -1435,3 +1450,40 @@ Entries Q91 to Q98 come from the review of piece 3.
   from SM yet (the car and the Tesla app still can).
 - **Proposal:** accept this for the first schedules release, and add `lc`/`ld` in a later Pi update once Q109 is
   answered (no protocol change: their absence is already valid, S.1).
+- **Answered in v1.3:** accepted; `lc`/`ld` may stay out of the first release, and an edit of them is `changed_on_pi` with nothing read or sent.
+
+## Q115. Re-sends of a test started after a Stop's hold
+
+- **Section:** S.3 `warmup-test-stop` ("The hold ... no new start and no 20-min re-send until the window's next
+  occurrence"; "not for an explicit Start heating / Test now"), S.5 `held`.
+- **Issue:** the hold blocks automatic starts and re-sends, and a Stop whose off failed must not be re-sent. It does
+  not say whether a test run the owner starts *after* the Stop (an explicit "Start heating" or Test now, in the same
+  window occurrence) gets its own 20-min re-sends while the hold is still on.
+- **What the Pi does (`// SPEC-Q115`):** a test run that was on record when the hold was taken gets no re-send (so a
+  failed Stop is never undone); a test started after the hold is not held back and re-sends as usual, since the owner
+  asked for it explicitly. The hold itself stays until the next occurrence. Whether a test is held back is saved with
+  it, so a restart keeps it either way.
+- **Proposal:** S.3: "the hold does not apply to a test run started after it was taken".
+
+## Q116. The hold of a Stop and a wrong wall clock
+
+- **Section:** S.3 `warmup-test-stop` ("until the window's next occurrence"), I.9.
+- **Issue:** a window occurrence is a local calendar day, and the Pi has no real-time clock: until NTP or archiveloop
+  sets it, the clock can be hours or days off. A hold taken then names the wrong day, so once the clock is corrected
+  it no longer matches and automatic heating may start again in the same real window; the reverse can hold a later
+  day. `once_done` (Warm once) has the same weakness.
+- **What the Pi does (`// SPEC-Q116`):** keys the hold by the wall-clock occurrence as v1.3 says, and saves it at
+  once. It does not refuse or drop a hold while the clock is unsynced.
+- **Proposal:** S.3: "a hold taken while the Pi's clock is not synced also holds until the window is next out of
+  session on the monotonic clock". Or say the occurrence rule applies only to a synced clock.
+
+## Q117. "Start heating" after a Stop whose off failed
+
+- **Section:** S.3 `warmup-test-start` ("already" when heating is on record), `warmup-test-stop` (the hold), Q14.
+- **Issue:** after a Stop whose off failed, the warm-up's automatic heating stays on record and the hold blocks its
+  re-sends. An explicit "Start heating" or Test now then answers `already` (heating on record), but nothing turns the
+  heating into a test run, so it still gets no re-sends. The owner asked for heating and gets heating that is not
+  kept up.
+- **What the Pi does (`// SPEC-Q117`):** answers `already` and leaves the hold and the record as they are.
+- **Proposal:** S.3: "a test start while automatic heating is on record under a hold makes that heating the test
+  run's (with its 30-min end and its re-sends)".

@@ -42,6 +42,18 @@ come from the spec (S.2, S.3, S.5, S.7, E.2, E.3). All 1,001 cases were run unch
 Mate's own crate at `f2ad7d84729e936c21b9257deb70628d840d5ca1` and every `out` matches there, the informative
 `field`/`why` words included (Q101).
 
+**v1.3 (Sentry Mate `3b4b18b666dfece18963742d6482a481e773e90a`).** All 1,001 cases pass on the Pi against the v1.3
+shared files, and every file names contract v1.3. Five cases changed with v1.3, none was added or removed:
+
+- `park.json` `heat_stop: climate, asleep, user and lock unknown`, `heat_stop: climate, asleep, drive read failed`,
+  `heat_stop: max, asleep, user and lock unknown` and `heat_stop: max, asleep, drive read failed`: `send` became
+  `nothing` (Q105: a sleeping car is not heating; nothing is sent and the heating is recorded as ended).
+- `park.json` `warmup-test-stop: asleep (woken, then P)` is now `warmup-test-stop: asleep, an older P read (never
+  woken)`, and its `gate` became `pass_asleep` (Q110: `warmup-test-stop` never wakes, so a sleeping car ends the gate
+  at step 1).
+
+Sentry Mate's copy of this folder is older (727 cases, Q101); a Sentry Mate PR copies the current files.
+
 Not covered here because no op of `../README.md` takes them: the S.3 conflict rule (`changed_on_pi`, `base_version`
 above the Pi's `ver`) and the broker-URL preconditions, which need the Pi's stored list; they are in the Pi's own
 tests (`crates/api/src/carlink/tests_sched.rs`).

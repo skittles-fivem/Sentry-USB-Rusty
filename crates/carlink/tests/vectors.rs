@@ -5,16 +5,20 @@
 //! Every case is `{name, op, in, out}` (`vectors/README.md` "Format"): the op is
 //! run here on the Pi's implementation with `in` and the whole result is compared
 //! with `out`. The only keys left out are the informative ones the README names
-//! (`message`, `field`/`why`, `hashed_hex`, `legacy_verify_accepts`) when the
-//! case or this runner does not have them, and the `verb` keys of SPEC-Q100 (`can`,
+//! (`message`, `field`/`why`, `hashed_hex`, `hmac_msg_hex`, `legacy_verify_accepts`) when the
+//! case or this runner does not have them, and the `verb` keys of Q100 (`can`,
 //! `evidence`, `was`, `args[].rule`). Every op of every file is run; there is no
 //! skipped case.
 //!
 //! The `pi-extra/` cases are compared exactly, informative keys included,
 //! as Sentry Mate's runner compares them.
 //!
-//! `vectors_match_source` checks the copied files against the committed
-//! manifest `tests/vectors.sha256` (SPEC-Q99).
+//! Copy checks (Q99, v1.3): `vectors_match_sha256sums` checks every copied file
+//! against Sentry Mate's own `vectors/SHA256SUMS` (which travels with the files,
+//! so it shows the copy is whole), and `vectors_match_source` checks them, and
+//! `SHA256SUMS` itself, against the committed manifest `tests/vectors.sha256`,
+//! which also names the `SOURCE` commit. That the copy is Sentry Mate's at that
+//! commit is checked online by `tools/check-carlink-vectors.sh`.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
@@ -30,24 +34,25 @@ fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors")
 }
 
-/// The 10 shared files and their case counts (1,369 in all, `vectors/README.md`).
+/// The 10 shared files and their case counts (1,387 in all, `vectors/README.md`).
 const FILES: &[(&str, usize)] = &[
     ("fp.json", 74),
     ("hash.json", 16),
-    ("encoding.json", 228),
+    ("encoding.json", 232),
     ("envelope.json", 89),
     ("registry.json", 584),
-    ("park.json", 79),
+    ("park.json", 87),
     ("cc.json", 38),
-    ("sched.json", 125),
+    ("sched.json", 131),
     ("log.json", 25),
     ("checks.json", 111),
 ];
 
 /// Keys the README calls informative: compared only when both the case and the op have them.
-const INFORMATIVE: &[&str] = &["message", "field", "why", "hashed_hex", "legacy_verify_accepts"];
+const INFORMATIVE: &[&str] = &["message", "field", "why", "hashed_hex", "hmac_msg_hex", "legacy_verify_accepts"];
 
-/// The `verb` op's keys that only describe Sentry Mate (SPEC-Q100).
+/// The `verb` op's keys that only describe Sentry Mate (`vectors/README.md`
+/// "Informative keys", v1.3, Q100).
 const SM_ONLY_VERB_KEYS: &[&str] = &["can", "evidence", "was"];
 
 /// `exact` (the `pi-extra/` cases): nothing is left out, since Sentry Mate
@@ -135,7 +140,7 @@ fn shared_vectors_pass() {
         total += n;
         results.push((name.to_string(), n, pass, fails));
     }
-    assert_eq!(total, 1369);
+    assert_eq!(total, 1387);
     assert!(report(&results), "some shared vectors fail (see above)");
 }
 
@@ -185,7 +190,7 @@ fn pi_extra_paths() -> Vec<PathBuf> {
     paths
 }
 
-// ------------------------------------------------------------ copy check (SPEC-Q99)
+// ------------------------------------------------------------ copy checks (Q99)
 
 const MANIFEST: &str = "tests/vectors.sha256";
 
@@ -224,9 +229,9 @@ fn manifest_text() -> String {
     t
 }
 
-/// The copied vector files equal the copy recorded in `tests/vectors.sha256`:
-/// the same `SOURCE` commit, the same files (none added, none missing), the same
-/// bytes. `SOURCE` and `pi-extra/` are not checked (I.8).
+/// The copied vector files (`SHA256SUMS` included) equal the copy recorded in
+/// `tests/vectors.sha256`: the same `SOURCE` commit, the same files (none added,
+/// none missing), the same bytes. `SOURCE` and `pi-extra/` are not checked (I.8).
 #[test]
 fn vectors_match_source() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(MANIFEST);
@@ -237,6 +242,30 @@ fn vectors_match_source() {
         "vectors/ differs from the copy recorded in {MANIFEST}. The copied files must never be edited; after \
          re-copying from Sentry Mate, run CARLINK_VECTORS_MANIFEST=1 cargo test -p sentryusb-carlink --test vectors \
          -- --ignored write_manifest"
+    );
+}
+
+/// Sentry Mate's `SHA256SUMS` (B.1a, Q99): `sha256sum` lines for `README.md` and
+/// every `.json` file of the folder (not itself, not `pi-extra/`). Every copied
+/// file must be listed exactly once with its hash, and nothing else may be listed.
+#[test]
+fn vectors_match_sha256sums() {
+    let text = std::fs::read_to_string(dir().join("SHA256SUMS")).expect("vectors/SHA256SUMS is missing (v1.3 copies it)");
+    let mut listed = BTreeMap::new();
+    for line in text.lines() {
+        let (h, name) = line.split_once("  ").unwrap_or_else(|| panic!("SHA256SUMS: bad line {line:?}"));
+        assert!(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "SHA256SUMS: bad hash {line:?}");
+        assert!(!name.contains('/') && name != "SHA256SUMS" && name != "SOURCE", "SHA256SUMS lists {name}");
+        assert!(listed.insert(name.to_string(), h.to_string()).is_none(), "SHA256SUMS lists {name} twice");
+    }
+    assert!(text.ends_with('\n'), "SHA256SUMS: no final newline");
+    let mut files = copied_files();
+    assert!(files.remove("SHA256SUMS").is_some());
+    assert!(files.contains_key("README.md") && files.len() == FILES.len() + 1, "copied files: {:?}", files.keys());
+    assert_eq!(
+        files, listed,
+        "the copied vector files differ from vectors/SHA256SUMS: the copy is not whole or was edited; copy the folder \
+         again from the Sentry Mate commit in vectors/SOURCE"
     );
 }
 

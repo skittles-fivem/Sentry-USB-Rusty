@@ -1,6 +1,6 @@
 {
  "file": "pi-extra/sched.json",
- "contract": "docs/car-control.md v1.2 2026-12-11",
+ "contract": "docs/car-control.md v1.3 2026-12-11",
  "sections": "S, B.1a",
  "about": "The Pi's own window, days, temperature, coordinate and S.4 mirror cases (from its v1.1 tests). Same ops and output as ../sched.json.",
  "fixtures": {},

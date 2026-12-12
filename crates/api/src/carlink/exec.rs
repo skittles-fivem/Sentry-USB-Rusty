@@ -176,6 +176,9 @@ struct Exec<'a> {
     /// See [`CarResult::may_have_run`].
     ran: bool,
     hold_called: bool,
+    /// `warmup-test-stop`'s gate found the car asleep and nothing was sent
+    /// (Q105, Q110: every recorded heating ends).
+    stop_found_asleep: bool,
     last_bcs: Option<Timed<Bcs>>,
     before: Obj,
     /// The `wake` verb's `after`: its last poll.
@@ -200,6 +203,7 @@ pub(crate) async fn run(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &A
         sent: false,
         ran: false,
         hold_called: false,
+        stop_found_asleep: false,
         last_bcs: None,
         before: Obj::new(),
         after_fixed: None,
@@ -382,6 +386,13 @@ impl Exec<'_> {
 
     async fn after(&mut self) -> Obj {
         if let Some(a) = self.after_fixed.take() {
+            // I.5 v1.3 (Q110): `warmup-test-*` report `warmup_state` from the
+            // Pi's own record after the command, on every final.
+            if self.warm_verb().is_some()
+                && let Some(w) = self.fx.warm()
+            {
+                return warm_key(w);
+            }
             return a;
         }
         let src = self.plan.as_ref().and_then(|p| p.src);
@@ -412,7 +423,33 @@ impl Exec<'_> {
         }
     }
 
+    /// `Some(start)` for `warmup-test-start` / `warmup-test-stop`.
+    fn warm_verb(&self) -> Option<bool> {
+        match self.job.resolved.row.verb {
+            "warmup-test-start" => Some(true),
+            "warmup-test-stop" => Some(false),
+            _ => None,
+        }
+    }
+
     async fn go(&mut self) -> End {
+        // I.5 v1.3 (Q110): `warmup-test-*` carry `warmup_state` in `before`
+        // and `after` on every final that follows `accepted`, nothing sent
+        // included. A Stop with no warm-up heating on record is answered from
+        // the record first, before the cancel, deadline and Bluetooth checks:
+        // it needs no Bluetooth (S.3, E.2 "Answers before the wake").
+        if let (Some(start), Some(warm)) = (self.warm_verb(), self.fx.warm()) {
+            self.before = warm_key(warm);
+            self.after_fixed = Some(warm_key(warm));
+            // S.3 v1.3 (Q111): the hold of a Stop is saved first of all,
+            // whatever the final (only with warm-up heating on record).
+            if !start {
+                warm.hold_automatic();
+            }
+            if !start && !warm.warmup_heating_on_record() {
+                return end(ResStatus::Done, "already", None);
+            }
+        }
         if let Some(e) = self.pre_checks() {
             return e;
         }
@@ -748,6 +785,13 @@ impl Exec<'_> {
                 }
             };
             let Read::Ok(b) = gate_bcs else { return end(ResStatus::Failed, "internal", Some("gate passed without BCS")) };
+            // E.1 v1.3 (Q105, Q110): `warmup-test-stop` never wakes and sends
+            // nothing to a sleeping car, which is not heating. This holds on a
+            // retry too: a car that fell asleep after a failed send gets nothing.
+            if pass == Gate::PassAsleep && resolved.row.verb == "warmup-test-stop" {
+                self.stop_found_asleep = true;
+                return end(ResStatus::Done, "already", None);
+            }
             // Step 6.
             if self.cancel.is_set() {
                 return cancelled(last_unknown);
@@ -902,6 +946,7 @@ const NOT_KEPT: &str = "The car did not keep the change";
 const NOT_READ_BACK: &str = "Sent; not read back yet";
 const PLUG_IN_FIRST: &str = "Plug in the car first";
 const SHARED_HEAT: &str = "Heating continues for a battery-heat schedule";
+const SLEEP_UNKNOWN: &str = "could not tell whether the car is asleep";
 /// The longest a warm-up test verb waits for the shared manual turn.
 const TURN_WAIT_MS: u64 = 1_000;
 const TURN_BUSY: &str = "A battery-heat schedule is sending a heating command; try again";
@@ -918,7 +963,7 @@ fn refusal_end(r: &SmRefusal) -> (End, Option<ResSched>) {
 }
 
 /// The car command that writes `raw` (an add or an edit, S.3 step 2).
-fn write_cmd(raw: &RawCarItem) -> CarCmd {
+pub(crate) fn write_cmd(raw: &RawCarItem) -> CarCmd {
     match raw.clone() {
         RawCarItem::Charge { id, name, days_of_week, start_enabled, start_time, end_enabled, end_time, one_time, enabled, lat, lon } => {
             CarCmd::ChargeScheduleAdd {
@@ -969,9 +1014,11 @@ impl Exec<'_> {
             Some(Ok(a)) => a,
             _ => return end(ResStatus::Failed, "internal", Some("could not read the schedule command")),
         };
-        // SPEC-Q112. The conflict rule before any car contact: a conflict now stays one
-        // after any read (an item that is missing or newer than
-        // `base_version` can only get newer), so the car is not woken for it.
+        // E.2 "Answers before the wake" (v1.3, Q112): the conflict rule and
+        // the add limits ("Too many schedules") before any car contact. A
+        // conflict now stays one after any read (an item that is missing or
+        // newer than `base_version` can only get newer), so the car is not
+        // woken for it; both are checked again after the fresh read.
         if let Err(r) = store.conflict(&args) {
             let (e, sched) = refusal_end(&r);
             self.sched = sched;
@@ -1102,19 +1149,24 @@ impl Exec<'_> {
         Ok(out)
     }
 
-    /// `warmup-test-start` / `warmup-test-stop` (S.3, P4.10): wake, the plug
-    /// pre-read (start), the warm-up's plan, then the E.2 gate and the send
-    /// of the method's command; the run is then the warm-up's to end.
+    /// `warmup-test-start` / `warmup-test-stop` (S.3, P4.10, E.2 "Answers
+    /// before the wake", v1.3 Q110). With heating on record (a Stop always
+    /// has some by now: none was answered in `go`), BCS is read first and
+    /// never wakes the car:
+    /// - ASLEEP: every heating on record has ended (battery-heat runs
+    ///   included). A Stop is `done`/`already` with nothing sent; a start
+    ///   goes on as a new start.
+    /// - a failed read: `refused`/`gear_unknown`, nothing sent, the record
+    ///   kept. UNKNOWN is the same for a start; for a Stop it is not asleep.
+    /// - awake: the record answers ("already", join, "Heating continues"),
+    ///   else the start (plug check, gate, send) or the off (gate, send).
+    ///
+    /// With nothing on record a start takes the normal order: BCS (a failed
+    /// read is `gear_unknown`), the wake, the plug check, the gate, the send.
     async fn warmup_test(&mut self, start: bool) -> End {
         let Some(warm) = self.fx.warm() else {
             return end(ResStatus::Failed, "internal", Some("the warm-up is not running"));
         };
-        let key = |w: &dyn WarmupCtl| {
-            let mut o = Obj::new();
-            o.push("warmup_state", Value::Str(w.wire_state().to_string()));
-            o
-        };
-        self.before = key(warm);
         match self.op(Op::Hello).await {
             Ok(OpReply { t1, r: Reply::Hello { vcsec, infotainment, .. }, .. }) => {
                 self.fx.observed(&Observed::Hello { vcsec, infotainment, at_mono: t1 });
@@ -1123,14 +1175,30 @@ impl Exec<'_> {
             Ok(_) => return end(ResStatus::Failed, "internal", Some("unexpected answer to hello")),
             Err(e) => return end(ResStatus::Failed, "ble_down", Some(&e.to_string())),
         }
+        let on_record = if start { warm.heating_on_record() } else { warm.warmup_heating_on_record() };
         let Some(b) = self.read_bcs().await else {
-            return end(ResStatus::Refused, "gear_unknown", Some("could not read the car's state"));
+            return end(ResStatus::Refused, "gear_unknown", Some(SLEEP_UNKNOWN));
         };
-        let est = sentryusb_tesla_ble::carlink::cmd::EST_MS_INFOTAINMENT;
-        if b.v.sleep == Sleep::Asleep
-            && let Some(e) = self.auto_wake(est).await
-        {
-            return e;
+        match b.v.sleep {
+            Sleep::Asleep => {
+                // A sleeping car is not heating, whatever the record says.
+                if on_record {
+                    warm.asleep_ends_heating();
+                }
+                if !start {
+                    // `none_already_if_asleep`: never woken, nothing sent.
+                    return end(ResStatus::Done, "already", None);
+                }
+                let est = sentryusb_tesla_ble::carlink::cmd::EST_MS_INFOTAINMENT;
+                if let Some(e) = self.auto_wake(est).await {
+                    return e;
+                }
+            }
+            // The Pi never answers "already" for heating it cannot check.
+            Sleep::Unknown if start && on_record => {
+                return end(ResStatus::Refused, "gear_unknown", Some(SLEEP_UNKNOWN));
+            }
+            Sleep::Unknown | Sleep::Awake => {}
         }
         // P4.10: the shared-manual rule. The plan (join, shared stop) and the
         // send happen under the same turn the battery-heat runner and the
@@ -1141,20 +1209,11 @@ impl Exec<'_> {
         let Some(_turn) = warm.turn(std::time::Duration::from_millis(remaining)).await else {
             return end(ResStatus::Refused, "busy", Some(TURN_BUSY));
         };
-        let r = if start { self.test_start(warm).await } else { self.test_stop(warm).await };
-        self.after_fixed = Some(key(warm));
-        r
+        if start { self.test_start(warm).await } else { self.test_stop(warm).await }
     }
 
     async fn test_start(&mut self, warm: &dyn WarmupCtl) -> End {
-        // The plug pre-read: refused only when positively unplugged.
-        let disconnected = matches!(
-            self.read(ReadWhat::Charge).await,
-            Ok(Timed { v: Snap::Charge(c), .. }) if c.charging_state.map(|s| s.as_car_name()) == Some("Disconnected")
-        );
-        if disconnected || warm.positively_unplugged() {
-            return end(ResStatus::Refused, "precondition", Some(PLUG_IN_FIRST));
-        }
+        // The answers from the record come before the plug check (I.5 order).
         let how = match warm.plan_test_start() {
             TestPlan::AlreadyAuto | TestPlan::AlreadyTest => return end(ResStatus::Done, "already", None),
             TestPlan::Join => {
@@ -1163,6 +1222,14 @@ impl Exec<'_> {
             }
             TestPlan::Start(h) => h,
         };
+        // The plug pre-read: refused only when positively unplugged.
+        let disconnected = matches!(
+            self.read(ReadWhat::Charge).await,
+            Ok(Timed { v: Snap::Charge(c), .. }) if c.charging_state.map(|s| s.as_car_name()) == Some("Disconnected")
+        );
+        if disconnected || warm.positively_unplugged() {
+            return end(ResStatus::Refused, "precondition", Some(PLUG_IN_FIRST));
+        }
         let e = self.send_loop(&super::heat::command(how, true)).await;
         if e.status == ResStatus::Done {
             warm.test_started(self.job.head.id, how, false);
@@ -1180,11 +1247,22 @@ impl Exec<'_> {
             StopPlan::Stop(h) => h,
         };
         let e = self.send_loop(&super::heat::command(how, false)).await;
-        if e.status == ResStatus::Done {
+        if self.stop_found_asleep {
+            // The gate's own read found the car asleep (`send_loop` sends
+            // nothing then): a sleeping car is not heating.
+            warm.asleep_ends_heating();
+        } else if e.status == ResStatus::Done {
             warm.stopped(how);
         }
         e
     }
+}
+
+/// The `warmup_state` key of `warmup-test-*` results (I.5).
+fn warm_key(w: &dyn WarmupCtl) -> Obj {
+    let mut o = Obj::new();
+    o.push("warmup_state", Value::Str(w.wire_state().to_string()));
+    o
 }
 
 /// Whether a car's "already" reason fits `cmd` (SPEC-Q67, SPEC-Q95): any

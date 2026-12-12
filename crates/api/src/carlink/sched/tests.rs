@@ -97,6 +97,9 @@ fn a_repair_sets_the_list_and_every_item_ver_to_1_and_keeps_the_bh_mark() {
     let m = s.build(&ident(), 6_000).unwrap();
     assert_eq!(m.n, 1);
     assert_eq!(m.ver, 2);
+    // I.8: an edit with `base_version:1` after the re-pair succeeds.
+    let edit = SchedArgs::Edit { base_version: 1, item: ItemId::BatteryHeat(1_700_000_000), body: bh(380) };
+    assert!(s.sm_apply(&edit, 7_000).is_ok());
 }
 
 #[test]
@@ -275,4 +278,85 @@ fn a_corrupt_sync_file_starts_over() {
     let src = FakeSources::new();
     let (s, _) = open(d.path(), &src);
     assert_eq!(s.ver(), 1);
+}
+
+/// S.2 v1.3 (Q108): `pi_invalid` is sent while shared (absent rather than 0,
+/// absent while not shared), a change of the count alone is owed a publish
+/// without a new `ver`, and hidden schedules count towards the limit of 20.
+#[test]
+fn pi_invalid_is_sent_while_shared_and_counts_towards_the_limit() {
+    use std::sync::atomic::Ordering;
+    let d = tempfile::tempdir().unwrap();
+    let src = FakeSources::new();
+    let (s, _) = open(d.path(), &src);
+    src.invalid.store(2, Ordering::SeqCst);
+    let unshared = s.build(&ident(), 2_000).unwrap();
+    assert_eq!(unshared.pi_invalid, 0, "absent while not shared");
+    assert!(!s.pi_invalid_changed(), "not shared: nothing owed");
+    s.set_sharing(true, Some("Europe/Amsterdam".into()), 3_000);
+    let shared = s.build(&ident(), 4_000).unwrap();
+    assert_eq!(shared.pi_invalid, 2);
+    let ver = shared.ver;
+    assert!(!s.pi_invalid_changed());
+    src.invalid.store(1, Ordering::SeqCst);
+    assert!(s.pi_invalid_changed());
+    let again = s.build(&ident(), 5_000).unwrap();
+    assert_eq!((again.pi_invalid, again.ver), (1, ver), "same ver, new n");
+    assert!(again.n > shared.n);
+    // 18 shown + 2 hidden = 20: one more is "Too many schedules".
+    src.invalid.store(2, Ordering::SeqCst);
+    for i in 0..18u16 {
+        src.items.lock().unwrap().push((ItemId::BatteryHeat(1_765_000_000 + u64::from(i)), bh(300 + i)));
+    }
+    s.reconcile_pi(6_000);
+    let add = SchedArgs::Add { base_version: s.ver(), body: bh(400) };
+    assert_eq!(s.conflict(&add), Err(SmRefusal::Precondition(TOO_MANY)));
+    assert_eq!(s.sm_apply(&add, 7_000), Err(SmRefusal::Precondition(TOO_MANY)));
+    src.invalid.store(1, Ordering::SeqCst);
+    assert_eq!(s.conflict(&add), Ok(()));
+}
+
+/// S.2 v1.3 (Q113, I.8): a Pi that never knew its zone publishes
+/// `shared:false` with `tz` `Etc/UTC` (a placeholder SM ignores).
+#[test]
+fn a_pi_that_never_knew_its_zone_publishes_unshared_with_etc_utc() {
+    let d = tempfile::tempdir().unwrap();
+    let src = FakeSources::new();
+    *src.tz.lock().unwrap() = None;
+    let (s, _) = open(d.path(), &src);
+    s.set_sharing(false, None, 2_000);
+    let m = s.build(&ident(), 3_000).unwrap();
+    assert!(!m.shared);
+    assert_eq!(m.tz, "Etc/UTC");
+    assert!(m.items.is_empty() && m.car_read.is_none());
+}
+
+/// Q106: the Pi page's conflict rule: an item newer than the page's `ver`
+/// or gone is changed; a `ver` above the list's is changed (the page reloads);
+/// another item from the same page passes; 64 items refuse an add while the
+/// list is shared (the cap is the shared list's), not while it is not.
+#[test]
+fn the_page_conflict_rule() {
+    let d = tempfile::tempdir().unwrap();
+    let src = FakeSources::new();
+    let (s, _) = open(d.path(), &src);
+    s.car_read(&[charge(5, 52.0), charge(6, 52.0)], 2_000);
+    let v = s.ver();
+    s.car_read(&[charge(5, 53.0), charge(6, 52.0)], 3_000);
+    let now = s.ver();
+    assert!(now > v);
+    assert_eq!(s.page_conflict(v, Some(ItemId::Charge(5))), Err(PageRefusal::Changed { ver: now }));
+    assert_eq!(s.page_conflict(v, Some(ItemId::Charge(6))), Ok(()));
+    assert_eq!(s.page_conflict(now, Some(ItemId::Charge(5))), Ok(()));
+    assert_eq!(s.page_conflict(now, Some(ItemId::Charge(7))), Err(PageRefusal::Changed { ver: now }));
+    assert_eq!(s.page_conflict(now + 1, None), Err(PageRefusal::Changed { ver: now }));
+    assert_eq!(s.page_conflict(now, None), Ok(()));
+    let many: Vec<RawCarItem> = (1..=63).map(|i| charge(i, 52.0)).collect();
+    s.set_sharing(true, Some("Europe/Amsterdam".into()), 3_500);
+    s.car_read(&many, 4_000);
+    assert_eq!(s.page_conflict(s.ver(), None), Err(PageRefusal::TooMany));
+    s.set_sharing(false, Some("Europe/Amsterdam".into()), 5_000);
+    let more: Vec<RawCarItem> = (1..=64).map(|i| charge(i, 52.0)).collect();
+    s.car_read(&more, 6_000);
+    assert_eq!(s.page_conflict(s.ver(), None), Ok(()), "never paired: no list cap");
 }

@@ -78,6 +78,53 @@ export interface SyncView {
   notShared?: NotShared
 }
 
+// ─── Car schedule edits from this page (v1.3, Q106) ─────────────────────────
+
+/**
+ * The body of a car schedule save: the schedule plus the list version the
+ * page was loaded with, so the Pi can tell when it changed since.
+ */
+export function carSaveBody(schedule: object, ver: number | null | undefined): string {
+  return JSON.stringify(ver == null ? schedule : { ...schedule, ver })
+}
+
+/** The path of a car schedule delete, with the page's list version. */
+export function carDeletePath(kind: ScheduleKind, id: number, ver: number | null | undefined): string {
+  return `/api/schedules/${kind}/${id}${ver == null ? "" : `?ver=${ver}`}`
+}
+
+/**
+ * What the page says when a car schedule change was not made, and whether it
+ * reloads the list: it changed on the Pi or in the car since the page loaded.
+ * Not in Park, an unreadable gear and the 75 s limit come with the Pi's own words.
+ */
+export function carEditFailure(status: number, body: Record<string, unknown>, action: "save" | "delete" = "save"): { message: string; reload: boolean } {
+  const error = typeof body.error === "string" && body.error ? body.error : null
+  if (body.changed === true) {
+    return { message: "This changed on the Pi or in the car since the page loaded. Nothing was sent. The list has been reloaded; check it and try again.", reload: true }
+  }
+  if (body.notInPark === true) return { message: error ?? "Car schedules can be changed only in Park", reload: false }
+  if (body.gearUnknown === true) return { message: error ?? "The car's gear could not be read, so nothing was sent", reload: false }
+  if (body.timedOut === true) return { message: error ?? "Timed out: nothing was sent to the car", reload: false }
+  return { message: error ?? `Couldn't ${action} the schedule (${status}).`, reload: false }
+}
+
+/** The car was asleep at the last read: saving a car schedule wakes it. */
+export function savingWakesCar(sync: SyncView | null | undefined): boolean {
+  return sync?.carRead.state === "asleep"
+}
+
+/**
+ * The note under the car-schedule editor (Q106). The car can fall asleep after
+ * the list was read, so when the last read found it awake the note still says
+ * a save wakes a sleeping car.
+ */
+export function carEditNote(sync: SyncView | null | undefined): string {
+  return savingWakesCar(sync)
+    ? "Car schedules can be changed only in Park. Saving will wake the car."
+    : "Car schedules can be changed only in Park. Saving wakes the car if it is asleep."
+}
+
 /** The store's id of a row: the same ids Sentry Mate uses. */
 export function syncId(kind: ScheduleKind | "battery-heat", id: number): string {
   return `${kind === "charge" ? "ch" : kind === "precondition" ? "pc" : "bh"}-${id}`
@@ -372,6 +419,8 @@ export interface WinterStatus {
   test?: boolean
   testFrom?: "pi" | "sentry-mate" | null
   testEndsInSecs?: number | null
+  /** A "Stop heating" holds automatic heating back until the next window. */
+  held?: boolean
   /** The car's manual battery preconditioning status, read before the last manual start. */
   manualPreconStatus: ManualPreconStatus | null
   manualPreconStatusAt: number | null
@@ -390,6 +439,15 @@ export interface WinterResponse {
   sync?: SyncView | null
 }
 
+/**
+ * The hold of a "Stop heating", or null when nothing is held back. After an
+ * off that failed the heating is still on record, so it says what is held.
+ */
+export function winterHeldText(status: Pick<WinterStatus, "held" | "state">): string | null {
+  if (!status.held) return null
+  return status.state === "heating" ? "Automatic heating held until the next window" : "Stopped until the next window"
+}
+
 /** "Test (from Sentry Mate) · ends in 25 min", or null when no test runs. */
 export function winterTestText(status: Pick<WinterStatus, "test" | "testFrom" | "testEndsInSecs">): string | null {
   if (!status.test) return null
@@ -398,9 +456,11 @@ export function winterTestText(status: Pick<WinterStatus, "test" | "testFrom" | 
   return from + ends
 }
 
-/** The last action in words; "released" is explained. */
+/** The last action in words; "released" and "asleep" are explained. */
 export function lastActionText(action: string): string {
-  return action === "released" ? "Climate was left on because the car is not in Park" : action
+  if (action === "released") return "Climate was left on because the car is not in Park"
+  if (action === "asleep") return "Heating ended: the car is asleep. Nothing was sent"
+  return action
 }
 
 export const WINTER_DEFAULTS: WinterSettings = {
@@ -592,8 +652,12 @@ export interface BatteryHeatStatus {
 }
 
 export interface BatteryHeatResponse {
-  /** `needsFixing`: a stored schedule the Pi won't run or share until it is edited. */
-  items: { schedule: BatteryHeatSchedule; status: BatteryHeatStatus; needsFixing?: boolean }[]
+  /**
+   * `needsFixing`: a stored schedule the Pi won't run or share until it is edited.
+   * `overLimit`: a valid schedule after the first 20; it won't run or be shared
+   * until another one is deleted.
+   */
+  items: { schedule: BatteryHeatSchedule; status: BatteryHeatStatus; needsFixing?: boolean; overLimit?: boolean }[]
   maxSchedules: number
   sentryMateConfigured: boolean
   coldestF: number | null

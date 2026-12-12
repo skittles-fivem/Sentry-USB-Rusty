@@ -200,7 +200,7 @@
       }
     }
   ],
-  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "contract": "docs/car-control.md v1.3 2026-12-11",
   "file": "hash.json",
   "fixtures": {
     "actor_secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",

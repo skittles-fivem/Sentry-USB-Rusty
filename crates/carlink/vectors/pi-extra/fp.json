@@ -1,6 +1,6 @@
 {
  "file": "pi-extra/fp.json",
- "contract": "docs/car-control.md v1.2 2026-12-11",
+ "contract": "docs/car-control.md v1.3 2026-12-11",
  "sections": "B.1, B.1a",
  "about": "The Pi's own pasted-key refusals (from its v1.1 tests). Same ops as ../fp.json.",
  "fixtures": {},

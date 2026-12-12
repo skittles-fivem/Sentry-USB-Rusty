@@ -1,6 +1,6 @@
-# Answers to the Pi team's questions (Q1 to Q98)
+# Answers to the Pi team's questions (Q1 to Q114)
 
-Contract: `docs/car-control.md` **v1.2, 2026-12-11**. Read this first. Each answer is short; the section named after **Spec:** is where the full rule now lives, and the spec wins if the two ever differ. The vectors in `crates/carlink/vectors/` were regenerated for v1.2.
+Contract: `docs/car-control.md` **v1.3, 2026-12-11**. Read this first. Each answer is short; the section named after **Spec:** is where the full rule now lives, and the spec wins if the two ever differ. The vectors in `crates/carlink/vectors/` were regenerated for v1.2 and again for v1.3 (Q99 to Q114, below). Where a v1.3 answer changes an earlier one, the earlier one says so.
 
 **Owner decisions.** A few answers pick a default that the owner may still change. They are marked **Default chosen, owner may change** and collected at the end. Build to the default. If the owner changes one, it comes back as a v1.2.x note.
 
@@ -11,9 +11,9 @@ Contract: `docs/car-control.md` **v1.2, 2026-12-11**. Read this first. Each answ
 ## Vectors
 
 **Q1 — The normative vectors.**
-- **What exists:** they are published in `crates/carlink/vectors/`. v1.2 has 10 files and 1,369 cases, plus `README.md`.
+- **What exists:** they are published in `crates/carlink/vectors/`. v1.2 had 10 files and 1,369 cases, plus `README.md`; v1.3 has 1,387 cases and adds `SHA256SUMS` (Q99).
 - **What the Pi does:**
-  - Copy the folder unchanged.
+  - Copy every file except `pi-extra/` unchanged. The Pi repo is the source of `pi-extra/`; Sentry Mate's copy may be older.
   - Record the Sentry Mate commit in `vectors/SOURCE`. CI fails if a copied file differs from it; `SOURCE` and `pi-extra/` are not checked.
   - Run every case with the ops in `README.md` (`{name, op, in, out}`, comparing whole `out` objects).
   - Rewrite the stand-ins as Pi-only cases in `vectors/pi-extra/`, using the same case format and op names. A Sentry Mate PR copies them into its own `vectors/pi-extra/` (ask for it in the questions file, naming the Pi commit), and Sentry Mate then runs them too (`pi_extra_vectors_pass`). Any disagreement becomes a new question.
@@ -124,8 +124,8 @@ Contract: `docs/car-control.md` **v1.2, 2026-12-11**. Read this first. Each answ
 - Every heating start the Pi sends passes the Park gate: automation, re-sends, battery-heat runs, Run now and tests. Unknown gear never starts heating.
 - A start that fails the gate shows warm-up state `not_in_park` (for `not_in_park` and `gear_unknown` alike; there is no `gear_unknown` state).
 - No wake loop: after a start of one occurrence failed the gate, the Pi wakes the car again for it only after a non-waking reading (CAN, the gate file, or GVD while already awake) shows P, and at most once per 10 min.
-- A stop of heating the Pi started is not gated and never wakes the car. `manual` is always stopped. `climate`/`max` are stopped only when reads finished ≤ 2 s before the send show P or BCS asleep; anything else (R/N/D, SNA, no gear, a failed read) releases them with nothing sent (`park.json` `heat_stop`).
-- **Spec:** E.2 "Pi-only edits while driving", S.5. **Default chosen, owner may change:** release `climate`/`max` unless the car is positively in P or asleep; the wake limit. **Pi:** route automation starts through the gate with the wake limit; the release rule (the branch currently stops all three); the `heat_stop` vectors.
+- A stop of heating the Pi started is not gated and never wakes the car. `manual` is always stopped. **Changed in v1.3 (Q105):** while BCS says asleep nothing is sent for any method. `climate`/`max` are stopped only when a read finished ≤ 2 s before the send shows P; anything else (R/N/D, SNA, no gear, a failed read) releases them with nothing sent (`park.json` `heat_stop`).
+- **Spec:** E.2 "Pi-only edits while driving", S.5. **Default chosen, owner may change:** release `climate`/`max` in an awake car unless it is positively in P; the wake limit. **Pi:** route automation starts through the gate with the wake limit; the release rule (the branch currently stops all three); the `heat_stop` vectors.
 
 **Q17 — Shared manual preconditioning.**
 - If a battery-heat run holds the same method, `warmup-test-stop` sends nothing and answers `done`/`ok` "Heating continues for a battery-heat schedule".
@@ -217,7 +217,7 @@ Contract: `docs/car-control.md` **v1.2, 2026-12-11**. Read this first. Each answ
 - **Spec:** S.2.
 
 **Q32 — `tz` with no IANA name.**
-- No POSIX strings. `Etc/UTC` only when the zone really is UTC.
+- No POSIX strings. `Etc/UTC` only when the zone really is UTC (while `shared` is false it may be a placeholder, Q113).
 - If the Pi cannot name its zone, it treats `schedules` as off (`shared:false`, S verbs `group_off`).
 - **Spec:** S.2. **Pi:** implement this; `tz` is always required.
 
@@ -226,7 +226,7 @@ Contract: `docs/car-control.md` **v1.2, 2026-12-11**. Read this first. Each answ
 - **Spec:** B.1a. No change.
 
 **Q34 — `sentry-off` wake.**
-- New wake class `none_already_if_asleep`. It never wakes.
+- New wake class `none_already_if_asleep`. It never wakes. (Since v1.3 `warmup-test-stop` has it too, Q110.)
 - Asleep gives `done`/`already` with `before`/`after` `{sentry_on:false}` (from the sleep state: the stated exception to "GVD keys are `null` while asleep" and "`after` is `{}` when nothing was written"), `attempts:0` and nothing sent. Awake is an infotainment send with `est_ms` 5000. The hold is still written, and kept: the I.6 Undo never removes a hold after a `done`.
 - **Spec:** E.1, E.3 "State key values", I.5, I.6, D.3, D.6. **Pi:** keep the hold on this `done`.
 
@@ -532,11 +532,101 @@ Contract: `docs/car-control.md` **v1.2, 2026-12-11**. Read this first. Each answ
 
 ---
 
+## Schedule sync build (Q99 to Q114, answered in v1.3)
+
+**Q99 — Checking the copied vectors.**
+- The Sentry Mate repository is **public**, not private. The Pi's CI can fetch the commit in `vectors/SOURCE` with no credentials (for example `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/crates/carlink/vectors/<file>`) and compare the bytes. That is the check; also require the commit to be on Sentry Mate's `main`, because GitHub serves commits of forks under the same address.
+- `SHA256SUMS` is added as proposed (`sha256sum` format, `README.md` and the 10 `.json` files, over the LF bytes git stores), written by the regenerate step and checked by `vectors_are_current`. It travels with the files, so it proves a whole copy, not the right one.
+- The Pi's 11 hashes for `f2ad7d84729e936c21b9257deb70628d840d5ca1` are **confirmed**: all equal the LF contents stored in git at that commit.
+- **Spec:** B.1a "Vector files", I.8, `vectors/README.md`. **Pi:** fetch and compare in CI; keep the manifest as the offline check; `SHA256SUMS` is a copied file like the others.
+
+**Q100 — Keys that only describe Sentry Mate.**
+- Accepted: in the `verb` op `can`, `evidence`, `was` and `args[].rule` are informative, like `message` and `field`/`why`. Every other key is normative.
+- **Spec:** `vectors/README.md` "Format", B.1a. **Pi:** none.
+
+**Q101 — The `pi-extra/` cases.**
+- Copied unchanged from the Pi's commit `8756fd7`: 7 files, 727 cases, and the README section. Run in `pi_extra_vectors_pass`: **all 727 agree, none differs**, also after the v1.3 changes. The data is made up: both VINs in `hash.json` fail the VIN check digit, and the coordinates are city centres.
+- The Pi repo stays the source of `pi-extra/`: a re-copy of the vectors must leave it out, or Sentry Mate's older copy could replace newer Pi cases without CI noticing.
+- **Spec:** B.1a. **Pi:** none now; ask for a new copy when the schedule-message cases are written.
+
+**Q102 — `update_state` when the car says `Unknown`.**
+- `null`, as the Pi does. `none` only when the read worked and carries no status at all; a status the Pi does not know is `null` too.
+- **Spec:** E.3 "State key values". **Pi:** none.
+
+**Q103 — No BLE car key after pairing.**
+- Accepted: the same gate, with msg "The Pi has no BLE car key; set one up for this car".
+- **Spec:** I.1. **Pi:** none.
+
+**Q104 — The car's answer to the key-card request.**
+- Option (b). No answer frame decides the result, because none can be matched to the request; only the whitelist does. `car_refused` is dropped for `key-add` and `key-temporary`. Calling a stray error a refusal could hide a key that a later tap still adds. An error heard within 5 s may be quoted in `msg`.
+- **Spec:** E.3 `key-add`, D.6, I.5. **Pi:** WAIT, OK and ERROR all lead to polling; the new timeout text. The verbs stay off until a field test.
+
+**Q105 — A heating stop on a sleeping car.**
+- Accepted: send nothing, never wake, record the heating as ended, for every method. Only a positive ASLEEP read for this stop counts; UNKNOWN or a failed read does not (then `manual` is sent, `climate`/`max` follow the gear rule).
+- The vector changes, so it no longer says `send` for something that sends nothing: `heat_stop` answers `nothing` while asleep.
+- **Spec:** E.2 stop rule, `park.json` `heat_stop`. **Pi:** `park::heat_stop` gets the third answer; `stop_on` already behaves this way.
+
+**Q106 — Car schedules edited on the Pi's own page.**
+- **Not accepted as proposed:** these edits are Park-gated too. They are car sends, and "Pi-only edits in any gear" covers only what the Pi itself stores. Little is lost, because the car's screen and the Tesla app still edit schedules while driving.
+- The rest is accepted: S.3 step 2 with `origin:"pi"`, the explicit "Wake and load" button, at most 2 s for the Bluetooth slot, and not recording an unlocked read that a write overtook. The page says "Saving will wake the car" first. Nothing is queued or repeated later.
+- Added, because a page edit has no `base_version` or deadline of its own: the page sends the list `ver` it was loaded with (the normal conflict rule, before the wake and after the fresh read), and nothing is sent more than 75 s after the click. The gate's drive read starts after the click.
+- **Spec:** E.2, S.2, S.3 step 2, S.7, I.9. **Default chosen, owner may change.** **Pi:** add the E.2 gate, the version check and the deadline to the page's add, edit and delete of car schedules, paired or not.
+
+**Q107 — `plugged_in` with an old reading.**
+- Accepted: `null` unless the reading is current enough for the warm-up to act on.
+- **Spec:** S.5. **Pi:** none.
+
+**Q108 — A stored battery-heat schedule that fails S.3.**
+- Accepted: kept in the file, never run, left out of `items`, shown on the Pi page as "Needs fixing". Hiding it silently would mislead, so the count is **required**: top-level `pi_invalid` (≥ 1, absent rather than 0, absent while not shared).
+- Hidden schedules count towards the limit of 20, so fixing one can never make the list too long to send; valid ones beyond the first 20 are hidden and counted the same way.
+- `wu` is never left out: settings that fail S.3 are switched off with the bad values replaced by defaults (the Pi does this).
+- Sentry Mate's `GET …/schedules` passes the count on, so the tab can show it.
+- **Spec:** S.2, B.1a, G.1, S.6, `sched.json`. **Pi:** send `pi_invalid`, publish when it changes, and count hidden schedules in the add limit ("Too many schedules", not an internal error).
+
+**Q109 — `lc` and `ld` share one car field.**
+- Accepted: the other item's change belongs to the same `origin:"sm"` version, and success is judged on the edited item only.
+- Added: the pair also shares the conflict rule. An edit of either conflicts when either one changed after `base_version`, since it can switch the other off.
+- "Present" means GVD.Charge carries the mode and every field the item needs; a missing value is never guessed. The two are published **together or not at all**, so an edit can never switch off one that is hidden. With neither in the list, the tab says where to look instead.
+- **Spec:** S.1, S.3, S.6. **Pi:** when `lc`/`ld` are built.
+
+**Q110 — Test-verb answers without a wake.**
+- Accepted, with one guard: a record of heating does not count while the car sleeps. So:
+  - `warmup-test-stop` with no warm-up heating on record: answered from the record, no read of the car, no Bluetooth needed. A start with nothing on record takes the normal order.
+  - Otherwise read BCS first (never wakes), also before "Heating continues for a battery-heat schedule".
+  - Asleep: **every** heating on record has ended, battery-heat runs included; a stop is `done`/`already` with nothing sent, and a start goes on as a new start (wake, plug check, gate). An old battery-heat run left on record could otherwise keep the new test's stop from being sent.
+  - Awake: the record answers ("already", join, "Heating continues"), or the stop goes on to the gate and the off.
+  - A failed read: `refused`/`gear_unknown`, no wake, nothing sent, the record kept. UNKNOWN is the same for a start; for a stop it counts as not asleep (E.2), so a stop can still reach the car.
+- Both verbs always report `warmup_state` in `before` and `after`, also with nothing sent (the Pi does this today).
+- `warmup-test-stop` therefore never wakes, and its wake rule becomes `none_already_if_asleep`.
+- **Spec:** E.1, E.2 "Answers before the wake" and stop rule, E.3, I.5, S.3, `registry.json`, `park.json`. **Pi:** replace the wake-first order; new wake rule in the registry.
+
+**Q111 — Automatic heating after "Stop heating".**
+- Accepted and made a little stricter: no automatic start or 20-min re-send until the window's next occurrence. It also holds when the heating stopped was a **test run** (else the automation could restart it 30 s later), and from the moment the Stop is taken (right after `accepted`, before the Bluetooth check), whatever its final is. It survives a restart; saving settings does not lift it.
+- The record decides: a Stop on a sleeping car with heating on record sets the hold too. So does a `cancel`, master off, unpair or stop flag that ends a test run.
+- It only blocks new automatic starts and re-sends. After a failed or refused off the status stays `heating` and the heating keeps its own limits; Sentry Mate never shows such a Stop as confirmed. The Stop is not repeated by itself.
+- New optional status field `warmup.held` (`true` while it holds), so Sentry Mate can say "Stopped until the next window" instead of a plain "Waiting".
+- "Start heating", "Test now" and battery-heat schedules still work.
+- **Spec:** S.3 `warmup-test-stop`, S.5 `waiting` and `held`, H.3, I.5. **Default chosen, owner may change.** **Pi:** save the mark right after `accepted`, for test runs and their cancel too; keep `heating` after a failed off; send `held`.
+
+**Q112 — The conflict check before the wake.**
+- Accepted. A conflict found in the Pi's own list is final, because a read only adds newer versions. "Too many schedules" is answered before the wake too: an out-of-date count can only refuse an add once too often, never send one wrongly. The same goes for a `base_version` above the Pi's `ver` (`bad_args`). All of it is checked again under the lock after the fresh read.
+- **Spec:** E.2 "Answers before the wake", S.3 step 2. **Pi:** none (the branch does exactly this).
+
+**Q113 — `tz` when the Pi never knew its zone.**
+- Accepted: `tz` stays required; while `shared` is false it is a placeholder (the last known zone, or `Etc/UTC`) that SM ignores.
+- **Spec:** S.2. **Pi:** none.
+
+**Q114 — No `lc`/`ld` in the first release.**
+- Accepted. Their absence is already valid, and an edit that still arrives is `changed_on_pi` with nothing read or sent. They come in a later Pi update with the Q109 rules.
+- **Spec:** S.1, I.9. **Default chosen, owner may change.** **Pi:** none now.
+
+---
+
 ## Defaults chosen, owner may change
 
 | Q | Default chosen | Alternative |
 |---|---|---|
-| Q14/Q16 | The Pi always stops `manual` but stops `climate`/`max` only when a fresh read shows P or asleep; otherwise (out of P, gear unknown, a failed read) it releases them (switches nothing off in a moving car) | Stop all three methods when the car leaves P |
+| Q14/Q16 | The Pi always stops `manual` but stops `climate`/`max` only when a fresh read shows P; otherwise (out of P, gear unknown, a failed read) it releases them; asleep there is nothing to stop (Q105) (switches nothing off in a moving car) | Stop all three methods when the car leaves P |
 | Q16 | After a heating start fails the Park gate, no new wake for that occurrence until a non-waking reading shows P, and at most one wake per 10 min | Another wake limit |
 | Q14 | A test start while automatic warm-up heating runs leaves it automatic (`test:false`, no 30-min end) | Turn it into a test run |
 | Q66 | Every powered motion, `charge-port-close` included, is `once` | `charge-port-close` `safe` |
@@ -546,3 +636,6 @@ Contract: `docs/car-control.md` **v1.2, 2026-12-11**. Read this first. Each answ
 | Q56 | No combined pairing text in v1 | A later `smpair1:` format |
 | Q76 | `nearby-chargers` is dropped from v1 (reserved) | Keep it with a typed `chargers` result field (a later version) |
 | Q81 (Q90, Q96) | A cancel never stops a relock watch; master off and unpair end it with no send and a "may be unlocked" note | Let cancel stop the watch too |
+| Q106 | Car schedules edited on the Pi's own page need Park, like every car action | Leave the page ungated, as before |
+| Q111 | "Stop heating" holds automatic warm-up heating back until the next window | Let it start again at its next trigger |
+| Q114 | The first Pi release leaves out the car's older scheduled charging/departure | Wait for them before releasing |

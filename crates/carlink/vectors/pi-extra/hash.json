@@ -1,6 +1,6 @@
 {
  "file": "pi-extra/hash.json",
- "contract": "docs/car-control.md v1.2 2026-12-11",
+ "contract": "docs/car-control.md v1.3 2026-12-11",
  "sections": "B.1",
  "about": "The Pi's own vin_h, actor and idem cases (from its v1.1 tests). Same ops as ../hash.json.",
  "fixtures": {},

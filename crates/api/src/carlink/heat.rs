@@ -7,9 +7,11 @@
 //!   send). An unknown gear never starts heating. A sleeping car is woken only
 //!   when the no-wake-loop limiter allows it (E.2, Q16).
 //! - [`stop`]: not gated and never wakes: `park::heat_stop` decides on reads
-//!   taken for this stop: `manual` is always stopped, `climate`/`max` are
-//!   released (nothing sent) unless the car is positively in Park or asleep.
-//!   A stop that finds the car asleep sends nothing (Q105, `// SPEC-Q105`).
+//!   taken for this stop (E.2 stop rule, v1.3): a positive ASLEEP read sends
+//!   nothing and the heating counts as ended (Q105); otherwise `manual` is
+//!   always stopped, and `climate`/`max` are released (nothing sent) unless
+//!   GVD.Drive positively shows Park. A failed or UNKNOWN BCS read is not
+//!   asleep.
 //!
 //! The BLE lease is the executor's: every user holds the service's BLE mutex
 //! (P3.6), so a heating send never overlaps a Sentry Mate command.
@@ -210,6 +212,13 @@ pub(crate) fn ble() -> Arc<tokio::sync::Mutex<()>> {
     super::service().map(|s| s.ble_mutex()).unwrap_or_else(|| Arc::clone(&global().fallback_ble))
 }
 
+/// The production BLE port and clocks (the Pi page's car edits use them,
+/// like the executor's commands).
+pub(crate) fn prod_port_env() -> (&'static dyn CarPort, &'static dyn Env) {
+    let g = global();
+    (&g.port, &g.env)
+}
+
 /// The monotonic ms the limiter and [`non_waking_gear`] use in production.
 pub(crate) fn mono_ms() -> u64 {
     global().env.mono_ms()
@@ -237,15 +246,42 @@ pub(crate) async fn start(how: How, key: HeatKey) -> StartOutcome {
     r
 }
 
+/// Whose heating a stop is for: the caller records its own heating as
+/// ended; a stop that finds the car asleep also ends the other's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeatOwner {
+    Warmup,
+    BatteryHeat,
+}
+
 /// Stop heating the Pi started with `how` (production context).
-pub(crate) async fn stop(how: How) -> StopOutcome {
+pub(crate) async fn stop(how: How, owner: HeatOwner) -> StopOutcome {
     let g = global();
     let ble = ble();
     let r = stop_with(&Ctx { port: &g.port, env: &g.env, ble: &ble, limiter: &g.limiter }, how).await;
-    if matches!(r, StopOutcome::Sent(Outcome::Ok, _)) {
-        after_send().await;
+    match r {
+        StopOutcome::Sent(Outcome::Ok, _) => after_send().await,
+        // E.2 v1.3 (Q105, Q110): an ASLEEP reading ends every heating on
+        // record, the other feature's too; the caller records its own.
+        StopOutcome::NothingToStop => {
+            match owner {
+                HeatOwner::Warmup => crate::battery_heat::heating_ended_asleep(),
+                HeatOwner::BatteryHeat => crate::winter_precondition::heating_ended_asleep(),
+            };
+        }
+        _ => {}
     }
     r
+}
+
+/// E.2 v1.3 (Q105, Q110): a BCS reading said ASLEEP, so every heating on
+/// record (the warm-up's, a test run, battery-heat runs) has ended, with
+/// nothing sent and no wake. Returns whether any was on record.
+#[cfg_attr(test, allow(dead_code))] // ProdWarm; the service tests use FakeWarm
+pub(crate) fn asleep_ends_all_heating() -> bool {
+    let w = crate::winter_precondition::heating_ended_asleep();
+    let b = crate::battery_heat::heating_ended_asleep();
+    w || b
 }
 
 // ---------------------------------------------------------------- reads
@@ -473,8 +509,8 @@ async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, verb: &str) -> St
     let cmd = command(how, false);
     for _ in 0..SENDS {
         let bcs = s.bcs().await;
-        // SPEC-Q105: a stop never wakes the car, and a sleeping car is not
-        // heating: nothing is sent, and the heating counts as ended.
+        // E.2 v1.3 (Q105): a stop never wakes the car, and a sleeping car is
+        // not heating: `heat_stop` answers `Nothing` without a drive read.
         if matches!(bcs, Read::Ok(b) if b.asleep) {
             return StopOutcome::NothingToStop;
         }
@@ -491,6 +527,7 @@ async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, verb: &str) -> St
             _ => None,
         };
         match park::heat_stop(how, to(bcs), dv) {
+            HeatStop::Nothing => return StopOutcome::NothingToStop,
             HeatStop::Release => return StopOutcome::Released,
             HeatStop::Send => {}
         }
@@ -706,7 +743,7 @@ mod tests {
         for how in [How::Manual, How::Climate, How::Max] {
             let t = t();
             t.car.set(|s| s.sleep = Sleep::Asleep);
-            // SPEC-Q105: a sleeping car is not heating.
+            // E.2 v1.3 (Q105): a sleeping car is not heating.
             assert_eq!(t.stop(how).await, StopOutcome::NothingToStop);
             assert_eq!(t.wakes(), 0);
             assert!(t.sent().is_empty());
@@ -746,5 +783,32 @@ mod tests {
         assert_eq!(heat_stop(How::Climate, awake, None), HeatStop::Release);
         assert_eq!(heat_stop(How::Max, None, None), HeatStop::Release);
         assert_eq!(heat_stop(How::Manual, None, None), HeatStop::Send);
+        // v1.3 (Q105): asleep is `Nothing` for every method, even with an older P.
+        let asleep = Some(Bcs { asleep: true, ..Bcs::default() });
+        let p = Some(Drive { shift: Some(Shift::P), speed: Some(0.0) });
+        for how in [How::Manual, How::Climate, How::Max] {
+            assert_eq!(heat_stop(how, asleep, p), HeatStop::Nothing);
+            // A failed BCS read is not asleep: a P read still sends the stop.
+            assert_eq!(heat_stop(how, None, p), HeatStop::Send);
+        }
+    }
+
+    /// Q105: only a positive ASLEEP read counts. A failed BCS read (or an
+    /// UNKNOWN sleep state) is not asleep: `manual` is still sent, and
+    /// `climate`/`max` follow the gear rule.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_or_unknown_sleep_read_is_not_asleep_for_a_stop() {
+        for how in [How::Manual, How::Climate, How::Max] {
+            let t = t();
+            t.car.set(|s| s.sleep = Sleep::Unknown);
+            let r = t.stop(how).await;
+            if how == How::Manual {
+                assert_eq!(r, StopOutcome::Sent(Outcome::Ok, None));
+            } else {
+                // No gear read while the sleep state is unknown: released.
+                assert_eq!(r, StopOutcome::Released, "{how:?}");
+            }
+            assert_eq!(t.wakes(), 0);
+        }
     }
 }

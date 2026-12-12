@@ -1,6 +1,6 @@
 {
  "file": "pi-extra/park.json",
- "contract": "docs/car-control.md v1.2 2026-12-11",
+ "contract": "docs/car-control.md v1.3 2026-12-11",
  "sections": "E.2",
  "about": "park: the Pi's own Park-gate cases (from its v1.1 tests) as values of the reads; the Pi's need_bcs/need_drive timings are the fresh cases. Same ops and output as ../park.json.",
  "fixtures": {},
@@ -3323,7 +3323,7 @@
     }
    },
    "out": {
-    "stop": "send"
+    "stop": "nothing"
    }
   },
   {
@@ -3344,7 +3344,7 @@
     }
    },
    "out": {
-    "stop": "send"
+    "stop": "nothing"
    }
   },
   {
@@ -3522,7 +3522,7 @@
     }
    },
    "out": {
-    "stop": "send"
+    "stop": "nothing"
    }
   },
   {
@@ -3543,7 +3543,7 @@
     }
    },
    "out": {
-    "stop": "send"
+    "stop": "nothing"
    }
   },
   {
@@ -4193,7 +4193,7 @@
    }
   },
   {
-   "name": "warmup-test-stop: asleep (woken, then P)",
+   "name": "warmup-test-stop: asleep, an older P read (never woken)",
    "op": "park",
    "in": {
     "verb": "warmup-test-stop",
@@ -4215,7 +4215,7 @@
     }
    },
    "out": {
-    "gate": "pass"
+    "gate": "pass_asleep"
    }
   },
   {

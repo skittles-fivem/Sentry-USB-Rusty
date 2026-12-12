@@ -19,9 +19,10 @@ use sentryusb_tesla_ble::carlink::read::ReadWhat;
 /// status `verbs`). `key-add` and `key-temporary` have their command and the
 /// key-card flow (E.3), but stay off until the flow is verified on a car (E.3
 /// notes: Phase 4, behind their own car flags; `key-temporary` stays unbuilt if
-/// the car does not take an impermanent add through the tap flow). Also open:
-/// the car's refusal of the request is not read yet, so it would end
-/// `failed`/`timeout` instead of `car_refused` (SPEC-Q104); settle that first.
+/// the car does not take an impermanent add through the tap flow). When they
+/// are built, v1.3 (Q104) applies: no answer frame decides the result, only the
+/// whitelist does; WAIT, OK and ERROR all lead to polling, and `car_refused` is
+/// never their final.
 pub(crate) const UNSUPPORTED_THIS_BUILD: &[&str] = &["key-add", "key-temporary"];
 
 /// What the Pi knows about the paired car.
@@ -496,8 +497,8 @@ fn media_value(k: &str, m: &MediaSnap) -> Value {
 
 fn sw_value(k: &str, s: &SwUpdateSnap) -> Value {
     match k {
-        // E.3 "State key values": a read with no update status is `none`; the
-        // car's `Unknown` stays null (answer pending, Q102).
+        // E.3 "State key values" (v1.3, Q102): `none` only when the read
+        // worked and carries no update status; the car's `Unknown` is null.
         "update_state" => os(match s.status {
             None => Some("none"),
             Some(SwStatus::Installing) => Some("installing"),

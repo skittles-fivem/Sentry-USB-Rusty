@@ -2405,7 +2405,7 @@ including canonical `times`, `unknown_field` and the type/id match):
 |---|---|---|---|---|
 | `sched-add` `type:"battery_heat"`; `sched-edit`/`sched-delete` on `bh-`; `warmup-set` | true | the schedule-store queue (`Out::SchedQueue(Job)`), `accepted` at once | none (any gear) | none |
 | `sched-add` `charge`/`precond`; `sched-edit` on `ch-`/`pc-`/`lc`/`ld`; `sched-delete` on `ch-`/`pc-` | false | the serial executor (`Out::Run`, `busy` if it is running) | E.2 | `if_asleep` |
-| `warmup-test-start`, `warmup-test-stop` | false | the serial executor | E.2 | `if_asleep` (Q110) |
+| `warmup-test-start`, `warmup-test-stop` | false | the serial executor | E.2 | start `if_asleep`; stop `none_already_if_asleep` (v1.3, Q110) |
 
 `check::Local.sched_queue_full` is set from `queue.len() >= 8`, so a full queue answers `busy` (I.5). The two SM
 endpoints (`…/commands`, `…/schedules/commands`) are SM's routing only. The Pi has one `req` topic and accepts the S
@@ -2588,7 +2588,7 @@ stopped, `climate`/`max` are released when not positively parked. A joined test 
 no stop while the battery-heat run still holds `manual`. `Core::stop_flags`, the master-off path, unpair and
 `cancel` call `end_sm_tests`; the `kill` entry already lists the running id.
 
-**`warmup-test-stop`** (executor, Park-gated, `if_asleep`), via `plan_test_stop()`:
+**`warmup-test-stop`** (executor, Park-gated, never wakes since v1.3; see "v1.3" below for the order), via `plan_test_stop()`:
 - `NotHeating` (including when only a battery-heat run heats): `done`/`already`;
 - `SharedWithBatteryHeat`: release the claim, `done`/`ok` "Heating continues for a battery-heat schedule", nothing
   sent;
@@ -2636,7 +2636,8 @@ further wake for that key until `non_waking_gear` reports P after the failure, a
    - `Send`: send the off with `send_checked`.
    - `Release`: nothing is sent. The runner records the heating as no longer its own, and the page shows "Climate
      was left on because the car is not in Park".
-   - BCS asleep: Q105 (the Pi sends nothing; `NothingToStop`, recorded as ended).
+   - `Nothing` (v1.3, Q105): BCS positively asleep, for every method. Nothing is sent (`NothingToStop`) and every
+     heating on record ends (see "v1.3" below).
 
 **Runner wiring.**
 
@@ -2829,24 +2830,151 @@ gains the new ops through `run/` scripts, the matching `test/*.test.sh` are run.
 - **Q106.** Pi-page car-schedule edits. S.3/E.2 gate Sentry Mate's commands; the Pi page is the owner's local
   action and is not gated today. Proposal: keep Pi-page car edits ungated, but do the fresh read, B.1a id,
   read-back and `unconfirmed` (origin `pi`) as S.3 step 2. Also confirm that the page's explicit "Wake and load"
-  is allowed: "never wakes the car just to read" applies to the Pi's own re-reads.
+  is allowed: "never wakes the car just to read" applies to the Pi's own re-reads. Answered in v1.3: the edits are
+  Park-gated, carry the page's `ver` and have 75 s (see "v1.3, part 2" below).
 - **Q107.** Status `warmup.plugged_in` when the warm-up holds only an old ("last known") plug reading. Proposal:
   `null` (unknown), since the warm-up does not act on it.
 - **Q108.** A stored battery-heat schedule that fails S.3 after migration (a hand edit) cannot be in `items` (one bad
   item drops the message), and `unaddressable` counts only car items. Proposal: keep it on the Pi, never run it, and
   leave it out of `items`. Either document only that, or add an optional top-level `pi_invalid` count (≥ 1, like
-  `unaddressable`) so that SM can say "N battery-heat schedules on the Pi need fixing".
+  `unaddressable`) so that SM can say "N battery-heat schedules on the Pi need fixing". Answered in v1.3: the
+  count is required (see "v1.3, part 2" below).
 - **Q109.** `lc`/`ld` share one car field (scheduled charging mode Off/StartAt/DepartBy): enabling one disables the
   other. Proposal: the read-back compares the edited item, and the change it causes to the other legacy item is
   recorded in the same `origin:"sm"` `ver` (still "exactly one new ver"). Also define "the car reports them" as
   "GVD.Charge carries the scheduled-charging fields".
 - **Q110.** `warmup-test-start`/`-stop` answers that come from the Pi's own record (`already`; the join;
   "Heating continues for a battery-heat schedule") need no car read. Proposal: decide them before the wake (no BLE
-  at all), so a sleeping car is not woken to answer `already`.
+  at all), so a sleeping car is not woken to answer `already`. Answered in v1.3 (stricter): with heating on record,
+  BCS is read first and never wakes; ASLEEP ends every recorded heating (see "v1.3" below).
 - **Q111.** After "Stop heating" (`warmup-test-stop`, or the page's Stop) of the **automatic** heating, may the
   automation start again in the same window occurrence (keep in range would restart within one pass when the pack
   is still at or below `low_dc`)? Proposal: no new automatic start until the next window occurrence; the test
-  verbs and the page's Test now still work. Until answered the Pi does this (`// SPEC-Q111`).
-- **Q112.** Car-item S verbs run the conflict rule before the wake (`// SPEC-Q112`); see the questions file.
-- **Q113.** `tz` when the Pi has never named its zone: `Etc/UTC` with `shared:false` (`// SPEC-Q113`).
+  verbs and the page's Test now still work. Answered in v1.3 (stricter, see "v1.3, part 2" below).
+- **Q112.** Car-item S verbs run the conflict rule before the wake. Answered in v1.3 as proposed (the code says
+  E.2 v1.3, Q112; no marker remains).
+- **Q113.** `tz` when the Pi has never named its zone: `Etc/UTC` with `shared:false`. Answered in v1.3 as proposed
+  (S.2 v1.3, Q113 in `sched/mod.rs`; no marker remains).
 - **Q114.** `lc`/`ld` are not in this build: not read, published or written; an edit of them is `changed_on_pi`.
+
+## v1.3 (spec v1.3, Sentry Mate `3b4b18b`): vectors, sleeping-car stops, test-verb answers
+
+**Vectors (Q99 to Q101).** `crates/carlink/vectors/` is the v1.3 copy (1,387 cases and `SHA256SUMS`); `pi-extra/`
+stays the Pi's own (1,001 cases). The runner checks the copy three ways: `vectors_match_sha256sums` (each copied file
+against SM's `SHA256SUMS`, nothing missing or extra), `vectors_match_source` (`tests/vectors.sha256`: the `SOURCE`
+commit and the hashes of every copied file, `SHA256SUMS` included) and, online, `tools/check-carlink-vectors.sh`
+(the bytes against the `SOURCE` commit, which must be on SM's `main`). Five `pi-extra/park.json` cases changed
+(`pi-extra/README.md` lists them).
+
+**`park::heat_stop` (Q105).** Three answers: `Nothing` for a positive ASLEEP read (any method, whatever an older
+drive read says), else `Send` for `manual`, else `Send` only on a P read and `Release` otherwise. A failed or UNKNOWN
+BCS read is not asleep. `heat::stop(how, owner)` returns `NothingToStop` and also ends the other feature's heating
+on record (`HeatOwner::Warmup` ends battery-heat runs, `HeatOwner::BatteryHeat` ends the warm-up's); each runner
+records its own. The warm-up records `StopWhy::Asleep` (`Sent::Asleep`, last action `asleep`, shown as "Heating
+ended: the car is asleep. Nothing was sent"; it never ends a warm-once occurrence). Battery heat ends the run as
+`car-finished`; a run still waiting to start is left alone.
+
+**The test verbs (Q110, Q112), in this order:**
+1. `before` and `after` always carry `warmup_state` from the Pi's record (also with nothing sent, `ble_down`,
+   `expired`, `cancelled`).
+2. `warmup-test-stop` with no warm-up heating on record: `done`/`already` before the cancel, deadline and Bluetooth
+   checks; no Bluetooth is used.
+3. The cancel, deadline and Bluetooth checks, then `hello`.
+4. With heating on record (a Stop: the warm-up's; a start: the warm-up's or a battery-heat run's), BCS is read
+   first and never wakes: ASLEEP ends every heating on record (`WarmupCtl::asleep_ends_heating`); a Stop is then
+   `done`/`already` with nothing sent, a start goes on as a new start. A failed read is `refused`/`gear_unknown` with
+   the record kept; UNKNOWN is the same for a start and "not asleep" for a Stop. A start with nothing on record keeps
+   the old order (a failed read is `gear_unknown`; asleep wakes).
+5. Under the manual turn, the record answers (`already`, the join, "Heating continues for a battery-heat
+   schedule") before the plug check; then the plug check (start), the gate and the send. If the gate's own fresh
+   read finds the car asleep, a Stop sends nothing (`done`/`already`) and the heating on record ends.
+
+The car-item S verbs already answered a conflict and "Too many schedules" from the Pi's list before any car contact
+(Q112, now a test with the car asleep).
+
+**Small items.** `update_state` is `null` for the car's `Unknown` (Q102); the `control_off` text without a BLE key
+is "The Pi has no BLE car key; set one up for this car" (Q103); `warmup.plugged_in` is `null` unless the reading is
+current (Q107); `tz` while not shared is the last known zone or `Etc/UTC` (Q113). These needed no code change.
+`Sched` carries `pi_invalid` (sent only when above 0, only while shared; the schema refuses 0, non-integers and a
+count while not shared).
+
+**Owners who never pair.** Schedules, battery heat and Winter warm-up work as before without Sentry Mate. The only
+v1.3 changes that reach them are the ones every heating stop or page edit needs: a stop that finds the car asleep
+sends nothing, never wakes it, and ends all recorded heating (the warm-up's, its Test now, and battery-heat runs);
+the page's Stop holds automatic warm-up heating until the window's next occurrence (Q111); and the page's car
+schedule edits need Park, the list `ver` the page loaded and the 75 s limit (Q106). The 64-item list cap is the
+shared list's (S.2), so it does not refuse a page add while nothing is shared. Battery heat and warm-up
+settings stay editable in any gear. Everything about the test verbs above is the Sentry Mate path; the Pi page's
+Test now and Stop keep their own flow, and its Stop on a sleeping car now says "Nothing sent: the car is asleep, so it
+is not heating".
+
+## v1.3, part 2: page car edits (Q106), `pi_invalid` (Q108), the hold of a Stop (Q111)
+
+**Car schedule edits on the Pi's own page (Q106; E.2, S.3 step 2, I.9).** `schedules::edit_car` is a car action,
+paired or not, on the executor's BLE port (the `carlink-lease` helper, the same reads and guarded sends as Sentry
+Mate's commands; the page's list reads stay on the one-shot helper verbs):
+1. Before any car contact, the S.3 conflict rule with the list `ver` the page was loaded with (`ver` in the POST body,
+   `?ver=` on a DELETE; the `ver` is the `sync.ver` of `GET /api/schedules`) as `base_version`
+   (`SchedStore::page_conflict`): an item that changed or is gone, a `ver` above the list's (a re-pair reset it) or
+   no `ver` at all is 409 `{changed:true, ver}`, "This changed on the Pi or in the car since the page loaded. Nothing
+   was sent; check it and try again", and the page reloads its list. An item the car has but S.2 cannot address
+   has no version of its own and passes. An add with 64 items is "Too many schedules" while the list is shared
+   (the cap is the shared list's; an owner who never pairs adds up to the car's own limit).
+2. The BLE slot, at most 2 s ("busy"); nothing is queued or repeated later.
+3. The deadline: the click plus 75 s on the monotonic clock, checked before the wake and before every send (the
+   send's `not_after` is the earlier of the gate reads' freshness and `deadline − est_ms`). After it nothing is sent:
+   504 `{timedOut:true}`, "Timed out: nothing was sent to the car".
+4. BCS; a sleeping car is woken. The page always says so: "Saving will wake the car." when the last read found it
+   asleep, else "Saving wakes the car if it is asleep." (it can fall asleep after the list was read). A failed BCS
+   read is 409 `{gearUnknown:true}` "The car's state could not be read, so nothing was sent", with no wake.
+   Then the E.2 gate (the internal builder row: gated, wakes if asleep), with a GVD.Drive read started after the
+   click: out of P is 409 `{notInPark:true}` "Car schedules can be changed only in Park"; an unreadable gear is 409
+   `{gearUnknown:true}` "The car's gear could not be read, so nothing was sent". The lists are not read then.
+5. The store's edit lock, the fresh read of both lists (recorded; a failed read sends nothing), the conflict rule
+   again, the B.1a id against that read.
+6. The gate again on reads ≤ 2 s old before each send (a send the guard stops, or one the car did not run, is
+   gated again while the deadline allows; at most 3), then the read-back and the unconfirmed-write rule as before.
+The explicit "Wake and load" (`GET /api/schedules?wake=1`) is unchanged. Battery-heat and warm-up edits never come
+here: they are Pi-only, in any gear.
+
+**`pi_invalid` (Q108; S.2, G.1).** `battery_heat::wire_split` gives the published items (valid ones, the first 20 by
+id) and the count of the rest (failing S.3, or valid after the first 20); deleted-while-heating entries do not
+count. `PiSources::pi_invalid` feeds `SchedStore::build`: the count goes in `sched` while shared (absent at 0 and
+while not shared). It is outside the `ver` comparison, so a change of the count alone keeps `ver`: `sched_tick`
+marks a publish due when the count differs from the last built one (`SchedInfo::pi_invalid_built`), coalesced like
+any change. The S.3 add limit counts hidden schedules (`too_many`), so an SM add is "Too many schedules", not an
+internal error. A valid schedule after the first 20 never begins a run, like a broken one. The page flags every
+hidden one: `needsFixing` (fails S.3 or the item rules: "Needs fixing: edit and save it") or `overLimit` (valid,
+after the first 20: "Over the limit of 20: delete another schedule"), from the same `wire_split`.
+
+**The hold of a Stop (Q111; S.3, S.5, I.9).** `Control::stopped_occurrence` is the window occurrence a Stop holds.
+`winter_precondition::hold_automatic` takes it (only with warm-up heating on record and inside the window) and saves
+the run state at once with `fsutil::write_atomic` (fsync; kept in memory if the save fails); the warm-up's run state
+file (`/mutable/sentryusb-winter-precondition.json`) is not in the control folder, so unpair does not lift it, and
+saving settings or switching the warm-up off and on does not either. It is taken:
+- by `warmup-test-stop` first thing in `go()`, right after `accepted`, before the cancel, deadline and Bluetooth
+  checks (`WarmupCtl::hold_automatic`), whatever the final;
+- by the page's Stop at the click, before its Bluetooth check;
+- when a `cancel`, master off, unpair or the stop flag ends an SM test run (`end_sm_tests`).
+While it holds, `decide` sends no automatic start and no re-send (a test that was on record when it was taken is
+marked `held_back` and gets no re-send either; a test started afterwards by "Start heating" or Test now is not held
+back, `// SPEC-Q115`; whether a test is held back is saved with it, so a restart keeps it either way). It never
+changes the state: after a failed off the heating stays on record and `heating`, with all its end rules. Status
+`warmup.held` (S.5) and the page show it ("Stopped until the next window"; "Automatic heating held until the next
+window" while the heating is still on record after a failed off); `held` is part of the status fingerprint, so a
+change sends a status.
+
+Saves of the run state are numbered under the runtime lock and written one at a time; a snapshot older than the last
+one written is skipped, so a slower writer (a tick's) can never put back a file without the hold. On the
+multi-thread runtime the write (fsync) runs in `block_in_place`; the caller still waits for it, so the hold is on
+disk before the Stop goes on. The occurrence is a wall-clock day, so a clock that is wrong until NTP or archiveloop
+sets it can move it (the same as `once_done`): `// SPEC-Q116`.
+
+**Sleeping car after a failed send.** `warmup-test-stop` sends nothing whenever its gate finds the car asleep, on a
+retry too (the car can fall asleep after a first send with no usable answer); `Exec::stop_found_asleep` records
+that, and every recorded heating ends (`asleep_ends_heating`). A battery-heat runner's own stop that finds the car
+asleep ends every battery-heat run on record, not only its own (`battery_heat::record_step`).
+
+**New questions from this round:** Q116 (the hold and a wrong wall clock, above) and Q117 (a "Start heating" after
+a Stop whose off failed answers `already` and stays held, `// SPEC-Q117`).
+

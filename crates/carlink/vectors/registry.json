@@ -2389,7 +2389,7 @@
           "warmup_state"
         ],
         "tier": 0,
-        "wake": "if_asleep",
+        "wake": "none_already_if_asleep",
         "was": null,
         "window_s": 40
       }
@@ -5475,7 +5475,7 @@
         "resend": "safe",
         "result": "ok",
         "tier": 0,
-        "wake": "if_asleep"
+        "wake": "none_already_if_asleep"
       }
     },
     {
@@ -12426,7 +12426,7 @@
       }
     }
   ],
-  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "contract": "docs/car-control.md v1.3 2026-12-11",
   "file": "registry.json",
   "fixtures": {},
   "sections": "E.1 to E.4, S.3, S.7, L, D.3"

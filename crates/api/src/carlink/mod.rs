@@ -25,7 +25,7 @@ pub(crate) mod verbs;
 pub(crate) mod warmup;
 
 #[cfg(test)]
-mod sim;
+pub(crate) mod sim;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -760,6 +760,11 @@ impl Service {
     /// state), a new connection, or the 15-min heartbeat.
     pub(crate) fn sched_tick(&self) {
         let Some(epoch) = self.sched_refresh() else { return };
+        // S.2 v1.3 (Q108): a change of `pi_invalid` alone is published too
+        // (same `ver`, new `n`), coalesced like any change.
+        if self.sched.pi_invalid_changed() {
+            lock(&self.sched_pub).dirty = true;
+        }
         let mono = self.env.mono_ms();
         let due = {
             let p = lock(&self.sched_pub);

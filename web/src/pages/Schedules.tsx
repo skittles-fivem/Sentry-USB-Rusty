@@ -34,6 +34,7 @@ import {
   syncChipText,
   syncId,
   unaddressableText,
+  winterHeldText,
   winterTestText,
   splitDayTimes,
   startOn,
@@ -76,6 +77,10 @@ import {
   type PreconditionSchedule,
   type ScheduleKind,
   type SchedulesResponse,
+  carDeletePath,
+  carEditFailure,
+  carSaveBody,
+  carEditNote,
   type WinterMethod,
   type WinterMode,
   type WinterResponse,
@@ -164,15 +169,23 @@ export default function Schedules() {
     return () => clearTimeout(first)
   }, [load])
 
+  // The list version the page was loaded with: the Pi refuses a car change
+  // when the schedule changed since (v1.3, Q106).
+  const listVer = list.kind === "ready" ? list.data.sync?.ver ?? null : null
+
   async function save(kind: ScheduleKind, schedule: AnySchedule): Promise<string | null> {
     try {
       const res = await fetch(`/api/schedules/${kind}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(schedule),
+        body: carSaveBody(schedule, listVer),
       })
       const body = await readBody(res)
-      if (!res.ok || body.ok === false) return errorText(body, `Couldn't save the schedule (${res.status}).`)
+      if (!res.ok || body.ok === false) {
+        const failure = carEditFailure(res.status, body)
+        if (failure.reload) void load(false)
+        return failure.message
+      }
       if (body.readBack === false) setNotice("Sent; not read back yet. The Pi checks it at the next read of the car.")
       return null
     } catch {
@@ -196,11 +209,15 @@ export default function Schedules() {
     const { kind, schedule } = deleting
     setBusyKey(`${kind}-${schedule.id}`)
     setActionError(null)
-    const path = kind === "battery-heat" ? `/api/battery-heat/${schedule.id}` : `/api/schedules/${kind}/${schedule.id}`
+    const path = kind === "battery-heat" ? `/api/battery-heat/${schedule.id}` : carDeletePath(kind, schedule.id, listVer)
     try {
       const res = await fetch(path, { method: "DELETE" })
       const body = await readBody(res)
-      if (!res.ok || body.ok === false) setActionError(errorText(body, `Couldn't delete the schedule (${res.status}).`))
+      if (!res.ok || body.ok === false) {
+        setActionError(kind === "battery-heat"
+          ? errorText(body, `Couldn't delete the schedule (${res.status}).`)
+          : carEditFailure(res.status, body, "delete").message)
+      }
       else if (kind === "battery-heat") battery.adopt(body as unknown as BatteryHeatResponse)
       else if (body.readBack === false) setNotice("Sent; not read back yet. The Pi checks it at the next read of the car.")
     } catch {
@@ -732,6 +749,12 @@ function ScheduleEditor({ target, data, carLoading, battery, onClose, onSave, on
           </Field>
         )}
 
+        {!isBattery && (
+          <p className="t-xs text-slate-400" data-testid="car-edit-note">
+            {carEditNote(data?.sync)}
+          </p>
+        )}
+
         {isBattery && (
           <p className="t-xs">
             Heats only the battery using Tesla's battery preconditioning. Run by this Pi, not stored in the car. Only while
@@ -1021,7 +1044,7 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
       )}
       {data && data.items.length > 0 && (
         <ul className="divide-y divide-white/5">
-          {data.items.map(({ schedule: s, status, needsFixing }) => {
+          {data.items.map(({ schedule: s, status, needsFixing, overLimit }) => {
             const title = s.name.trim() || "Battery heat"
             const busy = busyKey === `battery-heat-${s.id}`
             const running = status.state === "heating" || status.state === "waiting" || (status.state === "error" && status.at == null)
@@ -1042,6 +1065,9 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
                   </div>
                   {needsFixing && (
                     <div className="t-xs mt-0.5 text-amber-300">Needs fixing: edit and save it. Until then it doesn't run and isn't shared with Sentry Mate.</div>
+                  )}
+                  {overLimit && !needsFixing && (
+                    <div className="t-xs mt-0.5 text-amber-300">Over the limit of {data.maxSchedules}: delete another schedule. Until then this one doesn't run and isn't shared with Sentry Mate.</div>
                   )}
                   <OriginBadge sync={sync} id={syncId("battery-heat", s.id)} />
                 </div>
@@ -1409,6 +1435,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
               <dd className="text-slate-200">
                 {winterStateText(status, tempF)}
                 {winterTestText(status) && <span className="text-orange-300"> · {winterTestText(status)}</span>}
+                {winterHeldText(status) && <span className="text-slate-400" data-testid="winter-held"> · {winterHeldText(status)}</span>}
                 {status.state === "not-in-park" && <span className="text-slate-500"> · heating starts only once the car is in Park</span>}
               </dd>
               <dt className="text-slate-500">Mode</dt>

@@ -44,6 +44,7 @@ pub(crate) fn to_wire(w: &LiveWarm, since: &Since, now_ms: u64) -> WarmupLive {
         pack_max_dc: dc(w.pack_max_c),
         in_window: w.in_window,
         plugged_in: w.plugged_in,
+        held: w.held,
         since_ms: since.stamp(state, now_ms),
         age_ms: w.reading_age_s.map(|s| s.saturating_mul(1000)),
     }
@@ -82,10 +83,21 @@ pub(crate) enum StopPlan {
 pub(crate) trait WarmupCtl: Send + Sync {
     /// A current reading positively says unplugged.
     fn positively_unplugged(&self) -> bool;
+    /// The warm-up has heating on record (automatic or a test run).
+    fn warmup_heating_on_record(&self) -> bool;
+    /// Any heating on record: the warm-up's or a battery-heat run's.
+    fn heating_on_record(&self) -> bool;
+    /// A BCS reading said ASLEEP (E.2 v1.3, Q105, Q110): every heating on
+    /// record has ended, battery-heat runs included. Nothing is sent.
+    fn asleep_ends_heating(&self);
     fn plan_test_start(&self) -> TestPlan;
     /// The start was sent (or the test joined a battery-heat run).
     fn test_started(&self, id: Ulid, how: How, joined: bool);
     fn plan_test_stop(&self) -> StopPlan;
+    /// S.3 v1.3 (Q111): a Stop was taken (right after `accepted`): hold the
+    /// automatic heating back until the window's next occurrence, saved at
+    /// once. Nothing when the warm-up has no heating on record.
+    fn hold_automatic(&self);
     /// "Stop heating" ended the warm-up's heating.
     fn stopped(&self, how: How);
     /// End the SM test run (`ids` None: whichever SM test runs).
@@ -117,6 +129,15 @@ impl WarmupCtl for ProdWarm {
     fn positively_unplugged(&self) -> bool {
         crate::winter_precondition::positively_unplugged()
     }
+    fn warmup_heating_on_record(&self) -> bool {
+        crate::winter_precondition::warmup_heating_on_record()
+    }
+    fn heating_on_record(&self) -> bool {
+        crate::winter_precondition::warmup_heating_on_record() || crate::battery_heat::battery_heat_holds_manual()
+    }
+    fn asleep_ends_heating(&self) {
+        crate::carlink::heat::asleep_ends_all_heating();
+    }
     fn plan_test_start(&self) -> TestPlan {
         use crate::winter_precondition::TestPlan as P;
         match crate::winter_precondition::plan_test_start(None) {
@@ -141,6 +162,9 @@ impl WarmupCtl for ProdWarm {
             P::Shared(m) => StopPlan::Shared(m.how()),
             P::Stop(m) => StopPlan::Stop(m.how()),
         }
+    }
+    fn hold_automatic(&self) {
+        crate::winter_precondition::hold_automatic();
     }
     fn stopped(&self, how: How) {
         crate::winter_precondition::stopped_by_request(method(how));
@@ -183,12 +207,30 @@ pub(crate) struct FakeWarmState {
     pub bh_holds_manual: bool,
     pub joined: bool,
     pub stops: u32,
+    /// How often an ASLEEP reading ended the heating on record.
+    pub asleep_ends: u32,
+    /// The Stop's hold (Q111): taken while the warm-up had heating on record.
+    pub held: bool,
 }
 
 #[cfg(test)]
 impl WarmupCtl for FakeWarm {
     fn positively_unplugged(&self) -> bool {
         self.st.lock().unwrap().unplugged
+    }
+    fn warmup_heating_on_record(&self) -> bool {
+        self.st.lock().unwrap().heating.is_some()
+    }
+    fn heating_on_record(&self) -> bool {
+        let s = self.st.lock().unwrap();
+        s.heating.is_some() || s.bh_holds_manual
+    }
+    fn asleep_ends_heating(&self) {
+        let mut s = self.st.lock().unwrap();
+        s.heating = None;
+        s.test = None;
+        s.bh_holds_manual = false;
+        s.asleep_ends += 1;
     }
     fn plan_test_start(&self) -> TestPlan {
         let s = self.st.lock().unwrap();
@@ -214,6 +256,12 @@ impl WarmupCtl for FakeWarm {
             Some(h) => StopPlan::Stop(h),
         }
     }
+    fn hold_automatic(&self) {
+        let mut s = self.st.lock().unwrap();
+        if s.heating.is_some() {
+            s.held = true;
+        }
+    }
     fn stopped(&self, _: How) {
         let mut s = self.st.lock().unwrap();
         s.heating = None;
@@ -226,6 +274,7 @@ impl WarmupCtl for FakeWarm {
             && ids.is_none_or(|ids| ids.contains(&id))
         {
             s.ending = true;
+            s.held = true;
         }
     }
     fn sm_test_id(&self) -> Option<Ulid> {
@@ -263,6 +312,7 @@ mod tests {
             in_window: true,
             plugged_in: None,
             test: false,
+            held: false,
         }
     }
 
@@ -290,6 +340,12 @@ mod tests {
         }
         let x = to_wire(&w(Heating), &since, 5);
         assert_eq!((x.pack_min_dc, x.pack_max_dc, x.age_ms, x.plugged_in), (Some(-33), None, Some(4000), None));
+        assert!(!x.held);
+        // Q111: `held` in any state, heating included (a failed Stop).
+        let held = LiveWarm { held: true, ..w(Heating) };
+        let x = to_wire(&held, &since, 5);
+        assert!(x.held);
+        assert_eq!(x.state.as_str(), "heating");
     }
 
     #[test]

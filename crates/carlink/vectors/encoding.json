@@ -2409,6 +2409,52 @@
     },
     {
       "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"held\":true,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup waiting, held",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"held\":true,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup heating, held (the off of the Stop failed)",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"held\":null,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup held null (as absent)",
+      "op": "schema",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"held\":1,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}",
+        "t": "status"
+      },
+      "name": "status: warmup held 1 refused (not a bool)",
+      "op": "schema",
+      "out": {
+        "field": "held",
+        "result": "refused",
+        "why": "not_a_bool"
+      }
+    },
+    {
+      "in": {
         "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":true,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"set-charge-limit\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"msg\":\"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\",\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"error\",\"test\":false}}",
         "t": "status"
       },
@@ -2559,7 +2605,7 @@
       }
     }
   ],
-  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "contract": "docs/car-control.md v1.3 2026-12-11",
   "file": "encoding.json",
   "fixtures": {
     "car": "c1",

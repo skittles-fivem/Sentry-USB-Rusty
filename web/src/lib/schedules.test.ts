@@ -4,6 +4,12 @@ import test from "node:test"
 import {
   agoText,
   carCopyText,
+  carDeletePath,
+  carEditFailure,
+  carSaveBody,
+  savingWakesCar,
+  carEditNote,
+  winterHeldText,
   lastActionText,
   originBadgeText,
   syncChipText,
@@ -342,4 +348,42 @@ test("a tracked test and a release read in words", () => {
   assert.equal(winterTestText({ test: true, testFrom: "pi", testEndsInSecs: null }), "Test")
   assert.equal(lastActionText("released"), "Climate was left on because the car is not in Park")
   assert.equal(lastActionText("climate-on"), "climate-on")
+  assert.equal(lastActionText("asleep"), "Heating ended: the car is asleep. Nothing was sent")
+})
+
+test("a car schedule change carries the page's list version (v1.3, Q106)", () => {
+  assert.deepEqual(JSON.parse(carSaveBody({ id: 5, name: "Home" }, 12)), { id: 5, name: "Home", ver: 12 })
+  assert.deepEqual(JSON.parse(carSaveBody({ id: 5 }, null)), { id: 5 })
+  assert.equal(carDeletePath("charge", 5, 12), "/api/schedules/charge/5?ver=12")
+  assert.equal(carDeletePath("precondition", 7, undefined), "/api/schedules/precondition/7")
+})
+
+test("a refused car schedule change says why, and reloads when it changed", () => {
+  assert.deepEqual(carEditFailure(409, { error: "x", changed: true, ver: 9 }).reload, true)
+  assert.match(carEditFailure(409, { changed: true }).message, /changed on the Pi or in the car/)
+  assert.deepEqual(carEditFailure(409, { error: "Car schedules can be changed only in Park", notInPark: true }),
+    { message: "Car schedules can be changed only in Park", reload: false })
+  assert.equal(carEditFailure(409, { gearUnknown: true }).message, "The car's gear could not be read, so nothing was sent")
+  assert.equal(carEditFailure(504, { timedOut: true }).message, "Timed out: nothing was sent to the car")
+  assert.equal(carEditFailure(500, {}, "delete").message, "Couldn't delete the schedule (500).")
+})
+
+test("saving wakes the car only when it was asleep at the last read", () => {
+  assert.equal(savingWakesCar(SYNC), false)
+  assert.equal(savingWakesCar({ ...SYNC, carRead: { ...SYNC.carRead, state: "asleep" } }), true)
+  assert.equal(savingWakesCar(null), false)
+})
+
+test("the car-edit note always says a save wakes a sleeping car (Q106)", () => {
+  assert.equal(carEditNote(SYNC), "Car schedules can be changed only in Park. Saving wakes the car if it is asleep.")
+  assert.equal(carEditNote(null), "Car schedules can be changed only in Park. Saving wakes the car if it is asleep.")
+  assert.equal(carEditNote({ ...SYNC, carRead: { ...SYNC.carRead, state: "asleep" } }), "Car schedules can be changed only in Park. Saving will wake the car.")
+})
+
+test("the hold of a Stop reads as stopped until the next window (Q111)", () => {
+  assert.equal(winterHeldText({ held: true }), "Stopped until the next window")
+  assert.equal(winterHeldText({ held: true, state: "waiting" }), "Stopped until the next window")
+  assert.equal(winterHeldText({ held: true, state: "heating" }), "Automatic heating held until the next window")
+  assert.equal(winterHeldText({ held: false }), null)
+  assert.equal(winterHeldText({}), null)
 })

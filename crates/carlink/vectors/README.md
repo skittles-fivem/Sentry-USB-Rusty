@@ -1,16 +1,25 @@
-# Car-control test vectors (contract v1.2, 2026-12-11)
+# Car-control test vectors (contract v1.3, 2026-12-11)
 
 These files are the normative test vectors of `docs/car-control.md` (section B.1a and the cases K names). Both
 sides, Sentry Mate (`crates/carlink`) and the Sentry USB Pi, must produce the same `out` for every case. When a
 vector and the spec disagree, that is a spec bug: raise it, and don't quietly match one side. The readings below
-("Readings the vectors encode") are all written into the spec's prose as of v1.2; `docs/car-control-answers.md`
-lists the Pi team's questions Q1 to Q98 and where each answer now lives.
+("Readings the vectors encode") are all written into the spec's prose as of v1.3; `docs/car-control-answers.md`
+lists the Pi team's questions Q1 to Q114 and where each answer now lives.
 
-**Copying into the Pi repo (I.8).** Copy this whole folder unchanged into the Pi repo as
+**Copying into the Pi repo (I.8).** Copy every file of this folder **except `pi-extra/`** unchanged into the Pi repo as
 `crates/carlink/vectors/`, and write the Sentry Mate commit it was copied from into `vectors/SOURCE` (one line, the
 full commit hash); the Pi's CI fails when a copied file differs from that commit (`SOURCE` and `pi-extra/` are not
-checked). The Pi's own extra cases go in `vectors/pi-extra/` in the same case format and op names; a Sentry Mate PR
-copies them into this folder's `pi-extra/`, and Sentry Mate then runs them too (`pi_extra_vectors_pass`).
+checked). The Sentry Mate repository is public, so that CI fetches the named commit without credentials and compares
+the files themselves. The Pi's own extra cases go in `vectors/pi-extra/` in the same case format and op names; a
+Sentry Mate PR copies them into this folder's `pi-extra/`, and Sentry Mate then runs them too
+(`pi_extra_vectors_pass`). The Pi repo is the source of that folder: the copy here can be older, so never copy it back
+over the Pi's.
+
+**`SHA256SUMS`** lists the SHA-256 of `README.md` and of each `.json` file of this folder in `sha256sum` format (not
+itself, not `pi-extra/`), written by the regenerate step. The hashes are over the bytes git stores, with LF line
+ends: a checkout that turned them into CRLF does not match until it is turned back. The list travels with the files,
+so on its own it shows only that the copy is whole; that it is Sentry Mate's copy is shown by comparing it, or the
+files, with the commit in `SOURCE`.
 
 All data is made up. The keys come from fixed 32-byte test seeds. The VIN `XP7YGCEK0RB000042` is not a real car.
 Never use these seeds or secrets for anything real.
@@ -37,7 +46,7 @@ Each file is one JSON object:
 ```
 {
   "file": "envelope.json",
-  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "contract": "docs/car-control.md v1.3 2026-12-11",
   "sections": "...",
   "about": "what the ops in this file mean, in a few lines",
   "fixtures": { ... shared inputs (keys, state) ... },
@@ -50,6 +59,13 @@ object: key order inside objects doesn't matter, but every key and value does. C
 and are only labels. If `out` has a key your op doesn't produce yet (for example the informative `message`,
 `field`/`why`, `hashed_hex` or `legacy_verify_accepts`), compare at least `result`/`code`/`gate`/`action` and every
 byte-level value. The hex, base64 and envelope strings must always match exactly.
+
+**Informative keys** describe Sentry Mate or only help a reader; the other side need not produce or compare them:
+`message`, `field`, `why`, `hashed_hex`, `hmac_msg_hex`, `legacy_verify_accepts`, and in the `verb` op `can` and `evidence`
+(Sentry Mate's confirm engine, H.3), `was` (Sentry Mate's own history of the row) and the `rule` of each `args`
+entry (Sentry Mate's internal spelling of the arg rule; the `args` cases test the rule itself). Every other key is
+normative, the `name` and `required` of each `args` entry included. Sentry Mate's own run still compares whole
+objects, `pi-extra/` included, so a Pi-only case should carry the informative keys too.
 
 Byte inputs are given as `{"text": "..."}` (the UTF-8 bytes of the string) or `{"hex": "..."}` (raw bytes, used
 for a BOM and invalid UTF-8).
@@ -89,11 +105,11 @@ secret `3132333435363738393031323334353637383930` ("12345678901234567890").
   7. `bad_payload` (detail: the `json` code of the payload bytes);
   8. `bad_version` (payload `v` not 1).
   Every vector has a single fault, but follow this order anyway.
-- **verb / name / args**: the registry (E.3). `args` returns `bad_args` with an informative `field`/`why`; the Pi sends only `bad_args`. On `ok` it gives `tier`, `group`, `wake`, `pi_only`, `park_exempt`, `opening`, `est_ms` (D.3; `null` when no BLE send is made) and `resend` (I.5: `safe` or `once`; every powered motion is `once`).
+- **verb / name / args**: the registry (E.3). In `verb`, `can`, `evidence`, `was` and `args[].rule` are informative ("Format" above). `args` returns `bad_args` with an informative `field`/`why`; the Pi sends only `bad_args`. On `ok` it gives `tier`, `group`, `wake`, `pi_only`, `park_exempt`, `opening`, `est_ms` (D.3; `null` when no BLE send is made) and `resend` (I.5: `safe` or `once`; every powered motion is `once`).
 - **cable_check** `{verb, charging_state}` (the GVD.Charge `charging_state` as the car names it; `null` when absent or the read failed) → `{result}`: `ok` or `precondition` (E.3: `charge-port-open` only on `Disconnected`, `charge-cable-unlatch` only on a plugged-in state; other verbs `ok`).
 - **park** `{verb, args, bcs, drive}`: each read is `{"read":"ok","value":{...}}`, `{"read":"failed"}` or `{"read":"not_taken"}` → `{gate}`: `exempt`, `pass_asleep`, `pass`, `not_in_park`, `gear_unknown`, `precondition`.
 - **fresh** `{accepted_ms, send_ms, bcs_finished_ms, drive_started_ms, drive_finished_ms}` (Pi ms on the monotonic clock, D.4; the drive times `null` when the gate needs no GVD.Drive read) → `{result}`: `ok`, `need_bcs` or `need_drive` (E.2 "Freshness at send": every read used finished at most 2000 ms before the send, exactly 2000 passes; GVD.Drive started strictly after `accepted_ms`). A stale read is taken again, never used.
-- **heat_stop** `{how, bcs, drive}` (reads as in `park`) → `{stop}`: `send` or `release` (E.2 stop rule for heating the Pi started: `manual` is always sent; `climate`/`max` are sent only when BCS says asleep or GVD.Drive shows `P`, and released with nothing sent otherwise, failed reads included).
+- **heat_stop** `{how, bcs, drive}` (reads as in `park`) → `{stop}`: `send`, `release` or `nothing` (E.2 stop rule for heating the Pi started). BCS asleep is always `nothing`: a sleeping car is not heating, so nothing is sent, the car is not woken, and the heating is recorded as ended. Otherwise `manual` is always sent (failed reads included); `climate`/`max` are sent only when GVD.Drive shows `P`, and released with nothing sent otherwise, failed reads included.
 - **totp / car_code / cc_rule**: B.5. `car_code` returns the slot after the check (`last_step`, `failures` as Pi ms, `locked_until_ms`). Compare the code in constant time and without stopping at the first matching step.
 - **sched_message / days_active / days_to_protocol / f_from_dc / dc_from_f / micro_degrees / latlon_equal / mirror / car_name**: section S. `car_name` `{name}` → `{name}`: the name the Pi publishes for a car schedule (`null`: no `name` key).
 - **entry_hash / log_batch**: D.8. Issues are reported as `<issue>@<n>`. An entry line over 2048 bytes is `bad_entry`.
@@ -118,7 +134,7 @@ answer. Don't implement anything that accepts those cases.
 
 ## Readings the vectors encode
 
-Each of these is in the spec's prose (v1.1, extended in v1.2). If the Pi team reads one differently, raise it in
+Each of these is in the spec's prose (v1.1, extended in v1.2 and v1.3). If the Pi team reads one differently, raise it in
 `docs/car-control-questions.md` rather than diverging.
 
 **Encoding and envelope**
@@ -146,11 +162,11 @@ Each of these is in the spec's prose (v1.1, extended in v1.2). If the Pi team re
 15. `wake` is refused `group_off` when the only group on is `schedules` (E.4: `schedules` never implies `basic`).
 16. `cc`: on a T0/T1 verb it is `bad_args`. On a T2 verb a `cc` is always verified, even with the Pi's switch off; a T2 verb without `cc` is `car_code_needed` only when the switch is on.
 17. Car code: ±1 step; the accepted step must be greater than the slot's `last_step`, and the greatest matching step wins; a reused step is a failure; a failure exactly 900 s old no longer counts; the 5th failure within 15 min locks the slot for 15 min (that answer is still `car_code_wrong`, and the failures are cleared); attempts while locked are not counted; the slot unlocks once now ≥ `locked_until`; an unknown slot is `car_code_wrong` and is not counted. First, the clock-step clamp: a failure stamped more than 900 s after now is re-stamped to now, and a lock is cut to at most now + 900 s; `last_step` never moves back. A verified step is used up at once, even when a later I.3 step refuses (the `car_code` lookup in `checks.json` has already updated the slot).
-18. Park gate: a failed or missing BCS read is `gear_unknown`; a gear other than P/R/N/D (SNA, invalid, none) passes only if speed is absent or 0 and `user_present` is exactly false; P passes at any speed; media verbs while asleep are `precondition`; remote-start needs `locked` true and `user_present` false, checked after the gate; Pi-only cases, system verbs and `wake` are exempt; `sentry-off` never wakes and passes step 1 while asleep (the Pi then answers `done`/`already` with nothing sent); `speed` is max(|speed|, |speed_float|) and only exactly 0 is still. Freshness of the reads (op `fresh`): each read finished at most 2000 ms before the send, and GVD.Drive started strictly after `accepted` was published. Heating stops (op `heat_stop`): `manual` always sent, `climate`/`max` only on a positive P or asleep reading.
+18. Park gate: a failed or missing BCS read is `gear_unknown`; a gear other than P/R/N/D (SNA, invalid, none) passes only if speed is absent or 0 and `user_present` is exactly false; P passes at any speed; media verbs while asleep are `precondition`; remote-start needs `locked` true and `user_present` false, checked after the gate; Pi-only cases, system verbs and `wake` are exempt; `sentry-off` and `warmup-test-stop` never wake and pass step 1 while asleep (the Pi then answers `done`/`already` with nothing sent); `speed` is max(|speed|, |speed_float|) and only exactly 0 is still. Freshness of the reads (op `fresh`): each read finished at most 2000 ms before the send, and GVD.Drive started strictly after `accepted` was published. Heating stops (op `heat_stop`): asleep, nothing to stop and nothing sent; otherwise `manual` always sent, `climate`/`max` only on a positive P reading.
 19. Tier, group and wake by args: tonneau stop 0, close 1, open 2; sunroof close is T0 in `comfort`, vent/open T2 in `access`; climate-keeper `dog` is T1; `sched-edit` with `enabled:false` is T1; `sched-delete` is T1; `warmup-set` with `on:false` is T1. `battery_heat` items and `warmup-set` never wake, are Pi-only and are Park-exempt. `resend`: `once` for the verbs E.3 lists (`volume` with `delta`, `tonneau` open/close and every powered motion included), `safe` otherwise (`trunk-stop`, `tonneau` stop and the latch releases included).
 20. Args: `volume` takes exactly one of `abs_x10` or `delta`, and `delta` is ±1; `cancel` takes exactly one of `ids` (1..=32, duplicates allowed) or `all:true`; `rotate-key`'s `new_kid` must equal kid(`new_pub`); `key-add` and `key-temporary` need an uncompressed P-256 point on the curve, a `role` (`driver`, `charging_manager`, `vehicle_monitor`) and a `form` (`ios_device`, `android_device`, `cloud_key`); doors are `driver_front`, `passenger_front`, `driver_rear`, `passenger_rear`.
 21. Internal rows `charge-schedule-add` / `precondition-schedule-add` take the S.3 field set of their type plus `sched_id` (never `"0"`: the Pi chooses the id first), `name` included (the Pi writes it to the car).
-22. `est_ms` (D.3) is per verb: 3000 for VCSEC verbs (wake `none`, and `wake` itself, `is_wake`), 5000 for infotainment verbs (wake `if_asleep`, the media verbs with wake `none_refused_if_asleep`, which never wake but need the infotainment session, and `sentry-off`, `none_already_if_asleep`); `null` for system verbs and Pi-only cases. The wake sent before an infotainment verb uses that verb's 5000.
+22. `est_ms` (D.3) is per verb: 3000 for VCSEC verbs (wake `none`, and `wake` itself, `is_wake`), 5000 for infotainment verbs (wake `if_asleep`, the media verbs with wake `none_refused_if_asleep`, which never wake but need the infotainment session, and `sentry-off` and `warmup-test-stop`, `none_already_if_asleep`); `null` for system verbs and Pi-only cases. The wake sent before an infotainment verb uses that verb's 5000.
 
 **Names and NFC**
 
@@ -159,7 +175,7 @@ Each of these is in the spec's prose (v1.1, extended in v1.2). If the Pi team re
 **Schedules (S)**
 
 24. `sched-add` and `sched-edit` carry the type's full field set (no partial edits). Charge items need at least one of `start`/`end`, and `start ≠ end`; charge and precond `days` is 0..=127 and 0 only with `one_time`. `battery_heat` (v1.2): `start`, optional `max_minutes` 5..=120, `one_time`, optional `times` (day keys `sun`..`sat`, values 0..=1439; in S command args only in canonical form, else `bad_args` with detail `not_normalized`; details are never result codes), optional `target_dc`/`start_below_dc` 0..=378 with `target_dc ≥ start_below_dc`, no `end`, no `how`. Warm-up (`wu`, `warmup-set`): `mode` `range`/`once`, `low_dc` −289..=267, `high_dc` ≤ 378 and ≥ `low_dc` + 27, `target_dc` 0..=378, `how` `manual`/`climate`/`max`, `start` ≠ `end`. `sched-delete` accepts only `ch-`, `pc-` and `bh-` items.
-25. `sched` message: `tz` always required; `car_read` present exactly when `shared` is true, with `ok_ms` absent only when its state is `never`; `unaddressable` absent rather than 0; at most 64 items, unique and strictly in S.2 order (charge ids numerically), at most 20 `battery_heat` (`bh-` ids sort numerically) and exactly one `wu`; each item's `ver` is 1..=the list `ver`.
+25. `sched` message: `tz` always required; `car_read` present exactly when `shared` is true, with `ok_ms` absent only when its state is `never`; `unaddressable` absent rather than 0; the optional top-level `pi_invalid` (how many of the Pi's own schedules fail S.3 and were left out of `items`) is an integer ≥ 1, absent rather than 0 and absent when `shared` is false; at most 64 items, unique and strictly in S.2 order (charge ids numerically), at most 20 `battery_heat` (`bh-` ids sort numerically) and exactly one `wu`; each item's `ver` is 1..=the list `ver`.
 26. S.4 mirror: an `n` not above the last one is dropped; a higher `ver` replaces the mirror; the same `ver` with identical content is accepted; the same `ver` with other content, or a lower `ver`, is a conflict; with no mirror stored, the same `n` and `ver` as the last received is accepted (rebuild from the retained copy).
 27. `days_to_protocol` is the identity (bit 0 = Sunday). **The Pi team must confirm this against vehicle-command's `days_of_week` before shipping**; if it differs, the vectors change. A window that crosses midnight belongs to the day it starts on.
 28. Temperatures: conversions round half away from zero (dc −225 → −9 °F → −228 dc). A field the user did not touch is resent with its original dc value.
@@ -170,7 +186,8 @@ Each of these is in the spec's prose (v1.1, extended in v1.2). If the Pi team re
 ## Regenerating
 
 The files are written by `crates/carlink/tests/vectors.rs`. Run
-`CARLINK_REGEN=1 cargo test -p carlink -- --ignored regenerate` to rewrite them; without `CARLINK_REGEN=1` the test
+`CARLINK_REGEN=1 cargo test -p carlink -- --ignored regenerate` to rewrite them and `SHA256SUMS` (also after an edit
+of this README, which `SHA256SUMS` covers); without `CARLINK_REGEN=1` the test
 does nothing, so a run with `--include-ignored` never rewrites the files. A normal `cargo test -p carlink` fails if
 the files differ from what the code produces, and runs every case again from its `in`. Where the spec states an
 answer, the generator also asserts it, so a regeneration can't write a wrong answer into a file without failing.

@@ -1,6 +1,6 @@
 {
  "file": "pi-extra/encoding.json",
- "contract": "docs/car-control.md v1.2 2026-12-11",
+ "contract": "docs/car-control.md v1.3 2026-12-11",
  "sections": "B.1a, D.1",
  "about": "The Pi's own encoding and strict-JSON edges (from its v1.1 tests, rewritten for v1.2: negatives are no longer a parser rule, depth 127, bh- ids are decimal). Same ops and output as ../encoding.json.",
  "fixtures": {},

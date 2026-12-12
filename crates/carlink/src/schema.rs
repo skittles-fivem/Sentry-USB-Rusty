@@ -275,6 +275,8 @@ pub fn check_status(m: &Obj) -> Result<(), SchemaError> {
         }
         need_bool(w, "in_window")?;
         opt_bool(w, "plugged_in")?;
+        // S.5 v1.3 (Q111): true while a Stop holds automatic heating back.
+        opt_bool(w, "held")?;
         need_uint(w, "since_ms", 0)?;
         opt_uint(w, "age_ms")?;
     }
@@ -401,7 +403,16 @@ pub fn check_sched(m: &Obj) -> Result<(), SchemaError> {
     let shared = m.get_opt("shared").and_then(Value::as_bool).ok_or_else(|| err("shared", "missing_or_not_a_bool"))?;
     let items = m.get_opt("items").and_then(Value::as_arr).ok_or_else(|| err("items", "missing_or_not_an_array"))?;
     let car_read = m.get_opt("car_read");
+    // S.2 v1.3 (Q108): the Pi's own schedules left out of `items` because they
+    // fail S.3; at least 1 (absent rather than 0), and absent while not shared.
+    let pi_invalid = m.get_opt("pi_invalid");
+    if pi_invalid.is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
+        return Err(err("pi_invalid", "out_of_range"));
+    }
     if !shared {
+        if pi_invalid.is_some() {
+            return Err(err("pi_invalid", "present_while_not_shared"));
+        }
         if !items.is_empty() {
             return Err(err("items", "not_empty_while_not_shared"));
         }

@@ -8,10 +8,12 @@
 #   SENTRY_MATE  a git URL (default: the public GitHub repository) or a local
 #                Sentry Mate checkout that has the commit.
 #
-# Compared: every file in the folder, except SOURCE and pi-extra/ (the Pi's
-# own files) on this side and pi-extra/ on Sentry Mate's side. Any difference,
-# missing file or extra file fails (exit 1); a commit that cannot be fetched
-# fails with exit 2.
+# Compared: every file in the folder (SHA256SUMS included), except SOURCE and
+# pi-extra/ (the Pi's own files) on this side and pi-extra/ on Sentry Mate's
+# side. The commit must also be on Sentry Mate's main (Q99: GitHub serves
+# commits of forks under the same address). Any difference, missing file,
+# extra file or a commit not on main fails (exit 1); a commit that cannot be
+# fetched fails with exit 2.
 set -euo pipefail
 
 repo=${1:-https://github.com/skittles-fivem/Sentry-Mate.git}
@@ -32,6 +34,16 @@ mkdir -p "$work/theirs"
 if [ -d "$repo" ]; then
   git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null ||
     { echo "$repo has no commit $sha" >&2; exit 1; }
+  on_main=
+  for ref in refs/remotes/origin/main refs/heads/main; do
+    if git -C "$repo" rev-parse -q --verify "$ref" >/dev/null &&
+       git -C "$repo" merge-base --is-ancestor "$sha" "$ref"; then
+      on_main=1
+      break
+    fi
+  done
+  [ -n "$on_main" ] ||
+    { echo "Commit $sha is not on main (or origin/main) in $repo; fetch it first" >&2; exit 1; }
   git -C "$repo" archive --format=tar "$sha" -- "$path" | tar -x -C "$work/theirs"
 else
   git init -q "$work/git"
@@ -52,6 +64,16 @@ else
     exit 2
   fi
   git -C "$work/git" archive --format=tar FETCH_HEAD -- "$path" | tar -x -C "$work/theirs"
+  # Main's commits (no trees or files where the server can filter), in a
+  # repository of their own: the shallow copy above cannot take them.
+  git init -q "$work/main"
+  if ! git -C "$work/main" fetch -q --filter=tree:0 --no-tags "$repo" +refs/heads/main:refs/sm/main 2>"$work/main.err"; then
+    cat "$work/main.err" >&2
+    echo "Could not fetch Sentry Mate's main from $repo; the commit was not checked." >&2
+    exit 2
+  fi
+  git -C "$work/main" merge-base --is-ancestor "$sha" refs/sm/main ||
+    { echo "Sentry Mate commit $sha is not on main" >&2; exit 1; }
 fi
 
 theirs="$work/theirs/$path"

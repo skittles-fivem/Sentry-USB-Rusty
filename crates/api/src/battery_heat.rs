@@ -427,14 +427,63 @@ pub(crate) fn wire_body(s: &Schedule) -> Option<ItemBody> {
     body.validate().is_ok().then_some(body)
 }
 
+/// The publishable battery-heat items (`bh-<id>`) of `entries`, and how many
+/// stored schedules are left out (S.2 v1.3, Q108): one that fails S.3, or a
+/// valid one after the first 20 by id. Both are kept in the file, never run
+/// and counted in `pi_invalid`.
+fn wire_split(entries: &[Entry]) -> (Vec<(ItemId, ItemBody)>, u64) {
+    let mut live: Vec<&Entry> = entries.iter().filter(|e| !e.deleted).collect();
+    live.sort_by_key(|e| e.schedule.id);
+    let mut items = Vec::new();
+    let mut hidden = 0u64;
+    for e in live {
+        match wire_body(&e.schedule) {
+            Some(b) if items.len() < MAX_SCHEDULES => items.push((ItemId::BatteryHeat(e.schedule.id), b)),
+            _ => hidden += 1,
+        }
+    }
+    (items, hidden)
+}
+
+/// Why a stored schedule is left out of `items` (Q108), for the Pi page:
+/// it fails S.3 (`needs_fixing`), or it is valid but after the first 20 by id
+/// (`over_limit`). Either way it never runs and is counted in `pi_invalid`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LeftOut {
+    needs_fixing: bool,
+    over_limit: bool,
+}
+
+fn left_out(entries: &[Entry]) -> std::collections::HashMap<u64, LeftOut> {
+    let published: std::collections::HashSet<u64> = wire_split(entries)
+        .0
+        .into_iter()
+        .filter_map(|(id, _)| match id {
+            ItemId::BatteryHeat(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    entries
+        .iter()
+        .filter(|e| !e.deleted)
+        .map(|e| {
+            let needs_fixing = wire_body(&e.schedule).is_none();
+            let over_limit = !needs_fixing && !published.contains(&e.schedule.id);
+            (e.schedule.id, LeftOut { needs_fixing, over_limit })
+        })
+        .collect()
+}
+
 /// Every publishable battery-heat item (`bh-<id>`), from the entries in memory.
 #[cfg_attr(test, allow(dead_code))] // ProdSources; the tests use FakeSources
 pub(crate) fn wire_items() -> Vec<(ItemId, ItemBody)> {
-    lock(&shared().entries)
-        .iter()
-        .filter(|e| !e.deleted)
-        .filter_map(|e| Some((ItemId::BatteryHeat(e.schedule.id), wire_body(&e.schedule)?)))
-        .collect()
+    wire_split(&lock(&shared().entries)).0
+}
+
+/// S.2 `pi_invalid` (Q108): the stored schedules left out of `items`.
+#[cfg_attr(test, allow(dead_code))] // ProdSources; the tests use FakeSources
+pub(crate) fn hidden_count() -> u64 {
+    wire_split(&lock(&shared().entries)).1
 }
 
 /// Every id in the battery-heat file (deleted-while-heating ones included).
@@ -922,6 +971,71 @@ fn after_end(entries: &mut Vec<Entry>, index: usize, scheduled: bool, local: Loc
     }
 }
 
+/// A BCS reading said ASLEEP (E.2 v1.3, Q105, Q110): a sleeping car is not
+/// heating, so every run with heating on record has ended ("the car
+/// finished"), with nothing sent and no wake. Runs still waiting to start are
+/// left alone. Returns whether any heating was on record.
+pub(crate) fn heating_ended_asleep() -> bool {
+    let shared = shared();
+    let ended = {
+        let mut entries = lock(&shared.entries);
+        let ended = end_heating_runs(&mut entries, winter::mono_now(), winter::unix_now(), winter::local_now());
+        if ended {
+            publish_hold(&entries);
+            save(&entries);
+        }
+        ended
+    };
+    if ended {
+        shared.wake.notify_one();
+    }
+    ended
+}
+
+fn end_heating_runs(entries: &mut Vec<Entry>, now: u64, now_unix: i64, local: LocalTime) -> bool {
+    let mut any = false;
+    for index in (0..entries.len()).rev() {
+        let Some(run) = entries[index].track.run else { continue };
+        if run.heating_since.is_none() {
+            continue;
+        }
+        any = true;
+        let schedule = entries[index].schedule.clone();
+        let step = Step::End { reason: "car-finished", error: false };
+        if apply(&schedule, &mut entries[index].track, step, Sent::Nothing, None, now, now_unix) {
+            after_end(entries, index, run.occurrence.is_some(), local);
+        }
+    }
+    any
+}
+
+/// Record the result of one command for `schedule`. `asleep`: the stop found
+/// the car asleep (E.2 v1.3, Q105, Q110), so every other run with heating on
+/// record ends too, with nothing sent.
+#[allow(clippy::too_many_arguments)]
+fn record_step(
+    entries: &mut Vec<Entry>,
+    schedule: &Schedule,
+    step: Step,
+    sent: Sent,
+    detail: Option<String>,
+    asleep: bool,
+    now: u64,
+    now_unix: i64,
+    local: LocalTime,
+) {
+    if let Some(index) = entries.iter().position(|e| e.schedule.id == schedule.id) {
+        let scheduled = entries[index].track.run.is_some_and(|r| r.occurrence.is_some());
+        let ended = apply(schedule, &mut entries[index].track, step, sent, detail, now, now_unix);
+        if ended {
+            after_end(entries, index, scheduled, local);
+        }
+    }
+    if asleep {
+        end_heating_runs(entries, now, now_unix, local);
+    }
+}
+
 /// One pass over every schedule. Commands go out one at a time, without
 /// the lock held.
 async fn tick(shared: &Shared) {
@@ -942,6 +1056,13 @@ async fn tick(shared: &Shared) {
                 let Some(index) = entries.iter().position(|e| e.schedule.id == id) else { break };
                 let e = &entries[index];
                 let Some(step) = decide(&e.schedule, e.deleted, &e.track, &car, now, local) else { break };
+                // Q108: a valid schedule after the first 20 (a hand edit) is
+                // hidden like a broken one, so it never begins a run.
+                if matches!(step, Step::Begin { .. })
+                    && !wire_split(&entries).0.iter().any(|(i, _)| *i == ItemId::BatteryHeat(id))
+                {
+                    break;
+                }
                 let command = match step {
                     Step::Start => Some(ManualCommand::Start),
                     Step::Stop(why) => Some(ManualCommand::Stop { safety: why.is_safety() }),
@@ -975,6 +1096,7 @@ async fn tick(shared: &Shared) {
             // P4.11: every start through the E.2 gate on fresh reads (an
             // unknown gear never starts), every stop through `heat_stop`
             // (`manual` is always sent; a sleeping car is not heating).
+            let mut asleep = false;
             let (sent, detail) = if step == Step::Start {
                 let occurrence = lock(&shared.entries).iter().find(|e| e.schedule.id == id).and_then(|e| e.track.run).and_then(|r| r.occurrence);
                 match heat::start(How::Manual, HeatKey::BatteryHeat { id, occurrence }).await {
@@ -986,10 +1108,16 @@ async fn tick(shared: &Shared) {
                     StartOutcome::Unplugged => (Sent::Gated("not-plugged-in"), None),
                 }
             } else {
-                match heat::stop(How::Manual).await {
+                match heat::stop(How::Manual, heat::HeatOwner::BatteryHeat).await {
                     StopOutcome::Sent(o, d) => (Sent::Command(o), d),
-                    // `manual` is never released; a sleeping car is not heating.
-                    StopOutcome::Released | StopOutcome::NothingToStop => (Sent::Command(Outcome::Ok), None),
+                    // `manual` is never released.
+                    StopOutcome::Released => (Sent::Command(Outcome::Ok), None),
+                    // A sleeping car is not heating (Q105, Q110): every
+                    // battery-heat run on record ends, not only this one.
+                    StopOutcome::NothingToStop => {
+                        asleep = true;
+                        (Sent::Command(Outcome::Ok), None)
+                    }
                 }
             };
             let outcome = match sent {
@@ -1005,13 +1133,7 @@ async fn tick(shared: &Shared) {
             let now_unix = winter::unix_now();
             let local = winter::local_now();
             let mut entries = lock(&shared.entries);
-            if let Some(index) = entries.iter().position(|e| e.schedule.id == id) {
-                let scheduled = entries[index].track.run.is_some_and(|r| r.occurrence.is_some());
-                let ended = apply(&schedule, &mut entries[index].track, step, sent, detail, now, now_unix);
-                if ended {
-                    after_end(&mut entries, index, scheduled, local);
-                }
-            }
+            record_step(&mut entries, &schedule, step, sent, detail, asleep, now, now_unix, local);
             publish_hold(&entries);
             save(&entries);
             if outcome != Outcome::Ok {
@@ -1099,15 +1221,20 @@ fn full_body() -> serde_json::Value {
     // Before the entries' lock: the store's lock is always taken first.
     let sync = crate::carlink::sched_view();
     let entries = lock(&shared().entries);
+    let left = left_out(&entries);
     let items: Vec<serde_json::Value> = entries
         .iter()
         .filter(|e| !e.deleted)
-        .map(|e| json!({
-            "schedule": e.schedule,
-            "status": status_body(e, now, now_unix, local, Some(&car)),
-            // Q108: kept on the Pi, never run, not shared with Sentry Mate.
-            "needsFixing": !e.schedule.s3_ok(),
-        }))
+        .map(|e| {
+            let l = left.get(&e.schedule.id).copied().unwrap_or_default();
+            json!({
+                "schedule": e.schedule,
+                "status": status_body(e, now, now_unix, local, Some(&car)),
+                // Q108: kept on the Pi, never run, not shared with Sentry Mate.
+                "needsFixing": l.needs_fixing,
+                "overLimit": l.over_limit,
+            })
+        })
         .collect();
     json!({
         "items": items,
@@ -1718,6 +1845,53 @@ mod tests {
         assert_eq!(remove(&mut entries, 1).unwrap_err().0, StatusCode::NOT_FOUND);
     }
 
+    /// E.2 v1.3 (Q105, Q110): an ASLEEP reading ends every run with heating
+    /// on record ("the car finished", nothing sent); a run still waiting to
+    /// start is left alone.
+    #[test]
+    fn an_asleep_reading_ends_heating_runs_only() {
+        let s = sched();
+        let waiting = Track { run: Some(Run { start_by: NOW + 1800, ..Run::default() }), ..Track::default() };
+        let mut entries = vec![
+            Entry { schedule: s.clone(), deleted: false, track: heating_track(NOW) },
+            Entry { schedule: Schedule { id: 2, ..s.clone() }, deleted: false, track: waiting.clone() },
+            Entry { schedule: Schedule { id: 3, ..s.clone() }, deleted: true, track: heating_track(NOW) },
+        ];
+        assert!(end_heating_runs(&mut entries, NOW + 60, 5, at(1, 6, 1)));
+        assert_eq!(entries.len(), 2, "a deleted schedule goes once its run ended");
+        assert!(entries[0].track.run.is_none());
+        assert_eq!(entries[0].track.last.as_ref().map(|l| (l.reason, l.error)), Some(("car-finished", false)));
+        assert_eq!(entries[1].track, waiting);
+        assert!(!end_heating_runs(&mut entries, NOW + 120, 5, at(1, 6, 2)), "nothing heats any more");
+    }
+
+    /// Q105, Q110: a run's own stop that finds the car asleep ends every
+    /// battery-heat run on record, not only the stopping one; runs still
+    /// waiting to start are left alone. An ordinary stop ends only its own.
+    #[test]
+    fn a_stop_that_finds_the_car_asleep_ends_every_heating_run() {
+        let s = sched();
+        let waiting = Track { run: Some(Run { start_by: NOW + 1800, ..Run::default() }), ..Track::default() };
+        let make = || {
+            vec![
+                Entry { schedule: s.clone(), deleted: false, track: heating_track(NOW) },
+                Entry { schedule: Schedule { id: 2, ..s.clone() }, deleted: false, track: heating_track(NOW) },
+                Entry { schedule: Schedule { id: 3, ..s.clone() }, deleted: false, track: waiting.clone() },
+            ]
+        };
+        let stop = Step::Stop(StopWhy::Limit);
+        let mut entries = make();
+        record_step(&mut entries, &s, stop, Sent::Command(Outcome::Ok), None, true, NOW + 60, 5, at(1, 6, 1));
+        assert!(entries[0].track.run.is_none());
+        assert!(entries[1].track.run.is_none(), "the other heating run ended too");
+        assert_eq!(entries[1].track.last.as_ref().map(|l| l.reason), Some("car-finished"));
+        assert_eq!(entries[2].track, waiting);
+        let mut entries = make();
+        record_step(&mut entries, &s, stop, Sent::Command(Outcome::Ok), None, false, NOW + 60, 5, at(1, 6, 1));
+        assert!(entries[0].track.run.is_none());
+        assert!(entries[1].track.run.is_some_and(|r| r.heating_since.is_some()), "an awake stop ends only its own run");
+    }
+
     #[test]
     fn an_edit_with_nothing_running_may_run_again_today() {
         let s = sched();
@@ -1877,6 +2051,39 @@ mod tests {
             let f = sentryusb_carlink::sched::f_float_from_dc(dc);
             assert_eq!(sentryusb_carlink::sched::dc_from_f_float(f), Some(dc));
         }
+    }
+
+    /// S.2 v1.3 (Q108): `pi_invalid` counts the broken schedules and the
+    /// valid ones after the first 20 by id; deleted-while-heating ones are
+    /// not counted.
+    #[test]
+    fn hidden_schedules_are_the_broken_ones_and_those_after_the_first_20() {
+        let entry = |id: u64, broken: bool, deleted: bool| {
+            let mut schedule = Schedule { id, ..sched() };
+            if broken {
+                schedule.target_dc = Some(50);
+                schedule.start_below_dc = Some(100);
+            }
+            Entry { schedule, deleted, track: Track::default() }
+        };
+        let mut entries: Vec<Entry> = (0..3).map(|i| entry(100 + i, false, false)).collect();
+        entries.push(entry(50, true, false));
+        entries.push(entry(60, false, true));
+        let (items, hidden) = wire_split(&entries);
+        assert_eq!((items.len(), hidden), (3, 1));
+        let mut many: Vec<Entry> = (0..22).rev().map(|i| entry(1_000 + i, false, false)).collect();
+        many.push(entry(5, true, false));
+        let (items, hidden) = wire_split(&many);
+        assert_eq!((items.len(), hidden), (20, 3));
+        assert_eq!(items[0].0, ItemId::BatteryHeat(1_000), "the first 20 by id are shown");
+        assert_eq!(items[19].0, ItemId::BatteryHeat(1_019));
+        // The Pi page flags every hidden one, with its reason.
+        let left = left_out(&many);
+        assert_eq!(left[&5], LeftOut { needs_fixing: true, over_limit: false });
+        assert_eq!(left[&1_019], LeftOut::default());
+        assert_eq!(left[&1_020], LeftOut { needs_fixing: false, over_limit: true });
+        assert_eq!(left[&1_021], LeftOut { needs_fixing: false, over_limit: true });
+        assert_eq!(left.values().filter(|l| l.needs_fixing || l.over_limit).count(), 3, "as many as pi_invalid");
     }
 
     /// Q108: a hand-broken schedule stays in the file but is never run nor

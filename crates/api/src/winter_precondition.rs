@@ -1147,9 +1147,10 @@ pub(crate) struct Control {
     /// The tracked test run (S.3 `warmup-test-start`, the page's Test now;
     /// design P4.10): the heating on record is the test's.
     test: Option<TestRun>,
-    /// The window occurrence in which the owner (or Sentry Mate) stopped the
-    /// automatic heating: no new automatic start until the next occurrence
-    /// (`// SPEC-Q111`).
+    /// S.3/S.5 v1.3 (Q111): the window occurrence in which "Stop heating"
+    /// was taken (or a cancel or kill switch ended a test run): no new
+    /// automatic start and no re-send until the window's next occurrence.
+    /// Saved with the run state, so a restart keeps it.
     stopped_occurrence: Option<i32>,
 }
 
@@ -1160,6 +1161,10 @@ pub(crate) struct TestRun {
     /// Ended from outside (master off, unpair, a cancel, the stop flag): the
     /// next pass stops it.
     ending: bool,
+    /// A Stop's hold was taken while this test was on record (Q111): it gets
+    /// no more re-sends. A test started after the hold (an explicit "Start
+    /// heating") is not held back (`// SPEC-Q115`).
+    held_back: bool,
 }
 
 /// A test run ends after this long at the latest (S.3).
@@ -1196,6 +1201,9 @@ pub(crate) enum StopWhy {
     TestEnd,
     /// "Stop heating" (the page's Stop or `warmup-test-stop`).
     Requested,
+    /// A BCS reading said ASLEEP: a sleeping car is not heating, so the
+    /// heating on record has ended with nothing sent (E.2 v1.3, Q105, Q110).
+    Asleep,
 }
 
 impl StopWhy {
@@ -1271,7 +1279,31 @@ pub(crate) fn decide(i: &Inputs, c: &Control) -> (State, Option<Action>) {
         (Some(Action::Start(m)), Some((r, until))) => m == r && i.now < until,
         _ => false,
     };
-    (state, if held || refused { None } else { action })
+    // S.3 v1.3 (Q111): while a Stop holds, no automatic start and no re-send
+    // (a test that was on record when the Stop was taken included). It never
+    // changes the state: heating on record stays `heating` with its end rules.
+    let stop_hold = matches!(action, Some(Action::Start(_)))
+        && stop_holds(c, i.occurrence.filter(|_| i.in_window))
+        && c.test.is_none_or(|t| t.held_back);
+    (state, if held || refused || stop_hold { None } else { action })
+}
+
+/// The hold of a Stop (Q111) is on for the window occurrence `occurrence`.
+/// The occurrence is a wall-clock day, even while the clock is unsynced
+/// (`// SPEC-Q116`).
+fn stop_holds(c: &Control, occurrence: Option<i32>) -> bool {
+    occurrence.is_some() && c.stopped_occurrence == occurrence
+}
+
+/// Take the hold of a Stop (Q111): only with the warm-up's heating on record
+/// and inside the window (outside it there is no occurrence to hold).
+fn take_hold(c: &mut Control, occurrence: Option<i32>) -> bool {
+    let (Some(_), Some(o)) = (c.heating, occurrence) else { return false };
+    c.stopped_occurrence = Some(o);
+    if let Some(t) = c.test.as_mut() {
+        t.held_back = true;
+    }
+    true
 }
 
 fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
@@ -1364,7 +1396,7 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
     if once && c.once_done == Some(occurrence) {
         return (State::Done, None);
     }
-    // SPEC-Q111: the owner stopped the automatic heating in this occurrence.
+    // S.3 v1.3 (Q111): a Stop holds the automation until the next occurrence.
     if c.stopped_occurrence == Some(occurrence) {
         return (State::Waiting, None);
     }
@@ -1574,9 +1606,14 @@ struct SavedControl {
     /// A test run's start (P4.10), so a restart keeps its 30-min end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     test_since: Option<i64>,
-    /// SPEC-Q111: the occurrence in which the automatic heating was stopped.
+    /// Q111: the occurrence a Stop holds (no automatic start until the next).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped_occurrence: Option<i32>,
+    /// Q111: the test run on record was on record when that hold was taken,
+    /// so it gets no re-sends. A test started after the hold re-sends as
+    /// usual (`// SPEC-Q115`), after a restart too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    test_held_back: bool,
 }
 
 fn save_control(c: &Control, now_mono: u64, now_unix: i64) -> SavedControl {
@@ -1591,6 +1628,7 @@ fn save_control(c: &Control, now_mono: u64, now_unix: i64) -> SavedControl {
         once_done: c.once_done,
         test_since: c.test.filter(|_| c.heating.is_some()).map(|t| unix(t.since)),
         stopped_occurrence: c.stopped_occurrence,
+        test_held_back: c.heating.is_some() && c.test.is_some_and(|t| t.held_back),
     }
 }
 
@@ -1611,15 +1649,67 @@ fn restore_control(s: &SavedControl, now_mono: u64, now_unix: i64) -> Control {
         .map(|t| now_mono + (t.saturating_sub(now_unix).max(0) as u64).min(COOLDOWN_SECS))
         .filter(|t| *t > now_mono);
     let last_run = s.last_run_since.zip(s.last_run_ended).map(|(a, b)| (past(a), past(b)));
-    let test = s.test_since.filter(|_| heating.is_some()).map(|t| TestRun { since: past(t), ending: false });
+    // A restored test keeps whether a Stop's hold was taken while it ran.
+    let test = s
+        .test_since
+        .filter(|_| heating.is_some())
+        .map(|t| TestRun { since: past(t), ending: false, held_back: s.test_held_back });
     Control { heating, cooldown_until, last_run, once_done: s.once_done, test, stopped_occurrence: s.stopped_occurrence, ..Control::default() }
 }
 
-fn write_saved(saved: &SavedControl) {
+/// A snapshot to save, numbered while the runtime lock is held, so the
+/// numbers follow the order of the changes.
+struct ToSave {
+    generation: u64,
+    saved: SavedControl,
+}
+
+static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Take the snapshot to save. Call it with the runtime lock held.
+fn to_save(c: &Control, now_mono: u64) -> ToSave {
+    let generation = SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    ToSave { generation, saved: save_control(c, now_mono, unix_now()) }
+}
+
+/// Write a snapshot (fsync'd: I.9, the hold of a Stop must survive a power
+/// cut). Saves are one at a time, and a snapshot older than the last one
+/// written is skipped, so a slow writer never puts back a state without a
+/// newer change (the hold of a Stop included). On a multi-thread runtime the
+/// write runs in `block_in_place`, so a slow SD card does not stall a worker
+/// that other tasks wait on; the caller still waits for it (the hold is on
+/// disk before the Stop goes on).
+fn write_saved(s: ToSave) {
+    static WRITTEN: Mutex<u64> = Mutex::new(0);
+    let write = || {
+        let mut written = lock(&WRITTEN);
+        if take_newer(&mut written, s.generation) {
+            write_file(&s.saved);
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(write),
+        _ => write(),
+    }
+}
+
+/// Whether snapshot `generation` is newer than the last one written (then it
+/// becomes the last one written).
+fn take_newer(written: &mut u64, generation: u64) -> bool {
+    if generation <= *written {
+        return false;
+    }
+    *written = generation;
+    true
+}
+
+fn write_file(saved: &SavedControl) {
+    let path = std::path::Path::new(STATE_PATH);
     let result = serde_json::to_vec(saved).map_err(std::io::Error::other).and_then(|bytes| {
-        let tmp = format!("{STATE_PATH}.tmp");
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, STATE_PATH)
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+            return Err(std::io::Error::other("bad state path"));
+        };
+        sentryusb_carlink::fsutil::write_atomic(dir, name, &bytes, 0o644)
     });
     if let Err(e) = result {
         tracing::warn!("[winter-precondition] could not save the heating state: {e}");
@@ -1753,6 +1843,9 @@ pub(crate) enum Sent {
     Done(Result<String, (Outcome, String)>),
     /// A Climate or Max stop: nothing sent (not positively in Park).
     Released,
+    /// A stop that found the car asleep: nothing sent, nothing to stop
+    /// (E.2 v1.3, Q105).
+    Asleep,
     /// A start that was not sent.
     Held(NotSentWhy),
 }
@@ -1775,11 +1868,12 @@ pub(crate) async fn send_action(action: Action, occurrence: Option<i32>) -> Sent
             StartOutcome::Busy => Sent::Held(NotSentWhy::Busy),
             StartOutcome::Unplugged => Sent::Held(NotSentWhy::Unplugged),
         },
-        Action::Stop { method, .. } => match heat::stop(method.how()).await {
+        Action::Stop { method, .. } => match heat::stop(method.how(), heat::HeatOwner::Warmup).await {
             StopOutcome::Sent(o, msg) => Sent::Done(to(o, msg, method.stop_verb())),
             StopOutcome::Released => Sent::Released,
-            // SPEC-Q105: a sleeping car is not heating; the stop counts as done.
-            StopOutcome::NothingToStop => Sent::Done(Ok(String::new())),
+            // E.2 v1.3 (Q105): a sleeping car is not heating; the stop
+            // counts as done with nothing sent.
+            StopOutcome::NothingToStop => Sent::Asleep,
         },
         Action::MarkDone(_) => Sent::Done(Ok(String::new())),
     }
@@ -1833,6 +1927,8 @@ pub(crate) fn plan_test_start(method: Option<Method>) -> TestPlan {
     let rt = lock(runtime());
     match (rt.control.heating, rt.control.test) {
         (Some(_), Some(_)) => TestPlan::AlreadyTest,
+        // Under a Stop's hold after a failed off this stays automatic, with
+        // no re-sends (`// SPEC-Q117`).
         (Some(_), None) => TestPlan::AlreadyAuto,
         (None, _) if method == Method::Manual && crate::battery_heat::battery_heat_holds_manual() => TestPlan::Join,
         (None, _) => TestPlan::Start(method),
@@ -1848,7 +1944,7 @@ pub(crate) fn test_started(from: TestFrom, method: Method, joined: bool) {
         let was_heating = rt.control.heating.is_some();
         after_action(&mut rt.control, Action::Start(method), Outcome::Ok, now);
         if rt.control.test.is_none() {
-            rt.control.test = Some(TestRun { since: now, ending: false });
+            rt.control.test = Some(TestRun { since: now, ending: false, held_back: false });
         }
         rt.test_from = Some(from);
         if !was_heating {
@@ -1860,9 +1956,9 @@ pub(crate) fn test_started(from: TestFrom, method: Method, joined: bool) {
         rt.last_action = Some(if joined { "test-joined".to_string() } else { method.start_verb().to_string() });
         rt.last_action_at = Some(unix_now());
         publish_manual_hold(&rt.control);
-        save_control(&rt.control, now, unix_now())
+        to_save(&rt.control, now)
     };
-    write_saved(&saved);
+    write_saved(saved);
     wake_tick();
 }
 
@@ -1876,22 +1972,68 @@ pub(crate) fn plan_test_stop() -> StopPlan {
     }
 }
 
-/// "Stop heating" ended the warm-up's heating (the off was sent, released, or
-/// a battery-heat run keeps heating). Automatic heating that was stopped
-/// does not start again in this window occurrence (`// SPEC-Q111`).
-pub(crate) fn stopped_by_request(method: Method) {
+/// Whether the warm-up has heating on record (automatic or a test run).
+#[cfg_attr(test, allow(dead_code))] // ProdWarm; the service tests use FakeWarm
+pub(crate) fn warmup_heating_on_record() -> bool {
+    lock(runtime()).control.heating.is_some()
+}
+
+/// A BCS reading said ASLEEP (E.2 v1.3, Q105, Q110): a sleeping car is not
+/// heating, so the warm-up's heating on record, a test run included, has
+/// ended. Nothing is sent and the car is not woken. Returns whether there
+/// was heating on record.
+pub(crate) fn heating_ended_asleep() -> bool {
+    let now = mono_now();
+    let saved = {
+        let mut rt = lock(runtime());
+        let Some(h) = rt.control.heating else { return false };
+        record(&mut rt.control, Action::Stop { method: h.method, why: StopWhy::Asleep }, Outcome::Ok, now, None);
+        if rt.state == Some(State::Heating) {
+            rt.state = Some(State::Waiting);
+        }
+        rt.test_from = None;
+        rt.heating_since_unix = None;
+        rt.last_action = Some("asleep".to_string());
+        rt.last_action_at = Some(unix_now());
+        publish_manual_hold(&rt.control);
+        to_save(&rt.control, now)
+    };
+    write_saved(saved);
+    wake_tick();
+    true
+}
+
+/// S.3 v1.3 (Q111): "Stop heating" was taken (the page's click, or
+/// `warmup-test-stop` right after `accepted`), before anything is checked,
+/// read or sent: automatic heating is held back until the window's next
+/// occurrence, whatever the Stop's final. Only with the warm-up's heating on
+/// record and inside the window. Saved (fsync) at once; if that fails it is
+/// still kept in memory. Returns whether a hold was taken.
+pub(crate) fn hold_automatic() -> bool {
     let occurrence = current_settings().occurrence(local_now());
+    let now = mono_now();
+    let saved = {
+        let mut rt = lock(runtime());
+        if !take_hold(&mut rt.control, occurrence) {
+            return false;
+        }
+        to_save(&rt.control, now)
+    };
+    write_saved(saved);
+    true
+}
+
+/// "Stop heating" ended the warm-up's heating (the off was sent, released, or
+/// a battery-heat run keeps heating). The hold was taken when the Stop was
+/// ([`hold_automatic`]).
+pub(crate) fn stopped_by_request(method: Method) {
     let now = mono_now();
     let saved = {
         let mut rt = lock(runtime());
         if rt.control.heating.is_none() {
             return;
         }
-        let was_test = rt.control.test.is_some();
         record(&mut rt.control, Action::Stop { method, why: StopWhy::Requested }, Outcome::Ok, now, None);
-        if !was_test {
-            rt.control.stopped_occurrence = occurrence;
-        }
         if rt.state == Some(State::Heating) {
             rt.state = Some(State::Waiting);
         }
@@ -1900,9 +2042,9 @@ pub(crate) fn stopped_by_request(method: Method) {
         rt.last_action = Some(method.stop_verb().to_string());
         rt.last_action_at = Some(unix_now());
         publish_manual_hold(&rt.control);
-        save_control(&rt.control, now, unix_now())
+        to_save(&rt.control, now)
     };
-    write_saved(&saved);
+    write_saved(saved);
     wake_tick();
 }
 
@@ -1911,20 +2053,28 @@ pub(crate) fn stopped_by_request(method: Method) {
 /// heating once under the E.2 stop rule. `ids` None: any SM test.
 #[cfg_attr(test, allow(dead_code))] // ProdWarm / ProdSources; the tests use fakes
 pub(crate) fn end_sm_tests(ids: Option<&[sentryusb_carlink::encoding::Ulid]>) {
-    let ended = {
+    // S.3 v1.3 (Q111): ending the test this way also holds the automation
+    // back for this window occurrence, so it does not start again at once.
+    let occurrence = current_settings().occurrence(local_now());
+    let now = mono_now();
+    let saved = {
         let mut rt = lock(runtime());
         let Runtime { test_from, control, .. } = &mut *rt;
-        match (test_from, control.test.as_mut()) {
+        let ended = match (test_from, control.test.as_mut()) {
             (Some(TestFrom::Sm(id)), Some(t)) if ids.is_none_or(|ids| ids.contains(id)) => {
                 t.ending = true;
                 true
             }
             _ => false,
+        };
+        if !ended {
+            return;
         }
+        take_hold(control, occurrence);
+        to_save(control, now)
     };
-    if ended {
-        wake_tick();
-    }
+    write_saved(saved);
+    wake_tick();
 }
 
 /// The SM test run on record (its command id), for `cancel`.
@@ -1973,6 +2123,8 @@ async fn tick(shared: &Shared) {
             now,
         };
         let (state, action) = decide(&inputs, &rt.control);
+        // S.5 v1.3 (Q107): `plugged_in` is null unless the reading is current
+        // enough for the warm-up to act on (a last-known plug is null).
         rt.plugged_in = match car.plug {
             Plug::Yes => Some(true),
             Plug::Unplugged => Some(false),
@@ -2001,9 +2153,9 @@ async fn tick(shared: &Shared) {
         let saved = {
             let mut rt = lock(runtime());
             after_action(&mut rt.control, action, Outcome::Ok, now);
-            save_control(&rt.control, now, unix_now())
+            to_save(&rt.control, now)
         };
-        write_saved(&saved);
+        write_saved(saved);
         return;
     }
 
@@ -2034,9 +2186,9 @@ async fn tick(shared: &Shared) {
                 Action::Start(_) => State::Heating,
                 _ => state,
             });
-            let saved = save_control(&rt.control, now, unix_now());
+            let saved = to_save(&rt.control, now);
             drop(rt);
-            write_saved(&saved);
+            write_saved(saved);
             if matches!(action, Action::Stop { .. }) {
                 shared.wake.notify_one();
             }
@@ -2067,6 +2219,10 @@ async fn tick(shared: &Shared) {
     let mut rt = lock(runtime());
     let result = match result {
         Sent::Done(r) => r,
+        Sent::Asleep => {
+            tracing::info!("[winter-precondition] {} not sent: the car is asleep, so it is not heating", action.verb());
+            Ok("asleep".to_string())
+        }
         Sent::Released => {
             // E.2 stop rule: Climate or Max left on, no longer ours.
             tracing::warn!("[winter-precondition] {} not sent: the car is not positively in Park; the heating is released", action.verb());
@@ -2102,7 +2258,7 @@ async fn tick(shared: &Shared) {
     record(&mut rt.control, action, outcome, now, once_occurrence);
     publish_manual_hold(&rt.control);
     rt.last_action = Some(match &result {
-        Ok(s) if s == "released" => "released".to_string(),
+        Ok(s) if s == "released" || s == "asleep" => s.clone(),
         _ => action.verb().to_string(),
     });
     rt.last_action_at = Some(unix_now());
@@ -2111,7 +2267,7 @@ async fn tick(shared: &Shared) {
         None => rt.heating_since_unix = None,
         _ => {}
     }
-    let saved = save_control(&rt.control, now, unix_now());
+    let saved = to_save(&rt.control, now);
     let cooldown = matches!(action, Action::Stop { why: StopWhy::Cap, .. });
     match result {
         Ok(_) => {
@@ -2122,7 +2278,7 @@ async fn tick(shared: &Shared) {
                 _ => state,
             });
             drop(rt);
-            write_saved(&saved);
+            write_saved(saved);
             // After a stop the rules may want something else right away
             // (the new method after a method change).
             if matches!(action, Action::Stop { .. }) {
@@ -2138,7 +2294,7 @@ async fn tick(shared: &Shared) {
                 // Counted as stopped: save that, and let the rules go on.
                 rt.state = Some(if cooldown { State::Cooldown } else { state });
                 drop(rt);
-                write_saved(&saved);
+                write_saved(saved);
                 shared.wake.notify_one();
             }
             // A failed stop (a safety stop included) stays on record and is
@@ -2227,6 +2383,8 @@ pub(crate) struct LiveWarm {
     pub(crate) plugged_in: Option<bool>,
     /// A tracked test run is going (S.5 `test`).
     pub(crate) test: bool,
+    /// A Stop holds automatic heating back until the next window (S.5 `held`).
+    pub(crate) held: bool,
 }
 
 impl State {
@@ -2314,6 +2472,7 @@ pub(crate) fn live_warm() -> LiveWarm {
         in_window: settings.occurrence(local).is_some(),
         plugged_in: rt.plugged_in,
         test: rt.control.test.is_some() && rt.control.heating.is_some(),
+        held: stop_holds(&rt.control, settings.occurrence(local)),
     }
 }
 
@@ -2362,6 +2521,8 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
             Some(TestFrom::Sm(_)) => Some("sentry-mate"),
             None => None,
         },
+        // Q111: "Stopped until the next window".
+        "held": stop_holds(&rt.control, occurrence),
         "testEndsInSecs": rt.control.test.filter(|_| rt.control.heating.is_some()).map(|t| (t.since + TEST_SECS).saturating_sub(now)),
         "lastAction": rt.last_action,
         "lastActionAt": rt.last_action_at,
@@ -2411,6 +2572,12 @@ pub async fn test(
         Ok(v) => v,
         Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &e),
     };
+    // S.3 v1.3 (Q111): the hold of a Stop is taken at the click, before the
+    // Bluetooth check and before anything is read or sent; it stays whatever
+    // happens next.
+    if !start {
+        hold_automatic();
+    }
     if let Err(e) = crate::schedules::ble_ready(&state).await {
         return e;
     }
@@ -2474,7 +2641,7 @@ pub async fn test(
     let _turn = if m == Method::Manual { Some(crate::battery_heat::manual_turn().await) } else { None };
     // P4.11: the stop follows `park::heat_stop` (never wakes the car).
     let sent = send_action(Action::Stop { method: m, why: StopWhy::Requested }, None).await;
-    if matches!(sent, Sent::Done(Ok(_)) | Sent::Released) {
+    if matches!(sent, Sent::Done(Ok(_)) | Sent::Released | Sent::Asleep) {
         stopped_by_request(m);
     }
     test_reply(m.stop_verb(), sent)
@@ -2487,6 +2654,10 @@ fn test_reply(verb: &str, sent: Sent) -> (StatusCode, Json<serde_json::Value>) {
             let code = if outcome == Outcome::Refused { StatusCode::CONFLICT } else { StatusCode::BAD_GATEWAY };
             crate::json_error(code, &msg)
         }
+        Sent::Asleep => (StatusCode::OK, Json(serde_json::json!({
+            "ok": true, "verb": verb, "asleep": true,
+            "message": "Nothing sent: the car is asleep, so it is not heating",
+        }))),
         Sent::Released => (StatusCode::OK, Json(serde_json::json!({
             "ok": true, "verb": verb, "released": true,
             "message": "Not sent: the car is not in Park, so climate is left on (stop it in the car)",
@@ -2888,7 +3059,7 @@ mod tests {
     #[test]
     fn a_test_ends_at_high_dc_or_target_dc_after_30_min_on_unplug_on_leaving_p_and_from_outside() {
         let t0 = 10_000;
-        let test = |ending| Control { test: Some(TestRun { since: t0, ending }), ..heating(Method::Climate, t0, t0) };
+        let test = |ending| Control { test: Some(TestRun { since: t0, ending, held_back: false }), ..heating(Method::Climate, t0, t0) };
         let end = stop(Method::Climate, StopWhy::TestEnd);
         // Outside the window and switched off: the test keeps heating.
         let off = Inputs { enabled: false, in_window: false, occurrence: None, ..inputs(t0 + 60) };
@@ -2914,14 +3085,105 @@ mod tests {
         assert_eq!((c.heating, c.test), (None, None));
     }
 
-    /// SPEC-Q111: automatic heating stopped by request does not start again
-    /// in the same window occurrence; the next occurrence may.
+    /// E.2 v1.3 (Q105, Q110): an ASLEEP reading ends the heating on record, a
+    /// test run included, with nothing sent; in warm-once mode it does not end
+    /// the occurrence (the battery may still be cold).
+    #[test]
+    fn an_asleep_reading_ends_the_heating_on_record() {
+        let t0 = 5_000;
+        let mut c = Control {
+            heating: Some(Heating { method: Method::Manual, since: t0, last_sent: t0 }),
+            test: Some(TestRun { since: t0, ending: false, held_back: false }),
+            ..Control::default()
+        };
+        record(&mut c, Action::Stop { method: Method::Manual, why: StopWhy::Asleep }, Outcome::Ok, t0 + 60, Some(OCC));
+        assert_eq!((c.heating, c.test, c.once_done), (None, None, None));
+        assert!(!StopWhy::Asleep.is_safety());
+    }
+
+    /// Q111 (v1.3): after a Stop no automatic start until the window's next
+    /// occurrence; the next occurrence may.
     #[test]
     fn stopped_automatic_heating_waits_for_the_next_occurrence() {
         let cold = Inputs { min_c: Some(-5.0), ..inputs(1000) };
         let c = Control { stopped_occurrence: Some(OCC), ..Control::default() };
         assert_eq!(decide(&cold, &c), (State::Waiting, None));
         assert_eq!(decide(&Inputs { occurrence: Some(OCC + 1), ..cold }, &c), (State::Heating, START));
+    }
+
+    /// Q111 (v1.3, I.8): a Stop whose off failed leaves the state `heating`
+    /// with the hold on: nothing is re-sent, and the heating still ends at
+    /// its limits (here the 2-hour cap, the stop temperature and unplug).
+    #[test]
+    fn a_failed_stop_stays_heating_with_no_resend_and_keeps_its_end_rules() {
+        let cold = Inputs { min_c: Some(-5.0), ..inputs(1000 + RESEND_SECS) };
+        let mut c = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut c, Some(OCC)));
+        assert_eq!(decide(&cold, &c), (State::Heating, None), "no 20-min re-send while held");
+        assert!(stop_holds(&c, Some(OCC)));
+        let warm = Inputs { min_c: Some(30.0), ..cold };
+        assert_eq!(decide(&warm, &c), (State::Waiting, STOP), "the stop temperature still ends it");
+        let capped = Inputs { now: 1000 + MAX_HEAT_SECS, ..cold };
+        assert!(matches!(decide(&capped, &c).1, Some(Action::Stop { why: StopWhy::Cap, .. })));
+        let unplugged = Inputs { plug: Plug::Unplugged, ..cold };
+        assert!(matches!(decide(&unplugged, &c).1, Some(Action::Stop { why: StopWhy::Unplugged, .. })));
+        // The next occurrence: re-sends again.
+        assert_eq!(decide(&Inputs { occurrence: Some(OCC + 1), ..cold }, &c), (State::Heating, START));
+    }
+
+    /// Q111: a test run on record when the Stop was taken gets no re-send;
+    /// one started afterwards ("Start heating") is not held back.
+    #[test]
+    fn the_hold_stops_resends_of_a_held_test_but_not_of_a_later_one() {
+        let i = Inputs { min_c: Some(-5.0), ..inputs(1000 + RESEND_SECS) };
+        let mut c = Control { test: Some(TestRun { since: 1000, ending: false, held_back: false }), ..heating(Method::Climate, 1000, 1000) };
+        assert_eq!(decide(&i, &c), (State::Heating, START), "a test re-sends normally");
+        assert!(take_hold(&mut c, Some(OCC)));
+        assert_eq!(decide(&i, &c), (State::Heating, None));
+        c.test = Some(TestRun { since: 1000, ending: false, held_back: false });
+        assert_eq!(decide(&i, &c), (State::Heating, START), "an explicit start after the hold");
+    }
+
+    /// Q111: a Stop with no warm-up heating on record, or outside the window,
+    /// holds nothing back.
+    #[test]
+    fn a_hold_needs_heating_on_record_and_a_window_occurrence() {
+        let mut idle = Control::default();
+        assert!(!take_hold(&mut idle, Some(OCC)));
+        assert_eq!(idle.stopped_occurrence, None);
+        let mut h = heating(Method::Manual, 1000, 1000);
+        assert!(!take_hold(&mut h, None));
+        assert_eq!(h.stopped_occurrence, None);
+        assert!(!stop_holds(&Control { stopped_occurrence: Some(OCC), ..Control::default() }, None));
+    }
+
+    /// Q111: saves are numbered under the runtime lock; an older snapshot
+    /// that reaches the writer after a newer one (say a tick's, after a
+    /// Stop's hold) is skipped, so the file never loses the hold.
+    #[test]
+    fn an_older_snapshot_never_overwrites_a_newer_one() {
+        let mut c = heating(Method::Climate, 1000, 1000);
+        let tick = to_save(&c, 2000);
+        assert!(take_hold(&mut c, Some(OCC)));
+        let hold = to_save(&c, 2000);
+        assert!(hold.generation > tick.generation);
+        assert_eq!(hold.saved.stopped_occurrence, Some(OCC));
+        let mut written = 0;
+        assert!(take_newer(&mut written, hold.generation));
+        assert!(!take_newer(&mut written, tick.generation), "the older snapshot is skipped");
+        assert!(!take_newer(&mut written, hold.generation));
+    }
+
+    /// Q111: the hold survives a restart (saved with the run state).
+    #[test]
+    fn the_hold_survives_a_restart() {
+        let mut c = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut c, Some(OCC)));
+        let saved: SavedControl = serde_json::from_str(&serde_json::to_string(&save_control(&c, 2000, 1_700_000_000)).unwrap()).unwrap();
+        let r = restore_control(&saved, 1_000_000, 1_700_000_060);
+        assert!(stop_holds(&r, Some(OCC)));
+        let cold = Inputs { min_c: Some(-5.0), ..inputs(1_000_000 + RESEND_SECS) };
+        assert_eq!(decide(&cold, &r).1, None, "no re-send after the restart");
     }
 
     #[test]
@@ -3194,7 +3456,7 @@ mod tests {
             safety_hold_until: Some(1800),
             start_refused: Some((Method::Manual, 1900)),
             once_done: Some(OCC),
-            test: Some(TestRun { since: 1500, ending: true }),
+            test: Some(TestRun { since: 1500, ending: true, held_back: false }),
             stopped_occurrence: Some(OCC - 1),
         };
         let saved = save_control(&c, 2000, 1_700_000_000);
@@ -3213,8 +3475,14 @@ mod tests {
         assert_eq!((r.hold_until, r.safety_hold_until, r.start_refused), (None, None, None));
         assert_eq!(r.once_done, Some(OCC));
         // P4.10: a test run keeps its start (so its 30-min end), not its `ending`.
-        assert_eq!(r.test, Some(TestRun { since: 1500 + shift, ending: false }));
+        // Q111: a test started after the hold (held_back false) still
+        // re-sends after a restart; a held-back test stays held back.
+        assert_eq!(r.test, Some(TestRun { since: 1500 + shift, ending: false, held_back: false }));
         assert_eq!(r.stopped_occurrence, Some(OCC - 1));
+        let held = Control { test: Some(TestRun { since: 1500, ending: false, held_back: true }), ..c };
+        let back: SavedControl = serde_json::from_str(&serde_json::to_string(&save_control(&held, 2000, 1_700_000_000)).unwrap()).unwrap();
+        assert!(back.test_held_back);
+        assert_eq!(restore_control(&back, 1_000_000, 1_700_000_600).test.map(|t| t.held_back), Some(true));
         // A wall clock behind the saved times counts them as now, and a
         // cooldown never runs longer than a cooldown.
         let r = restore_control(&back, 1_000_000, 1_600_000_000);

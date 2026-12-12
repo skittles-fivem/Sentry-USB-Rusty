@@ -52,6 +52,12 @@ pub(crate) trait PiSources: Send + Sync {
     /// the store's lock (S.3 step 1). Returns the item it changed (a new
     /// `bh-` id for an add). `Err` is an internal failure: nothing written.
     fn apply(&self, args: &SchedArgs) -> Result<ItemId, String>;
+    /// S.2 v1.3 (Q108): how many stored battery-heat schedules are left out
+    /// of `items` (they fail S.3, or come after the first 20 valid ones by
+    /// id). Never run; shown on the Pi page as "Needs fixing".
+    fn pi_invalid(&self) -> u64 {
+        0
+    }
 }
 
 /// Why the store refused a Sentry Mate edit (S.3).
@@ -65,6 +71,17 @@ pub(crate) enum SmRefusal {
     Precondition(&'static str),
     /// `failed`/`internal` (nothing written).
     Failed(String),
+}
+
+/// Why a car edit from the Pi's own page ends before anything is read or
+/// sent (S.3 step 2 with the page's list `ver`, E.2, Q106).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageRefusal {
+    /// The item changed or is gone since the page loaded, or the list was
+    /// reset (a re-pair): the page reloads. `ver`: the list `ver` now.
+    Changed { ver: u64 },
+    /// "Too many schedules" (64 items in all).
+    TooMany,
 }
 
 /// S.3 precondition texts.
@@ -106,10 +123,11 @@ fn conflict_in(f: &SyncFile, args: &SchedArgs) -> Result<(), SmRefusal> {
     }
 }
 
-/// The S.3 add limits: at most 20 `battery_heat` items and 64 items in all.
-fn too_many(f: &SyncFile, args: &SchedArgs) -> bool {
+/// The S.3 add limits: at most 20 `battery_heat` items (the `hidden` ones
+/// of `pi_invalid` included, Q108) and 64 items in all.
+fn too_many(f: &SyncFile, args: &SchedArgs, hidden: u64) -> bool {
     let SchedArgs::Add { body, .. } = args else { return false };
-    let bh = f.items.keys().filter(|k| k.starts_with("bh-")).count();
+    let bh = f.items.keys().filter(|k| k.starts_with("bh-")).count() + usize::try_from(hidden).unwrap_or(usize::MAX);
     f.items.len() >= sentryusb_carlink::payload::SCHED_ITEMS_MAX || (matches!(body, ItemBody::BatteryHeat { .. }) && bh >= BH_MAX)
 }
 
@@ -157,6 +175,9 @@ pub(crate) struct SchedInfo {
     pub sched_ver: Option<u64>,
     /// The warm-up's live state (S.5), refreshed every second.
     pub warmup: Option<WarmupLive>,
+    /// The `pi_invalid` count of the last `sched` built (0 while not shared),
+    /// so a change of the count alone is published (S.2, Q108).
+    pub pi_invalid_built: Option<u64>,
 }
 
 /// The identity a `sched` carries (from the pairing).
@@ -577,10 +598,42 @@ impl SchedStore {
     pub(crate) fn conflict(&self, args: &SchedArgs) -> Result<(), SmRefusal> {
         let st = lock(&self.st);
         conflict_in(&st.file, args)?;
-        if too_many(&st.file, args) {
+        if too_many(&st.file, args, self.sources.pi_invalid()) {
             return Err(SmRefusal::Precondition(TOO_MANY));
         }
         Ok(())
+    }
+
+    /// The conflict rule and the add limit for a car edit from the Pi's own
+    /// page (Q106): `page_ver` is the list `ver` the page was loaded with,
+    /// `target` the item edited or deleted (None: an add). An item the car
+    /// has but S.2 cannot address (only in the car copy's raw ids) has no
+    /// version of its own and passes; one that is gone is changed.
+    pub(crate) fn page_conflict(&self, page_ver: u64, target: Option<ItemId>) -> Result<(), PageRefusal> {
+        let st = lock(&self.st);
+        let f = &st.file;
+        let changed = PageRefusal::Changed { ver: f.ver };
+        if page_ver > f.ver {
+            return Err(changed);
+        }
+        // The 64-item cap is the shared list's (S.2): an owner who never
+        // pairs (nothing shared) adds car schedules up to the car's own limit,
+        // as before v1.3.
+        let Some(item) = target else {
+            return if f.shared && f.items.len() >= sentryusb_carlink::payload::SCHED_ITEMS_MAX { Err(PageRefusal::TooMany) } else { Ok(()) };
+        };
+        match f.items.get(&item.to_string()) {
+            Some(i) if i.ver <= page_ver => Ok(()),
+            Some(_) => Err(changed),
+            None => {
+                let raw = match item {
+                    ItemId::Charge(id) => f.car.raw_ids.charge.contains(&id),
+                    ItemId::Precond(id) => f.car.raw_ids.precond.contains(&id),
+                    _ => false,
+                };
+                if raw { Ok(()) } else { Err(changed) }
+            }
+        }
     }
 
     /// A Pi-only S command from the schedule-store queue (S.3 step 1), all
@@ -594,7 +647,7 @@ impl SchedStore {
             return Err(SmRefusal::Failed(e.0));
         }
         conflict_in(&st.file, args)?;
-        if too_many(&st.file, args) {
+        if too_many(&st.file, args, self.sources.pi_invalid()) {
             return Err(SmRefusal::Precondition(TOO_MANY));
         }
         if let Some(msg) = needs_broker(args)
@@ -787,9 +840,12 @@ impl SchedStore {
         let mut st = lock(&self.st);
         self.reconcile_locked(&mut st, Origin::Pi, now_ms)?;
         let f = &st.file;
-        // SPEC-Q113: `tz` is required even unshared; a Pi that has never named
-        // its zone sends Etc/UTC with `shared:false` (never shared that way).
+        // S.2 v1.3 (Q113): `tz` is required even unshared; while not shared
+        // it is a placeholder SM ignores (the last known zone, or Etc/UTC
+        // for a Pi that never knew its zone, which is never shared that way).
         let tz = f.tz.clone().or_else(|| self.sources.tz()).unwrap_or_else(|| "Etc/UTC".into());
+        // S.2 v1.3 (Q108): absent rather than 0, and absent while not shared.
+        let pi_invalid = if f.shared { self.sources.pi_invalid() } else { 0 };
         let (items, car_read) = if f.shared {
             let all: Vec<(ItemId, &StoredItem)> = f.items.iter().filter_map(|(k, v)| Some((ItemId::parse(k).ok()?, v))).collect();
             let ids: Vec<ItemId> = all.iter().map(|(i, _)| *i).collect();
@@ -830,12 +886,26 @@ impl SchedStore {
             tz,
             car_read,
             items,
+            pi_invalid,
         };
         s.validate().map_err(|e| StoreError(format!("the schedule list is not valid: {e:?}")))?;
         self.save(&next)?;
         st.file = next;
-        lock(&self.info).sched_ver = s.shared.then_some(s.ver);
+        {
+            let mut info = lock(&self.info);
+            info.sched_ver = s.shared.then_some(s.ver);
+            info.pi_invalid_built = Some(pi_invalid);
+        }
         Ok(s)
+    }
+
+    /// S.2 v1.3 (Q108): the `pi_invalid` count differs from the last `sched`
+    /// built, so a fresh message is owed. It keeps `ver` (outside the `ver`
+    /// comparison, like `car_read`).
+    pub(crate) fn pi_invalid_changed(&self) -> bool {
+        let shared = lock(&self.st).file.shared;
+        let now = if shared { self.sources.pi_invalid() } else { 0 };
+        lock(&self.info).pi_invalid_built.is_some_and(|b| b != now)
     }
 
     pub(crate) fn info(&self) -> Arc<Mutex<SchedInfo>> {
@@ -942,6 +1012,9 @@ impl PiSources for ProdSources {
             _ => crate::battery_heat::apply_sm(args).map(ItemId::BatteryHeat),
         }
     }
+    fn pi_invalid(&self) -> u64 {
+        crate::battery_heat::hidden_count()
+    }
 }
 
 /// Test sources: a list of Pi items and a zone the test sets.
@@ -953,6 +1026,8 @@ pub(crate) struct FakeSources {
     pub mark: std::sync::atomic::AtomicU64,
     /// Fail the next `apply` (nothing written).
     pub fail_apply: std::sync::atomic::AtomicBool,
+    /// The hidden battery-heat schedules (`pi_invalid`, Q108).
+    pub invalid: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(test)]
@@ -968,6 +1043,7 @@ impl FakeSources {
             broker: std::sync::atomic::AtomicBool::new(true),
             mark: std::sync::atomic::AtomicU64::new(0),
             fail_apply: std::sync::atomic::AtomicBool::new(false),
+            invalid: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -994,6 +1070,9 @@ impl PiSources for FakeSources {
     }
     fn broker_configured(&self) -> bool {
         self.broker.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn pi_invalid(&self) -> u64 {
+        self.invalid.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn apply(&self, args: &SchedArgs) -> Result<ItemId, String> {
         use std::sync::atomic::Ordering;

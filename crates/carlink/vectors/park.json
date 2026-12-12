@@ -1,5 +1,5 @@
 {
-  "about": "The Park gate on the reads the caller took (after any wake). bcs/drive: {read: ok, value} | {read: failed} | {read: not_taken}. gate: exempt (no read needed), pass_asleep (step 1), pass (step 2), or the refusal code. Remote start also needs BCS locked and nobody in the car (precondition). Media verbs never wake and are refused precondition while the car sleeps. sentry-off never wakes; asleep it passes step 1 (the Pi answers done/already with nothing sent). speed is max(|speed|, |speed_float|); only exactly 0 is still. fresh: E.2's freshness rule at a send (Pi monotonic ms): ok, need_bcs or need_drive (take that read again). heat_stop: E.2's stop rule for heating the Pi started: send, or release (nothing sent; climate/max without a positive P or asleep reading).",
+  "about": "The Park gate on the reads the caller took (after any wake). bcs/drive: {read: ok, value} | {read: failed} | {read: not_taken}. gate: exempt (no read needed), pass_asleep (step 1), pass (step 2), or the refusal code. Remote start also needs BCS locked and nobody in the car (precondition). Media verbs never wake and are refused precondition while the car sleeps. sentry-off and warmup-test-stop never wake; asleep they pass step 1 (the Pi answers done/already with nothing sent). speed is max(|speed|, |speed_float|); only exactly 0 is still. fresh: E.2's freshness rule at a send (Pi monotonic ms): ok, need_bcs or need_drive (take that read again). heat_stop: E.2's stop rule for heating the Pi started: send, release (nothing sent, no longer the Pi's; climate/max without a positive P reading), or nothing (BCS asleep: nothing sent, recorded as ended).",
   "cases": [
     {
       "in": {
@@ -953,6 +953,54 @@
         "bcs": {
           "read": "ok",
           "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "warmup-test-stop"
+      },
+      "name": "warmup-test-stop, asleep",
+      "op": "park",
+      "out": {
+        "gate": "pass_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 30
+          }
+        },
+        "verb": "warmup-test-stop"
+      },
+      "name": "warmup-test-stop, D",
+      "op": "park",
+      "out": {
+        "gate": "not_in_park"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
             "asleep": false,
             "locked": true,
             "user_present": false
@@ -1430,7 +1478,32 @@
       "name": "heat_stop: manual, asleep",
       "op": "heat_stop",
       "out": {
-        "stop": "send"
+        "stop": "nothing"
+      }
+    },
+    {
+      "in": {
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "how": "manual"
+      },
+      "name": "heat_stop: manual, asleep, an older P read",
+      "op": "heat_stop",
+      "out": {
+        "stop": "nothing"
       }
     },
     {
@@ -1535,6 +1608,26 @@
           "read": "failed"
         },
         "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "how": "manual"
+      },
+      "name": "heat_stop: manual, BCS failed, P",
+      "op": "heat_stop",
+      "out": {
+        "stop": "send"
+      }
+    },
+    {
+      "in": {
+        "bcs": {
+          "read": "failed"
+        },
+        "drive": {
           "read": "not_taken"
         },
         "how": "manual"
@@ -1588,7 +1681,32 @@
       "name": "heat_stop: climate, asleep",
       "op": "heat_stop",
       "out": {
-        "stop": "send"
+        "stop": "nothing"
+      }
+    },
+    {
+      "in": {
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "how": "climate"
+      },
+      "name": "heat_stop: climate, asleep, an older P read",
+      "op": "heat_stop",
+      "out": {
+        "stop": "nothing"
       }
     },
     {
@@ -1693,6 +1811,26 @@
           "read": "failed"
         },
         "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "how": "climate"
+      },
+      "name": "heat_stop: climate, BCS failed, P",
+      "op": "heat_stop",
+      "out": {
+        "stop": "send"
+      }
+    },
+    {
+      "in": {
+        "bcs": {
+          "read": "failed"
+        },
+        "drive": {
           "read": "not_taken"
         },
         "how": "climate"
@@ -1746,7 +1884,32 @@
       "name": "heat_stop: max, asleep",
       "op": "heat_stop",
       "out": {
-        "stop": "send"
+        "stop": "nothing"
+      }
+    },
+    {
+      "in": {
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "how": "max"
+      },
+      "name": "heat_stop: max, asleep, an older P read",
+      "op": "heat_stop",
+      "out": {
+        "stop": "nothing"
       }
     },
     {
@@ -1851,6 +2014,26 @@
           "read": "failed"
         },
         "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "how": "max"
+      },
+      "name": "heat_stop: max, BCS failed, P",
+      "op": "heat_stop",
+      "out": {
+        "stop": "send"
+      }
+    },
+    {
+      "in": {
+        "bcs": {
+          "read": "failed"
+        },
+        "drive": {
           "read": "not_taken"
         },
         "how": "max"
@@ -1862,7 +2045,7 @@
       }
     }
   ],
-  "contract": "docs/car-control.md v1.2 2026-12-11",
+  "contract": "docs/car-control.md v1.3 2026-12-11",
   "file": "park.json",
   "fixtures": {},
   "sections": "E.2, S.7"
