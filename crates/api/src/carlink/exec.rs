@@ -190,47 +190,82 @@ struct Exec<'a> {
 
 /// Run one car verb. Never panics; every path gives a final.
 pub(crate) async fn run(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &Arc<Cancel>, fx: &dyn SideFx) -> CarResult {
-    let mut x = Exec {
-        job,
-        port,
-        env,
-        cancel,
-        fx,
-        lease: None,
-        woke: false,
-        woke_at: None,
-        attempts: 0,
-        sent: false,
-        ran: false,
-        hold_called: false,
-        stop_found_asleep: false,
-        last_bcs: None,
-        before: Obj::new(),
-        after_fixed: None,
-        plan: None,
-        sched: None,
-    };
+    let mut x = Exec::new(job, port, env, cancel, fx);
     let e = x.go().await;
-    let after = if x.sent || x.after_fixed.is_some() { x.after().await } else { Obj::new() };
-    if let Some(l) = x.lease.take() {
-        l.bye().await;
+    x.finish(e).await
+}
+
+/// v1.3.2 (S.3 `warmup-test-stop`), run before the job waits for the BLE: the
+/// Stop's hold, then the wait for a heating start being sent to return. That
+/// start may need the BLE itself, so the Stop waits for it without holding
+/// the BLE. `Some`: the final (`cancelled` or `expired`, nothing read or
+/// sent); `None`: go on (take the BLE, then [`run`], which checks again).
+pub(crate) async fn stop_waits_for_start(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &Arc<Cancel>, fx: &dyn SideFx) -> Option<CarResult> {
+    let mut x = Exec::new(job, port, env, cancel, fx);
+    let (Some(false), Some(warm)) = (x.warm_verb(), fx.warm()) else { return None };
+    warm.hold_automatic();
+    if !warm.start_being_sent() {
+        return None;
     }
-    let mut code = e.code;
-    // D.6 "before was the target" (SPEC-Q67: the send still happened).
-    if e.status == ResStatus::Done && code == "ok" && x.plan.as_ref().is_some_and(|p| verbs::at_target(&x.before, &p.target)) {
-        code = "already";
+    if let Some(e) = x.wait_for_start(warm).await {
+        x.before = warm_key(warm);
+        x.after_fixed = Some(warm_key(warm));
+        return Some(x.finish(e).await);
     }
-    let keys = job.resolved.row.state_keys;
-    CarResult {
-        status: e.status,
-        code: code.to_string(),
-        msg: e.msg,
-        woke: x.woke,
-        attempts: x.attempts,
-        before: only_keys(&x.before, keys),
-        after: only_keys(&after, keys),
-        may_have_run: x.ran,
-        sched: x.sched,
+    // A start that began after the hold was looked at counted as heating on
+    // record while it was out: take the hold again (no harm if it is on).
+    warm.hold_automatic();
+    None
+}
+
+impl<'a> Exec<'a> {
+    fn new(job: &'a Job, port: &'a dyn CarPort, env: &'a dyn Env, cancel: &'a Arc<Cancel>, fx: &'a dyn SideFx) -> Self {
+        Exec {
+            job,
+            port,
+            env,
+            cancel,
+            fx,
+            lease: None,
+            woke: false,
+            woke_at: None,
+            attempts: 0,
+            sent: false,
+            ran: false,
+            hold_called: false,
+            stop_found_asleep: false,
+            last_bcs: None,
+            before: Obj::new(),
+            after_fixed: None,
+            plan: None,
+            sched: None,
+        }
+    }
+
+    /// The final of a run that ended with `e`.
+    async fn finish(mut self, e: End) -> CarResult {
+        let x = &mut self;
+        let after = if x.sent || x.after_fixed.is_some() { x.after().await } else { Obj::new() };
+        if let Some(l) = x.lease.take() {
+            l.bye().await;
+        }
+        let mut code = e.code;
+        // D.6 "before was the target" (SPEC-Q67: the send still happened).
+        if e.status == ResStatus::Done && code == "ok" && x.plan.as_ref().is_some_and(|p| verbs::at_target(&x.before, &p.target)) {
+            code = "already";
+        }
+        let keys = x.job.resolved.row.state_keys;
+        CarResult {
+            status: e.status,
+            code: code.to_string(),
+            msg: e.msg,
+            woke: x.woke,
+            attempts: x.attempts,
+            before: only_keys(&x.before, keys),
+            after: only_keys(&after, keys),
+            may_have_run: x.ran,
+            sched: x.sched.take(),
+        }
     }
 }
 
@@ -423,6 +458,24 @@ impl Exec<'_> {
         }
     }
 
+    /// v1.3.2 (S.3 `warmup-test-stop`): wait until no heating start is being
+    /// sent. A cancel ends the wait `cancelled`, the D.3 deadline `expired`;
+    /// either way nothing is sent. Waits in short steps so both are seen.
+    async fn wait_for_start(&mut self, warm: &dyn WarmupCtl) -> Option<End> {
+        const STEP_MS: u64 = 250;
+        while warm.start_being_sent() {
+            if self.cancel.is_set() {
+                return Some(end(ResStatus::Cancelled, "cancelled", None));
+            }
+            let left = self.job.deadline_ms.saturating_sub(self.now());
+            if left == 0 {
+                return Some(end(ResStatus::Expired, "expired", None));
+            }
+            warm.wait_start_returned(std::time::Duration::from_millis(left.min(STEP_MS))).await;
+        }
+        None
+    }
+
     /// `Some(start)` for `warmup-test-start` / `warmup-test-stop`.
     fn warm_verb(&self) -> Option<bool> {
         match self.job.resolved.row.verb {
@@ -445,6 +498,21 @@ impl Exec<'_> {
             // whatever the final (only with warm-up heating on record).
             if !start {
                 warm.hold_automatic();
+                // v1.3.2: a start being sent counts as heating on record: the
+                // Stop waits for it to return (bounded by the deadline and
+                // the cancel), so "nothing on record" is never answered
+                // because of a start whose answer is not here yet. The main
+                // wait was before the BLE ([`stop_waits_for_start`]); this one
+                // only sees a start that began since, which cannot get the
+                // BLE now and ends `busy` within 5 s, sending nothing.
+                if warm.start_being_sent() {
+                    if let Some(e) = self.wait_for_start(warm).await {
+                        return e;
+                    }
+                    // The start began after the hold was looked at: take it
+                    // again now that the start counted (no harm if it is on).
+                    warm.hold_automatic();
+                }
             }
             if !start && !warm.warmup_heating_on_record() {
                 return end(ResStatus::Done, "already", None);
@@ -1213,12 +1281,21 @@ impl Exec<'_> {
     }
 
     async fn test_start(&mut self, warm: &dyn WarmupCtl) -> End {
+        // v1.3.2: being sent from before the start is decided until its
+        // outcome is recorded (a Pi page Stop meanwhile takes the hold and
+        // waits for it); a path that sends nothing drops it on return. Taken
+        // before the plan, so a Stop never sees "nothing on record" between
+        // the decision and the send (the plug pre-read below is a BLE read).
+        let sending = warm.start_in_flight();
         // The answers from the record come before the plug check (I.5 order).
         let how = match warm.plan_test_start(self.job.head.id) {
-            // Q117: held automatic heating became this job's test (nothing sent).
-            TestPlan::AlreadyAuto | TestPlan::AlreadyTest | TestPlan::AdoptedHeld => return end(ResStatus::Done, "already", None),
+            // Q117: held automatic heating became this job's test; Q119: a
+            // held-back test became this job's test started now (nothing sent).
+            TestPlan::AlreadyAuto | TestPlan::AlreadyTest | TestPlan::AdoptedHeld | TestPlan::RestartedHeld => {
+                return end(ResStatus::Done, "already", None);
+            }
             TestPlan::Join => {
-                warm.test_started(self.job.head.id, sentryusb_carlink::payload::How::Manual, true);
+                warm.test_started(self.job.head.id, sentryusb_carlink::payload::How::Manual, true, Some(sending.seq()));
                 return end(ResStatus::Done, "already", None);
             }
             TestPlan::Start(h) => h,
@@ -1233,7 +1310,7 @@ impl Exec<'_> {
         }
         let e = self.send_loop(&super::heat::command(how, true)).await;
         if e.status == ResStatus::Done {
-            warm.test_started(self.job.head.id, how, false);
+            warm.test_started(self.job.head.id, how, false, Some(sending.seq()));
         }
         e
     }

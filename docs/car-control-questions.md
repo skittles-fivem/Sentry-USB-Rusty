@@ -1460,8 +1460,8 @@ Entries Q91 to Q98 come from the review of piece 3.
   not say whether a test run the owner starts *after* the Stop (an explicit "Start heating" or Test now, in the same
   window occurrence) gets its own 20-min re-sends while the hold is still on.
 - **Proposal:** S.3: "the hold does not apply to a test run started after it was taken".
-- **Answered by Sentry Mate (to be in the next spec text):** accepted. The hold does not apply to a test run started
-  after it was taken. A test run that was on record when the hold was taken gets no re-send.
+- **Answered in v1.3.2** (S.3 "The hold", I.8, I.9; first answered by Sentry Mate before the spec text): accepted.
+  The hold does not apply to a test run started after it was taken. A test run that was on record when the hold was taken gets no re-send.
 - **What the Pi does:** exactly that. A test on record when the hold is taken is marked held back (`test_held_back`
   in the saved run state, fsync); a test started afterwards (the page's Test now or `warmup-test-start`) is not held
   back and re-sends every 20 min, each re-send through the E.2 gate on fresh reads and a current "plugged in". Both
@@ -1477,7 +1477,8 @@ Entries Q91 to Q98 come from the review of piece 3.
   day. `once_done` (Warm once) has the same weakness.
 - **Proposal:** S.3: "a hold taken while the Pi's clock is not synced also holds until the window is next out of
   session on the monotonic clock". Or say the occurrence rule applies only to a synced clock.
-- **Answered by Sentry Mate (to be in the next spec text):** a hold taken while the clock is not synced blocks every
+- **Answered in v1.3.2** (S.3 "A hold taken while the Pi's clock is not synced", S.5, I.8, I.9): a hold taken while
+  the clock is not synced blocks every
   automatic start until the clock syncs, including across a restart. At sync, move it to the window occurrence that
   contains the synced time. If that time is in no window, the hold ends. Treat a `once_done` saved while unsynced
   the same way.
@@ -1499,7 +1500,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   kept up.
 - **Proposal:** S.3: "a test start while automatic heating is on record under a hold makes that heating the test
   run's (with its 30-min end and its re-sends)".
-- **Answered by Sentry Mate (to be in the next spec text):** accepted. "Start heating" while automatic heating is on
+- **Answered in v1.3.2** (S.3 `warmup-test-start`, S.5, I.8): accepted. "Start heating" while automatic heating is on
   record under a hold answers "already", sends nothing at that moment, and makes that heating the test run's: its
   30-minute end starts now and its re-sends are allowed, each with the normal fresh gate and plug checks. The hold
   itself stays for automatic heating.
@@ -1523,6 +1524,10 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Proposal:** S.3: "after the adoption the 20-min re-send timer starts again; the first re-send goes 20 min later,
   never inside the command". Or, if Sentry Mate prefers the heating kept up at once: "a re-send already due goes out
   at the next pass".
+- **Answered in v1.3.2** (S.3 `warmup-test-start`): accepted as the Pi built it. The takeover starts the 20-min
+  re-send timer again, so the first re-send goes 20 min later; nothing goes out inside the command. The 2-hour cap
+  still counts from the heating's real start, so it can end the test before its 30 min.
+- **What the Pi does now:** unchanged; the `// SPEC-Q118` marker is replaced by an "answered in v1.3.2" note.
 
 ## Q119. "Start heating" while a held-back test runs
 
@@ -1535,6 +1540,15 @@ Entries Q91 to Q98 come from the review of piece 3.
   with its own 30-min end unchanged, as Q115's answer reads.
 - **Proposal:** S.3: "a test start while a held-back test runs makes it a test started now (its 30-min end starts
   now and its re-sends are allowed)", like Q117.
+- **Answered in v1.3.2** (S.3 `warmup-test-start`): accepted as proposed. It becomes a test started now: its 30-min
+  end starts now, its re-sends are allowed, and it belongs to the new command's `id`; the answer is still `already`.
+  Q118's timer and the 2-hour cap apply. Not for a test that is already ending because of a `cancel` or an off switch.
+- **What the Pi does now:** exactly that (`restart_held_test`, `TestPlan::RestartedHeld`), for `warmup-test-start`
+  (final `done`/`already`, `attempts:0`, nothing sent; a `cancel` naming the new id ends it, one naming the old id
+  does not) and the page's Test now ("A test was already on, so nothing was sent. It starts over now and stops by
+  itself within 30 minutes"). The first re-send goes 20 min later through the E.2 gate on fresh reads and the plug
+  check; the 2 h cap counts from the heating's real start. A test marked as ending (a `cancel`, master off, unpair,
+  the stop flag) is left as it is and answers `already`. Saved at once (fsync).
 
 ## Q120. An unsynced hold that never ends, and a clock set from the car
 
@@ -1552,6 +1566,16 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Proposal:** S.3: "an explicit save of the warm-up settings (`warmup-set` or the Pi page) or switching the warm-up
   off and on ends a hold taken while the clock was not synced, and drops a `once_done` saved unsynced". Optionally
   D.4: "a clock set from the car's own time counts as synced for the warm-up's occurrence".
+- **Answered in v1.3.2** (S.3 "A hold taken while the Pi's clock is not synced"): switching the warm-up off and then
+  on ends a hold taken while the clock was not synced, and drops a `once_done` saved while unsynced. A plain save
+  does not (it could undo a Stop by accident). The car's own time does not count as synced; D.4 stays the one rule.
+  A hold taken with a synced clock keeps its rules.
+- **What the Pi does now:** a save that switches the warm-up on while it was off (the Pi page's save, or `warmup-set`
+  with `on:true` while the saved setting is off) ends an unsynced hold (`stoppedUnsynced`, and its occurrence) and
+  drops an unsynced `once_done` (`onceUnsynced`), saved at once (fsync). A save that keeps it on, or one that only
+  switches it off, changes nothing. A hold or `once_done` saved on a synced clock is never touched. The page's text
+  for an unsynced hold says "... until the Pi's clock syncs over the internet, or until you switch the warm-up off
+  and on". No clock is read for this; the car's time never counts as synced.
 
 ## Q121. Going back to an older Pi build with an unsynced hold saved
 
@@ -1563,3 +1587,37 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **What the Pi does:** accepts it: downgrades are not a supported path and no safety rule is affected. No code
   marker (nothing to change in this build).
 - **Proposal:** none needed in the spec unless Sentry Mate wants downgrades covered; noted for the record.
+- **Answered in v1.3.2** ("Changes in v1.3.2", item 5): accepted, nothing needed. Downgrades are not a supported
+  path, and the Park gate and the plug checks still apply.
+
+## A Stop while a start is being sent (found by Sentry Mate, no question number)
+
+- **Section:** S.3 `warmup-test-stop` (v1.3.2: "A heating start that is being sent counts as heating on record").
+- **Answered in v1.3.2:** a start being sent counts as heating on record, an automatic one too. The Stop takes the
+  hold, waits for the start to return, then sends the off. It never answers "nothing on record" because of a start
+  whose answer is not here yet.
+- **What the Pi does now:** every warm-up start is marked as being sent from the moment it is decided (under the
+  same lock, or before its plan is asked for) until its outcome is recorded: the warm-up's automatic starts and
+  20-min re-sends, the page's Test now, and `warmup-test-start`. While one is out, the warm-up counts as having
+  heating on record. A Stop (the page's or `warmup-test-stop`) takes the hold at once (for `warmup-test-stop` right
+  after `accepted`, before it waits for the BLE), then waits for the start to return without holding the BLE (so
+  that start can still send), takes the hold again, then looks at the record: heating on record goes through the normal
+  stop (the shared-method rule, `park::heat_stop`, the sleeping-car rule); a start that came back failed leaves
+  nothing on record, so `done`/`already` with nothing sent. A test that such a start records was on record when the
+  hold was taken, so it is held back (Q115); a test whose start began after the hold is not. The wait is bounded: for `warmup-test-stop` by `exec_deadline_ms`
+  (then `expired`, nothing read or sent) and by a `cancel` (then `cancelled`); for the page's Stop by 45 s (then
+  409 "A start is still being sent to the car. Automatic heating is held back. Press Stop heating again in a
+  moment.", nothing sent; without "Automatic heating is held back." when no hold was taken). The hold stays
+  whatever the final.
+
+## Q122. "Off and then on" when the warm-up was already off when the hold was taken
+
+- **Section:** S.3 "A hold taken while the Pi's clock is not synced" (Q120's answer).
+- **Issue:** a hold can be taken while the warm-up switch is off (a Stop of a test run on an unsynced clock). Then
+  the owner only switches it on: is that "off and then on"? Read strictly, the off must come after the hold.
+- **What the Pi does (provisional, `// SPEC-Q122`):** any save that switches the warm-up on while it was off counts,
+  whenever the off happened. Automatic starts only run with the switch on, so switching it on is the owner asking
+  for automatic heating; a plain save that keeps it on still never ends the hold. Every start stays behind the Park
+  gate on fresh reads and the plug checks.
+- **Proposal:** S.3: "a save that switches the warm-up on (it was off) ends such a hold", or say the off must come
+  after the hold.

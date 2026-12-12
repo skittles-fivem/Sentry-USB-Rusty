@@ -421,7 +421,7 @@ export interface WinterStatus {
   testEndsInSecs?: number | null
   /** A "Stop heating" holds automatic heating back until the next window. */
   held?: boolean
-  /** That hold was taken while the Pi's clock was not synced: it lasts until the clock syncs. */
+  /** That hold was taken while the Pi's clock was not synced: it lasts until the clock syncs, or until the warm-up is switched off and on (Q120). */
   heldUntilClockSet?: boolean
   /** The car's manual battery preconditioning status, read before the last manual start. */
   manualPreconStatus: ManualPreconStatus | null
@@ -444,11 +444,14 @@ export interface WinterResponse {
 /**
  * The hold of a "Stop heating", or null when nothing is held back. After an
  * off that failed the heating is still on record, so it says what is held.
- * A hold taken while the Pi's clock was not synced lasts until the clock syncs.
+ * A hold taken while the Pi's clock was not synced lasts until the clock syncs,
+ * or until the warm-up is switched off and on (Q120).
  */
 export function winterHeldText(status: Pick<WinterStatus, "held" | "heldUntilClockSet" | "state">): string | null {
   if (!status.held) return null
-  const until = status.heldUntilClockSet ? "until the Pi's clock syncs over the internet" : "until the next window"
+  const until = status.heldUntilClockSet
+    ? "until the Pi's clock syncs over the internet, or until you switch the warm-up off and on"
+    : "until the next window"
   return status.state === "heating" ? `Automatic heating held ${until}` : `Stopped ${until}`
 }
 

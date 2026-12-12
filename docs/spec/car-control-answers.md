@@ -1,6 +1,6 @@
-# Answers to the Pi team's questions (Q1 to Q114)
+# Answers to the Pi team's questions (Q1 to Q121)
 
-Contract: `docs/car-control.md` **v1.3, 2026-12-11**. Read this first. Each answer is short; the section named after **Spec:** is where the full rule now lives, and the spec wins if the two ever differ. The vectors in `crates/carlink/vectors/` were regenerated for v1.2 and again for v1.3 (Q99 to Q114, below). Where a v1.3 answer changes an earlier one, the earlier one says so.
+Contract: `docs/car-control.md` **v1.3, 2026-12-11**. Read this first. Each answer is short; the section named after **Spec:** is where the full rule now lives, and the spec wins if the two ever differ. The vectors in `crates/carlink/vectors/` were regenerated for v1.2 and again for v1.3 (Q99 to Q114, below). Q115 to Q121 (v1.3.2) change the prose only: same contract string, same vectors. Where a v1.3 answer changes an earlier one, the earlier one says so.
 
 **Owner decisions.** A few answers pick a default that the owner may still change. They are marked **Default chosen, owner may change** and collected at the end. Build to the default. If the owner changes one, it comes back as a v1.2.x note.
 
@@ -103,7 +103,7 @@ Contract: `docs/car-control.md` **v1.3, 2026-12-11**. Read this first. Each answ
 - `warmup-test-start` and the Pi page's "Test now" are the same tracked run, using the saved `how`.
 - It is refused when the car is positively unplugged.
 - Heating already running:
-  - the warm-up's automatic heating: `done`/`already`, nothing sent, and it stays automatic (`test:false`, no 30-min end);
+  - the warm-up's automatic heating: `done`/`already`, nothing sent, and it stays automatic (`test:false`, no 30-min end; since v1.3.2 not under a hold, Q117);
   - a test run: `done`/`already`, it keeps its own end;
   - a battery-heat run holds `manual` and the saved `how` is `manual`: the test joins it (`done`/`already`, `test:true`, nothing sent);
   - a battery-heat run holds `manual` and the saved `how` is `climate`/`max`: the test starts its own method.
@@ -548,6 +548,7 @@ Contract: `docs/car-control.md` **v1.3, 2026-12-11**. Read this first. Each answ
 - Copied unchanged from the Pi's commit `8756fd7`: 7 files, 727 cases, and the README section. Run in `pi_extra_vectors_pass`: **all 727 agree, none differs**, also after the v1.3 changes. The data is made up: both VINs in `hash.json` fail the VIN check digit, and the coordinates are city centres.
 - The Pi repo stays the source of `pi-extra/`: a re-copy of the vectors must leave it out, or Sentry Mate's older copy could replace newer Pi cases without CI noticing.
 - **Spec:** B.1a. **Pi:** none now; ask for a new copy when the schedule-message cases are written.
+- **Copied again for v1.3.2**, unchanged, from the Pi's commit `c6c3e50`: the same 7 files, now 1,001 cases (274 more, for the S verbs, the `sched` message and the status `warmup`), and the README. **All 1,001 agree, none differs.** The new data is made up too.
 
 **Q102 — `update_state` when the car says `Unknown`.**
 - `null`, as the Pi does. `none` only when the read worked and carries no status at all; a status the Pi does not know is `null` too.
@@ -620,6 +621,51 @@ Contract: `docs/car-control.md` **v1.3, 2026-12-11**. Read this first. Each answ
 - Accepted. Their absence is already valid, and an edit that still arrives is `changed_on_pi` with nothing read or sent. They come in a later Pi update with the Q109 rules.
 - **Spec:** S.1, I.9. **Default chosen, owner may change.** **Pi:** none now.
 
+## Warm-up hold (Q115 to Q121, answered in v1.3.2)
+
+**Q115 — Re-sends of a test run and the hold.**
+- Accepted: the hold does not apply to a test run started after it was taken. That run gets its 20-min re-sends, each with the normal fresh Park gate and plug check.
+- A test run on record when the hold was taken gets no re-send.
+- **Spec:** S.3 "The hold", I.8, I.9. **Pi:** save with the run state whether the test was on record when the hold was taken.
+
+**Q116 — A hold taken while the clock is not synced.**
+- It blocks every automatic start until the clock syncs, also across a restart.
+- At sync it moves to the window occurrence that contains the synced time. If that time is in no window, the hold ends.
+- A `once_done` saved while unsynced is treated the same way.
+- "Synced" is the D.4 rule. `warmup.held` is `true` while the hold lasts, as for any hold.
+- **Spec:** S.3 "A hold taken while the Pi's clock is not synced", S.5, I.8, I.9. **Pi:** save with the hold and with `once_done` whether the clock was synced.
+
+**Q117 — "Start heating" while automatic heating is on record under a hold.**
+- Accepted: it answers `done`/`already` and sends nothing at that moment, and that heating becomes the test run's (`test:true`). Its 30-min end starts now, and its re-sends are allowed, each with the normal fresh Park gate and plug check.
+- The hold stays for automatic heating. Without a hold, automatic heating stays automatic (Q14).
+- **Spec:** S.3 `warmup-test-start`, S.5, I.8. **Pi:** save the change at once.
+
+**Q118 — The first re-send after Q117's takeover.**
+- Accepted as the Pi built it: the takeover starts the 20-min re-send timer again, so the first re-send goes 20 min later. Nothing goes out inside the command.
+- The Pi's 2-hour cap still counts from the heating's real start, so it can end the test before its 30 min.
+- **Spec:** S.3 `warmup-test-start`. **Pi:** none.
+
+**Q119 — "Start heating" while a held-back test is on record.**
+- Accepted as proposed: it becomes a test started now. Its 30-min end starts now, its re-sends are allowed, and it belongs to the new command's `id`. The answer is still `already`.
+- Q118's timer and the 2-hour cap apply.
+- It does not apply to a test that is already ending because of a `cancel` or an off switch.
+- **Spec:** S.3 `warmup-test-start`. **Pi:** build it (it left the test held back until now).
+
+**Q120 — An unsynced hold that never ends, and a clock set from the car.**
+- Switching the warm-up off and then on ends a hold taken while the clock was not synced, and drops a `once_done` saved while unsynced.
+- A plain save does not: it could undo a Stop by accident.
+- The car's own time does not count as synced; D.4 stays the one rule.
+- A hold taken with a synced clock keeps its rules.
+- **Spec:** S.3 "A hold taken while the Pi's clock is not synced". **Pi:** build it for the Pi page and `warmup-set`.
+
+**Q121 — Going back to an older Pi build with an unsynced hold saved.**
+- Accepted: nothing is needed. Downgrades are not a supported path, and the Park gate and the plug checks still apply.
+- **Spec:** "Changes in v1.3.2", item 5. **Pi:** none.
+
+**A Stop while a start is being sent** (found while reading the Pi's code, no question number).
+- A start being sent counts as heating on record. The Stop takes the hold, waits for the start to return, then sends the off.
+- **Spec:** S.3 `warmup-test-stop`. **Pi:** count an automatic start that has not returned yet too.
+
 ---
 
 ## Defaults chosen, owner may change
@@ -628,7 +674,7 @@ Contract: `docs/car-control.md` **v1.3, 2026-12-11**. Read this first. Each answ
 |---|---|---|
 | Q14/Q16 | The Pi always stops `manual` but stops `climate`/`max` only when a fresh read shows P; otherwise (out of P, gear unknown, a failed read) it releases them; asleep there is nothing to stop (Q105) (switches nothing off in a moving car) | Stop all three methods when the car leaves P |
 | Q16 | After a heating start fails the Park gate, no new wake for that occurrence until a non-waking reading shows P, and at most one wake per 10 min | Another wake limit |
-| Q14 | A test start while automatic warm-up heating runs leaves it automatic (`test:false`, no 30-min end) | Turn it into a test run |
+| Q14 | A test start while automatic warm-up heating runs leaves it automatic (`test:false`, no 30-min end), unless a hold is on (Q117) | Turn it into a test run |
 | Q66 | Every powered motion, `charge-port-close` included, is `once` | `charge-port-close` `safe` |
 | Q62/Q81 | After a storage failure (D.3 stop flag) the relock lock and the Pi's heating stops still go out | Stop everything, with a "may be unlocked" note |
 | Q42 | A repeat pairing wipes car-code slots (everyone re-enrols) | Keep the slots when the re-pair is with the same `sm_kid` |

@@ -277,7 +277,7 @@ test("a hold taken on an unsynced clock says it lasts until the clock syncs (Q11
   const page = await mount(call => call.path.includes("/api/winter-precondition") ? Response.json(held) : undefined)
   try {
     await winterLoaded(page)
-    assert.equal(page.container.querySelector('[data-testid="winter-held"]')?.textContent, " · Stopped until the Pi's clock syncs over the internet")
+    assert.equal(page.container.querySelector('[data-testid="winter-held"]')?.textContent, " · Stopped until the Pi's clock syncs over the internet, or until you switch the warm-up off and on")
   } finally {
     await page.cleanup()
   }

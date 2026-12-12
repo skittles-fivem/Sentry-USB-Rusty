@@ -920,7 +920,7 @@ async fn a_cancel_or_master_off_that_ends_a_test_sets_the_hold() {
     assert!(r.svc.fake_warm.st.lock().unwrap().held);
 }
 
-// ------------------------------- Q115, Q117 (answered by Sentry Mate, next spec)
+// ------------------------------- Q115, Q117 (answered in v1.3.2)
 
 /// Q115: a `warmup-test-start` after a Stop's hold is not held back: it is
 /// sent under the normal gate and plug checks and its test is not held back
@@ -1010,4 +1010,253 @@ async fn q117_start_heating_under_a_hold_adopts_the_automatic_heating() {
     let w = r.svc.fake_warm.st.lock().unwrap().clone();
     assert_eq!((w.test, w.adopted), (None, 0));
     assert!(r.sends().is_empty());
+}
+
+// ------------------------------------------- v1.3.2: Q119 and a Stop during a start
+
+/// Q119: `warmup-test-start` while a held-back test is on record (a Stop of
+/// it whose off failed) answers `done`/`already` with nothing sent, and that
+/// test becomes a test started now for the new job (a `cancel` naming the new
+/// id ends it). Not for a test already ending because of a cancel.
+#[tokio::test(start_paused = true)]
+async fn q119_start_heating_starts_a_held_back_test_over_for_the_new_id() {
+    let mut r = rig();
+    let first = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(first)), (ResStatus::Done, "ok"));
+    r.car.outcomes([sentryusb_tesla_ble::carlink::lease::SendOutcome::Replied(
+        sentryusb_tesla_ble::carlink::lease::CarReply::Refused("busy".into()),
+    )]);
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(stop)).0, ResStatus::Refused);
+    assert!(r.svc.fake_warm.st.lock().unwrap().test_held_back);
+    let sends = r.sends().len();
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Done, "already"));
+    assert_eq!(f.fin.as_ref().unwrap().attempts, 0);
+    assert_eq!(r.sends().len(), sends, "nothing sent");
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert_eq!((w.test, w.restarted, w.test_held_back, w.held), (Some(id), 1, false, true));
+    // A cancel naming the old id ends nothing; one naming the new id does.
+    let c = r.send("cancel", &format!(r#"{{"ids":["{}"]}}"#, first.as_str()), 0);
+    let _ = r.fin(c);
+    assert!(!r.svc.fake_warm.st.lock().unwrap().ending);
+    let c = r.send("cancel", &format!(r#"{{"ids":["{}"]}}"#, id.as_str()), 0);
+    assert_eq!(r.fin(c).status, ResStatus::Done);
+    assert!(r.svc.fake_warm.st.lock().unwrap().ending);
+    // Now ending because of the cancel (and held back): not started over.
+    r.svc.fake_warm.st.lock().unwrap().test_held_back = true;
+    let id2 = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id2)), (ResStatus::Done, "already"));
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert_eq!((w.test, w.restarted, w.ending), (Some(id), 1, true));
+    assert_eq!(r.sends().len(), sends);
+}
+
+/// v1.3.2 (S.3 `warmup-test-stop`): an automatic start that has been sent
+/// but has not returned yet counts as heating on record. The Stop takes the
+/// hold at once, waits for the start to return, then sends the off; it never
+/// answers "nothing on record" because of it.
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_a_start_is_being_sent_waits_then_sends_the_off() {
+    let mut r = rig();
+    let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+    let t0 = tokio::time::Instant::now();
+    // Like every real start, it sends while holding the BLE.
+    let start = warm.slow_start_ble(How::Climate, Duration::from_secs(10), false, Some(r.svc.ble_mutex()));
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    // The hold is taken while the start is still being sent.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let w = warm.st.lock().unwrap().clone();
+    assert!(w.held && w.heating.is_none() && w.sending == 1);
+    assert!(r.sends().is_empty(), "nothing sent while the start is out");
+    r.settle().await;
+    start.await.unwrap();
+    let f = r.fin(stop);
+    assert_eq!(sc(&f), (ResStatus::Done, "ok"));
+    assert!(t0.elapsed() >= Duration::from_secs(10), "after the start returned");
+    assert!(t0.elapsed() < Duration::from_secs(12), "no wait past the start's return");
+    assert_eq!(r.sends(), vec![super::heat::command(How::Climate, false)]);
+    let w = warm.st.lock().unwrap().clone();
+    assert_eq!((w.heating, w.stops, w.held, w.busy_starts), (None, 1, true, 0));
+    assert_fresh_reads(&r.car);
+
+    // A start that comes back failed: nothing on record after it, so the
+    // Stop is `already` with nothing sent; the hold stays.
+    let mut r = rig();
+    let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+    let sending = super::warmup::WarmupCtl::start_in_flight(warm);
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(r.res(stop).iter().all(|x| x.fin.is_none()), "no final while the start is out");
+    drop(sending);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(stop)), (ResStatus::Done, "already"));
+    assert!(warm.st.lock().unwrap().held);
+    assert!(r.sends().is_empty());
+
+    // A Pi page test being sent: the test it records was on record when the
+    // hold was taken, so it is held back if the off then fails.
+    let mut r = rig();
+    let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+    let start = warm.slow_start_ble(How::Max, Duration::from_secs(3), true, Some(r.svc.ble_mutex()));
+    r.car.outcomes([sentryusb_tesla_ble::carlink::lease::SendOutcome::Replied(
+        sentryusb_tesla_ble::carlink::lease::CarReply::Refused("busy".into()),
+    )]);
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    start.await.unwrap();
+    assert_eq!(sc(&r.fin(stop)).0, ResStatus::Refused);
+    let w = warm.st.lock().unwrap().clone();
+    assert_eq!((w.heating, w.held, w.test_held_back), (Some(How::Max), true, true));
+}
+
+/// v1.3.2: the Stop's wait for a start being sent is bounded by its deadline
+/// (`expired`, nothing sent) and ended by a cancel (`cancelled`).
+#[tokio::test(start_paused = true)]
+async fn a_stop_waiting_for_a_start_sends_nothing_after_its_deadline() {
+    let mut r = rig();
+    let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+    let start = warm.slow_start_ble(How::Manual, Duration::from_secs(600), false, Some(r.svc.ble_mutex()));
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(stop)), (ResStatus::Expired, "expired"));
+    assert!(r.sends().is_empty() && r.car.events().is_empty(), "nothing read or sent");
+    let w = warm.st.lock().unwrap().clone();
+    assert!(w.held && w.sending == 1, "the hold stays; the start is still out");
+    start.abort();
+
+    let mut r = rig();
+    let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+    let sending = super::warmup::WarmupCtl::start_in_flight(warm);
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let c = r.send("cancel", &format!(r#"{{"ids":["{}"]}}"#, stop.as_str()), 0);
+    let _ = r.fin(c);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(stop)), (ResStatus::Cancelled, "cancelled"));
+    assert!(r.sends().is_empty());
+    assert!(warm.st.lock().unwrap().held);
+    drop(sending);
+}
+
+/// v1.3.2, a start that cannot get going yet: it counts as being sent while
+/// it waits for the shared manual turn, whose holder (a battery-heat stop)
+/// waits for the BLE. The Stop waits for the start without holding the BLE,
+/// so the holder gets the BLE at once, the start then sends and returns, and
+/// the Stop sends exactly one off: nobody waits for a time limit.
+#[tokio::test(start_paused = true)]
+async fn a_stop_waits_for_a_queued_start_without_holding_the_ble() {
+    let mut r = rig();
+    let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+    let ble = r.svc.ble_mutex();
+    let turn = Arc::clone(&warm.turn);
+    let t0 = tokio::time::Instant::now();
+    let held_turn = Arc::clone(&turn).lock_owned().await;
+    // The start: being sent from its decision, then the turn, then the BLE.
+    let sending = super::warmup::WarmupCtl::start_in_flight(warm);
+    let start = {
+        let (turn, ble) = (Arc::clone(&turn), Arc::clone(&ble));
+        tokio::spawn(async move {
+            let _turn = turn.lock().await;
+            let _ble = tokio::time::timeout(Duration::from_secs(5), ble.lock_owned()).await.expect("the BLE is free for the start");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            warm.st.lock().unwrap().heating = Some(How::Climate);
+            drop(sending);
+        })
+    };
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(warm.st.lock().unwrap().held, "the hold is taken while the start waits");
+    // The turn holder (a battery-heat stop) needs the BLE: it gets it now.
+    let holder = {
+        let ble = Arc::clone(&ble);
+        tokio::spawn(async move {
+            let _b = tokio::time::timeout(Duration::from_secs(2), ble.lock_owned()).await.expect("the Stop does not hold the BLE while it waits");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(held_turn);
+        })
+    };
+    holder.await.unwrap();
+    start.await.unwrap();
+    r.settle().await;
+    assert_eq!(sc(&r.fin(stop)), (ResStatus::Done, "ok"));
+    assert!(t0.elapsed() < Duration::from_secs(5), "no time limit ran out: {:?}", t0.elapsed());
+    assert_eq!(r.sends(), vec![super::heat::command(How::Climate, false)]);
+    let w = warm.st.lock().unwrap().clone();
+    assert_eq!((w.heating, w.stops, w.held), (None, 1, true));
+}
+
+/// v1.3.2: a `warmup-test-start` counts as being sent from its plan, before
+/// the plug pre-read (a BLE read that can take seconds). A Pi page Stop
+/// during that read takes the hold, and the test the start then records
+/// was on record when the hold was taken, so it is held back (Q115).
+#[tokio::test(start_paused = true)]
+async fn a_test_start_counts_as_being_sent_before_its_plug_read() {
+    let mut r = rig();
+    let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+    warm.st.lock().unwrap().how = Some(How::Climate);
+    *r.car.0.read_ms.lock().unwrap() = 1500;
+    let id = r.send("warmup-test-start", "{}", 0);
+    let mut first_sent = None;
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if super::warmup::WarmupCtl::start_being_sent(warm) {
+            first_sent = Some(r.env.mono_ms());
+            break;
+        }
+    }
+    let first_sent = first_sent.expect("the start is marked as being sent");
+    assert!(r.sends().is_empty());
+    // A Pi page Stop now.
+    super::warmup::WarmupCtl::hold_automatic(warm);
+    assert!(warm.st.lock().unwrap().held, "a start being sent counts as heating on record");
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    let ev = r.car.events();
+    let send = ev.iter().position(|e| e.op == "send").unwrap();
+    let plug = ev[..send].iter().rev().find(|e| e.op == "read").expect("the plug pre-read");
+    assert!(first_sent < plug.t1, "marked before the plug read ended ({first_sent} vs {}..{})", plug.t0, plug.t1);
+    let w = warm.st.lock().unwrap().clone();
+    assert_eq!((w.heating, w.test, w.test_held_back), (Some(How::Climate), Some(id), true));
+}
+
+/// v1.3.2 with Q115: a test whose start began after the hold was taken
+/// (while an earlier start was still out) is not held back.
+#[tokio::test(start_paused = true)]
+async fn a_test_started_after_the_hold_keeps_its_re_sends() {
+    let r = rig();
+    let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+    let early = super::warmup::WarmupCtl::start_in_flight(warm);
+    super::warmup::WarmupCtl::hold_automatic(warm);
+    let late = super::warmup::WarmupCtl::start_in_flight(warm);
+    let id = Ulid::new(T0, [3; 10]);
+    super::warmup::WarmupCtl::test_started(warm, id, How::Climate, false, Some(late.seq()));
+    assert!(!warm.st.lock().unwrap().test_held_back, "began after the hold");
+    super::warmup::WarmupCtl::test_started(warm, id, How::Climate, false, Some(early.seq()));
+    assert!(warm.st.lock().unwrap().test_held_back, "out when the hold was taken");
+    drop((early, late));
+}
+
+/// v1.3.2: the Stop's hold is taken right after `accepted`, before the job
+/// gets the BLE: with the BLE busy (another job) the automation is already
+/// held back while the Stop waits for it.
+#[tokio::test(start_paused = true)]
+async fn a_stop_takes_the_hold_before_it_gets_the_ble() {
+    let mut r = rig();
+    let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+    warm.st.lock().unwrap().heating = Some(How::Climate);
+    let busy = r.svc.ble_mutex().lock_owned().await;
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(warm.st.lock().unwrap().held, "held while the BLE is still busy");
+    assert!(r.car.events().is_empty() && r.res(stop).iter().all(|x| x.fin.is_none()));
+    drop(busy);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(stop)), (ResStatus::Done, "ok"));
+    assert_eq!(r.sends(), vec![super::heat::command(How::Climate, false)]);
 }

@@ -433,9 +433,18 @@ impl Service {
 
     async fn run_job(&'static self, job: Job) {
         let fx = ServiceFx(self);
-        let r = {
-            let _g = self.ble.lock().await;
-            exec::run(&job, &*self.port, &*self.env, &job.cancel, &fx).await
+        // S.3 (v1.3.2): a Stop's hold is taken right after `accepted`, and a
+        // heating start being sent is waited for, both before the BLE is
+        // waited for: that start may need the BLE itself, so the Stop must
+        // not hold it while it waits. The executor takes the hold again (no
+        // harm) before its checks.
+        let early = exec::stop_waits_for_start(&job, &*self.port, &*self.env, &job.cancel, &fx).await;
+        let r = match early {
+            Some(r) => r,
+            None => {
+                let _g = self.ble.lock().await;
+                exec::run(&job, &*self.port, &*self.env, &job.cancel, &fx).await
+            }
         };
         let _ = tokio::task::spawn_blocking(move || self.job_done(&job, r)).await;
     }

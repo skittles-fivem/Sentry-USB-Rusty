@@ -57,11 +57,17 @@ pub(crate) fn to_wire(w: &LiveWarm, since: &Since, now_ms: u64) -> WarmupLive {
 pub(crate) enum TestPlan {
     /// Automatic heating runs: `done`/`already`, it stays automatic.
     AlreadyAuto,
-    /// Q117 (answered by Sentry Mate, to be in the next spec): automatic
-    /// heating was on record under a Stop's hold and is now this job's test
-    /// run (`done`/`already`, nothing sent; its 30-min end starts now and its
-    /// re-sends are allowed). The hold stays for automatic heating.
+    /// Q117 (answered in v1.3.2): automatic heating was on record under a
+    /// Stop's hold and is now this job's test run (`done`/`already`, nothing
+    /// sent; its 30-min end starts now and its re-sends are allowed). The
+    /// hold stays for automatic heating.
     AdoptedHeld,
+    /// Q119 (answered in v1.3.2): a held-back test was on record (it was on
+    /// record when a hold was taken) and is now this job's test started now
+    /// (`done`/`already`, nothing sent; its 30-min end starts now and its
+    /// re-sends are allowed). Not for a test ending because of a cancel or
+    /// an off switch.
+    RestartedHeld,
     /// A test runs: `done`/`already`, it keeps its end.
     AlreadyTest,
     /// A battery-heat run holds `manual` and the saved `how` is `manual`:
@@ -88,7 +94,8 @@ pub(crate) enum StopPlan {
 pub(crate) trait WarmupCtl: Send + Sync {
     /// A current reading positively says unplugged.
     fn positively_unplugged(&self) -> bool;
-    /// The warm-up has heating on record (automatic or a test run).
+    /// The warm-up has heating on record (automatic or a test run; a start
+    /// being sent counts, v1.3.2).
     fn warmup_heating_on_record(&self) -> bool;
     /// Any heating on record: the warm-up's or a battery-heat run's.
     fn heating_on_record(&self) -> bool;
@@ -98,8 +105,10 @@ pub(crate) trait WarmupCtl: Send + Sync {
     /// The start plan for job `id`; [`TestPlan::AdoptedHeld`] has already
     /// made the heating on record `id`'s test run.
     fn plan_test_start(&self, id: Ulid) -> TestPlan;
-    /// The start was sent (or the test joined a battery-heat run).
-    fn test_started(&self, id: Ulid, how: How, joined: bool);
+    /// The start was sent (or the test joined a battery-heat run). `by`: the
+    /// number of this job's start being sent ([`StartGuard::seq`]): its test
+    /// is held back only when a Stop's hold was taken while it was out.
+    fn test_started(&self, id: Ulid, how: How, joined: bool, by: Option<u64>);
     fn plan_test_stop(&self) -> StopPlan;
     /// S.3 v1.3 (Q111): a Stop was taken (right after `accepted`): hold the
     /// automatic heating back until the window's next occurrence, saved at
@@ -111,6 +120,16 @@ pub(crate) trait WarmupCtl: Send + Sync {
     fn end_sm_tests(&self, ids: Option<&[Ulid]>);
     /// The SM test run's command id, while it runs.
     fn sm_test_id(&self) -> Option<Ulid>;
+    /// v1.3.2 (S.3 `warmup-test-stop`): this job's start is being sent; it
+    /// counts as heating on record until the guard is dropped (after the
+    /// outcome is recorded).
+    fn start_in_flight(&self) -> Sending<'_>;
+    /// A heating start (the warm-up's automatic one, the page's Test now, a
+    /// `warmup-test-start`) is being sent now.
+    fn start_being_sent(&self) -> bool;
+    /// Wait at most `limit` until no heating start is being sent; true when
+    /// none is.
+    fn wait_start_returned(&self, limit: std::time::Duration) -> WaitFuture<'_>;
     /// The S.5 `state` now (the `warmup_state` key of the results).
     fn wire_state(&self) -> &'static str;
     /// The shared manual turn (`battery_heat::manual_turn`), waited for at
@@ -118,6 +137,23 @@ pub(crate) trait WarmupCtl: Send + Sync {
     /// long for the runners, which take the turn before the BLE.
     fn turn(&self, limit: std::time::Duration) -> TurnFuture<'_>;
 }
+
+/// A start being sent (dropped once its outcome is recorded).
+pub(crate) type Sending<'a> = Box<dyn StartGuard + 'a>;
+
+/// A start being sent: its number, for [`WarmupCtl::test_started`].
+pub(crate) trait StartGuard: Send {
+    fn seq(&self) -> u64;
+}
+
+impl StartGuard for crate::winter_precondition::StartInFlight {
+    fn seq(&self) -> u64 {
+        crate::winter_precondition::StartInFlight::seq(self)
+    }
+}
+
+/// Whether no start is being sent any more.
+pub(crate) type WaitFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
 
 /// A held turn (dropped to release it), or None when not got in time.
 pub(crate) type TurnFuture<'a> =
@@ -150,18 +186,19 @@ impl WarmupCtl for ProdWarm {
         match crate::winter_precondition::plan_test_start(None, crate::winter_precondition::TestFrom::Sm(id)) {
             P::AlreadyAuto => TestPlan::AlreadyAuto,
             P::AdoptedHeld => TestPlan::AdoptedHeld,
+            P::RestartedHeld => TestPlan::RestartedHeld,
             P::AlreadyTest => TestPlan::AlreadyTest,
             P::Join => TestPlan::Join,
             P::Start(m) => TestPlan::Start(m.how()),
         }
     }
-    fn test_started(&self, id: Ulid, how: How, joined: bool) {
+    fn test_started(&self, id: Ulid, how: How, joined: bool, by: Option<u64>) {
         if !joined {
             // The car accepted this job's own start: the page's
             // preconditioning status follows from the next telemetry read.
             crate::winter_precondition::note_heat_start(how == How::Manual);
         }
-        crate::winter_precondition::test_started(crate::winter_precondition::TestFrom::Sm(id), method(how), joined);
+        crate::winter_precondition::test_started(crate::winter_precondition::TestFrom::Sm(id), method(how), joined, by);
     }
     fn plan_test_stop(&self) -> StopPlan {
         use crate::winter_precondition::StopPlan as P;
@@ -183,6 +220,15 @@ impl WarmupCtl for ProdWarm {
     fn sm_test_id(&self) -> Option<Ulid> {
         crate::winter_precondition::sm_test_id()
     }
+    fn start_in_flight(&self) -> Sending<'_> {
+        Box::new(crate::winter_precondition::start_in_flight())
+    }
+    fn start_being_sent(&self) -> bool {
+        crate::winter_precondition::start_being_sent()
+    }
+    fn wait_start_returned(&self, limit: std::time::Duration) -> WaitFuture<'_> {
+        Box::pin(crate::winter_precondition::wait_start_returned(limit))
+    }
     fn wire_state(&self) -> &'static str {
         crate::winter_precondition::live_warm().state.wire()
     }
@@ -200,6 +246,8 @@ pub(crate) struct FakeWarm {
     pub st: Mutex<FakeWarmState>,
     /// The test's own manual turn (a runner holding it, in a test).
     pub turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Woken when a start stops being sent.
+    pub returned: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -224,6 +272,87 @@ pub(crate) struct FakeWarmState {
     /// The test on record was on record when the hold was taken (Q115): the
     /// warm-up gives it no re-send. A test started after the hold is not.
     pub test_held_back: bool,
+    /// How often a "Start heating" started a held-back test over (Q119).
+    pub restarted: u32,
+    /// Slow starts that gave up because the BLE was busy (nothing recorded).
+    pub busy_starts: u32,
+    /// Starts being sent now (v1.3.2).
+    pub sending: u32,
+    /// Each start being sent: its number, and whether a hold was taken while
+    /// it was out (the test it records is then held back).
+    pub in_flight: Vec<(u64, bool)>,
+    pub next_start: u64,
+}
+
+#[cfg(test)]
+impl FakeWarmState {
+    fn held_while_sent(&self, by: Option<u64>) -> bool {
+        by.is_some_and(|seq| self.in_flight.iter().any(|&(s, held)| s == seq && held))
+    }
+}
+
+#[cfg(test)]
+impl FakeWarm {
+    /// v1.3.2: a slow start of the warm-up (automatic, or a test with
+    /// `test_from_pi`): it is being sent for `took`, then recorded as heating
+    /// with `how`. Returns once it is marked as being sent. Like every real
+    /// start it sends while holding the BLE (`ble`, the rig's lock), waiting
+    /// at most 5 s for it (`heat::START_SLOT_WAIT`) and giving up with
+    /// nothing recorded when it is busy.
+    pub fn slow_start_ble(
+        &'static self,
+        how: How,
+        took: std::time::Duration,
+        test_from_pi: bool,
+        ble: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let sending = self.start_in_flight();
+        tokio::spawn(async move {
+            let _ble = match ble {
+                Some(m) => match tokio::time::timeout(std::time::Duration::from_secs(5), m.lock_owned()).await {
+                    Ok(g) => Some(g),
+                    Err(_) => {
+                        self.st.lock().unwrap().busy_starts += 1;
+                        return drop(sending);
+                    }
+                },
+                None => None,
+            };
+            tokio::time::sleep(took).await;
+            {
+                let mut s = self.st.lock().unwrap();
+                s.heating = Some(how);
+                if test_from_pi {
+                    s.test_from_pi = true;
+                    s.test_held_back = s.held_while_sent(Some(sending.seq()));
+                }
+            }
+            drop(sending);
+        })
+    }
+}
+
+#[cfg(test)]
+struct FakeSending<'a>(&'a FakeWarm, u64);
+
+#[cfg(test)]
+impl StartGuard for FakeSending<'_> {
+    fn seq(&self) -> u64 {
+        self.1
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeSending<'_> {
+    fn drop(&mut self) {
+        {
+            let mut s = self.0.st.lock().unwrap();
+            s.sending = s.sending.saturating_sub(1);
+            let seq = self.1;
+            s.in_flight.retain(|&(q, _)| q != seq);
+        }
+        self.0.returned.notify_waiters();
+    }
 }
 
 #[cfg(test)]
@@ -232,7 +361,8 @@ impl WarmupCtl for FakeWarm {
         self.st.lock().unwrap().unplugged
     }
     fn warmup_heating_on_record(&self) -> bool {
-        self.st.lock().unwrap().heating.is_some()
+        let s = self.st.lock().unwrap();
+        s.heating.is_some() || s.sending > 0
     }
     fn heating_on_record(&self) -> bool {
         let s = self.st.lock().unwrap();
@@ -254,6 +384,14 @@ impl WarmupCtl for FakeWarm {
             s.adopted += 1;
             return TestPlan::AdoptedHeld;
         }
+        if s.heating.is_some() && (s.test.is_some() || s.test_from_pi) && s.test_held_back && !s.ending {
+            // Q119: the held-back test becomes this job's test started now.
+            s.test = Some(id);
+            s.test_from_pi = false;
+            s.test_held_back = false;
+            s.restarted += 1;
+            return TestPlan::RestartedHeld;
+        }
         match (s.heating, s.test.is_some() || s.test_from_pi) {
             (Some(_), true) => TestPlan::AlreadyTest,
             (Some(_), false) => TestPlan::AlreadyAuto,
@@ -261,12 +399,12 @@ impl WarmupCtl for FakeWarm {
             (None, _) => TestPlan::Start(how),
         }
     }
-    fn test_started(&self, id: Ulid, how: How, joined: bool) {
+    fn test_started(&self, id: Ulid, how: How, joined: bool, by: Option<u64>) {
         let mut s = self.st.lock().unwrap();
         s.heating = Some(how);
         s.test = Some(id);
         s.joined = joined;
-        s.test_held_back = false;
+        s.test_held_back = s.held_while_sent(by);
     }
     fn plan_test_stop(&self) -> StopPlan {
         let s = self.st.lock().unwrap();
@@ -278,9 +416,12 @@ impl WarmupCtl for FakeWarm {
     }
     fn hold_automatic(&self) {
         let mut s = self.st.lock().unwrap();
-        if s.heating.is_some() {
+        if s.heating.is_some() || s.sending > 0 {
             s.held = true;
             s.test_held_back = s.test.is_some() || s.test_from_pi;
+            for (_, held) in &mut s.in_flight {
+                *held = true;
+            }
         }
     }
     fn stopped(&self, _: How) {
@@ -300,6 +441,33 @@ impl WarmupCtl for FakeWarm {
     }
     fn sm_test_id(&self) -> Option<Ulid> {
         self.st.lock().unwrap().test
+    }
+    fn start_in_flight(&self) -> Sending<'_> {
+        let mut s = self.st.lock().unwrap();
+        s.sending += 1;
+        let seq = s.next_start;
+        s.next_start += 1;
+        s.in_flight.push((seq, false));
+        Box::new(FakeSending(self, seq))
+    }
+    fn start_being_sent(&self) -> bool {
+        self.st.lock().unwrap().sending > 0
+    }
+    fn wait_start_returned(&self, limit: std::time::Duration) -> WaitFuture<'_> {
+        Box::pin(async move {
+            let until = tokio::time::Instant::now() + limit;
+            loop {
+                let notified = self.returned.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.start_being_sent() {
+                    return true;
+                }
+                if tokio::time::timeout_at(until, notified).await.is_err() {
+                    return !self.start_being_sent();
+                }
+            }
+        })
     }
     fn wire_state(&self) -> &'static str {
         if self.st.lock().unwrap().heating.is_some() { "heating" } else { "off" }

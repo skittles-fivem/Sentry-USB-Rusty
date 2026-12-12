@@ -2951,14 +2951,15 @@ after the first 20: "Over the limit of 20: delete another schedule"), from the s
 `winter_precondition::hold_automatic` takes it (only with warm-up heating on record and inside the window) and saves
 the run state at once with `fsutil::write_atomic` (fsync; kept in memory if the save fails); the warm-up's run state
 file (`/mutable/sentryusb-winter-precondition.json`) is not in the control folder, so unpair does not lift it, and
-saving settings or switching the warm-up off and on does not either. It is taken:
+saving settings or switching the warm-up off and on does not either (one taken on an unsynced clock ends at an off
+and on: Q120, v1.3.2 below). It is taken:
 - by `warmup-test-stop` first thing in `go()`, right after `accepted`, before the cancel, deadline and Bluetooth
   checks (`WarmupCtl::hold_automatic`), whatever the final;
 - by the page's Stop at the click, before its Bluetooth check;
 - when a `cancel`, master off, unpair or the stop flag ends an SM test run (`end_sm_tests`).
 While it holds, `decide` sends no automatic start and no re-send (a test that was on record when it was taken is
 marked `held_back` and gets no re-send either; a test started afterwards by "Start heating" or Test now is not held
-back and re-sends under the normal gate and plug checks: Q115, answered by Sentry Mate, to be in the next spec;
+back and re-sends under the normal gate and plug checks: Q115, answered in v1.3.2;
 whether a test is held back is saved with it, so a restart keeps it either way). It never
 changes the state: after a failed off the heating stays on record and `heating`, with all its end rules. Status
 `warmup.held` (S.5) and the page show it ("Stopped until the next window"; "Automatic heating held until the next
@@ -2970,7 +2971,7 @@ one written is skipped, so a slower writer (a tick's) can never put back a file 
 multi-thread runtime the write (fsync) runs in `block_in_place`; the caller still waits for it, so the hold is on
 disk before the Stop goes on.
 
-**The hold and `once_done` on an unsynced clock (Q116, answered by Sentry Mate, to be in the next spec).** The
+**The hold and `once_done` on an unsynced clock (Q116, answered in v1.3.2).** The
 occurrence is a wall-clock day, and the Pi has no real-time clock. `winter_precondition::clock_synced` reads the D.4
 rule (`carlink::env::kernel_clock_synced`: adjtimex maximum error below 16 s) each time; the rules take it as an
 argument (`take_hold`, `note_once_clock`, `resync`), so the tests set it. "Synced" is read once per pass, before
@@ -2984,11 +2985,11 @@ clock syncs, across a restart. A `once_done` set while unsynced (`once_unsynced`
 synced clock calls `resync` before deciding: both move to the occurrence containing the synced time, or end/are
 dropped when it is in no window, and the run state is saved. Test runs are not automatic and are not blocked (Q115).
 The page shows "Stopped until the Pi's clock syncs over the internet" (status `heldUntilClockSet`). The move at the
-sync and its save are `resync_pass`. Only a sync ends an unsynced hold; a car with no internet can therefore hold
-for days (`// SPEC-Q120`, which proposes that saving the warm-up or switching it off and on ends it). A build from
+sync and its save are `resync_pass`. A sync ends or moves an unsynced hold, and switching the warm-up off and then
+on ends it (Q120, v1.3.2 below). A build from
 before Q116 ignores the two flags after a downgrade (Q121, accepted: no safety rule is affected).
 
-**"Start heating" under a hold (Q117, answered by Sentry Mate, to be in the next spec).** `plan_test_start(method,
+**"Start heating" under a hold (Q117, answered in v1.3.2).** `plan_test_start(method,
 from)` checks, under the runtime lock, whether automatic heating is on record with no test and a hold is on for the
 occurrence now (or an unsynced hold): then `adopt_held_heating` makes it `from`'s test run (`since` now, not held
 back), saves at once, wakes the loop and answers `TestPlan::AdoptedHeld` (the decision on the locked runtime is
@@ -2996,14 +2997,14 @@ back), saves at once, wakes the loop and answers `TestPlan::AdoptedHeld` (the de
 ends `done`/`already` (`attempts:0`) and its job id becomes the test's (a `cancel` naming it ends the test); the
 page answers "Heating was already on, so nothing was sent. It now runs as a test and stops by itself within 30
 minutes". The 30-min end runs from the adoption; re-sends follow the test rules (gate on fresh reads, current
-"plugged in"). Until Q118 is answered the adoption counts as a send for the re-send timer, so the first re-send goes 20 min
-later, never right after "nothing was sent" (`// SPEC-Q118`). The heating keeps its start time, and the test rules
+"plugged in"). The adoption restarts the re-send timer, so the first re-send goes 20 min later, never right after "nothing was
+sent" (Q118, accepted as built in v1.3.2). The heating keeps its start time, and the test rules
 check the 2 h cap first: heating adopted 110 min into its run stops at 120 min with the cooldown (`StopWhy::Cap`),
 before the test's 30 min. The same holds for a test that took over an interrupted run's start (the cooldown's
 same-run rule); a test started fresh still ends at its 30 min. Status `testEndsInSecs` is the earlier of the two
 (`test_ends_at`).
 The hold stays: after the test ends automatic heating waits for the next window. A "Start heating" while a
-held-back test runs stays `already` with the test held back, `// SPEC-Q119`.
+held-back test runs: Q119, v1.3.2 below.
 
 **Sleeping car after a failed send.** `warmup-test-stop` sends nothing whenever its gate finds the car asleep, on a
 retry too (the car can fall asleep after a first send with no usable answer); `Exec::stop_found_asleep` records
@@ -3013,5 +3014,90 @@ asleep ends every battery-heat run on record, not only its own (`battery_heat::r
 **Questions of this round:** Q115-Q117 are answered by Sentry Mate (to be in the next spec text) and built as
 above. New: Q118 (when the first re-send of adopted heating may go, `// SPEC-Q118`), Q119 ("Start heating" while
 a held-back test runs, `// SPEC-Q119`), Q120 (an unsynced hold that only a sync ends, and a clock set from the car,
-`// SPEC-Q120`) and Q121 (a downgrade with an unsynced hold saved; accepted, no marker).
+`// SPEC-Q120`) and Q121 (a downgrade with an unsynced hold saved; accepted, no marker). All four are answered in
+v1.3.2 (next section).
 
+## v1.3.2 (spec v1.3.2, prose only): Q118 to Q121 and a Stop while a start is being sent
+
+v1.3.2 changes no message, no contract string and no vector: `crates/carlink/vectors/` stays at Sentry Mate
+`3b4b18b` (`pi-extra/` is the Pi's own; Sentry Mate's copy of it from `c6c3e50` is identical). The spec and answers
+files in `docs/spec/` are the v1.3.2 text.
+
+**Q118 (accepted as built).** The takeover of held automatic heating (Q117) restarts the 20-min re-send timer
+(`Heating::last_sent` = the takeover); the 2 h cap counts from `Heating::since`, the heating's real start. No code
+change; the marker is now an "answered in v1.3.2" note.
+
+**Q119: "Start heating" while a held-back test is on record.** `restart_held_test` (pure, on `Control`): with heating
+on record and a test that is `held_back` and not `ending`, the test becomes `TestRun { since: now, held_back: false }`
+and `last_sent` = now (Q118's timer); `since` of the heating is kept (the cap). `plan_test_start_in` calls it right
+after the Q117 adoption check, under the runtime lock, makes `from` the test's owner (`test_from`: the new command's
+id, so a `cancel` naming it ends the test and one naming the old id does not) and returns
+`TestPlan::RestartedHeld` with the snapshot, which `plan_test_start` saves at once (fsync) before waking the loop.
+`warmup-test-start` maps it to `done`/`already` (`attempts:0`, nothing sent); the page says "A test was already on,
+so nothing was sent. It starts over now and stops by itself within 30 minutes". A test marked `ending` (a `cancel`,
+master off, unpair, the stop flag) is not started over: `AlreadyTest`, as before.
+
+**Q120: off and then on ends what was saved on an unsynced clock.** `lift_unsynced` (pure) clears
+`stopped_unsynced` with its `stopped_occurrence`, and `once_unsynced` with its `once_done`; a hold or mark saved on a
+synced clock is untouched. `warmup_switched_on` applies it to the runtime and saves at once. It is called where a
+save switches the warm-up on (`switched_on(was_on, now_on)`: it was off and is now on): the page's `PUT
+/api/winter-precondition` (`page_save_settings`, the saved setting before the update against the new one) and
+Sentry Mate's `warmup-set` (`warmup_set_settings`, the saved setting against `on`), both after the config is written
+and the runtime reconfigured. A save that keeps it on, or only switches it off, changes nothing. No clock is read
+here, so the car's time never counts as synced (D.4 stays the one rule). Whether the off must come after the hold is
+`// SPEC-Q122` (any off-to-on save counts). The page's text for an unsynced hold adds "or until you switch the
+warm-up off and on".
+
+**A Stop while a start is being sent.** `Runtime::in_flight` lists the warm-up starts being sent, each with its
+number and a "held" mark, from the moment the start is decided until its outcome is recorded (`StartInFlight`, a
+guard holding the number; `WarmupCtl::start_in_flight` / `StartGuard::seq` for the executor):
+- `tick`: taken by `begin_start` inside the lock that decides an `Action::Start` (automatic starts and re-sends),
+  returned with the decision, so it is declared before the manual turn and the later runtime locks and dropped
+  after the record;
+- the page's Test now: taken before `plan_test_start` (dropped on every path that sends nothing), kept through the
+  manual turn and the send until `test_started`;
+- `warmup-test-start`: taken before `plan_test_start` and so before the plug pre-read (a BLE read), until
+  `test_started`.
+There is no gap between deciding a start and counting it, so a Stop never sees "nothing on record" there.
+While one is out:
+- `warmup_heating_on_record` is true, and `hold_automatic` takes the hold (`take_hold_starting`; inside the window,
+  or anywhere on an unsynced clock) and marks every start out at that moment (`hold_in`). A test is recorded held
+  back only when its own start carries the mark (`test_started(.., by)`, `held_while_sent`): a start that began
+  after the hold keeps its re-sends (Q115);
+- `warmup-test-stop`: `exec::stop_waits_for_start`, run by `run_job` **before** it waits for the BLE, takes the
+  hold and, while a start is being sent, waits for it in 250 ms steps (`Exec::wait_for_start`; `cancelled` on a
+  cancel, `expired` at `exec_deadline_ms`, nothing read or sent, `warmup_state` in `before`/`after`), then takes the
+  hold again (a start that began after the first look). The Stop holds no BLE and no manual turn while it waits, so
+  the start it waits for (or a battery-heat stop holding the turn that start waits for) can get the BLE, send and
+  return. Then `run` under the BLE: `go()` takes the hold again; a start that began in the short gap since cannot get
+  the BLE now, so it is waited for (it gives up `Busy` within its 5 s slot, nothing sent) and the hold is taken
+  again. Only then the "nothing on record" shortcut (a start that came back failed: `done`/`already`, nothing sent)
+  or the normal path (BCS, the sleeping-car rule, the shared-method rule, the gate and the off through
+  `heat::command` / `send_loop`);
+- the page's Stop (`page_stop_waits`): the hold at the click; while a start is being sent, `wait_start_returned`
+  (at most 45 s, `PAGE_START_WAIT`), then the hold again; then the Bluetooth check and its normal stop
+  (`plan_test_stop`, `send_action` → `heat::stop` → `park::heat_stop`). If the start has not returned by then: 409,
+  nothing sent; "A start is still being sent to the car. Automatic heating is held back. Press Stop heating again in
+  a moment." when a hold was taken, "A start is still being sent to the car. Press Stop heating again in a moment."
+  when none was (outside the window on a synced clock).
+- `TestRun::ending` is saved (`test_ending`) and restored, so after a restart a test a cancel had ended is still
+  stopped at the next pass and is not started over by Q119.
+
+**Tests.** `winter_precondition`: `q119_start_heating_starts_a_held_back_test_over` (timer, 30-min end, cap, the
+ending/not-held/no-heating exceptions), `q119_plan_test_start_restarts_on_the_runtime_and_saves_it` (new id, saved,
+restored, page, an ending test), `q120_off_then_on_ends_what_was_saved_unsynced_only`,
+`q120_only_a_save_that_switches_the_warm_up_on_counts` (both save paths), 
+`a_stop_while_a_start_is_being_sent_takes_the_hold`, `only_a_start_out_when_the_hold_was_taken_is_held_back`,
+`the_wait_for_a_start_ends_when_it_returns_or_at_its_limit` (on a runtime of its own),
+`the_page_stop_waits_45_s_for_a_start_then_answers_409`, and `ending` in `heating_state_survives_a_restart` and the
+Q119 test. `tests_sched` (service and executor with `FakeWarm::slow_start_ble`, which sends holding the rig's BLE
+like a real start): `q119_start_heating_starts_a_held_back_test_over_for_the_new_id`,
+`a_stop_while_a_start_is_being_sent_waits_then_sends_the_off` (order: hold during the start, the off only after it
+returned; a failed start gives `already`; a page test being sent is held back), 
+`a_stop_waiting_for_a_start_sends_nothing_after_its_deadline` (`expired` with no car contact; `cancelled`),
+`a_stop_waits_for_a_queued_start_without_holding_the_ble` (a start waiting for the turn whose holder needs the BLE:
+no time limit runs out, one off), `a_test_start_counts_as_being_sent_before_its_plug_read`,
+`a_test_started_after_the_hold_keeps_its_re_sends`, `a_stop_takes_the_hold_before_it_gets_the_ble`. Web: the
+unsynced-hold text.
+
+**New question:** Q122 (does an off before the hold count for Q120's "off and then on", `// SPEC-Q122`).
