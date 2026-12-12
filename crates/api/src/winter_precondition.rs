@@ -831,14 +831,14 @@ impl Readings {
         self.gear = None;
     }
 
-    /// What Sentry Mate's cable signals say, if anything: unplugged when
-    /// either says so, plugged in when one says so and neither says not.
+    /// What Sentry Mate's cable signals say, if anything.
+    /// CP_chargeCableState decides whenever it has a reading: on a Model Y,
+    /// CP_chargeCablePresent has been seen saying NOT_PRESENT while the
+    /// cable was connected and the car charging (Sentry Mate saw the same,
+    /// docs/parity/ui-parity.md), so it is only the fallback while the
+    /// state has no reading (SNA or not yet received).
     fn cable(&self) -> Option<bool> {
-        match (self.cable_present, self.cable_connected) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            _ => None,
-        }
+        self.cable_connected.or(self.cable_present)
     }
 
     /// Take one MQTT message. Returns true when it is worth deciding again.
@@ -3971,11 +3971,21 @@ mod tests {
         sm(&mut r, "CP_chargeCablePresent", json!({"value": 0, "label": "CABLE_NOT_PRESENT"}), 1011);
         let car = car_state(&r, true, Some(GATE_PLUGGED), 1011);
         assert_eq!((car.plug, car.plug_source), (Plug::Unplugged, Some(Source::SentryMate)));
-        // Either cable signal saying unplugged is enough.
+        // The cable state saying not connected is enough.
         let mut r = live_readings();
         sm(&mut r, "CP_chargeCablePresent", json!({"value": 1}), 1011);
         sm(&mut r, "CP_chargeCableState", json!({"value": 1}), 1011);
         assert_eq!(car_state(&r, true, Some(GATE_PLUGGED), 1011).plug, Plug::Unplugged);
+        // A Model Y can report CABLE_NOT_PRESENT while the cable state says
+        // connected and it charges: the cable state wins.
+        let mut r = live_readings();
+        sm(&mut r, "CP_chargeCablePresent", json!({"value": 0, "label": "CABLE_NOT_PRESENT"}), 1011);
+        sm(&mut r, "CP_chargeCableState", json!({"value": 2, "label": "CHARGE_CABLE_CONNECTED"}), 1011);
+        let car = car_state(&r, true, None, 1011);
+        assert_eq!((car.plug, car.plug_source), (Plug::Yes, Some(Source::SentryMate)));
+        // With the cable state unknown (SNA), the cable-present signal is the fallback.
+        sm(&mut r, "CP_chargeCableState", json!({"value": 0, "label": "CHARGE_CABLE_UNKNOWN_SNA"}), 1012);
+        assert_eq!(car_state(&r, true, Some(GATE_PLUGGED), 1012).plug, Plug::Unplugged);
         // Out of Park.
         let mut r = live_readings();
         sm(&mut r, "DI_gear", json!({"value": 2}), 1011);
