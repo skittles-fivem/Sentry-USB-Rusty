@@ -57,6 +57,11 @@ pub(crate) fn to_wire(w: &LiveWarm, since: &Since, now_ms: u64) -> WarmupLive {
 pub(crate) enum TestPlan {
     /// Automatic heating runs: `done`/`already`, it stays automatic.
     AlreadyAuto,
+    /// Q117 (answered by Sentry Mate, to be in the next spec): automatic
+    /// heating was on record under a Stop's hold and is now this job's test
+    /// run (`done`/`already`, nothing sent; its 30-min end starts now and its
+    /// re-sends are allowed). The hold stays for automatic heating.
+    AdoptedHeld,
     /// A test runs: `done`/`already`, it keeps its end.
     AlreadyTest,
     /// A battery-heat run holds `manual` and the saved `how` is `manual`:
@@ -90,7 +95,9 @@ pub(crate) trait WarmupCtl: Send + Sync {
     /// A BCS reading said ASLEEP (E.2 v1.3, Q105, Q110): every heating on
     /// record has ended, battery-heat runs included. Nothing is sent.
     fn asleep_ends_heating(&self);
-    fn plan_test_start(&self) -> TestPlan;
+    /// The start plan for job `id`; [`TestPlan::AdoptedHeld`] has already
+    /// made the heating on record `id`'s test run.
+    fn plan_test_start(&self, id: Ulid) -> TestPlan;
     /// The start was sent (or the test joined a battery-heat run).
     fn test_started(&self, id: Ulid, how: How, joined: bool);
     fn plan_test_stop(&self) -> StopPlan;
@@ -138,10 +145,11 @@ impl WarmupCtl for ProdWarm {
     fn asleep_ends_heating(&self) {
         crate::carlink::heat::asleep_ends_all_heating();
     }
-    fn plan_test_start(&self) -> TestPlan {
+    fn plan_test_start(&self, id: Ulid) -> TestPlan {
         use crate::winter_precondition::TestPlan as P;
-        match crate::winter_precondition::plan_test_start(None) {
+        match crate::winter_precondition::plan_test_start(None, crate::winter_precondition::TestFrom::Sm(id)) {
             P::AlreadyAuto => TestPlan::AlreadyAuto,
+            P::AdoptedHeld => TestPlan::AdoptedHeld,
             P::AlreadyTest => TestPlan::AlreadyTest,
             P::Join => TestPlan::Join,
             P::Start(m) => TestPlan::Start(m.how()),
@@ -211,6 +219,11 @@ pub(crate) struct FakeWarmState {
     pub asleep_ends: u32,
     /// The Stop's hold (Q111): taken while the warm-up had heating on record.
     pub held: bool,
+    /// How often a "Start heating" made held automatic heating a test (Q117).
+    pub adopted: u32,
+    /// The test on record was on record when the hold was taken (Q115): the
+    /// warm-up gives it no re-send. A test started after the hold is not.
+    pub test_held_back: bool,
 }
 
 #[cfg(test)]
@@ -232,9 +245,15 @@ impl WarmupCtl for FakeWarm {
         s.bh_holds_manual = false;
         s.asleep_ends += 1;
     }
-    fn plan_test_start(&self) -> TestPlan {
-        let s = self.st.lock().unwrap();
+    fn plan_test_start(&self, id: Ulid) -> TestPlan {
+        let mut s = self.st.lock().unwrap();
         let how = s.how.unwrap_or(How::Manual);
+        if s.heating.is_some() && s.test.is_none() && !s.test_from_pi && s.held {
+            // Q117: the held automatic heating becomes this job's test run.
+            s.test = Some(id);
+            s.adopted += 1;
+            return TestPlan::AdoptedHeld;
+        }
         match (s.heating, s.test.is_some() || s.test_from_pi) {
             (Some(_), true) => TestPlan::AlreadyTest,
             (Some(_), false) => TestPlan::AlreadyAuto,
@@ -247,6 +266,7 @@ impl WarmupCtl for FakeWarm {
         s.heating = Some(how);
         s.test = Some(id);
         s.joined = joined;
+        s.test_held_back = false;
     }
     fn plan_test_stop(&self) -> StopPlan {
         let s = self.st.lock().unwrap();
@@ -260,6 +280,7 @@ impl WarmupCtl for FakeWarm {
         let mut s = self.st.lock().unwrap();
         if s.heating.is_some() {
             s.held = true;
+            s.test_held_back = s.test.is_some() || s.test_from_pi;
         }
     }
     fn stopped(&self, _: How) {

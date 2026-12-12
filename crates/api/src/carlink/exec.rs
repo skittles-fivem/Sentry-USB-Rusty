@@ -1214,8 +1214,9 @@ impl Exec<'_> {
 
     async fn test_start(&mut self, warm: &dyn WarmupCtl) -> End {
         // The answers from the record come before the plug check (I.5 order).
-        let how = match warm.plan_test_start() {
-            TestPlan::AlreadyAuto | TestPlan::AlreadyTest => return end(ResStatus::Done, "already", None),
+        let how = match warm.plan_test_start(self.job.head.id) {
+            // Q117: held automatic heating became this job's test (nothing sent).
+            TestPlan::AlreadyAuto | TestPlan::AlreadyTest | TestPlan::AdoptedHeld => return end(ResStatus::Done, "already", None),
             TestPlan::Join => {
                 warm.test_started(self.job.head.id, sentryusb_carlink::payload::How::Manual, true);
                 return end(ResStatus::Done, "already", None);

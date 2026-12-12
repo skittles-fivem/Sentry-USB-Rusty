@@ -50,8 +50,9 @@ pub(crate) fn ntp_synced(ret: i32, maxerror_us: i64) -> bool {
     ret >= 0 && maxerror_us < NTP_PHASE_LIMIT_US
 }
 
+/// D.4 now, from the kernel (also the warm-up's clock rule, Q116).
 #[cfg(target_os = "linux")]
-fn kernel_clock_synced() -> bool {
+pub(crate) fn kernel_clock_synced() -> bool {
     // SAFETY: a zeroed `timex` with `modes = 0` only reads the kernel state.
     let mut tx: libc::timex = unsafe { std::mem::zeroed() };
     tx.modes = 0;
@@ -60,7 +61,7 @@ fn kernel_clock_synced() -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn kernel_clock_synced() -> bool {
+pub(crate) fn kernel_clock_synced() -> bool {
     false
 }
 

@@ -386,4 +386,8 @@ test("the hold of a Stop reads as stopped until the next window (Q111)", () => {
   assert.equal(winterHeldText({ held: true, state: "heating" }), "Automatic heating held until the next window")
   assert.equal(winterHeldText({ held: false }), null)
   assert.equal(winterHeldText({}), null)
+  // Q116: a hold taken before the clock was set lasts until it is set.
+  assert.equal(winterHeldText({ held: true, heldUntilClockSet: true }), "Stopped until the Pi's clock syncs over the internet")
+  assert.equal(winterHeldText({ held: true, heldUntilClockSet: true, state: "heating" }), "Automatic heating held until the Pi's clock syncs over the internet")
+  assert.equal(winterHeldText({ held: false, heldUntilClockSet: true }), null)
 })

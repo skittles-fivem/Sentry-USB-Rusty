@@ -1152,6 +1152,15 @@ pub(crate) struct Control {
     /// automatic start and no re-send until the window's next occurrence.
     /// Saved with the run state, so a restart keeps it.
     stopped_occurrence: Option<i32>,
+    /// Q116 (answered by Sentry Mate, to be in the next spec): the hold was
+    /// taken while the Pi's clock was not synced, so its occurrence may name
+    /// the wrong day. Until the clock syncs it blocks every automatic start
+    /// whatever the occurrence; at the first synced pass it moves to the
+    /// window occurrence containing the synced time, or ends ([`resync`]).
+    stopped_unsynced: bool,
+    /// Q116: `once_done` was saved while the clock was not synced: the same
+    /// treatment (warm once blocked until the sync, then moved or dropped).
+    once_unsynced: bool,
 }
 
 /// A tracked test run (P4.10), on the monotonic clock.
@@ -1162,8 +1171,10 @@ pub(crate) struct TestRun {
     /// next pass stops it.
     ending: bool,
     /// A Stop's hold was taken while this test was on record (Q111): it gets
-    /// no more re-sends. A test started after the hold (an explicit "Start
-    /// heating") is not held back (`// SPEC-Q115`).
+    /// no more re-sends. Q115 (answered by Sentry Mate, to be in the next
+    /// spec): the hold does not apply to a test started after it was taken,
+    /// which re-sends as usual; nor to automatic heating that a later "Start
+    /// heating" made the test's (Q117).
     held_back: bool,
 }
 
@@ -1280,8 +1291,9 @@ pub(crate) fn decide(i: &Inputs, c: &Control) -> (State, Option<Action>) {
         _ => false,
     };
     // S.3 v1.3 (Q111): while a Stop holds, no automatic start and no re-send
-    // (a test that was on record when the Stop was taken included). It never
-    // changes the state: heating on record stays `heating` with its end rules.
+    // (a test that was on record when the Stop was taken included; a test
+    // started after it is not held back, Q115). It never changes the state:
+    // heating on record stays `heating` with its end rules.
     let stop_hold = matches!(action, Some(Action::Start(_)))
         && stop_holds(c, i.occurrence.filter(|_| i.in_window))
         && c.test.is_none_or(|t| t.held_back);
@@ -1289,21 +1301,97 @@ pub(crate) fn decide(i: &Inputs, c: &Control) -> (State, Option<Action>) {
 }
 
 /// The hold of a Stop (Q111) is on for the window occurrence `occurrence`.
-/// The occurrence is a wall-clock day, even while the clock is unsynced
-/// (`// SPEC-Q116`).
+/// Q116 (answered by Sentry Mate, to be in the next spec): a hold taken while
+/// the clock was not synced is on whatever the occurrence until the clock
+/// syncs ([`resync`] then moves or ends it).
 fn stop_holds(c: &Control, occurrence: Option<i32>) -> bool {
-    occurrence.is_some() && c.stopped_occurrence == occurrence
+    c.stopped_unsynced || (occurrence.is_some() && c.stopped_occurrence == occurrence)
 }
 
-/// Take the hold of a Stop (Q111): only with the warm-up's heating on record
-/// and inside the window (outside it there is no occurrence to hold).
-fn take_hold(c: &mut Control, occurrence: Option<i32>) -> bool {
-    let (Some(_), Some(o)) = (c.heating, occurrence) else { return false };
-    c.stopped_occurrence = Some(o);
+/// Take the hold of a Stop (Q111): only with the warm-up's heating on record,
+/// and inside the window (outside it there is no occurrence to hold). Q116:
+/// while the clock is not synced the window cannot be trusted, so the hold is
+/// taken with heating on record wherever the clock puts it, marked unsynced.
+/// Only a sync ends or moves that one ([`resync`]); whether saving the
+/// warm-up or switching it off and on should end it too is open
+/// (`// SPEC-Q120`).
+fn take_hold(c: &mut Control, occurrence: Option<i32>, clock_synced: bool) -> bool {
+    if c.heating.is_none() || (clock_synced && occurrence.is_none()) {
+        return false;
+    }
+    c.stopped_occurrence = occurrence;
+    c.stopped_unsynced = !clock_synced;
     if let Some(t) = c.test.as_mut() {
         t.held_back = true;
     }
     true
+}
+
+/// Q116 (answered by Sentry Mate, to be in the next spec): at the first pass
+/// with a synced clock, a hold or a `once_done` saved while the clock was not
+/// synced moves to the window occurrence containing the synced time
+/// (`occurrence`, the occurrence now), or ends when that time is in no
+/// window. Returns whether anything changed (then the run state is saved).
+/// `once_done` moves to the occurrence now whatever the mode is now
+/// (deliberately: it is only read in warm once mode, and "move it" is the
+/// answer's rule).
+fn resync(c: &mut Control, occurrence: Option<i32>) -> bool {
+    let mut changed = false;
+    if c.stopped_unsynced {
+        c.stopped_unsynced = false;
+        c.stopped_occurrence = occurrence;
+        changed = true;
+    }
+    if c.once_unsynced {
+        c.once_unsynced = false;
+        c.once_done = occurrence;
+        changed = true;
+    }
+    changed
+}
+
+/// Q116: after a command was recorded, a `once_done` it set while the clock
+/// was not synced is marked so ([`resync`] moves or drops it at the sync);
+/// one set on a synced clock is not.
+fn note_once_clock(c: &mut Control, once_before: Option<i32>, clock_synced: bool) {
+    if c.once_done.is_some() && c.once_done != once_before {
+        c.once_unsynced = !clock_synced;
+    }
+}
+
+/// Q117 (answered by Sentry Mate, to be in the next spec): "Start heating"
+/// (the page's Test now, `warmup-test-start`) while the warm-up's automatic
+/// heating is on record under a Stop's hold makes that heating the test
+/// run's: nothing is sent now, its 30-min end starts now, and its re-sends
+/// are allowed (each through the normal fresh gate and plug checks). The hold
+/// stays for automatic heating. Returns whether it did.
+fn adopt_held_heating(c: &mut Control, occurrence: Option<i32>, now: u64) -> bool {
+    if c.heating.is_none() || c.test.is_some() || !stop_holds(c, occurrence) {
+        return false;
+    }
+    // Until Q118 is answered the adoption counts as a send for the re-send
+    // timer, so the first re-send goes 20 min after it, not at the next pass
+    // right after "nothing was sent" (`// SPEC-Q118`). Its start time is
+    // kept: the 2 h cap still counts from the run's start.
+    if let Some(h) = c.heating.as_mut() {
+        h.last_sent = now;
+    }
+    c.test = Some(TestRun { since: now, ending: false, held_back: false });
+    true
+}
+
+/// When a test run ends at the latest by time: 30 min after it started, or
+/// the heating run's 2 h cap if that comes first.
+fn test_ends_at(h: Heating, t: TestRun) -> u64 {
+    (t.since + TEST_SECS).min(h.since + MAX_HEAT_SECS)
+}
+
+/// Q116: the first synced pass moves (or ends) what was saved on an unsynced
+/// clock ([`resync`]); the snapshot to save when anything changed. `synced`
+/// must be read before the time `occurrence` comes from, so a clock set
+/// between the two reads is never taken for a synced one.
+fn resync_pass(c: &mut Control, synced: bool, occurrence: Option<i32>, now: u64) -> Option<ToSave> {
+    (synced && resync(c, occurrence)).then(|| to_save(c, now))
 }
 
 fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
@@ -1328,6 +1416,13 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
         // ends at the saved mode's stop temperature on a live reading, after
         // 30 min, or when ended from outside.
         if let Some(t) = c.test {
+            // The 2 h cap bounds one heating run whoever runs it: a test
+            // that took over a running heating (Q117) or an interrupted run
+            // (the cooldown's same-run rule) keeps that run's start, so the
+            // cap can come before the test's own 30 min.
+            if i.now.saturating_sub(h.since) >= MAX_HEAT_SECS {
+                return (State::Cooldown, stop(StopWhy::Cap));
+            }
             let mark = if once { i.target_dc } else { i.high_dc };
             if t.ending || i.now.saturating_sub(t.since) >= TEST_SECS || temp.is_some_and(|x| x >= mark) {
                 return (State::Waiting, stop(StopWhy::TestEnd));
@@ -1393,11 +1488,13 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
     if i.plug == Plug::Unplugged {
         return (State::Unplugged, None);
     }
-    if once && c.once_done == Some(occurrence) {
+    // Q116: a `once_done` saved on an unsynced clock holds until the sync.
+    if once && (c.once_unsynced || c.once_done == Some(occurrence)) {
         return (State::Done, None);
     }
-    // S.3 v1.3 (Q111): a Stop holds the automation until the next occurrence.
-    if c.stopped_occurrence == Some(occurrence) {
+    // S.3 v1.3 (Q111): a Stop holds the automation until the next occurrence
+    // (Q116: one taken on an unsynced clock, until the clock syncs).
+    if stop_holds(c, Some(occurrence)) {
         return (State::Waiting, None);
     }
     if c.cooldown_until.is_some_and(|t| i.now < t) {
@@ -1580,6 +1677,13 @@ pub(crate) fn mono_now() -> u64 {
     BASE + START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
+/// Whether the Pi's clock is synced now, by the D.4 rule (`carlink::env`:
+/// adjtimex maximum error below 16 s). Read each time, never cached. The
+/// rules themselves take it as an argument, so the tests set it.
+fn clock_synced() -> bool {
+    crate::carlink::env::kernel_clock_synced()
+}
+
 pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1611,9 +1715,16 @@ struct SavedControl {
     stopped_occurrence: Option<i32>,
     /// Q111: the test run on record was on record when that hold was taken,
     /// so it gets no re-sends. A test started after the hold re-sends as
-    /// usual (`// SPEC-Q115`), after a restart too.
+    /// usual (Q115), after a restart too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     test_held_back: bool,
+    /// Q116: the hold was taken while the clock was not synced (it blocks
+    /// every automatic start until the sync, after a restart too).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopped_unsynced: bool,
+    /// Q116: `once_done` was saved while the clock was not synced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    once_unsynced: bool,
 }
 
 fn save_control(c: &Control, now_mono: u64, now_unix: i64) -> SavedControl {
@@ -1629,6 +1740,8 @@ fn save_control(c: &Control, now_mono: u64, now_unix: i64) -> SavedControl {
         test_since: c.test.filter(|_| c.heating.is_some()).map(|t| unix(t.since)),
         stopped_occurrence: c.stopped_occurrence,
         test_held_back: c.heating.is_some() && c.test.is_some_and(|t| t.held_back),
+        stopped_unsynced: c.stopped_unsynced,
+        once_unsynced: c.once_unsynced,
     }
 }
 
@@ -1654,7 +1767,17 @@ fn restore_control(s: &SavedControl, now_mono: u64, now_unix: i64) -> Control {
         .test_since
         .filter(|_| heating.is_some())
         .map(|t| TestRun { since: past(t), ending: false, held_back: s.test_held_back });
-    Control { heating, cooldown_until, last_run, once_done: s.once_done, test, stopped_occurrence: s.stopped_occurrence, ..Control::default() }
+    Control {
+        heating,
+        cooldown_until,
+        last_run,
+        once_done: s.once_done,
+        test,
+        stopped_occurrence: s.stopped_occurrence,
+        stopped_unsynced: s.stopped_unsynced,
+        once_unsynced: s.once_unsynced,
+        ..Control::default()
+    }
 }
 
 /// A snapshot to save, numbered while the runtime lock is held, so the
@@ -1886,6 +2009,9 @@ pub(crate) async fn send_action(action: Action, occurrence: Option<i32>) -> Sent
 pub(crate) enum TestPlan {
     /// The warm-up's automatic heating runs: `already`, it stays automatic.
     AlreadyAuto,
+    /// Q117: automatic heating was on record under a Stop's hold: it is now
+    /// the test run's (`already`, nothing sent; its 30-min end starts now).
+    AdoptedHeld,
     /// A test runs: `already`, it keeps its 30-min end.
     AlreadyTest,
     /// A battery-heat run holds manual battery preconditioning and the method
@@ -1921,18 +2047,54 @@ fn wake_tick() {
 }
 
 /// The test start plan; `method`: the page's choice (Sentry Mate uses the
-/// saved `how`).
-pub(crate) fn plan_test_start(method: Option<Method>) -> TestPlan {
-    let method = method.unwrap_or_else(|| current_settings().method);
-    let rt = lock(runtime());
-    match (rt.control.heating, rt.control.test) {
-        (Some(_), Some(_)) => TestPlan::AlreadyTest,
-        // Under a Stop's hold after a failed off this stays automatic, with
-        // no re-sends (`// SPEC-Q117`).
-        (Some(_), None) => TestPlan::AlreadyAuto,
-        (None, _) if method == Method::Manual && crate::battery_heat::battery_heat_holds_manual() => TestPlan::Join,
-        (None, _) => TestPlan::Start(method),
+/// saved `how`). `from`: who asks. Q117 (answered by Sentry Mate, to be in
+/// the next spec): automatic heating on record under a Stop's hold becomes
+/// `from`'s test run here, under the same lock that decided it, with nothing
+/// sent ([`TestPlan::AdoptedHeld`], answered "already").
+pub(crate) fn plan_test_start(method: Option<Method>, from: TestFrom) -> TestPlan {
+    let settings = current_settings();
+    let method = method.unwrap_or(settings.method);
+    let occurrence = settings.occurrence(local_now());
+    let now = mono_now();
+    let mut rt = lock(runtime());
+    let (plan, saved) = plan_test_start_in(&mut rt, method, from, occurrence, now, crate::battery_heat::battery_heat_holds_manual);
+    drop(rt);
+    if let Some(saved) = saved {
+        write_saved(saved);
+        // The next pass applies the test's rules (its end and the safety
+        // stops; its first re-send is 20 min away, SPEC-Q118).
+        wake_tick();
     }
+    plan
+}
+
+/// [`plan_test_start`] on a locked runtime: the plan, and the snapshot to
+/// save when the automatic heating was adopted (Q117). `join_holds`: whether
+/// a battery-heat run holds manual battery preconditioning.
+fn plan_test_start_in(
+    rt: &mut Runtime,
+    method: Method,
+    from: TestFrom,
+    occurrence: Option<i32>,
+    now: u64,
+    join_holds: impl FnOnce() -> bool,
+) -> (TestPlan, Option<ToSave>) {
+    if adopt_held_heating(&mut rt.control, occurrence, now) {
+        rt.test_from = Some(from);
+        rt.last_action = Some("test-adopted".to_string());
+        rt.last_action_at = Some(unix_now());
+        return (TestPlan::AdoptedHeld, Some(to_save(&rt.control, now)));
+    }
+    let plan = match (rt.control.heating, rt.control.test) {
+        // A test that was on record when the hold was taken stays held back
+        // (no re-send, Q115); a new "Start heating" does not lift that
+        // (`// SPEC-Q119`).
+        (Some(_), Some(_)) => TestPlan::AlreadyTest,
+        (Some(_), None) => TestPlan::AlreadyAuto,
+        (None, _) if method == Method::Manual && join_holds() => TestPlan::Join,
+        (None, _) => TestPlan::Start(method),
+    };
+    (plan, None)
 }
 
 /// A test run started (its start was sent, or it joined a battery-heat run):
@@ -2010,11 +2172,13 @@ pub(crate) fn heating_ended_asleep() -> bool {
 /// record and inside the window. Saved (fsync) at once; if that fails it is
 /// still kept in memory. Returns whether a hold was taken.
 pub(crate) fn hold_automatic() -> bool {
+    // "Synced" is read before the time (as in `tick`).
+    let synced = clock_synced();
     let occurrence = current_settings().occurrence(local_now());
     let now = mono_now();
     let saved = {
         let mut rt = lock(runtime());
-        if !take_hold(&mut rt.control, occurrence) {
+        if !take_hold(&mut rt.control, occurrence, synced) {
             return false;
         }
         to_save(&rt.control, now)
@@ -2055,6 +2219,7 @@ pub(crate) fn stopped_by_request(method: Method) {
 pub(crate) fn end_sm_tests(ids: Option<&[sentryusb_carlink::encoding::Ulid]>) {
     // S.3 v1.3 (Q111): ending the test this way also holds the automation
     // back for this window occurrence, so it does not start again at once.
+    let synced = clock_synced();
     let occurrence = current_settings().occurrence(local_now());
     let now = mono_now();
     let saved = {
@@ -2070,7 +2235,7 @@ pub(crate) fn end_sm_tests(ids: Option<&[sentryusb_carlink::encoding::Ulid]>) {
         if !ended {
             return;
         }
-        take_hold(control, occurrence);
+        take_hold(control, occurrence, synced);
         to_save(control, now)
     };
     write_saved(saved);
@@ -2080,7 +2245,10 @@ pub(crate) fn end_sm_tests(ids: Option<&[sentryusb_carlink::encoding::Ulid]>) {
 /// The SM test run on record (its command id), for `cancel`.
 #[cfg_attr(test, allow(dead_code))] // ProdWarm / ProdSources; the tests use fakes
 pub(crate) fn sm_test_id() -> Option<sentryusb_carlink::encoding::Ulid> {
-    let rt = lock(runtime());
+    sm_test_id_in(&lock(runtime()))
+}
+
+fn sm_test_id_in(rt: &Runtime) -> Option<sentryusb_carlink::encoding::Ulid> {
     match (rt.test_from, rt.control.test) {
         (Some(TestFrom::Sm(id)), Some(_)) if rt.control.heating.is_some() => Some(id),
         _ => None,
@@ -2095,6 +2263,11 @@ pub(crate) fn positively_unplugged() -> bool {
 /// One pass: read the inputs, decide, send at most one command.
 async fn tick(shared: &Shared) {
     let settings = lock(&shared.settings).clone();
+    // Q116: "synced" is read once, before the time, and used for the whole
+    // pass: a clock set between the reads (or during a send) then only waits
+    // for the next pass, and nothing from an unsynced time is ever taken
+    // for synced.
+    let synced = clock_synced();
     let now_unix = unix_now();
     let gate = tokio::fs::read_to_string(crate::auto_update::GATE_PATH).await.ok();
     let now = mono_now();
@@ -2102,8 +2275,11 @@ async fn tick(shared: &Shared) {
     let occurrence = settings.occurrence(local);
     // Warm once's bookkeeping only applies in that mode.
     let once_occurrence = occurrence.filter(|_| settings.mode == Mode::Once);
-    let (state, action) = {
+    let (state, action, resynced) = {
         let mut rt = lock(runtime());
+        // Q116: the first synced pass moves (or ends) a hold or a warm-once
+        // "done" saved on an unsynced clock, before anything is decided.
+        let resynced = resync_pass(&mut rt.control, synced, occurrence, now);
         let can_live = rt.readings.can_live(now);
         let car = car_state(&rt.readings, can_live, gate.as_deref(), now_unix);
         let inputs = Inputs {
@@ -2144,15 +2320,21 @@ async fn tick(shared: &Shared) {
         if matches!(car.gear, Some((Gear::Park, _))) {
             crate::carlink::heat::non_waking_gear(Some(sentryusb_carlink::park::Shift::P), crate::carlink::heat::mono_ms());
         }
-        (state, action)
+        (state, action, resynced)
     };
+    if let Some(saved) = resynced {
+        tracing::info!("[winter-precondition] the clock is synced: a hold or warm-once day saved before it now follows the real time");
+        write_saved(saved);
+    }
     let Some(action) = action else { return };
 
     if let Action::MarkDone(_) = action {
         tracing::info!("[winter-precondition] the battery is already warm; done until the next window");
         let saved = {
             let mut rt = lock(runtime());
+            let once_before = rt.control.once_done;
             after_action(&mut rt.control, action, Outcome::Ok, now);
+            note_once_clock(&mut rt.control, once_before, synced);
             to_save(&rt.control, now)
         };
         write_saved(saved);
@@ -2175,7 +2357,9 @@ async fn tick(shared: &Shared) {
             tracing::info!("[winter-precondition] {} not sent: a battery heat schedule holds manual battery preconditioning", action.verb());
             let mut rt = lock(runtime());
             let was_heating = rt.control.heating.is_some();
+            let once_before = rt.control.once_done;
             record(&mut rt.control, action, Outcome::Ok, now, once_occurrence);
+            note_once_clock(&mut rt.control, once_before, synced);
             publish_manual_hold(&rt.control);
             match &rt.control.heating {
                 Some(_) if !was_heating => rt.heating_since_unix = Some(unix_now()),
@@ -2255,7 +2439,9 @@ async fn tick(shared: &Shared) {
         Ok(_) => Outcome::Ok,
         Err((outcome, _)) => *outcome,
     };
+    let once_before = rt.control.once_done;
     record(&mut rt.control, action, outcome, now, once_occurrence);
+    note_once_clock(&mut rt.control, once_before, synced);
     publish_manual_hold(&rt.control);
     rt.last_action = Some(match &result {
         Ok(s) if s == "released" || s == "asleep" => s.clone(),
@@ -2415,6 +2601,12 @@ fn base_state(rt: &Runtime, in_window: bool, done_for_today: bool) -> State {
     }
 }
 
+/// Warm once is done for the window occurrence now (Q116: or a "done" saved
+/// on an unsynced clock holds it until the clock syncs).
+fn done_for_today(settings: &Settings, c: &Control, occurrence: Option<i32>) -> bool {
+    settings.mode == Mode::Once && occurrence.is_some() && (c.once_unsynced || c.once_done == occurrence)
+}
+
 /// The S.5 rules (P4.9): `heating` whenever heating is ours; a broker that is
 /// not usable is `not_configured` (the broker is never part of `wu`, S.3); a
 /// start the E.2 gate refused shows `not_in_park` for that occurrence; `error`
@@ -2423,7 +2615,7 @@ fn base_state(rt: &Runtime, in_window: bool, done_for_today: bool) -> State {
 fn wire_state(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) -> (State, Option<String>) {
     let occurrence = settings.occurrence(local);
     let in_window = occurrence.is_some();
-    let done_for_today = settings.mode == Mode::Once && occurrence.is_some() && rt.control.once_done == occurrence;
+    let done_for_today = done_for_today(settings, &rt.control, occurrence);
     if rt.control.heating.is_some() {
         return (State::Heating, None);
     }
@@ -2479,7 +2671,7 @@ pub(crate) fn live_warm() -> LiveWarm {
 fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) -> serde_json::Value {
     let occurrence = settings.occurrence(local);
     let in_window = occurrence.is_some();
-    let done_for_today = settings.mode == Mode::Once && occurrence.is_some() && rt.control.once_done == occurrence;
+    let done_for_today = done_for_today(settings, &rt.control, occurrence);
     let state = if !settings.enabled {
         State::Off
     } else if !settings.configured() {
@@ -2523,7 +2715,9 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
         },
         // Q111: "Stopped until the next window".
         "held": stop_holds(&rt.control, occurrence),
-        "testEndsInSecs": rt.control.test.filter(|_| rt.control.heating.is_some()).map(|t| (t.since + TEST_SECS).saturating_sub(now)),
+        // Q116: a hold taken on an unsynced clock lasts until it syncs.
+        "heldUntilClockSet": rt.control.stopped_unsynced,
+        "testEndsInSecs": rt.control.heating.zip(rt.control.test).map(|(h, t)| test_ends_at(h, t).saturating_sub(now)),
         "lastAction": rt.last_action,
         "lastActionAt": rt.last_action_at,
         "lastError": rt.last_error,
@@ -2590,12 +2784,15 @@ pub async fn test(
         if positively_unplugged() {
             return crate::json_error(StatusCode::CONFLICT, PLUG_IN_FIRST);
         }
-        let plan = match tokio::task::spawn_blocking(move || plan_test_start(method)).await {
+        let plan = match tokio::task::spawn_blocking(move || plan_test_start(method, TestFrom::PiPage)).await {
             Ok(p) => p,
             Err(e) => return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("config task failed: {e}")),
         };
         let m = match plan {
             TestPlan::AlreadyAuto => return ok("test", "The warm-up is already heating; it stays automatic", true),
+            TestPlan::AdoptedHeld => {
+                return ok("test", "Heating was already on, so nothing was sent. It now runs as a test and stops by itself within 30 minutes", true);
+            }
             TestPlan::AlreadyTest => return ok("test", "A test is already running", true),
             TestPlan::Join => {
                 test_started(TestFrom::PiPage, Method::Manual, true);
@@ -3118,7 +3315,7 @@ mod tests {
     fn a_failed_stop_stays_heating_with_no_resend_and_keeps_its_end_rules() {
         let cold = Inputs { min_c: Some(-5.0), ..inputs(1000 + RESEND_SECS) };
         let mut c = heating(Method::Climate, 1000, 1000);
-        assert!(take_hold(&mut c, Some(OCC)));
+        assert!(take_hold(&mut c, Some(OCC), true));
         assert_eq!(decide(&cold, &c), (State::Heating, None), "no 20-min re-send while held");
         assert!(stop_holds(&c, Some(OCC)));
         let warm = Inputs { min_c: Some(30.0), ..cold };
@@ -3138,7 +3335,7 @@ mod tests {
         let i = Inputs { min_c: Some(-5.0), ..inputs(1000 + RESEND_SECS) };
         let mut c = Control { test: Some(TestRun { since: 1000, ending: false, held_back: false }), ..heating(Method::Climate, 1000, 1000) };
         assert_eq!(decide(&i, &c), (State::Heating, START), "a test re-sends normally");
-        assert!(take_hold(&mut c, Some(OCC)));
+        assert!(take_hold(&mut c, Some(OCC), true));
         assert_eq!(decide(&i, &c), (State::Heating, None));
         c.test = Some(TestRun { since: 1000, ending: false, held_back: false });
         assert_eq!(decide(&i, &c), (State::Heating, START), "an explicit start after the hold");
@@ -3149,10 +3346,10 @@ mod tests {
     #[test]
     fn a_hold_needs_heating_on_record_and_a_window_occurrence() {
         let mut idle = Control::default();
-        assert!(!take_hold(&mut idle, Some(OCC)));
+        assert!(!take_hold(&mut idle, Some(OCC), true));
         assert_eq!(idle.stopped_occurrence, None);
         let mut h = heating(Method::Manual, 1000, 1000);
-        assert!(!take_hold(&mut h, None));
+        assert!(!take_hold(&mut h, None, true));
         assert_eq!(h.stopped_occurrence, None);
         assert!(!stop_holds(&Control { stopped_occurrence: Some(OCC), ..Control::default() }, None));
     }
@@ -3164,7 +3361,7 @@ mod tests {
     fn an_older_snapshot_never_overwrites_a_newer_one() {
         let mut c = heating(Method::Climate, 1000, 1000);
         let tick = to_save(&c, 2000);
-        assert!(take_hold(&mut c, Some(OCC)));
+        assert!(take_hold(&mut c, Some(OCC), true));
         let hold = to_save(&c, 2000);
         assert!(hold.generation > tick.generation);
         assert_eq!(hold.saved.stopped_occurrence, Some(OCC));
@@ -3178,12 +3375,315 @@ mod tests {
     #[test]
     fn the_hold_survives_a_restart() {
         let mut c = heating(Method::Climate, 1000, 1000);
-        assert!(take_hold(&mut c, Some(OCC)));
+        assert!(take_hold(&mut c, Some(OCC), true));
         let saved: SavedControl = serde_json::from_str(&serde_json::to_string(&save_control(&c, 2000, 1_700_000_000)).unwrap()).unwrap();
         let r = restore_control(&saved, 1_000_000, 1_700_000_060);
         assert!(stop_holds(&r, Some(OCC)));
         let cold = Inputs { min_c: Some(-5.0), ..inputs(1_000_000 + RESEND_SECS) };
         assert_eq!(decide(&cold, &r).1, None, "no re-send after the restart");
+    }
+
+    /// Save and restore the run state, as a restart does (one minute later).
+    fn restart(c: &Control) -> Control {
+        restart_at(c, 2000)
+    }
+    /// The same, saved at monotonic time `now`.
+    fn restart_at(c: &Control, now: u64) -> Control {
+        let text = serde_json::to_string(&save_control(c, now, 1_700_000_000)).unwrap();
+        restore_control(&serde_json::from_str(&text).unwrap(), 1_000_000, 1_700_000_060)
+    }
+    /// What a restart one minute later adds to a monotonic time.
+    const RESTART_SHIFT: u64 = 1_000_000 - 2060;
+
+    /// Q115 (answered by Sentry Mate): the hold does not apply to a test run
+    /// started after it was taken (it re-sends under the normal checks); a
+    /// test on record when the hold was taken gets no re-send. Both survive a
+    /// restart.
+    #[test]
+    fn q115_a_test_started_after_the_hold_resends_and_an_earlier_one_never_does() {
+        // The hold is taken; the off goes out; then "Start heating".
+        let mut c = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut c, Some(OCC), true));
+        after_action(&mut c, Action::Stop { method: Method::Climate, why: StopWhy::Requested }, Outcome::Ok, 1100);
+        after_action(&mut c, Action::Start(Method::Climate), Outcome::Ok, 1200);
+        c.test = Some(TestRun { since: 1200, ending: false, held_back: false });
+        let due = Inputs { min_c: Some(-5.0), ..inputs(1200 + RESEND_SECS) };
+        assert_eq!(decide(&due, &c), (State::Heating, START), "the later test re-sends");
+        // Each re-send still needs a current "plugged in", and never goes on
+        // unplugged or out of Park.
+        assert_eq!(decide(&Inputs { plug: Plug::LastKnown, ..due }, &c).1, None);
+        assert!(matches!(decide(&Inputs { plug: Plug::Unplugged, ..due }, &c).1, Some(Action::Stop { why: StopWhy::Unplugged, .. })));
+        assert!(matches!(decide(&Inputs { out_of_park: true, ..due }, &c).1, Some(Action::Stop { why: StopWhy::NotInPark, .. })));
+        // After a restart: still not held back, the hold still on.
+        let r = restart(&c);
+        assert!(!r.test.unwrap().held_back);
+        assert!(stop_holds(&r, Some(OCC)));
+        let due_r = Inputs { now: 1200 + RESEND_SECS + RESTART_SHIFT, ..due };
+        assert_eq!(decide(&due_r, &r), (State::Heating, START));
+        // A test that was on record when the hold was taken: no re-send,
+        // before or after a restart.
+        let mut early = Control { test: Some(TestRun { since: 1000, ending: false, held_back: false }), ..heating(Method::Climate, 1000, 1000) };
+        assert!(take_hold(&mut early, Some(OCC), true));
+        let due = Inputs { min_c: Some(-5.0), ..inputs(1000 + RESEND_SECS) };
+        assert_eq!(decide(&due, &early), (State::Heating, None));
+        let r = restart(&early);
+        assert!(r.test.unwrap().held_back);
+        assert_eq!(decide(&Inputs { now: 1000 + RESEND_SECS + RESTART_SHIFT, ..due }, &r), (State::Heating, None));
+    }
+
+    /// Q116 (answered by Sentry Mate): a hold taken while the clock is not
+    /// synced blocks every automatic start, whatever occurrence the clock
+    /// names, until the clock syncs, across a restart too. A test started
+    /// after it is not automatic and is not held back (Q115).
+    #[test]
+    fn q116_an_unsynced_hold_blocks_every_automatic_start_until_the_sync() {
+        let mut c = heating(Method::Climate, 1000, 1000);
+        // Unsynced, the hold is taken even where the clock says "no window".
+        assert!(take_hold(&mut c, None, false));
+        assert!(c.stopped_unsynced && c.stopped_occurrence.is_none());
+        let mut c = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut c, Some(OCC), false));
+        assert!(c.stopped_unsynced);
+        let due = Inputs { min_c: Some(-5.0), ..inputs(1000 + RESEND_SECS) };
+        assert_eq!(decide(&due, &c), (State::Heating, None), "no re-send");
+        assert_eq!(decide(&Inputs { occurrence: Some(OCC + 3), ..due }, &c), (State::Heating, None), "any occurrence");
+        after_action(&mut c, Action::Stop { method: Method::Climate, why: StopWhy::Requested }, Outcome::Ok, 1100);
+        let cold = Inputs { min_c: Some(-5.0), ..inputs(2000) };
+        for occ in [OCC - 1, OCC, OCC + 1, OCC + 5] {
+            assert_eq!(decide(&Inputs { occurrence: Some(occ), ..cold }, &c), (State::Waiting, None), "{occ}");
+        }
+        // Across a restart.
+        let r = restart(&c);
+        assert!(r.stopped_unsynced);
+        assert_eq!(decide(&Inputs { occurrence: Some(OCC + 2), now: 2000 + RESTART_SHIFT, ..cold }, &r), (State::Waiting, None));
+        // A test started after it re-sends as usual.
+        let mut t = r;
+        after_action(&mut t, Action::Start(Method::Climate), Outcome::Ok, 1_000_000);
+        t.test = Some(TestRun { since: 1_000_000, ending: false, held_back: false });
+        assert_eq!(decide(&Inputs { now: 1_000_000 + RESEND_SECS, ..cold }, &t), (State::Heating, START));
+        // An old file without the flag restores as a synced hold.
+        let old: SavedControl = serde_json::from_str(r#"{"stoppedOccurrence":740000}"#).unwrap();
+        assert!(!restore_control(&old, 1_000_000, 1_700_000_000).stopped_unsynced);
+    }
+
+    /// Q116: at the first synced pass the hold moves to the window occurrence
+    /// containing the synced time, or ends when that time is in no window.
+    #[test]
+    fn q116_at_the_sync_the_hold_moves_to_the_real_occurrence_or_ends() {
+        let mut held = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut held, Some(OCC - 2), false));
+        after_action(&mut held, Action::Stop { method: Method::Climate, why: StopWhy::Requested }, Outcome::Ok, 1100);
+        let held = restart(&held);
+        let cold = Inputs { min_c: Some(-5.0), ..inputs(1_000_000) };
+        // The synced time is inside occurrence OCC: held for OCC only.
+        let mut c = held;
+        assert!(resync(&mut c, Some(OCC)));
+        assert_eq!((c.stopped_unsynced, c.stopped_occurrence), (false, Some(OCC)));
+        assert_eq!(decide(&cold, &c), (State::Waiting, None));
+        assert_eq!(decide(&Inputs { occurrence: Some(OCC + 1), ..cold }, &c), (State::Heating, START), "the next occurrence starts");
+        assert!(!resync(&mut c, Some(OCC + 1)), "only once: a synced hold is never moved");
+        assert_eq!(c.stopped_occurrence, Some(OCC));
+        // The synced time is in no window: the hold ends.
+        let mut c = held;
+        assert!(resync(&mut c, None));
+        assert_eq!((c.stopped_unsynced, c.stopped_occurrence), (false, None));
+        assert_eq!(decide(&Inputs { occurrence: Some(OCC - 2), ..cold }, &c), (State::Heating, START));
+        assert_eq!(decide(&cold, &c), (State::Heating, START));
+        // A hold taken on a synced clock is left alone by a sync.
+        let mut c = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut c, Some(OCC), true));
+        assert!(!resync(&mut c, Some(OCC + 1)));
+        assert_eq!(c.stopped_occurrence, Some(OCC));
+    }
+
+    /// Q116: a warm-once "done" saved while the clock is not synced holds warm
+    /// once for any occurrence until the sync (across a restart), then moves
+    /// to the occurrence containing the synced time or is dropped.
+    #[test]
+    fn q116_a_once_done_saved_unsynced_is_moved_or_dropped_at_the_sync() {
+        let mut c = Control::default();
+        let before = c.once_done;
+        after_action(&mut c, Action::MarkDone(OCC - 3), Outcome::Ok, 1000);
+        note_once_clock(&mut c, before, false);
+        assert!(c.once_unsynced);
+        let r = restart(&c);
+        assert!(r.once_unsynced);
+        for occ in [OCC - 3, OCC, OCC + 4] {
+            assert_eq!(decide(&Inputs { occurrence: Some(occ), ..once(1_000_000, -5.0) }, &r), (State::Done, None), "{occ}");
+        }
+        // Keep in range ignores warm once's "done".
+        assert_eq!(decide(&Inputs { min_c: Some(-5.0), ..inputs(1_000_000) }, &r).1, START);
+        // Synced inside OCC: done for OCC only.
+        let mut m = r;
+        assert!(resync(&mut m, Some(OCC)));
+        assert_eq!((m.once_unsynced, m.once_done), (false, Some(OCC)));
+        assert_eq!(decide(&once(1_000_000, -5.0), &m), (State::Done, None));
+        assert_eq!(decide(&Inputs { occurrence: Some(OCC + 1), ..once(1_000_000, -5.0) }, &m).0, State::Heating);
+        // Synced outside every window: dropped.
+        let mut d = r;
+        assert!(resync(&mut d, None));
+        assert_eq!((d.once_unsynced, d.once_done), (false, None));
+        assert_eq!(decide(&once(1_000_000, -5.0), &d).0, State::Heating);
+        // Warm once ending at the target on an unsynced clock (`record`).
+        let mut h = Control { heating: Some(Heating { method: Method::Manual, since: 1000, last_sent: 1000 }), ..Control::default() };
+        let before = h.once_done;
+        record(&mut h, Action::Stop { method: Method::Manual, why: StopWhy::Target }, Outcome::Ok, 1100, Some(OCC));
+        note_once_clock(&mut h, before, false);
+        assert_eq!((h.once_done, h.once_unsynced), (Some(OCC), true));
+        // A "done" set on a synced clock is not marked (and clears the mark).
+        let before = h.once_done;
+        after_action(&mut h, Action::MarkDone(OCC + 1), Outcome::Ok, 1200);
+        note_once_clock(&mut h, before, true);
+        assert_eq!((h.once_done, h.once_unsynced), (Some(OCC + 1), false));
+        // A pass that changes nothing leaves the mark as it is.
+        let mut k = c;
+        let same = k.once_done;
+        note_once_clock(&mut k, same, true);
+        assert!(k.once_unsynced);
+    }
+
+    /// Q117 (answered by Sentry Mate): "Start heating" while automatic heating
+    /// is on record under a hold makes it the test run's: nothing sent now,
+    /// its 30-min end starts now, its re-sends are allowed (normal checks).
+    /// The hold stays for automatic heating.
+    #[test]
+    fn q117_start_heating_under_a_hold_makes_the_automatic_heating_the_tests() {
+        // Not held, or no automatic heating: nothing adopted.
+        let mut auto = heating(Method::Climate, 1000, 1000);
+        assert!(!adopt_held_heating(&mut auto, Some(OCC), 1500));
+        assert!(!adopt_held_heating(&mut Control::default(), Some(OCC), 1500));
+        // A failed off: automatic heating on record, held, no re-sends.
+        let mut c = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut c, Some(OCC), true));
+        let due = Inputs { min_c: Some(-5.0), ..inputs(3000) };
+        assert_eq!(decide(&due, &c), (State::Heating, None));
+        // The hold of another occurrence is not "under a hold" now.
+        assert!(!adopt_held_heating(&mut c.clone(), Some(OCC + 1), 3000));
+        assert!(adopt_held_heating(&mut c, Some(OCC), 3000));
+        assert_eq!(c.test, Some(TestRun { since: 3000, ending: false, held_back: false }));
+        // Nothing is sent; the adoption counts for the re-send timer
+        // (SPEC-Q118) and the run keeps its start (the 2 h cap).
+        assert_eq!(c.heating, Some(Heating { method: Method::Climate, since: 1000, last_sent: 3000 }));
+        assert_eq!(c.stopped_occurrence, Some(OCC), "the hold stays");
+        assert!(!adopt_held_heating(&mut c, Some(OCC), 3100), "a test already runs");
+        // No re-send right after "nothing was sent"; 20 min later re-sends
+        // are allowed, each with a current plug reading.
+        assert_eq!(decide(&due, &c), (State::Heating, None));
+        assert_eq!(decide(&Inputs { now: 3000 + RESEND_SECS - 1, ..due }, &c), (State::Heating, None));
+        let resend = Inputs { now: 3000 + RESEND_SECS, ..due };
+        assert_eq!(decide(&resend, &c), (State::Heating, START));
+        assert_eq!(decide(&Inputs { plug: Plug::Unknown, ..resend }, &c).1, None);
+        assert!(matches!(decide(&Inputs { plug: Plug::Unplugged, ..due }, &c).1, Some(Action::Stop { why: StopWhy::Unplugged, .. })));
+        assert!(matches!(decide(&Inputs { out_of_park: true, ..due }, &c).1, Some(Action::Stop { why: StopWhy::NotInPark, .. })));
+        // Its end is 30 min after the adoption, not after the first start.
+        let test_end = Action::Stop { method: Method::Climate, why: StopWhy::TestEnd };
+        let end = Some(test_end);
+        let off_window = Inputs { in_window: false, occurrence: None, min_c: Some(-5.0), ..inputs(1000 + TEST_SECS) };
+        assert_ne!(decide(&off_window, &c).1, end);
+        assert_eq!(decide(&Inputs { now: 3000 + TEST_SECS, ..due }, &c).1, end);
+        // It survives a restart as a test that is not held back.
+        let r = restart_at(&c, 3500);
+        assert_eq!(r.test, Some(TestRun { since: 1_000_000 - 560, ending: false, held_back: false }));
+        // When the test ends, automatic heating is still held this occurrence.
+        after_action(&mut c, test_end, Outcome::Ok, 3000 + TEST_SECS);
+        assert_eq!((c.heating, c.test), (None, None));
+        assert_eq!(decide(&Inputs { now: 3000 + TEST_SECS + 60, ..due }, &c), (State::Waiting, None));
+        assert_eq!(decide(&Inputs { occurrence: Some(OCC + 1), ..due }, &c), (State::Heating, START));
+        // Under a hold taken on an unsynced clock too.
+        let mut u = heating(Method::Manual, 1000, 1000);
+        assert!(take_hold(&mut u, Some(OCC - 9), false));
+        assert!(adopt_held_heating(&mut u, Some(OCC), 3000));
+    }
+
+    /// The 2 h cap bounds the heating run even after Q117 made it a test:
+    /// heating adopted 110 min into its run stops at 120 min (with the
+    /// cooldown), before the test's own 30 min.
+    #[test]
+    fn q117_adopted_heating_still_stops_at_the_2h_cap() {
+        let t0 = 1000;
+        let adopted = t0 + 110 * 60;
+        let mut c = heating(Method::Climate, t0, t0);
+        assert!(take_hold(&mut c, Some(OCC), true));
+        assert!(adopt_held_heating(&mut c, Some(OCC), adopted));
+        let (h, t) = (c.heating.unwrap(), c.test.unwrap());
+        assert_eq!(test_ends_at(h, t), t0 + MAX_HEAT_SECS, "the cap comes first");
+        let cold = |now| Inputs { min_c: Some(-5.0), ..inputs(now) };
+        assert_eq!(decide(&cold(t0 + MAX_HEAT_SECS - 1), &c), (State::Heating, None));
+        let cap = Action::Stop { method: Method::Climate, why: StopWhy::Cap };
+        assert_eq!(decide(&cold(t0 + MAX_HEAT_SECS), &c), (State::Cooldown, Some(cap)));
+        // Outside the window and with an old plug reading too.
+        let off = Inputs { in_window: false, occurrence: None, plug: Plug::LastKnown, ..cold(t0 + MAX_HEAT_SECS) };
+        assert_eq!(decide(&off, &c).1, Some(cap));
+        after_action(&mut c, cap, Outcome::Ok, t0 + MAX_HEAT_SECS);
+        assert_eq!((c.heating, c.test, c.cooldown_until), (None, None, Some(t0 + MAX_HEAT_SECS + COOLDOWN_SECS)));
+        // A test started fresh still ends at its 30 min, long before the cap.
+        let mut f = Control::default();
+        after_action(&mut f, Action::Start(Method::Climate), Outcome::Ok, 50_000);
+        f.test = Some(TestRun { since: 50_000, ending: false, held_back: false });
+        assert_eq!(test_ends_at(f.heating.unwrap(), f.test.unwrap()), 50_000 + TEST_SECS);
+        let end = Action::Stop { method: Method::Climate, why: StopWhy::TestEnd };
+        assert_eq!(decide(&cold(50_000 + TEST_SECS), &f).1, Some(end));
+    }
+
+    /// Q117 through the runtime: the plan adopts under the lock, names the
+    /// job's id as the test's (so a `cancel` naming it ends it), and gives
+    /// the snapshot to save; it restores as a test that is not held back.
+    /// Without a hold nothing changes.
+    #[test]
+    fn q117_plan_test_start_adopts_on_the_runtime_and_saves_it() {
+        let id = sentryusb_carlink::encoding::Ulid::parse("01JF3Q8V7Y5K2M9N4P6R8T0W2X").unwrap();
+        let never = || -> bool { panic!("not asked while heating is on record") };
+        // Automatic heating, no hold: already, stays automatic.
+        let mut rt = Runtime { control: heating(Method::Climate, 1000, 1000), ..Runtime::default() };
+        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::Sm(id), Some(OCC), 3000, never);
+        assert_eq!((plan, saved.is_none(), rt.control.test, sm_test_id_in(&rt)), (TestPlan::AlreadyAuto, true, None, None));
+        // Under a hold: adopted.
+        assert!(take_hold(&mut rt.control, Some(OCC), true));
+        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::Sm(id), Some(OCC), 3000, never);
+        assert_eq!(plan, TestPlan::AdoptedHeld);
+        assert_eq!(sm_test_id_in(&rt), Some(id));
+        assert_eq!(rt.last_action.as_deref(), Some("test-adopted"));
+        let saved = saved.expect("saved at once").saved;
+        assert!(saved.test_since.is_some() && !saved.test_held_back);
+        assert_eq!(saved.stopped_occurrence, Some(OCC));
+        let r = restore_control(&saved, 1_000_000, unix_now());
+        assert!(r.test.is_some_and(|t| !t.held_back) && stop_holds(&r, Some(OCC)));
+        // A second Start: the test runs, already.
+        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::PiPage, Some(OCC), 3100, never);
+        assert_eq!((plan, saved.is_none(), sm_test_id_in(&rt)), (TestPlan::AlreadyTest, true, Some(id)));
+        // Nothing on record: a start, or a join of a battery-heat run.
+        let mut idle = Runtime::default();
+        assert_eq!(plan_test_start_in(&mut idle, Method::Climate, TestFrom::PiPage, Some(OCC), 3000, || true).0, TestPlan::Start(Method::Climate));
+        assert_eq!(plan_test_start_in(&mut idle, Method::Manual, TestFrom::PiPage, Some(OCC), 3000, || true).0, TestPlan::Join);
+        assert_eq!(plan_test_start_in(&mut idle, Method::Manual, TestFrom::PiPage, Some(OCC), 3000, || false).0, TestPlan::Start(Method::Manual));
+    }
+
+    /// Q116 in the pass: the move happens only on a synced reading, and the
+    /// moved state is what gets saved (and what a restart then restores).
+    #[test]
+    fn q116_the_synced_pass_saves_the_moved_hold_and_once_done() {
+        let mut c = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut c, Some(OCC - 2), false));
+        after_action(&mut c, Action::MarkDone(OCC - 2), Outcome::Ok, 1000);
+        c.once_unsynced = true;
+        // Unsynced: nothing moves, nothing to save.
+        assert!(resync_pass(&mut c, false, Some(OCC), 1100).is_none());
+        assert!(c.stopped_unsynced && c.once_unsynced);
+        // Synced: moved and saved.
+        let saved = resync_pass(&mut c, true, Some(OCC), 1100).expect("saved").saved;
+        assert_eq!((saved.stopped_occurrence, saved.stopped_unsynced), (Some(OCC), false));
+        assert_eq!((saved.once_done, saved.once_unsynced), (Some(OCC), false));
+        let r = restore_control(&saved, 1_000_000, unix_now());
+        assert_eq!((r.stopped_occurrence, r.stopped_unsynced, r.once_done, r.once_unsynced), (Some(OCC), false, Some(OCC), false));
+        // Only once.
+        assert!(resync_pass(&mut c, true, Some(OCC + 1), 1200).is_none());
+        // Synced outside every window: ended and dropped, and saved so.
+        let mut c = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut c, Some(OCC), false));
+        c.once_done = Some(OCC);
+        c.once_unsynced = true;
+        let saved = resync_pass(&mut c, true, None, 1100).expect("saved").saved;
+        assert_eq!((saved.stopped_occurrence, saved.stopped_unsynced, saved.once_done, saved.once_unsynced), (None, false, None, false));
     }
 
     #[test]
@@ -3458,6 +3958,8 @@ mod tests {
             once_done: Some(OCC),
             test: Some(TestRun { since: 1500, ending: true, held_back: false }),
             stopped_occurrence: Some(OCC - 1),
+            stopped_unsynced: false,
+            once_unsynced: false,
         };
         let saved = save_control(&c, 2000, 1_700_000_000);
         assert_eq!(saved.heating_since, Some(1_700_000_000 - 1000));
@@ -4073,6 +4575,35 @@ mod tests {
         assert_eq!(status_body(&range, &rt, 100, morning)["doneForToday"], false);
         let body = status_body(&range, &Runtime::default(), 100, morning);
         assert_eq!((body["pluggedInSource"].is_null(), body["gear"].is_null()), (true, true));
+    }
+
+    /// Q116 on the status: a hold taken on an unsynced clock shows as held
+    /// "until the clock syncs" whatever the time, and a warm-once "done"
+    /// saved unsynced shows done in any window; both clear at the sync.
+    #[test]
+    fn status_shows_the_unsynced_hold_and_once_done() {
+        let settings = Settings { enabled: true, mqtt_url: "mqtts://b".into(), mode: Mode::Once, ..Settings::default() };
+        let mut rt = Runtime::default();
+        rt.control.stopped_unsynced = true;
+        rt.control.once_done = Some(OCC - 7);
+        rt.control.once_unsynced = true;
+        for local in [at(1, 6, 0), at(4, 6, 0), at(1, 12, 0)] {
+            let body = status_body(&settings, &rt, 100, local);
+            assert_eq!((body["held"].clone(), body["heldUntilClockSet"].clone()), (json!(true), json!(true)));
+        }
+        assert_eq!(status_body(&settings, &rt, 100, at(4, 6, 0))["doneForToday"], true);
+        assert_eq!(status_body(&settings, &rt, 100, at(1, 12, 0))["doneForToday"], false, "outside the window");
+        resync(&mut rt.control, Some(OCC + 1));
+        let body = status_body(&settings, &rt, 100, at(1, 6, 0)); // day OCC + 1
+        assert_eq!((body["held"].clone(), body["heldUntilClockSet"].clone(), body["doneForToday"].clone()), (json!(true), json!(false), json!(true)));
+        let body = status_body(&settings, &rt, 100, at(2, 6, 0));
+        assert_eq!((body["held"].clone(), body["doneForToday"].clone()), (json!(false), json!(false)));
+        // The test's end: 30 min, or the run's 2 h cap when that comes first.
+        rt.control.heating = Some(Heating { method: Method::Climate, since: 0, last_sent: 6000 });
+        rt.control.test = Some(TestRun { since: 6000, ending: false, held_back: false });
+        assert_eq!(status_body(&settings, &rt, 6000, at(2, 6, 0))["testEndsInSecs"], MAX_HEAT_SECS - 6000);
+        rt.control.heating = Some(Heating { method: Method::Climate, since: 6000, last_sent: 6000 });
+        assert_eq!(status_body(&settings, &rt, 6000, at(2, 6, 0))["testEndsInSecs"], TEST_SECS);
     }
 
     // ---- warm once

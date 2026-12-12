@@ -919,3 +919,95 @@ async fn a_cancel_or_master_off_that_ends_a_test_sets_the_hold() {
     r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     assert!(r.svc.fake_warm.st.lock().unwrap().held);
 }
+
+// ------------------------------- Q115, Q117 (answered by Sentry Mate, next spec)
+
+/// Q115: a `warmup-test-start` after a Stop's hold is not held back: it is
+/// sent under the normal gate and plug checks and its test is not held back
+/// (the warm-up re-sends it). A test that was on record when the hold was
+/// taken is held back (no re-send).
+#[tokio::test(start_paused = true)]
+async fn q115_a_test_started_after_the_hold_is_not_held_back() {
+    let mut r = rig();
+    // A test runs; a Stop is taken but its off fails: the test was on record.
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    r.car.outcomes([sentryusb_tesla_ble::carlink::lease::SendOutcome::Replied(
+        sentryusb_tesla_ble::carlink::lease::CarReply::Refused("busy".into()),
+    )]);
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(stop)).0, ResStatus::Refused);
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert!(w.held && w.test_held_back, "the test on record gets no re-send");
+    // A Stop that works, then "Start heating": sent, and not held back.
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(stop)), (ResStatus::Done, "ok"));
+    assert!(r.svc.fake_warm.st.lock().unwrap().heating.is_none());
+    let sends = r.sends().len();
+    // The plug check still applies under the hold.
+    r.car.set(|s| s.charge.charging_state = Some(ChargingState::Disconnected));
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Refused, "precondition"));
+    assert_eq!(r.sends().len(), sends);
+    r.car.set(|s| s.charge.charging_state = Some(ChargingState::Stopped));
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    assert_eq!(r.sends().len(), sends + 1, "the start went out under the hold");
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert!(w.held, "the hold stays for automatic heating");
+    assert_eq!((w.test, w.test_held_back), (Some(id), false));
+    assert_fresh_reads(&r.car);
+}
+
+/// Q117: `warmup-test-start` while automatic heating is on record under a
+/// hold (a Stop whose off failed) answers `done`/`already` with nothing sent,
+/// and that heating becomes this job's test run (so a `cancel` naming the job
+/// ends it); the hold stays. Without a hold it stays automatic.
+#[tokio::test(start_paused = true)]
+async fn q117_start_heating_under_a_hold_adopts_the_automatic_heating() {
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().heating = Some(How::Climate);
+    r.car.outcomes([sentryusb_tesla_ble::carlink::lease::SendOutcome::Replied(
+        sentryusb_tesla_ble::carlink::lease::CarReply::Refused("busy".into()),
+    )]);
+    let stop = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(stop)).0, ResStatus::Refused);
+    let sends = r.sends().len();
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert!(w.held && w.test.is_none() && w.heating == Some(How::Climate));
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Done, "already"));
+    assert_eq!(f.fin.as_ref().unwrap().attempts, 0);
+    assert_eq!(r.sends().len(), sends, "nothing sent at that moment");
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert_eq!((w.test, w.adopted, w.test_held_back, w.held), (Some(id), 1, false, true));
+    assert_eq!(w.heating, Some(How::Climate));
+    // A second start: the test runs, already, nothing more adopted.
+    let id2 = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id2)), (ResStatus::Done, "already"));
+    assert_eq!(r.svc.fake_warm.st.lock().unwrap().adopted, 1);
+    // It is the job's test: a cancel naming it ends it.
+    let c = r.send("cancel", &format!(r#"{{"ids":["{}"]}}"#, id.as_str()), 0);
+    assert_eq!(r.fin(c).status, ResStatus::Done);
+    assert!(r.svc.fake_warm.st.lock().unwrap().ending);
+    assert_eq!(r.sends().len(), sends);
+
+    // No hold: automatic heating stays automatic.
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().heating = Some(How::Climate);
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "already"));
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert_eq!((w.test, w.adopted), (None, 0));
+    assert!(r.sends().is_empty());
+}

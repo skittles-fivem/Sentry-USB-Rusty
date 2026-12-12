@@ -2958,7 +2958,8 @@ saving settings or switching the warm-up off and on does not either. It is taken
 - when a `cancel`, master off, unpair or the stop flag ends an SM test run (`end_sm_tests`).
 While it holds, `decide` sends no automatic start and no re-send (a test that was on record when it was taken is
 marked `held_back` and gets no re-send either; a test started afterwards by "Start heating" or Test now is not held
-back, `// SPEC-Q115`; whether a test is held back is saved with it, so a restart keeps it either way). It never
+back and re-sends under the normal gate and plug checks: Q115, answered by Sentry Mate, to be in the next spec;
+whether a test is held back is saved with it, so a restart keeps it either way). It never
 changes the state: after a failed off the heating stays on record and `heating`, with all its end rules. Status
 `warmup.held` (S.5) and the page show it ("Stopped until the next window"; "Automatic heating held until the next
 window" while the heating is still on record after a failed off); `held` is part of the status fingerprint, so a
@@ -2967,14 +2968,50 @@ change sends a status.
 Saves of the run state are numbered under the runtime lock and written one at a time; a snapshot older than the last
 one written is skipped, so a slower writer (a tick's) can never put back a file without the hold. On the
 multi-thread runtime the write (fsync) runs in `block_in_place`; the caller still waits for it, so the hold is on
-disk before the Stop goes on. The occurrence is a wall-clock day, so a clock that is wrong until NTP or archiveloop
-sets it can move it (the same as `once_done`): `// SPEC-Q116`.
+disk before the Stop goes on.
+
+**The hold and `once_done` on an unsynced clock (Q116, answered by Sentry Mate, to be in the next spec).** The
+occurrence is a wall-clock day, and the Pi has no real-time clock. `winter_precondition::clock_synced` reads the D.4
+rule (`carlink::env::kernel_clock_synced`: adjtimex maximum error below 16 s) each time; the rules take it as an
+argument (`take_hold`, `note_once_clock`, `resync`), so the tests set it. "Synced" is read once per pass, before
+the time (`tick`; `hold_automatic` and `end_sm_tests` likewise), and that one value is used for the whole pass,
+`note_once_clock` after a send included: a clock set between the reads or during a send then only waits for the
+next pass, and nothing from an unsynced time is ever taken for synced. A hold taken unsynced
+(`Control::stopped_unsynced`, saved as `stoppedUnsynced`) is taken with heating on record even where the wrong clock
+says "no window", and `stop_holds` is then true for every occurrence: no automatic start and no re-send until the
+clock syncs, across a restart. A `once_done` set while unsynced (`once_unsynced`, `onceUnsynced`, marked by
+`note_once_clock` after each recorded command) keeps warm once "done" for any occurrence. The first `tick` with a
+synced clock calls `resync` before deciding: both move to the occurrence containing the synced time, or end/are
+dropped when it is in no window, and the run state is saved. Test runs are not automatic and are not blocked (Q115).
+The page shows "Stopped until the Pi's clock syncs over the internet" (status `heldUntilClockSet`). The move at the
+sync and its save are `resync_pass`. Only a sync ends an unsynced hold; a car with no internet can therefore hold
+for days (`// SPEC-Q120`, which proposes that saving the warm-up or switching it off and on ends it). A build from
+before Q116 ignores the two flags after a downgrade (Q121, accepted: no safety rule is affected).
+
+**"Start heating" under a hold (Q117, answered by Sentry Mate, to be in the next spec).** `plan_test_start(method,
+from)` checks, under the runtime lock, whether automatic heating is on record with no test and a hold is on for the
+occurrence now (or an unsynced hold): then `adopt_held_heating` makes it `from`'s test run (`since` now, not held
+back), saves at once, wakes the loop and answers `TestPlan::AdoptedHeld` (the decision on the locked runtime is
+`plan_test_start_in`, tested directly). Nothing is sent: `warmup-test-start`
+ends `done`/`already` (`attempts:0`) and its job id becomes the test's (a `cancel` naming it ends the test); the
+page answers "Heating was already on, so nothing was sent. It now runs as a test and stops by itself within 30
+minutes". The 30-min end runs from the adoption; re-sends follow the test rules (gate on fresh reads, current
+"plugged in"). Until Q118 is answered the adoption counts as a send for the re-send timer, so the first re-send goes 20 min
+later, never right after "nothing was sent" (`// SPEC-Q118`). The heating keeps its start time, and the test rules
+check the 2 h cap first: heating adopted 110 min into its run stops at 120 min with the cooldown (`StopWhy::Cap`),
+before the test's 30 min. The same holds for a test that took over an interrupted run's start (the cooldown's
+same-run rule); a test started fresh still ends at its 30 min. Status `testEndsInSecs` is the earlier of the two
+(`test_ends_at`).
+The hold stays: after the test ends automatic heating waits for the next window. A "Start heating" while a
+held-back test runs stays `already` with the test held back, `// SPEC-Q119`.
 
 **Sleeping car after a failed send.** `warmup-test-stop` sends nothing whenever its gate finds the car asleep, on a
 retry too (the car can fall asleep after a first send with no usable answer); `Exec::stop_found_asleep` records
 that, and every recorded heating ends (`asleep_ends_heating`). A battery-heat runner's own stop that finds the car
 asleep ends every battery-heat run on record, not only its own (`battery_heat::record_step`).
 
-**New questions from this round:** Q116 (the hold and a wrong wall clock, above) and Q117 (a "Start heating" after
-a Stop whose off failed answers `already` and stays held, `// SPEC-Q117`).
+**Questions of this round:** Q115-Q117 are answered by Sentry Mate (to be in the next spec text) and built as
+above. New: Q118 (when the first re-send of adopted heating may go, `// SPEC-Q118`), Q119 ("Start heating" while
+a held-back test runs, `// SPEC-Q119`), Q120 (an unsynced hold that only a sync ends, and a clock set from the car,
+`// SPEC-Q120`) and Q121 (a downgrade with an unsynced hold saved; accepted, no marker).
 

@@ -252,6 +252,37 @@ test("after Test now the car's battery preconditioning status shows with its tim
   }
 })
 
+test("Start heating under a hold shows that the heating now runs as a test (Q117)", async () => {
+  const msg = "Heating was already on, so nothing was sent. It now runs as a test and stops by itself within 30 minutes"
+  const page = await mount(call => {
+    if (call.path === "/api/winter-precondition/test") return Response.json({ ok: true, verb: "test", already: true, message: msg })
+    return undefined
+  })
+  try {
+    await winterLoaded(page)
+    await act(async () => page.button("Start heating")!.click())
+    for (let i = 0; i < 50 && !(page.container.textContent ?? "").includes(msg); i++) {
+      await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+    }
+    const text = page.container.textContent ?? ""
+    assert.ok(text.includes(msg), text)
+    assert.doesNotMatch(text, /Started\. The car accepted it\./)
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("a hold taken on an unsynced clock says it lasts until the clock syncs (Q116)", async () => {
+  const held = { ...WINTER, status: { ...WINTER.status, held: true, heldUntilClockSet: true } }
+  const page = await mount(call => call.path.includes("/api/winter-precondition") ? Response.json(held) : undefined)
+  try {
+    await winterLoaded(page)
+    assert.equal(page.container.querySelector('[data-testid="winter-held"]')?.textContent, " · Stopped until the Pi's clock syncs over the internet")
+  } finally {
+    await page.cleanup()
+  }
+})
+
 test("warm once status says when it is done for today", async () => {
   const once = {
     settings: { ...WINTER.settings, mode: "once", targetF: 60 },
