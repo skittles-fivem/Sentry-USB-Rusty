@@ -2875,6 +2875,1936 @@
    "out": {
     "class": "unknown_verb"
    }
+  },
+  {
+   "name": "sched-add: battery_heat full set",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat without max_minutes (the car finishes by itself)",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat without times, target_dc and start_below_dc",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "enabled": true
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat days 0 refused (1..=127)",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 0,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "days",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat days 0 with one_time refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 0,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": true,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "days",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat days 128 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 128,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "days",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat start 1440 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 1440,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "start",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat start -1 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": -1,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "start",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat times value -1 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": -1
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "times",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat times value as a string refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": "07:00"
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "times",
+    "result": "bad_args",
+    "why": "not_an_integer"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat times key Sat (upper case) refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "Sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "times",
+    "result": "bad_args",
+    "why": "unknown_day"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat times null (as absent)",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": null,
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat times for two set days",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 65,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sun": 480,
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat times with one day not in days refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 64,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sun": 480,
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "times",
+    "result": "bad_args",
+    "why": "not_normalized"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat one_time with times for a day in days",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 64,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": true,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat one_time with times for a day not in days refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 1,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": true,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "times",
+    "result": "bad_args",
+    "why": "not_normalized"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat start_below_dc above target_dc by 1 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 99,
+     "start_below_dc": 100,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "target_dc",
+    "result": "bad_args",
+    "why": "below_start_below"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat start_below_dc without target_dc",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "start_below_dc": 200,
+     "enabled": true
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat max_minutes as a string refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": "30",
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "max_minutes",
+    "result": "bad_args",
+    "why": "not_an_integer"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat one_time as 0 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": 0,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "one_time",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat enabled false (an add is T0)",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": false
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat with item refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true,
+     "item": "bh-1"
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat with a control character in the name refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Mor\u0007ning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "name",
+    "result": "bad_args",
+    "why": "bad_name"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat with a zero-width space in the name refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Mor​ning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "name",
+    "result": "bad_args",
+    "why": "bad_name"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat with a line separator in the name refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Mor ning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "name",
+    "result": "bad_args",
+    "why": "bad_name"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat name of spaces only refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "   ",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "name",
+    "result": "bad_args",
+    "why": "bad_name"
+   }
+  },
+  {
+   "name": "sched-add: battery_heat name with leading and trailing spaces",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": " Morning ",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-add: type missing refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true
+    }
+   },
+   "out": {
+    "field": "type",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "sched-add: type legacy_departure refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "legacy_departure",
+     "enabled": false,
+     "minutes": 420,
+     "precond": "off",
+     "off_peak": "off",
+     "off_peak_end": 360
+    }
+   },
+   "out": {
+    "field": "type",
+    "result": "bad_args",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "sched-add: charge start -1 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": -1,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": 4895168
+    }
+   },
+   "out": {
+    "field": "start",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-add: charge across midnight (end before start)",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 1320,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": 4895168
+    }
+   },
+   "out": {
+    "est_ms": 5000,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": false,
+    "pi_only": false,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "if_asleep"
+   }
+  },
+  {
+   "name": "sched-add: charge with max_minutes refused (battery_heat field)",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": 4895168,
+     "max_minutes": 30
+    }
+   },
+   "out": {
+    "field": "max_minutes",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "sched-add: charge enabled false (an add is T0)",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": false,
+     "lat": 52370216,
+     "lon": 4895168
+    }
+   },
+   "out": {
+    "est_ms": 5000,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": false,
+    "pi_only": false,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "if_asleep"
+   }
+  },
+  {
+   "name": "sched-add: precond precondition_time 1440 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-add",
+    "args": {
+     "base_version": 20,
+     "type": "precond",
+     "days": 62,
+     "precondition_time": 1440,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": 4895168
+    }
+   },
+   "out": {
+    "field": "precondition_time",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "sched-edit: battery_heat full set",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true,
+     "item": "bh-1765380000"
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-edit: battery_heat disabled (T1)",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": false,
+     "item": "bh-1765380000"
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 1,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-edit: battery_heat rename only",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Night",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true,
+     "item": "bh-1765380000"
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-edit: battery_heat without one_time refused (no partial edits)",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true,
+     "item": "bh-1765380000"
+    }
+   },
+   "out": {
+    "field": "one_time",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "sched-edit: battery_heat without enabled refused (no partial edits)",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "item": "bh-1765380000"
+    }
+   },
+   "out": {
+    "field": "enabled",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "sched-edit: battery_heat type charge for a bh- item refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "charge",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true,
+     "item": "bh-1765380000"
+    }
+   },
+   "out": {
+    "field": "type",
+    "result": "bad_args",
+    "why": "does_not_match_item"
+   }
+  },
+  {
+   "name": "sched-edit: charge type battery_heat for a ch- item refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true,
+     "item": "ch-1765300000"
+    }
+   },
+   "out": {
+    "field": "type",
+    "result": "bad_args",
+    "why": "does_not_match_item"
+   }
+  },
+  {
+   "name": "sched-edit: battery_heat non-canonical times refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 300
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true,
+     "item": "bh-1765380000"
+    }
+   },
+   "out": {
+    "field": "times",
+    "result": "bad_args",
+    "why": "not_normalized"
+   }
+  },
+  {
+   "name": "sched-edit: battery_heat id at the u64 maximum",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true,
+     "item": "bh-18446744073709551615"
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-edit: battery_heat id bh-0 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "battery_heat",
+     "name": "Morning",
+     "days": 127,
+     "start": 300,
+     "max_minutes": 30,
+     "one_time": false,
+     "times": {
+      "sat": 420
+     },
+     "target_dc": 100,
+     "start_below_dc": 0,
+     "enabled": true,
+     "item": "bh-0"
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "bad_item_id"
+   }
+  },
+  {
+   "name": "sched-edit: wu with type warmup refused (use warmup-set)",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "item": "wu",
+     "type": "warmup",
+     "on": true,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "use_warmup_set"
+   }
+  },
+  {
+   "name": "sched-edit: charge disabled (T1)",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": false,
+     "lat": 52370216,
+     "lon": 4895168,
+     "item": "ch-1765300000"
+    }
+   },
+   "out": {
+    "est_ms": 5000,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": false,
+    "pi_only": false,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 1,
+    "wake": "if_asleep"
+   }
+  },
+  {
+   "name": "sched-edit: charge without base_version refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "type": "charge",
+     "name": "Home",
+     "days": 62,
+     "start": 120,
+     "end": 360,
+     "one_time": false,
+     "enabled": true,
+     "lat": 52370216,
+     "lon": 4895168,
+     "item": "ch-1765300000"
+    }
+   },
+   "out": {
+    "field": "base_version",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "sched-edit: lc disabled (T1)",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "item": "lc",
+     "type": "legacy_charge",
+     "enabled": false,
+     "minutes": 120
+    }
+   },
+   "out": {
+    "est_ms": 5000,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": false,
+    "pi_only": false,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 1,
+    "wake": "if_asleep"
+   }
+  },
+  {
+   "name": "sched-edit: lc with type legacy_departure refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-edit",
+    "args": {
+     "base_version": 20,
+     "item": "lc",
+     "type": "legacy_departure",
+     "enabled": false,
+     "minutes": 420,
+     "precond": "off",
+     "off_peak": "off",
+     "off_peak_end": 360
+    }
+   },
+   "out": {
+    "field": "type",
+    "result": "bad_args",
+    "why": "does_not_match_item"
+   }
+  },
+  {
+   "name": "sched-delete: bh- at the u64 maximum",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 20,
+     "item": "bh-18446744073709551615"
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 1,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "sched-delete: bh-0 refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 20,
+     "item": "bh-0"
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "bad_item_id"
+   }
+  },
+  {
+   "name": "sched-delete: BH-1 (upper case) refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 20,
+     "item": "BH-1"
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "bad_item_id"
+   }
+  },
+  {
+   "name": "sched-delete: without base_version refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "item": "ch-1765300000"
+    }
+   },
+   "out": {
+    "field": "base_version",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "sched-delete: without item refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 20
+    }
+   },
+   "out": {
+    "field": "item",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "sched-delete: base_version 2^53-1",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 9007199254740991,
+     "item": "ch-1765300000"
+    }
+   },
+   "out": {
+    "est_ms": 5000,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": false,
+    "pi_only": false,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 1,
+    "wake": "if_asleep"
+   }
+  },
+  {
+   "name": "sched-delete: with enabled refused",
+   "op": "args",
+   "in": {
+    "verb": "sched-delete",
+    "args": {
+     "base_version": 20,
+     "item": "ch-1765300000",
+     "enabled": false
+    }
+   },
+   "out": {
+    "field": "enabled",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "warmup-set: the Pi's defaults (on false, T1)",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": false,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 300,
+     "end": 480,
+     "days": 127
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 1,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "warmup-set: warm once with climate",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "once",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "climate",
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "warmup-set: warm once still needs low_dc and high_dc",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "once",
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "low_dc",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "warmup-set: range still needs target_dc",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "target_dc",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "warmup-set: off still needs the full set",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": false,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "how",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "warmup-set: without on refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "warmup-set: on as a string refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": "true",
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "warmup-set: low_dc -289 and high_dc -262 (gap of 27)",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "range",
+     "low_dc": -289,
+     "high_dc": -262,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "warmup-set: high_dc below low_dc refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "range",
+     "low_dc": 100,
+     "high_dc": 50,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "high_dc",
+    "result": "bad_args",
+    "why": "below_plus_27"
+   }
+  },
+  {
+   "name": "warmup-set: start 1440 refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 1440,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "start",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "warmup-set: end missing refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "end",
+    "result": "bad_args",
+    "why": "missing"
+   }
+  },
+  {
+   "name": "warmup-set: days 1",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 1
+    }
+   },
+   "out": {
+    "est_ms": null,
+    "group": "schedules",
+    "opening": false,
+    "park_exempt": true,
+    "pi_only": true,
+    "resend": "safe",
+    "result": "ok",
+    "tier": 0,
+    "wake": "none"
+   }
+  },
+  {
+   "name": "warmup-set: days 128 refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 128
+    }
+   },
+   "out": {
+    "field": "days",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "warmup-set: with type refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127,
+     "type": "warmup"
+    }
+   },
+   "out": {
+    "field": "type",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "warmup-set: with times refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": 20,
+     "on": true,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127,
+     "times": {
+      "sat": 420
+     }
+    }
+   },
+   "out": {
+    "field": "times",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
+  },
+  {
+   "name": "warmup-set: base_version -1 refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-set",
+    "args": {
+     "base_version": -1,
+     "on": true,
+     "mode": "range",
+     "low_dc": 44,
+     "high_dc": 211,
+     "target_dc": 156,
+     "how": "manual",
+     "start": 240,
+     "end": 420,
+     "days": 127
+    }
+   },
+   "out": {
+    "field": "base_version",
+    "result": "bad_args",
+    "why": "out_of_range"
+   }
+  },
+  {
+   "name": "warmup-test-start: with on refused",
+   "op": "args",
+   "in": {
+    "verb": "warmup-test-start",
+    "args": {
+     "on": true
+    }
+   },
+   "out": {
+    "field": "on",
+    "result": "bad_args",
+    "why": "unknown_field"
+   }
   }
  ]
 }

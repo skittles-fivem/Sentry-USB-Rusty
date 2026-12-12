@@ -74,7 +74,15 @@ apt-get remove -y --purge triggerhappy logrotate dphys-swapfile
 apt-get -y autoremove --purge
 # Replace log management with busybox (use logread if needed)
 log_progress "Installing ntp and busybox-syslogd..."
-apt-get -y install ntp busybox-syslogd; dpkg --purge rsyslog
+apt-get -y install busybox-syslogd; dpkg --purge rsyslog
+# Something must keep the clock synced: Sentry Mate car control refuses
+# commands until it is (contract D.4, Q61). Debian 12 has ntp (ntpsec), which
+# replaces systemd-timesyncd. Debian 13 has no package called ntp, so there
+# systemd-timesyncd, which ships with Raspberry Pi OS, stays and is kept on.
+if ! apt-get -y install ntp
+then
+  systemctl enable systemd-timesyncd.service || true
+fi
 
 log_progress "Configuring system..."
 
@@ -453,6 +461,15 @@ if ! grep -w -q "/var/lib/systemd/rfkill" /etc/fstab
 then
   mkdir -p /var/lib/systemd/rfkill
   echo "tmpfs /var/lib/systemd/rfkill tmpfs nodev,nosuid 0 0" >> /etc/fstab
+fi
+
+# systemd-timesyncd's state folder (where the release has no ntp, Q61):
+# systemd sets it up for the service at each start, which fails on a
+# read-only root and leaves the clock unsynced.
+if ! grep -w -q "/var/lib/systemd/timesync" /etc/fstab
+then
+  mkdir -p /var/lib/systemd/timesync
+  echo "tmpfs /var/lib/systemd/timesync tmpfs nodev,nosuid 0 0" >> /etc/fstab
 fi
 
 # work around 'mount' warning that's printed when /etc/fstab is

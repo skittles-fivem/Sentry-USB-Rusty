@@ -139,6 +139,10 @@ pub(crate) struct Service {
     /// Tests: queued Pi-only edits wait until the test runs the applier.
     #[cfg(test)]
     pub(crate) hold_applier: std::sync::atomic::AtomicBool,
+    /// Tests: appliers running now (an edit's final is published after the
+    /// queue already reads empty, so settling waits for these too).
+    #[cfg(test)]
+    applying: std::sync::atomic::AtomicUsize,
 }
 
 /// When `sched` was last published, and what is owed (P4.6).
@@ -293,6 +297,8 @@ impl Service {
             fake_warm,
             #[cfg(test)]
             hold_applier: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            applying: std::sync::atomic::AtomicUsize::new(0),
         };
         svc.dispatch(outs);
         (svc, rx)
@@ -676,7 +682,7 @@ impl Service {
 
     #[cfg(test)]
     pub(crate) fn sched_queue_len(&self) -> usize {
-        self.with_core(|c, _| Ok(c.sched_queue_len())).unwrap_or(0)
+        self.with_core(|c, _| Ok(c.sched_queue_len())).unwrap_or(0) + self.applying.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     // ------------------------------------------------------------ schedules (piece 4)
@@ -688,11 +694,21 @@ impl Service {
         if self.hold_applier.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        #[cfg(test)]
+        self.applying.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match (self.me.get().copied(), tokio::runtime::Handle::try_current()) {
             (Some(me), Ok(h)) => {
-                h.spawn_blocking(move || me.apply_queue());
+                h.spawn_blocking(move || {
+                    me.apply_queue();
+                    #[cfg(test)]
+                    me.applying.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
             }
-            _ => self.apply_queue(),
+            _ => {
+                self.apply_queue();
+                #[cfg(test)]
+                self.applying.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
         }
     }
 

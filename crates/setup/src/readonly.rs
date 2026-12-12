@@ -88,7 +88,17 @@ pub async fn make_readonly(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
     let _ = sentryusb_shell::run_with_timeout(
         Duration::from_secs(180),
         "bash",
-        &["-c", "apt-get -y install ntp busybox-syslogd; dpkg --purge rsyslog"],
+        &["-c", "apt-get -y install busybox-syslogd; dpkg --purge rsyslog"],
+    ).await;
+    // Something must keep the clock synced: Sentry Mate car control refuses
+    // commands until it is (contract D.4, Q61). Debian 12 has `ntp` (ntpsec),
+    // which replaces systemd-timesyncd. Debian 13 has no package called
+    // `ntp` (installing it together with busybox-syslogd used to fail both),
+    // so there systemd-timesyncd, which ships with Raspberry Pi OS, stays on.
+    let _ = sentryusb_shell::run_with_timeout(
+        Duration::from_secs(180),
+        "bash",
+        &["-c", NTP_INSTALL_SCRIPT],
     ).await;
 
     emitter.progress("Configuring system...");
@@ -536,6 +546,10 @@ fn remove_unused_swap_file_in(swap_file: &Path, proc_swaps: &Path, sys_block: &P
 /// uses the same number.
 pub const MUTABLE_FULL_CHECK_EVERY: &str = "10";
 
+/// Installs ntp where the release has it, else keeps systemd-timesyncd on.
+const NTP_INSTALL_SCRIPT: &str =
+    "apt-get -y install ntp || systemctl enable systemd-timesyncd.service || true";
+
 const UNUSED_BOOT_SERVICES: &[&str] = &["systemd-binfmt.service", "rpi-eeprom-update.service"];
 
 /// Turns off the stock boot services a Sentry USB has no use for. Returns
@@ -825,6 +839,13 @@ fn update_fstab() -> Result<()> {
             "/var/lib/systemd/rfkill",
             "tmpfs /var/lib/systemd/rfkill tmpfs nodev,nosuid 0 0",
         ),
+        // systemd-timesyncd's state folder (where the release has no `ntp`,
+        // Q61): systemd sets it up for the service at each start, which
+        // fails on a read-only root and leaves the clock unsynced.
+        (
+            "/var/lib/systemd/timesync",
+            "tmpfs /var/lib/systemd/timesync tmpfs nodev,nosuid 0 0",
+        ),
     ];
 
     for (mp, entry) in tmpfs_entries {
@@ -1062,6 +1083,15 @@ exec /usr/sbin/rfkill unblock wifi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_ntp_package_keeps_timesyncd_on() {
+        // Debian 13 has no `ntp`: the clock must still be kept synced (Q61),
+        // and the failed install must not take busybox-syslogd with it.
+        assert!(NTP_INSTALL_SCRIPT.starts_with("apt-get -y install ntp ||"));
+        assert!(NTP_INSTALL_SCRIPT.contains("systemctl enable systemd-timesyncd.service"));
+        assert!(!NTP_INSTALL_SCRIPT.contains("busybox"));
+    }
 
     #[test]
     fn swap_is_turned_off_only_where_rpi_swap_is_installed() {

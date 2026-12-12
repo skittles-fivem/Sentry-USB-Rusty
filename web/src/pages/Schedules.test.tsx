@@ -205,6 +205,29 @@ test("warm once hides the range fields, shows the target and sends mode and targ
   }
 })
 
+test("after Test now the car's battery preconditioning status shows with its time", async () => {
+  let started = false
+  const heating = { ...WINTER, status: { ...WINTER.status, state: "heating", heating: true, heatingMethod: "manual", manualPreconStatus: "Heating", manualPreconStatusAt: 1700000000 } }
+  const page = await mount(call => {
+    if (call.path === "/api/winter-precondition/test") { started = true; return Response.json({ ok: true, verb: "manual-precondition-start", message: "sent" }) }
+    if (call.path.includes("/api/winter-precondition") && started) return Response.json(heating)
+    return undefined
+  })
+  try {
+    await winterLoaded(page)
+    assert.doesNotMatch(page.container.textContent ?? "", /Battery preconditioning/)
+    await act(async () => page.button("Start heating")!.click())
+    for (let i = 0; i < 50 && !/Battery preconditioning/.test(page.container.textContent ?? ""); i++) {
+      await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+    }
+    const text = page.container.textContent ?? ""
+    assert.match(text, /Started\. The car accepted it\./)
+    assert.match(text, /Battery preconditioningHeating the battery · \d/)
+  } finally {
+    await page.cleanup()
+  }
+})
+
 test("warm once status says when it is done for today", async () => {
   const once = {
     settings: { ...WINTER.settings, mode: "once", targetF: 60 },

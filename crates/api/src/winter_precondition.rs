@@ -1495,10 +1495,13 @@ struct Runtime {
     last_error: Option<String>,
     /// When the last command failed (monotonic), if the last command failed.
     failed_at: Option<u64>,
+    /// When (unix s) the car last accepted a manual start
+    /// (`note_heat_start`); None once a Climate or Max start was accepted.
+    manual_start_at: Option<i64>,
     /// The car's manual battery preconditioning status (`Idle`, `Heating`,
-    /// `KeepHot`) as read right AFTER the car accepted the last manual
-    /// start, and when. Cleared when that read didn't come back, so an old
-    /// value is never shown for a newer start.
+    /// `KeepHot`) from the first telemetry read made after that start, and
+    /// later ones, and when it was read. Cleared by every accepted start, so
+    /// an old value is never shown for a newer start.
     manual_precon_status: Option<String>,
     manual_precon_status_at: Option<i64>,
     /// A start in this window occurrence was refused by the E.2 gate: the
@@ -1682,15 +1685,43 @@ fn reconfigure(settings: Settings) {
     shared.wake.notify_one();
 }
 
-/// The `manual_precon_status=<token>` line the manual start prints, when the
-/// car reported one. Only the known tokens are accepted.
-fn manual_precon_status(stdout: &str) -> Option<&'static str> {
-    stdout.lines().find_map(|l| match l.trim().strip_prefix("manual_precon_status=")? {
-        "Idle" => Some("Idle"),
-        "Heating" => Some("Heating"),
-        "KeepHot" => Some("KeepHot"),
-        _ => None,
-    })
+/// After a heating start the car accepted (the warm-up's, its Test now,
+/// Sentry Mate's `warmup-test-start` or a battery heat schedule's). A manual
+/// start makes the page show the car's preconditioning status from the next
+/// telemetry read; any other start hides it. No read is made for it here.
+pub(crate) fn note_heat_start(manual: bool) {
+    set_heat_start(&mut lock(runtime()), manual, unix_now());
+}
+
+fn set_heat_start(rt: &mut Runtime, manual: bool, now_unix: i64) {
+    rt.manual_start_at = manual.then_some(now_unix);
+    rt.manual_precon_status = None;
+    rt.manual_precon_status_at = None;
+}
+
+/// A reading of the status from the telemetry daemon's gate file (reads it
+/// makes anyway, only while the car is awake). Shown only after a manual
+/// start, when read at or after that start and newer than the one shown.
+fn refresh_manual_precon_status(rt: &mut Runtime, gate: &str) {
+    let Some(start) = rt.manual_start_at else { return };
+    let value = |key: &str| gate.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='));
+    let status = match value("manual_precon_status") {
+        Some("Idle") => "Idle",
+        Some("Heating") => "Heating",
+        Some("KeepHot") => "KeepHot",
+        _ => return,
+    };
+    let (Some(updated), Some(age)) = (
+        value("updated").and_then(|v| v.parse::<i64>().ok()),
+        value("manual_precon_status_age_s").and_then(|v| v.parse::<i64>().ok()),
+    ) else {
+        return;
+    };
+    let read_at = updated.saturating_sub(age);
+    if read_at >= start && rt.manual_precon_status_at.is_none_or(|at| read_at > at) {
+        rt.manual_precon_status = Some(status.to_string());
+        rt.manual_precon_status_at = Some(read_at);
+    }
 }
 
 /// Why a start was not sent (`carlink::heat`).
@@ -1950,6 +1981,9 @@ async fn tick(shared: &Shared) {
         rt.plugged_in_source = car.plug_source.filter(|_| rt.plugged_in.is_some());
         rt.gear = car.gear;
         rt.state = Some(state);
+        if let Some(g) = gate.as_deref() {
+            refresh_manual_precon_status(&mut rt, g);
+        }
         if rt.gate_refused.is_some() && rt.gate_refused != occurrence {
             rt.gate_refused = None;
         }
@@ -2065,10 +2099,6 @@ async fn tick(shared: &Shared) {
         Ok(_) => Outcome::Ok,
         Err((outcome, _)) => *outcome,
     };
-    if let (Action::Start(Method::Manual), Ok(stdout)) = (action, &result) {
-        rt.manual_precon_status = manual_precon_status(stdout).map(str::to_string);
-        rt.manual_precon_status_at = rt.manual_precon_status.as_ref().map(|_| unix_now());
-    }
     record(&mut rt.control, action, outcome, now, once_occurrence);
     publish_manual_hold(&rt.control);
     rt.last_action = Some(match &result {
@@ -2337,7 +2367,8 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
         "lastActionAt": rt.last_action_at,
         "lastError": rt.last_error,
         // Car-reported manual battery preconditioning status (Idle /
-        // Heating / KeepHot), read before the last manual start.
+        // Heating / KeepHot) from telemetry reads after the last manual
+        // start, and when it was read (unix s).
         "manualPreconStatus": rt.manual_precon_status,
         "manualPreconStatusAt": rt.manual_precon_status_at,
     })
@@ -3406,20 +3437,40 @@ mod tests {
     }
 
     #[test]
-    fn the_manual_precon_status_line_is_parsed_and_shown() {
-        assert_eq!(manual_precon_status("manual_precon_status=Heating\n"), Some("Heating"));
-        assert_eq!(manual_precon_status("noise\nmanual_precon_status=KeepHot"), Some("KeepHot"));
-        assert_eq!(manual_precon_status("manual_precon_status=Idle"), Some("Idle"));
-        assert_eq!(manual_precon_status("manual_precon_status=<b>"), None);
-        assert_eq!(manual_precon_status(""), None);
-        let rt = Runtime {
-            manual_precon_status: Some("Heating".into()),
-            manual_precon_status_at: Some(1234),
-            ..Runtime::default()
-        };
+    fn the_manual_precon_status_after_a_start_is_shown_and_refreshed_by_later_reads() {
+        let mut rt = Runtime::default();
+        let gate = |status: &str, updated: i64, age: i64| format!("charging_state=Charging\nmanual_precon_status={status}\nmanual_precon_status_age_s={age}\nupdated={updated}\n");
+        let shown = |rt: &Runtime| (rt.manual_precon_status.clone(), rt.manual_precon_status_at);
+        // A reading before any start shows nothing.
+        refresh_manual_precon_status(&mut rt, &gate("Heating", 2000, 0));
+        assert_eq!(shown(&rt), (None, None));
+        // A manual start at 1234: nothing yet; a reading from before it is ignored.
+        set_heat_start(&mut rt, true, 1234);
+        refresh_manual_precon_status(&mut rt, &gate("Idle", 1300, 100));
+        assert_eq!(shown(&rt), (None, None));
+        // The first reading after it shows, even when that read failed on the start's side.
+        refresh_manual_precon_status(&mut rt, &gate("Heating", 1240, 2));
         let body = status_body(&Settings::default(), &rt, 0, at(1, 6, 0));
         assert_eq!(body["manualPreconStatus"], "Heating");
-        assert_eq!(body["manualPreconStatusAt"], 1234);
+        assert_eq!(body["manualPreconStatusAt"], 1238);
+        // An older, unknown or undated reading changes nothing; a newer one replaces it.
+        refresh_manual_precon_status(&mut rt, &gate("Idle", 1237, 0));
+        refresh_manual_precon_status(&mut rt, &gate("<b>", 2000, 0));
+        refresh_manual_precon_status(&mut rt, "manual_precon_status=Idle\nupdated=2000\n");
+        assert_eq!(shown(&rt), (Some("Heating".into()), Some(1238)));
+        refresh_manual_precon_status(&mut rt, &gate("KeepHot", 2000, 60));
+        assert_eq!(shown(&rt), (Some("KeepHot".into()), Some(1940)));
+        // A newer manual start clears it until a reading after that start.
+        set_heat_start(&mut rt, true, 3000);
+        assert_eq!(shown(&rt), (None, None));
+        refresh_manual_precon_status(&mut rt, &gate("KeepHot", 2000, 60));
+        assert_eq!(shown(&rt), (None, None));
+        // A Climate or Max start hides it, and later readings stay hidden.
+        refresh_manual_precon_status(&mut rt, &gate("Heating", 3010, 0));
+        assert_eq!(shown(&rt), (Some("Heating".into()), Some(3010)));
+        set_heat_start(&mut rt, false, 4000);
+        refresh_manual_precon_status(&mut rt, &gate("Heating", 4010, 0));
+        assert_eq!(shown(&rt), (None, None));
         let body = status_body(&Settings::default(), &Runtime::default(), 0, at(1, 6, 0));
         assert_eq!(body["manualPreconStatus"], serde_json::Value::Null);
     }

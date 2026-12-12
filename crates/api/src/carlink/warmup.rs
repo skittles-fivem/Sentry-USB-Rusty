@@ -127,6 +127,11 @@ impl WarmupCtl for ProdWarm {
         }
     }
     fn test_started(&self, id: Ulid, how: How, joined: bool) {
+        if !joined {
+            // The car accepted this job's own start: the page's
+            // preconditioning status follows from the next telemetry read.
+            crate::winter_precondition::note_heat_start(how == How::Manual);
+        }
         crate::winter_precondition::test_started(crate::winter_precondition::TestFrom::Sm(id), method(how), joined);
     }
     fn plan_test_stop(&self) -> StopPlan {

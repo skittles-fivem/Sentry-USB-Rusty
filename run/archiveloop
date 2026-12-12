@@ -5055,6 +5055,11 @@ function set_system_clock () {
 # ahead of the clock (a corrupt file mustn't send the clock into the future).
 function restore_clock_from_checkpoint () {
   [ "${RTC_BATTERY_ENABLED:-false}" != "true" ] || return 0
+  # A clock NTP already disciplines is right, and stepping it would make car
+  # control refuse commands until NTP catches up (contract D.4, Q61). This
+  # matters when archiveloop restarts while the Pi runs, with a snapshot
+  # stamped while the clock was ahead.
+  [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ] || return 0
   local floor=0 v now
   v=$(cat "$CLOCK_CHECKPOINT_FILE" 2>/dev/null || true)
   [[ "$v" =~ ^[0-9]+$ ]] && floor=$v

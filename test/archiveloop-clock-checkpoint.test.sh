@@ -69,6 +69,7 @@ save_clock_checkpoint
 # --- restore at startup ------------------------------------------------------
 set_to=""
 set_system_clock() { set_to=$1; }
+timedatectl() { echo no; }
 now=$(date -u +%s)
 # Behind the checkpoint by a day: moved forward to it, and logged.
 echo $((now + 86400 + 3600)) > "$CLOCK_CHECKPOINT_FILE"; : > "$SNAPSHOT_LOG"; logs=""
@@ -97,6 +98,15 @@ restore_clock_from_checkpoint
 set_to=""; echo $((now + 86400)) > "$CLOCK_CHECKPOINT_FILE"
 RTC_BATTERY_ENABLED=true restore_clock_from_checkpoint
 [ -z "$set_to" ] || fail "moved the clock despite a battery-backed RTC"
+# NTP-synced clock (archiveloop restarted while running): never stepped, even
+# with a checkpoint ahead of it (car control, contract D.4 and Q61).
+set_to=""; echo $((now + 86400)) > "$CLOCK_CHECKPOINT_FILE"
+timedatectl() { echo yes; }
+restore_clock_from_checkpoint
+[ -z "$set_to" ] || fail "stepped an NTP-synced clock"
+timedatectl() { echo no; }
+restore_clock_from_checkpoint
+[ -n "$set_to" ] || fail "an unsynced clock behind the checkpoint was not moved"
 # Runs before archiveloop's first log line.
 restore_line=$(grep -n '^restore_clock_from_checkpoint' "$script" | cut -d: -f1)
 start_line=$(grep -n '^log "Starting archiveloop' "$script" | cut -d: -f1)

@@ -222,12 +222,16 @@ async fn after_send() {
     let _ = sentryusb_shell::run("systemctl", &["kill", "-s", "SIGUSR1", "sentryusb-telemetry"]).await;
 }
 
-/// Start heating with `how` for `key` (production context).
+/// Start heating with `how` for `key` (production context). After a start
+/// the car accepted, the warm-up page is told (a manual start shows the
+/// car's preconditioning status from the telemetry read `after_send` asks
+/// for: no extra read here).
 pub(crate) async fn start(how: How, key: HeatKey) -> StartOutcome {
     let g = global();
     let ble = ble();
     let r = start_with(&Ctx { port: &g.port, env: &g.env, ble: &ble, limiter: &g.limiter }, how, key).await;
     if matches!(r, StartOutcome::Sent(Outcome::Ok, _)) {
+        crate::winter_precondition::note_heat_start(how == How::Manual);
         after_send().await;
     }
     r
@@ -706,6 +710,21 @@ mod tests {
             assert_eq!(t.stop(how).await, StopOutcome::NothingToStop);
             assert_eq!(t.wakes(), 0);
             assert!(t.sent().is_empty());
+        }
+    }
+
+    /// The warm-up page's preconditioning status comes from the telemetry
+    /// read after a start, never from an extra read here: nothing is read
+    /// after the send, whatever the method.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_reads_nothing_after_the_send() {
+        for how in [How::Manual, How::Climate, How::Max] {
+            let t = super::tests::t();
+            assert_eq!(start_with(&t.ctx(), how, W).await, StartOutcome::Sent(Outcome::Ok, None));
+            let ops: Vec<_> = t.car.events().iter().map(|e| e.op).collect();
+            let send = ops.iter().position(|o| *o == "send").unwrap();
+            assert!(!ops[send + 1..].contains(&"read"), "{how:?}: {ops:?}");
+            assert_eq!(t.wakes(), 0);
         }
     }
 

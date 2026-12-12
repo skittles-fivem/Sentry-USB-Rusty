@@ -845,6 +845,448 @@
     "result": "refused",
     "code": "too_deep"
    }
+  },
+  {
+   "name": "status warmup: absent (sharing off)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\"}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: off with how refused (how only while heating)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"off\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "only_while_heating"
+   }
+  },
+  {
+   "name": "status warmup: not_configured with how refused (how only while heating)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"not_configured\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "only_while_heating"
+   }
+  },
+  {
+   "name": "status warmup: no_data with how refused (how only while heating)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"no_data\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "only_while_heating"
+   }
+  },
+  {
+   "name": "status warmup: unplugged with how refused (how only while heating)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"unplugged\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "only_while_heating"
+   }
+  },
+  {
+   "name": "status warmup: not_in_park with how refused (how only while heating)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"not_in_park\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "only_while_heating"
+   }
+  },
+  {
+   "name": "status warmup: outside_window with how refused (how only while heating)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"outside_window\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "only_while_heating"
+   }
+  },
+  {
+   "name": "status warmup: done with how refused (how only while heating)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"done\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "only_while_heating"
+   }
+  },
+  {
+   "name": "status warmup: error with how refused (how only while heating)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"error\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "only_while_heating"
+   }
+  },
+  {
+   "name": "status warmup: heating with how climate",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"climate\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: heating with how manual and test true",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":true}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: heating with how null refused (null is absent)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":null,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "missing_while_heating"
+   }
+  },
+  {
+   "name": "status warmup: waiting with how null (null is absent)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":null,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: heating with how Manual (upper case) refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"Manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"heating\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.how",
+    "result": "refused",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "status warmup: state Heating (upper case) refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"how\":\"manual\",\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"Heating\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.state",
+    "result": "refused",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "status warmup: state battery_heat refused (never a battery-heat run)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"battery_heat\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.state",
+    "result": "refused",
+    "why": "not_in_list"
+   }
+  },
+  {
+   "name": "status warmup: error without msg",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"error\",\"test\":false}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: error with a msg",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"msg\":\"The car refused: is_charging\",\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"error\",\"test\":false}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: error with msg as a number refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"msg\":5,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"error\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.msg",
+    "result": "refused",
+    "why": "not_a_string"
+   }
+  },
+  {
+   "name": "status warmup: done with a msg refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"msg\":\"Reached the target\",\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"done\",\"test\":false}}"
+   },
+   "out": {
+    "field": "warmup.msg",
+    "result": "refused",
+    "why": "only_on_error"
+   }
+  },
+  {
+   "name": "status warmup: test true while waiting (a test between heats)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":true}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: without state refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"test\":false}}"
+   },
+   "out": {
+    "field": "state",
+    "result": "refused",
+    "why": "missing_or_not_a_string"
+   }
+  },
+  {
+   "name": "status warmup: without test refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\"}}"
+   },
+   "out": {
+    "field": "test",
+    "result": "refused",
+    "why": "missing_or_not_a_bool"
+   }
+  },
+  {
+   "name": "status warmup: without in_window refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "field": "in_window",
+    "result": "refused",
+    "why": "missing_or_not_a_bool"
+   }
+  },
+  {
+   "name": "status warmup: without since_ms refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "field": "since_ms",
+    "result": "refused",
+    "why": "missing_or_not_a_non_negative_integer"
+   }
+  },
+  {
+   "name": "status warmup: without age_ms",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: without plugged_in",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: plugged_in null (unknown)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":null,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: plugged_in as a string refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":\"yes\",\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "field": "plugged_in",
+    "result": "refused",
+    "why": "not_a_bool"
+   }
+  },
+  {
+   "name": "status warmup: pack temperatures null (unknown)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":null,\"pack_min_dc\":null,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: pack temperatures absent",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: pack_min_dc as a string refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":\"-82\",\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "field": "pack_min_dc",
+    "result": "refused",
+    "why": "not_an_integer"
+   }
+  },
+  {
+   "name": "status warmup: age_ms -1 refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":-1,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "field": "age_ms",
+    "result": "refused",
+    "why": "not_a_non_negative_integer"
+   }
+  },
+  {
+   "name": "status warmup: in_window as a string refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":\"yes\",\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false}}"
+   },
+   "out": {
+    "field": "in_window",
+    "result": "refused",
+    "why": "missing_or_not_a_bool"
+   }
+  },
+  {
+   "name": "status warmup: an unknown key in warmup (ignored)",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":{\"age_ms\":12000,\"in_window\":true,\"pack_max_dc\":-40,\"pack_min_dc\":-82,\"plugged_in\":true,\"since_ms\":1765389000000,\"state\":\"waiting\",\"test\":false,\"zz_new\":1}}"
+   },
+   "out": {
+    "result": "ok"
+   }
+  },
+  {
+   "name": "status warmup: warmup as an array refused",
+   "op": "schema",
+   "in": {
+    "t": "status",
+    "payload": "{\"access_used_hour\":0,\"allow\":[\"charging\",\"comfort\",\"security\",\"schedules\"],\"ble\":\"connected\",\"car\":\"c1\",\"car_code_required\":false,\"car_code_slots\":2,\"clock_synced\":true,\"conn\":\"AAECAwQFBgcICQoL\",\"control_on\":true,\"last_seq\":1043,\"log_n\":5512,\"n\":88,\"pi_kid\":\"24f6ed6acbfe1009\",\"pi_ms\":1765390000000,\"prev_conn\":\"DA0ODxAREhMUFRYX\",\"rssi\":-58,\"sched_ver\":412,\"session\":{\"infotainment\":false,\"vcsec\":true},\"sm_kid\":\"56475aa75463474c\",\"v\":1,\"vehicle\":{\"asleep\":false,\"bcs\":{\"age_ms\":4000,\"charge_port_open\":false,\"doors_open\":0,\"frunk_open\":false,\"locked\":true,\"trunk_open\":false},\"gear\":\"P\",\"gear_age_ms\":42000,\"user_present\":false},\"verbs\":[\"wake\",\"lock\",\"warmup-test-start\",\"warmup-test-stop\"],\"version\":\"1.4.0\",\"vin_h\":\"79f68468e28241b9\",\"warmup\":[\"waiting\"]}"
+   },
+   "out": {
+    "field": "warmup",
+    "result": "refused",
+    "why": "not_an_object"
+   }
   }
  ]
 }

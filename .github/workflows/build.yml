@@ -422,6 +422,11 @@ jobs:
           bash test/snapshot-toc-recovery.test.sh
       - name: Run tests
         run: cargo test --workspace --locked
+      - name: Compare carlink vectors with Sentry Mate
+        # Fetches the commit in crates/carlink/vectors/SOURCE from the public
+        # Sentry Mate repository (no token) and fails on any difference (Q99).
+        # crates/carlink/tests/vectors.sha256 stays the offline check (cargo test).
+        run: bash tools/check-carlink-vectors.sh
       - name: Run installer safety regressions
         run: |
           python3 test/xfs-repair-tool.test.py

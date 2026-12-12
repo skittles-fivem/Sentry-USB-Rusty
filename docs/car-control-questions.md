@@ -779,8 +779,21 @@ precondition schedules), `crates/tesla_ble/src/actions.rs` (wake rules).
   whenever a time server answers, so the Pi can count as not synced for minutes of every hour.
 - **What the Pi does (conservative):** uses exactly systemd's rule (call worked, maximum error < 16 s), read for
   every envelope and every status, and refuses `clock_unsynced` whenever it fails; the local page says the clock
-  was just set and waits for NTP. Not changed here: the archive loop's hourly step (a separate fix should skip
-  `ntpdig -S` while `ntpd` runs, or slew instead).
+  was just set and waits for NTP. **Fixed in this build:** nothing Sentry USB runs steps a synced clock any more
+  (the NTP daemon itself may still step after a large offset, see below). The
+  archive loop's `set_time` (at boot, after each archive and hourly) and its startup `restore_clock_from_checkpoint`
+  skip while `timedatectl show -p NTPSynchronized` says `yes` (tests `test/archiveloop-set-time.test.sh`,
+  `test/archiveloop-clock-checkpoint.test.sh`); the telemetry service's clock-from-car correction
+  (`tesla_telemetry/src/clock_sync.rs`) checks the same `adjtimex` rule. What remains steps only an unsynced clock:
+  fake-hwclock and the Pi 5 RTC unit at boot (and fake-hwclock never moves the clock back). The NTP daemon itself
+  steps only after a large offset, which is rare. A daemon always runs: on Debian 12 setup installs `ntp` (ntpsec,
+  which replaces systemd-timesyncd); Debian 13 has no `ntp` package, and installing it together with
+  busybox-syslogd used to fail both, so setup now installs them apart and keeps systemd-timesyncd (shipped with
+  Raspberry Pi OS) enabled when `ntp` is missing, with its state folder `/var/lib/systemd/timesync` on a tmpfs like
+  `/var/lib/ntp`, so it can start on the read-only root. Both set the kernel's maximum error on each update, so the
+  `adjtimex` rule reads synced while a time server is reachable. Not yet checked on a Debian 13 Pi after the root
+  goes read-only (`systemctl status systemd-timesyncd`, `timedatectl`); a unit set up before this build without
+  busybox-syslogd needs setup run again.
 - **Proposal:** D.4: name the rule ("the kernel's maximum error is below 16 s, as `timedatectl` reports") and say
   whether a short loss after a step is expected.
 
@@ -1217,18 +1230,21 @@ Entries Q91 to Q98 come from the review of piece 3.
 
 - **Section:** I.8, B.1a "Vector files", `vectors/README.md` ("the Pi's CI fails when a copied file differs from
   that commit"), answer Q1.
-- **Issue:** the Sentry Mate repository is private and the Pi's CI has no credentials for it, so CI cannot fetch the
-  commit named in `vectors/SOURCE` and compare. A check made only against files in the Pi repo proves the files were
+- **Issue:** the Sentry Mate repository was private (it is public now) and the Pi's CI has no credentials for it, so
+  CI could not fetch the commit named in `vectors/SOURCE` and compare. A check made only against files in the Pi repo proves the files were
   not edited after the copy, not that the copy was right.
-- **What the Pi does:** a committed manifest outside the copied folder (`crates/carlink/tests/vectors.sha256`: the
-  `SOURCE` commit, then the SHA-256 of `README.md` and of each of the 10 `.json` files) and a test that fails when
-  `SOURCE` differs from the manifest's commit, when a hash differs, or when a file is added to or missing from the
-  folder (`SOURCE` and `pi-extra/` excepted). The manifest is written only by an ignored test run while re-copying,
-  so a hand edit of a vector file fails CI.
-- **Proposal:** Sentry Mate publishes the same list as a copied file, `vectors/SHA256SUMS` (written by its
-  regenerate step, `sha256sum` format, every file but itself, `SOURCE` and `pi-extra/`), so the Pi checks against
-  Sentry Mate's own hashes instead of hashes it computed itself. Until then the Pi's manifest for
-  `f2ad7d84729e936c21b9257deb70628d840d5ca1` is the record; Sentry Mate is asked to confirm these hashes once.
+- **What the Pi does:** two checks. **Online (now that the Sentry Mate repository is public):**
+  `tools/check-carlink-vectors.sh` fetches the commit in `vectors/SOURCE` from
+  `https://github.com/skittles-fivem/Sentry-Mate.git` with no credentials (`git fetch --depth 1`) and compares the
+  folder file by file (`diff -r`, `SOURCE` and `pi-extra/` excepted on the Pi's side, `pi-extra/` on Sentry Mate's);
+  any difference, missing file or extra file fails. CI runs it in the Test job after `cargo test`; it also takes a
+  local Sentry Mate checkout as its argument. **Offline:** a committed manifest outside the copied folder
+  (`crates/carlink/tests/vectors.sha256`: the `SOURCE` commit, then the SHA-256 of `README.md` and of each of the 10
+  `.json` files) and a test that fails when `SOURCE` differs from the manifest's commit, when a hash differs, or when
+  a file is added to or missing from the folder (`SOURCE` and `pi-extra/` excepted). The manifest is written only by
+  an ignored test run while re-copying, so a hand edit of a vector file fails CI.
+- **Proposal:** settled by the direct comparison above, as `vectors/README.md` asks; nothing is needed from Sentry
+  Mate. (A `vectors/SHA256SUMS` from Sentry Mate is no longer needed.)
 
 ## Q100. `registry.json` `verb` keys that only describe Sentry Mate
 
@@ -1246,13 +1262,14 @@ Entries Q91 to Q98 come from the review of piece 3.
 ## Q101. Copying the Pi's `pi-extra/` cases into Sentry Mate
 
 - **Section:** I.8, `vectors/pi-extra/README.md`, answer Q1.
-- **Issue:** the Pi's own cases now sit in `crates/carlink/vectors/pi-extra/` in the shared case format (727 cases in
+- **Issue:** the Pi's own cases now sit in `crates/carlink/vectors/pi-extra/` in the shared case format (1,001 cases in
   `registry.json`, `park.json`, `sched.json`, `encoding.json`, `hash.json`, `fp.json` and `log.json`, rewritten from
   the Pi's v1.1 stand-ins for v1.2 and with every case that repeats a shared case dropped). Each `out` carries the
   informative keys as well (`field`/`why`, `message`), since Sentry Mate's `pi_extra_vectors_pass` compares whole
-  objects; the Pi compares these files exactly too. All 727 pass on the Pi, and they were also run unchanged on a
-  scratch copy of Sentry Mate's crate at `f2ad7d84729e936c21b9257deb70628d840d5ca1`, where its
-  `pi_extra_vectors_pass` passes.
+  objects; the Pi compares these files exactly too. 727 came from the stand-ins; 274 more cover the S verbs, the
+  `sched` message and the status `warmup` block. All 1,001 pass on the Pi, and they were also run unchanged on a
+  scratch copy of Sentry Mate's crate at `f2ad7d84729e936c21b9257deb70628d840d5ca1`, where every `out` matches,
+  the informative `field`/`why` words included.
 - **What the Pi does:** keeps them outside the copy check and runs them in `pi_extra_vectors_pass`. Where a case's
   `out` differs from what Sentry Mate computes, the Pi changes nothing until the difference is answered here.
 - **Proposal:** once the Pi commit that adds them lands, Sentry Mate opens the PR that copies `pi-extra/*.json` (and

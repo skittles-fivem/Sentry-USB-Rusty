@@ -15,14 +15,14 @@ beyond the `fresh` op) stay in the Pi repo's own tests, not here.
 
 The Pi's own cases from its v1.1 stand-in vectors, rewritten into this format for v1.2. Every case uses the
 fixture keys and VIN of `..` where a key or VIN is involved. Cases that duplicate a case in `..` (the same op and the
-same `in`) were dropped. 727 cases in all:
+same `in`) were dropped. 1,001 cases in all (727 from the stand-ins, 274 added for the S verbs and the `sched` message):
 
 | File | Cases | Ops | What it adds |
 |---|---|---|---|
-| `registry.json` | 162 | `args`, `name` | E.3/S.3 validator edges per verb (ranges, enums, unknown keys, wrong types, door names, `key-add` with `form`, names of 40/41), and the blocked, reserved (`nearby-chargers` included) and unknown names. |
-| `park.json` | 125 | `park`, `fresh` | The Park gate for each gear, speed, occupancy and failed read, across the verb classes (VCSEC, infotainment, media, `sentry-off`, the Pi-only S cases); `remote-start`'s lock/occupancy table; the Pi's read timings as `fresh` cases. |
-| `sched.json` | 329 | `days_active`, `days_to_protocol`, `f_from_dc`, `dc_from_f`, `micro_degrees`, `latlon_equal`, `mirror` | Every window shape (same-day and across midnight, each weekday, both edges), the S.4 mirror table (stored or not × `n`/`ver` below, equal, above × same or other content), coordinates and temperatures. |
-| `encoding.json` | 80 | `b64url_encode`, `b64url_decode`, `hex_decode`, `ulid`, `car_slug`, `item_id`, `sched_id`, `json` | Encoding edges, decimal `bh-` ids (v1.2), and the D.1 JSON edges with the v1.2 answers (negatives parse; depth 127 passes, 128 is `too_deep`). |
+| `registry.json` | 235 | `args`, `name` | E.3/S.3 validator edges per verb (ranges, enums, unknown keys, wrong types, door names, `key-add` with `form`, names of 40/41), and the blocked, reserved (`nearby-chargers` included) and unknown names. The S verbs' args (S.3): `battery_heat` days 1..=127, `start`, `max_minutes` absent, `times` (keys, values, canonical form with and without `one_time`), `start_below_dc`/`target_dc`, the name rules (Cc, Cf, U+2028, spaces only); full field sets on `sched-edit` and `warmup-set` (also with `on:false` and `mode:"once"`), `type` against the id, `wu` refused, `sched-delete` ids, and the T0/T1, Pi-only and wake answers. |
+| `park.json` | 165 | `park`, `fresh`, `heat_stop` | The Park gate for each gear, speed, occupancy and failed read, across the verb classes (VCSEC, infotainment, media, `sentry-off`, the Pi-only S cases); `remote-start`'s lock/occupancy table; the Pi's read timings as `fresh` cases. The S verbs: car-item edits (`charge`, `precond`, `lc`) gated, Pi-only edits (`battery_heat`, `warmup-set`) exempt in any gear and with failed reads, `warmup-test-stop`. The E.2 stop rule for R, N, Invalid, a failed BCS read with P, no drive read, asleep with unknown occupancy, and P while moving. |
+| `sched.json` | 454 | `days_active`, `days_to_protocol`, `f_from_dc`, `dc_from_f`, `micro_degrees`, `latlon_equal`, `mirror`, `sched_message` | Every window shape (same-day and across midnight, each weekday, both edges), the S.4 mirror table (stored or not × `n`/`ver` below, equal, above × same or other content), coordinates and temperatures. The S.2 `sched` message: every item kind, `wu` (defaults, `once`, each `how`, a window across midnight, every field rule, one and only one, last), `battery_heat` (no `max_minutes`, `one_time`, `times` keys and values but not their canonical form, start-below, ids at the u64 edge), item order, item `ver`/`origin`/`at_ms`, list `origin`, `n`/`ver` 0, `tz`, sharing off, `car_read` states, and 64/65 items. |
+| `encoding.json` | 116 | `b64url_encode`, `b64url_decode`, `hex_decode`, `ulid`, `car_slug`, `item_id`, `sched_id`, `json`, `schema` | Encoding edges, decimal `bh-` ids (v1.2), and the D.1 JSON edges with the v1.2 answers (negatives parse; depth 127 passes, 128 is `too_deep`). The status `warmup` block (S.5, `schema` with `t:"status"`): `how` refused in each of the other 10 states and required while `heating`, `msg` only on `error`, the required and optional members, `null` as unknown, an unknown key ignored. |
 | `hash.json` | 13 | `vin_h`, `actor`, `idem` | Other VINs (whitespace, lower case), refused VINs, actors and idem keys. |
 | `fp.json` | 11 | `parse_key_text` | Pasted-key refusals (wrong side, prefix, padding, non-canonical base64, length, whitespace, NBSP, ideographic space). |
 | `log.json` | 7 | `entry_hash`, `log_batch` | The Pi's own log lines and their hashes, a whole batch, a re-serialised entry (chain break) and a missing entry (`wrong_n`). |
@@ -36,5 +36,12 @@ op cannot say that the gate needs one), and the TOTP, car-code presence and enve
 
 Every `out` here carries the informative keys too (`field`/`why` on an `args` refusal, `message` on a
 `parse_key_text` refusal), because Sentry Mate's `pi_extra_vectors_pass` compares the whole object. The Pi's runner
-compares these files exactly as well. All 727 cases were run unchanged on Sentry Mate's own crate at
-`f2ad7d84729e936c21b9257deb70628d840d5ca1` and pass there.
+compares these files exactly as well. The 274 S cases (appended at the end of `sched.json`, `registry.json`,
+`encoding.json` and `park.json`) use only ops of `../README.md`; their `result`, `gate`, `stop` and the `args` answers
+come from the spec (S.2, S.3, S.5, S.7, E.2, E.3). All 1,001 cases were run unchanged on a scratch copy of Sentry
+Mate's own crate at `f2ad7d84729e936c21b9257deb70628d840d5ca1` and every `out` matches there, the informative
+`field`/`why` words included (Q101).
+
+Not covered here because no op of `../README.md` takes them: the S.3 conflict rule (`changed_on_pi`, `base_version`
+above the Pi's `ver`) and the broker-URL preconditions, which need the Pi's stored list; they are in the Pi's own
+tests (`crates/api/src/carlink/tests_sched.rs`).

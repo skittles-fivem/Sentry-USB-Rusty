@@ -562,6 +562,25 @@ async fn warmup_test_start_is_park_gated_and_refused_when_positively_unplugged()
     assert_fresh_reads(&r.car);
 }
 
+/// A `warmup-test-start` the car accepted makes no read after the send (the
+/// warm-up page's preconditioning status comes from telemetry): the final
+/// is not held back and no BLE time is spent past the send.
+#[tokio::test(start_paused = true)]
+async fn a_test_start_reads_nothing_after_the_send() {
+    for how in [How::Manual, How::Climate] {
+        let mut r = rig();
+        r.svc.fake_warm.st.lock().unwrap().how = Some(how);
+        let id = r.send("warmup-test-start", "{}", 0);
+        r.settle().await;
+        assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+        assert_eq!(r.svc.fake_warm.st.lock().unwrap().heating, Some(how));
+        let ops: Vec<_> = r.car.events().iter().map(|e| e.op).collect();
+        let send = ops.iter().position(|o| *o == "send").unwrap();
+        assert!(!ops[send + 1..].contains(&"read"), "{how:?}: {ops:?}");
+        assert!(!ops.contains(&"wake"), "{ops:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_test_while_auto_heating_or_joining_battery_heat_sends_nothing() {
     let mut r = rig();

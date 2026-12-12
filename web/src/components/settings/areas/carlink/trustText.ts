@@ -1,6 +1,8 @@
 // The spec's trust statement (B.6), word for word, and the final kill switch
 // (B.7). A test compares them with docs/spec/car-control.md.
 
+import { GROUPS } from "./api"
+
 export const TRUST_INTRO =
   "By default, car commands need no password and no 2FA code. Anyone signed in with a permission can run a command with one click (T0) or one confirm (T1, T2). That includes unlocking and opening the car."
 
@@ -28,6 +30,21 @@ export const TRUST_CLOSING =
 
 export const KILL_SWITCH = "To cut off the Pi completely: on the car's screen, Controls > Locks, remove the 'Sentry USB' key."
 
-/** What this build answers: Sentry Mate's own checks only. */
+const GROUP_LABELS = Object.values(GROUPS).map((group) => group.label)
+
+/**
+ * What this build runs: the E.3 car commands and the S schedule verbs, each
+ * group off until the owner turns it on, Park-gated except `wake` (E.2).
+ * The Pi's own relock (I.6) and its stop of heating it started (E.2) are not
+ * Sentry Mate's commands and are not Park-gated; the master switch off still
+ * answers Sentry Mate's own checks (ping, cancel, log sync, key rotation).
+ * Not built: `key-add`/`key-temporary` (Q104) and the car's legacy scheduled
+ * charging/departure (`lc`/`ld`, Q114).
+ */
 export const THIS_BUILD =
-  "This update answers only Sentry Mate's own checks (ping, cancel, log sync and key rotation). Car commands come in a later update."
+  "This update runs car commands from Sentry Mate. " +
+  `They come in ${GROUP_LABELS.length} groups: ${GROUP_LABELS.slice(0, -1).join(", ")} and ${GROUP_LABELS[GROUP_LABELS.length - 1]}. ` +
+  "Each group stays off until you turn it on under Control. No car command runs while the main Control switch is off. " +
+  "Every command from Sentry Mate, except Wake, runs only while the car is in Park. " +
+  "The Pi may still re-lock the car, or stop heating it started, in any gear. " +
+  "Not in this update yet: adding a key or a temporary key, and the car's older scheduled charging and scheduled departure."
