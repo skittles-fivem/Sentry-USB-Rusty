@@ -151,6 +151,12 @@ shows one "restarted systemd-timesyncd" and the first sync right after it;
 `cat /run/systemd/timesyncd.conf.d/90-sentryusb-dhcp.conf` shows the list;
 `/run/sentryusb-timesync/compare` is gone a few minutes after the internet is there.
 
+Known and left (rare, a router that serves a wrong time as a good one, no internet):
+a router silent in the first round is in the list unjudged, so one that starts to
+answer wrongly later is believed until the comparison once online; and after 3
+minutes online all servers behind the saved time are let in together, in list
+order, not the latest one first.
+
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network
   with Wi-Fi 7 multi-link; drops at weak signal. Suggested moving the Pi to the
