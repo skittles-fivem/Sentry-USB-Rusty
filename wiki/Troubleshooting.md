@@ -21,6 +21,17 @@ The Pi is up but its hostname isn't resolving on your network.
 2.  On Windows, install **[Bonjour Print Services](https://support.apple.com/kb/DL999)** — Windows doesn't ship with mDNS by default.
 3.  Some corporate / mesh / guest WiFi networks block mDNS broadcasts. Try a different network or use the IP.
 
+## The web page stops loading now and then, but recording keeps working
+
+Usually the Pi's Wi-Fi link dropped while the USB drive to the car kept working. This is more common with USB Wi-Fi adapters.
+
+Sentry USB checks the Wi-Fi link every 30 seconds, on the built-in Wi-Fi or a USB adapter. After about 2 minutes without a working link it tries to recover, but only when the problem looks like the adapter and not the network being out of range: your saved network is visible but won't connect, the adapter can't scan or has vanished, or it is connected but can't reach the router. Away from home it does nothing. It reconnects first. If that doesn't help, it resets a USB adapter and its USB port, then reloads the adapter's driver; on the built-in Wi-Fi it resets the Wi-Fi chip instead. It waits at least 10 minutes between attempts and never restarts the Pi. If a step hangs inside the driver, it stops trying until the next restart. Each step is logged in `/mutable/archiveloop.log` (search for `Wi-Fi link watchdog`), and the diagnostics from the last attempt are in `/mutable/wifi-health-latest.txt`. To turn it off, add `export WIFI_LINK_WATCHDOG=no` to `sentryusb.conf`.
+
+**Try:**
+
+1.  Plug a USB Wi-Fi adapter into a **USB 2** (black) port. USB 3 ports interfere with 2.4 GHz Wi-Fi, and some drivers say so in the kernel log.
+2.  If the adapter keeps dropping, use the built-in Wi-Fi or another adapter.
+
 ## sentryusb.local stops resolving during setup
 
 Setup reboots the Pi several times, and each reboot drops the `sentryusb.local` name until mDNS re-announces it — which can take a minute, and some networks/browsers cache the failure longer. The Pi itself is fine and setup keeps running on the device.

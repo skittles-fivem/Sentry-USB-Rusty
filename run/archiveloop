@@ -6148,12 +6148,912 @@ function wifichecker {
       else
         event_time=$(wifi_watchdog_uptime)
       fi
+      wifi_link_observe_kernel "$line" "$event_time" || true
       if wifi_watchdog_observe "$line" "$event_time"; then
         wifi_watchdog_attempt || true
       fi
     done
     log 'Wi-Fi watchdog: kernel event stream ended; monitoring stopped'
   }
+}
+
+# Wi-Fi link watchdog. The kernel-message watchdog above knows only the
+# built-in Broadcom chip (wlan0). This one watches the link itself on
+# whichever Wi-Fi interface carries the client connection, a USB adapter
+# with any driver included. Every 30 s it asks whether any Wi-Fi interface
+# is associated, has an IPv4 address and reaches its gateway. Only after
+# 5 failed checks in a row spanning at least 2 minutes (2 checks when the
+# adapter's driver or USB device just logged a fault), only when none of
+# the blocks in wifi_link_block_reason apply, and only when something
+# points at the adapter rather than at the network being out of range
+# (wifi_link_fault_evidence), does it walk a recovery ladder that stops at
+# the first step that brings the link back:
+#   1. NetworkManager reconnect of that interface
+#   2. USB adapters only: reset of the adapter (authorized 0/1), then a
+#      disable/enable of its USB port (this also brings back an adapter
+#      that dropped off the bus)
+#   3. reload of the interface's own driver module (or, for the built-in
+#      Broadcom chip, the existing chip reset / brcmfmac reload)
+# Attempts back off 10 min, 20, 40, then hourly, and the backoff resets
+# after 30 min of working link. A step that hangs in the kernel stops all
+# further attempts until the next boot. It never reboots and never touches
+# the USB gadget (the car's drive) or Bluetooth.
+# A gateway that has never answered ping on this boot (a router that drops
+# ICMP) can't fail the check, and neither can a network without a gateway;
+# iputils arping, when installed, is tried before a failed ping counts, and
+# a link that received a lot of data since the last check counts as working.
+# Without iw, association is read from the interface's operstate. Needs
+# NetworkManager (nmcli). WIFI_LINK_WATCHDOG=no in sentryusb.conf turns it off.
+
+function wifi_link_init {
+  local file
+  WIFI_LINK_STREAK=0 WIFI_LINK_FIRST_FAIL=0 WIFI_LINK_NOTED='' WIFI_LINK_SCAN_AFTER=0
+  WIFI_LINK_HEALTHY_SINCE=-1 WIFI_LINK_GW_OK='' WIFI_LINK_FAIL_REASON='' WIFI_LINK_EVIDENCE=''
+  WIFI_LINK_HEALTHY_IF='' WIFI_LINK_REASONS='' WIFI_LINK_BOUND_IF='' WIFI_LINK_ARPING=''
+  WIFI_LINK_NEXT=0 WIFI_LINK_BACKOFF=600
+  WIFI_LINK_SSIDS=()
+  declare -gA WIFI_LINK_RX=()
+  file="$(wifi_link_runtime)/sentryusb_wifi_link.gateway"
+  if [ -r "$file" ]; then
+    read -r WIFI_LINK_GW_OK < "$file" || true
+    [[ $WIFI_LINK_GW_OK =~ ^[0-9.]{7,15}$ ]] || WIFI_LINK_GW_OK=''
+  fi
+  wifi_link_state_load
+}
+
+# Read fresh on each check, like travel_mode_active, so the setting takes
+# effect without a restart. On unless the first config file found says no.
+function wifi_link_watchdog_enabled {
+  local conf val
+  for conf in ${WIFI_LINK_CONFIGS:-/root/sentryusb.conf /boot/firmware/sentryusb.conf /boot/sentryusb.conf}; do
+    [ -f "$conf" ] || continue
+    # shellcheck source=/dev/null
+    val=$( set +eu; unset WIFI_LINK_WATCHDOG; . "$conf" >/dev/null 2>&1; printf '%s' "${WIFI_LINK_WATCHDOG:-}" )
+    case "${val,,}" in
+      no|false|0|off) return 1 ;;
+    esac
+    return 0
+  done
+  return 0
+}
+
+function wifi_link_runtime {
+  printf '%s\n' "${WIFI_WATCHDOG_RUNTIME_DIR:-/run}"
+}
+
+# Boot-scoped memory of the interface that last had a working link, its USB
+# device, driver and connection, so recovery still knows what to reset
+# after the adapter's interface vanished.
+function wifi_link_state_load {
+  local key value file
+  WIFI_LINK_IF='' WIFI_LINK_USB='' WIFI_LINK_ID='' WIFI_LINK_MODULE='' WIFI_LINK_DRIVER='' WIFI_LINK_UUID=''
+  file="$(wifi_link_runtime)/sentryusb_wifi_link.state"
+  [ -r "$file" ] || return 0
+  while IFS='=' read -r key value; do
+    case $key in
+      iface) [[ $value =~ ^[A-Za-z0-9_.-]{1,15}$ ]] && WIFI_LINK_IF=$value ;;
+      usb) [[ $value == /* ]] && WIFI_LINK_USB=$value ;;
+      id) [[ $value =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] && WIFI_LINK_ID=$value ;;
+      module) [[ $value =~ ^[A-Za-z0-9_]+$ ]] && WIFI_LINK_MODULE=$value ;;
+      driver) [[ $value =~ ^[A-Za-z0-9_.-]+$ ]] && WIFI_LINK_DRIVER=$value ;;
+      uuid) [[ $value =~ ^[0-9a-fA-F-]{36}$ ]] && WIFI_LINK_UUID=$value ;;
+    esac
+  done < "$file"
+  return 0
+}
+
+function wifi_link_usb_id {
+  local id
+  id="$(cat "$1/idVendor" 2>/dev/null):$(cat "$1/idProduct" 2>/dev/null)"
+  [[ $id =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] || return 1
+  printf '%s\n' "$id"
+}
+
+function wifi_link_remember {
+  local iface=$1 usb='' id='' module='' driver='' uuid='' file
+  usb=$(wifi_link_usb_device "$iface") || usb=''
+  if [ -n "$usb" ]; then id=$(wifi_link_usb_id "$usb") || id=''; fi
+  module=$(wifi_link_module "$iface") || module=''
+  driver=$(wifi_link_driver "$iface") || driver=''
+  uuid=$(timeout -k 1 5 nmcli -g GENERAL.CON-UUID device show "$iface" 2>/dev/null) || uuid=''
+  [[ $uuid =~ ^[0-9a-fA-F-]{36}$ ]] || uuid=''
+  WIFI_LINK_IF=$iface WIFI_LINK_USB=$usb WIFI_LINK_ID=$id WIFI_LINK_MODULE=$module WIFI_LINK_DRIVER=$driver WIFI_LINK_UUID=$uuid
+  file="$(wifi_link_runtime)/sentryusb_wifi_link.state"
+  (
+    umask 077
+    printf 'iface=%s\nusb=%s\nid=%s\nmodule=%s\ndriver=%s\nuuid=%s\n' "$iface" "$usb" "$id" "$module" "$driver" "$uuid" > "$file.tmp" &&
+      mv -f "$file.tmp" "$file"
+  ) 2>/dev/null || true
+  return 0
+}
+
+# Wi-Fi network interfaces, the Away Mode hotspot excluded.
+function wifi_link_interfaces {
+  local dir name
+  for dir in "${WIFI_SYSFS:-/sys}"/class/net/*; do
+    name=${dir##*/}
+    [ "$name" != ap0 ] || continue
+    [ -e "$dir/wireless" ] || [ -e "$dir/phy80211" ] || continue
+    printf '%s\n' "$name"
+  done
+  return 0
+}
+
+# The USB device (not interface) behind a network interface; fails for
+# anything that isn't on USB (the SDIO Broadcom chip, PCIe).
+function wifi_link_usb_device {
+  local root dir
+  root=$(readlink -f "${WIFI_SYSFS:-/sys}") || return 1
+  dir=$(readlink -f "${WIFI_SYSFS:-/sys}/class/net/$1/device" 2>/dev/null) || return 1
+  [ -n "$dir" ] && [ -e "$dir" ] || return 1
+  while [ "${#dir}" -gt "${#root}" ]; do
+    if [ -f "$dir/idVendor" ] && [ -f "$dir/authorized" ] && [[ ${dir##*/} =~ ^[0-9]+-[0-9.]+$ ]]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    dir=${dir%/*}
+  done
+  return 1
+}
+
+function wifi_link_module {
+  local link
+  link=$(readlink -f "${WIFI_SYSFS:-/sys}/class/net/$1/device/driver/module" 2>/dev/null) || return 1
+  [ -n "$link" ] && [ -e "$link" ] || return 1
+  printf '%s\n' "${link##*/}"
+}
+
+function wifi_link_driver {
+  local link
+  link=$(readlink -f "${WIFI_SYSFS:-/sys}/class/net/$1/device/driver" 2>/dev/null) || return 1
+  [ -n "$link" ] && [ -e "$link" ] || return 1
+  printf '%s\n' "${link##*/}"
+}
+
+# iw is not always installed (setup lets apt autoremove it); a Wi-Fi
+# interface's operstate is "up" only while it is associated.
+function wifi_link_associated {
+  local state
+  if command -v iw >/dev/null 2>&1; then
+    timeout -k 1 3 iw dev "$1" link 2>/dev/null | grep -q 'Connected to'
+    return
+  fi
+  read -r state 2>/dev/null < "${WIFI_SYSFS:-/sys}/class/net/$1/operstate" || return 1
+  [ "$state" = up ]
+}
+
+# Only iputils arping: other arping packages give -w another meaning.
+function wifi_link_arping {
+  if [ -z "$WIFI_LINK_ARPING" ]; then
+    WIFI_LINK_ARPING=no
+    if command -v arping >/dev/null 2>&1 && timeout -k 1 2 arping -V 2>&1 | grep -qi iputils; then
+      WIFI_LINK_ARPING=yes
+    fi
+  fi
+  [ "$WIFI_LINK_ARPING" = yes ] || return 1
+  timeout -k 1 4 arping -q -c 1 -w 2 -I "$1" "$2" >/dev/null 2>&1
+}
+
+# One check of one interface; sets WIFI_LINK_FAIL_REASON when it fails.
+function wifi_link_healthy {
+  local iface=$1 gateway rx='' prev='' file
+  WIFI_LINK_FAIL_REASON=''
+  if [ ! -e "${WIFI_SYSFS:-/sys}/class/net/$iface" ]; then
+    WIFI_LINK_FAIL_REASON='interface missing'; return 1
+  fi
+  if ! wifi_link_associated "$iface"; then
+    WIFI_LINK_FAIL_REASON='not associated'; return 1
+  fi
+  if [ -z "$(timeout -k 1 2 ip -4 -o addr show dev "$iface" 2>/dev/null)" ]; then
+    WIFI_LINK_FAIL_REASON='no IPv4 address'; return 1
+  fi
+  gateway=$(timeout -k 1 2 ip -4 route show default dev "$iface" 2>/dev/null | awk '$1 == "default" && $2 == "via" {print $3; exit}') || true
+  # No gateway on this link: nothing more to test.
+  [ -n "$gateway" ] || return 0
+  read -r rx 2>/dev/null < "${WIFI_SYSFS:-/sys}/class/net/$iface/statistics/rx_bytes" || rx=''
+  prev=${WIFI_LINK_RX[$iface]:-}
+  if [[ $rx =~ ^[0-9]+$ ]]; then WIFI_LINK_RX[$iface]=$rx; else rx=''; fi
+  # Three tries with 5 s each: a busy, bufferbloated link is slow, not dead.
+  if timeout -k 1 10 ping -n -q -I "$iface" -c 3 -i 0.5 -W 5 "$gateway" >/dev/null 2>&1; then
+    if [ "$WIFI_LINK_GW_OK" != "$gateway" ]; then
+      WIFI_LINK_GW_OK=$gateway
+      file="$(wifi_link_runtime)/sentryusb_wifi_link.gateway"
+      { printf '%s\n' "$gateway" > "$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || true
+    fi
+    return 0
+  fi
+  if wifi_link_arping "$iface" "$gateway"; then return 0; fi
+  # Lots of data arriving since the last check: the link works.
+  if [ -n "$rx" ] && [[ $prev =~ ^[0-9]+$ ]] && [ $((rx - prev)) -ge "${WIFI_LINK_RX_BUSY:-262144}" ]; then
+    return 0
+  fi
+  # A gateway that never answered ping on this boot may just drop ICMP.
+  # Remembered across archiveloop restarts (in /run) and interface renames.
+  [ "$WIFI_LINK_GW_OK" = "$gateway" ] || return 0
+  WIFI_LINK_FAIL_REASON='gateway not answering'
+  return 1
+}
+
+# Any working Wi-Fi link, the last known one first. Sets
+# WIFI_LINK_HEALTHY_IF, or WIFI_LINK_REASONS (|iface=reason...) on failure.
+function wifi_link_find_healthy {
+  local iface seen=' '
+  WIFI_LINK_HEALTHY_IF='' WIFI_LINK_REASONS=''
+  for iface in ${WIFI_LINK_IF:+"$WIFI_LINK_IF"} $(wifi_link_interfaces); do
+    [[ $seen != *" $iface "* ]] || continue
+    seen="$seen$iface "
+    if wifi_link_healthy "$iface"; then
+      WIFI_LINK_HEALTHY_IF=$iface
+      return 0
+    fi
+    WIFI_LINK_REASONS="$WIFI_LINK_REASONS|$iface=$WIFI_LINK_FAIL_REASON"
+  done
+  return 1
+}
+
+# A wired (non-Wi-Fi) default route whose gateway answers: Wi-Fi being down
+# doesn't cut the Pi off then.
+function wifi_link_wired_healthy {
+  local sys=${WIFI_SYSFS:-/sys} gateway dev
+  while read -r gateway dev; do
+    if [ -z "$dev" ] || [ "$dev" = ap0 ] || [ -e "$sys/class/net/$dev/wireless" ] || [ -e "$sys/class/net/$dev/phy80211" ]; then
+      continue
+    fi
+    if timeout -k 1 4 ping -n -q -I "$dev" -c 1 -W 2 "$gateway" >/dev/null 2>&1; then
+      return 0
+    fi
+  done < <(timeout -k 1 2 ip -4 route show default 2>/dev/null | awk '$1 == "default" && $2 == "via" {for (i = 4; i < NF; i++) if ($i == "dev") {print $3, $(i + 1); break}}')
+  return 1
+}
+
+# nmcli's terse output escapes ':' and '\' with a backslash.
+function wifi_link_unescape {
+  printf '%s\n' "$1" | sed 's/\\\(.\)/\1/g'
+}
+
+# True when NetworkManager has a Wi-Fi client (not hotspot) connection that
+# connects by itself. Sets WIFI_LINK_BOUND_IF when such a connection is
+# tied to one interface, and WIFI_LINK_SSIDS to their network names (kept
+# in memory only, never logged).
+function wifi_link_client_configured {
+  local uuid type autoconnect settings mode bound ssid found=1
+  WIFI_LINK_BOUND_IF='' WIFI_LINK_SSIDS=()
+  while IFS=: read -r uuid type autoconnect; do
+    if [ "$type" != 802-11-wireless ] || [ "$autoconnect" != yes ]; then continue; fi
+    settings=$(timeout -k 1 5 nmcli -g 802-11-wireless.mode,connection.interface-name,802-11-wireless.ssid connection show uuid "$uuid" 2>/dev/null) || continue
+    mode=$(printf '%s\n' "$settings" | sed -n 1p)
+    bound=$(printf '%s\n' "$settings" | sed -n 2p)
+    ssid=$(printf '%s\n' "$settings" | sed -n 3p)
+    [ "$mode" != ap ] || continue
+    found=0
+    if [ -n "$ssid" ]; then WIFI_LINK_SSIDS+=("$(wifi_link_unescape "$ssid")"); fi
+    if [ -n "$bound" ] && [ "$bound" != ap0 ] && [ -z "$WIFI_LINK_BOUND_IF" ]; then
+      WIFI_LINK_BOUND_IF=$bound
+    fi
+  done < <(timeout -k 1 5 nmcli -t -f UUID,TYPE,AUTOCONNECT connection show 2>/dev/null)
+  return "$found"
+}
+
+# The interface to recover: the one that last had a working link, else
+# the one a client connection is tied to, else the only Wi-Fi interface,
+# else the one NetworkManager is trying to connect, else the only USB
+# Wi-Fi adapter. With several and no way to tell, nothing is recovered.
+function wifi_link_target {
+  local list candidate pick='' count=0
+  if [ -n "$WIFI_LINK_IF" ]; then printf '%s\n' "$WIFI_LINK_IF"; return 0; fi
+  if [ -n "$WIFI_LINK_BOUND_IF" ]; then printf '%s\n' "$WIFI_LINK_BOUND_IF"; return 0; fi
+  list=$(wifi_link_interfaces)
+  [ -n "$list" ] || return 1
+  if [ "$(printf '%s\n' "$list" | wc -l)" -eq 1 ]; then printf '%s\n' "$list"; return 0; fi
+  candidate=$(timeout -k 1 5 nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null |
+    awk -F: '$2 == "wifi" && $1 != "ap0" && $3 ~ /^connecting/ {print $1}') || candidate=''
+  if [ -n "$candidate" ] && [ "$(printf '%s\n' "$candidate" | wc -l)" -eq 1 ]; then
+    printf '%s\n' "$candidate"; return 0
+  fi
+  for candidate in $list; do
+    if wifi_link_usb_device "$candidate" >/dev/null; then pick=$candidate count=$((count + 1)); fi
+  done
+  [ "$count" -eq 1 ] || return 1
+  printf '%s\n' "$pick"
+}
+
+# The NetworkManager state of a device (disconnected, unavailable, ...).
+function wifi_link_nm_state {
+  timeout -k 1 5 nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | awk -F: -v d="$1" '$1 == d {print $3; exit}'
+}
+
+# The network names one interface sees: a fresh scan when the last one is
+# older than 30 s, else NetworkManager's cached list (NetworkManager may
+# refuse a rescan right after another one). Fails when it can't scan.
+function wifi_link_scan {
+  timeout -k 1 25 nmcli -t -f SSID device wifi list --rescan auto ifname "$1" 2>/dev/null ||
+    timeout -k 1 10 nmcli -t -f SSID device wifi list --rescan no ifname "$1" 2>/dev/null
+}
+
+# Whether a failing link looks like a fault of the adapter or its link,
+# not just a saved network that is out of range (the car is away from
+# home most of the time). $1 interface, $2 why the last check failed,
+# $3 now, $4 time of the adapter's last kernel fault. Sets
+# WIFI_LINK_EVIDENCE either way; fails when nothing points at a fault.
+function wifi_link_fault_evidence {
+  local iface=$1 why=$2 now=$3 hint=$4 list line ssid other
+  WIFI_LINK_EVIDENCE=''
+  case $why in
+    'not associated'|'no working link') ;;
+    *) WIFI_LINK_EVIDENCE=$why; return 0 ;;   # missing, or associated without IPv4 or gateway
+  esac
+  if [ $((now - hint)) -le 300 ]; then WIFI_LINK_EVIDENCE='the adapter logged a fault'; return 0; fi
+  case $(wifi_link_nm_state "$iface" || true) in
+    unavailable) WIFI_LINK_EVIDENCE='NetworkManager reports it unavailable'; return 0 ;;
+    unmanaged) WIFI_LINK_EVIDENCE='NetworkManager does not manage it'; return 1 ;;
+  esac
+  if ! list=$(wifi_link_scan "$iface"); then
+    WIFI_LINK_EVIDENCE='it cannot scan for networks'; return 0
+  fi
+  if [ "${#WIFI_LINK_SSIDS[@]}" -gt 0 ]; then
+    while IFS= read -r line; do
+      line=$(wifi_link_unescape "$line")
+      for ssid in "${WIFI_LINK_SSIDS[@]}"; do
+        if [ -n "$line" ] && [ "$line" = "$ssid" ]; then
+          WIFI_LINK_EVIDENCE='a saved network is in range but it does not connect'; return 0
+        fi
+      done
+    done <<< "$list"
+  fi
+  if [ -n "$list" ]; then WIFI_LINK_EVIDENCE='no saved network is in range'; return 1; fi
+  # Nothing at all in range: suspicious only when another Wi-Fi interface
+  # does see networks.
+  for other in $(wifi_link_interfaces); do
+    [ "$other" != "$iface" ] || continue
+    if [ -n "$(timeout -k 1 10 nmcli -t -f SSID device wifi list --rescan no ifname "$other" 2>/dev/null)" ]; then
+      WIFI_LINK_EVIDENCE="it sees no networks while $other does"; return 0
+    fi
+  done
+  WIFI_LINK_EVIDENCE='no Wi-Fi networks are in range'
+  return 1
+}
+
+# Prints why no recovery may run now (hotspot, Travel Mode, setup, update).
+function wifi_link_block_reason {
+  local marker started=no finished=no lock dev inode key
+  if [ -e "${WIFI_SYSFS:-/sys}/class/net/ap0" ] || away_mode_active; then
+    echo 'the Away Mode hotspot is active'; return 0
+  fi
+  if travel_mode_active; then
+    echo 'Travel Mode is on'; return 0
+  fi
+  # Setup is running while a STARTED marker exists and no FINISHED one
+  # (the same rule as the web API).
+  for marker in ${WIFI_LINK_SETUP_MARKERS:-/sentryusb/SENTRYUSB_SETUP_STARTED /boot/firmware/SENTRYUSB_SETUP_STARTED /boot/SENTRYUSB_SETUP_STARTED}; do
+    [ ! -e "$marker" ] || started=yes
+    [ ! -e "${marker%_STARTED}_FINISHED" ] || finished=yes
+  done
+  if [ "$started" = yes ] && [ "$finished" = no ]; then echo 'setup is running'; return 0; fi
+  # The updater holds a flock on this file while it installs. Look it up in
+  # /proc/locks (device major:minor:inode, hex major and minor) rather than
+  # taking the lock: even a brief probe could make an update starting at
+  # that moment fail.
+  lock=${WIFI_LINK_UPDATE_LOCK:-/tmp/sentryusb-update.lock}
+  if read -r dev inode < <(stat -c '%d %i' "$lock" 2>/dev/null) && [[ $dev =~ ^[0-9]+$ && $inode =~ ^[0-9]+$ ]]; then
+    key=$(printf '%02x:%02x:%s' $(( ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000) )) $(( (dev & 0xff) | ((dev >> 12) & 0xffffff00) )) "$inode")
+    if grep -Eq "FLOCK .* $key " "${WIFI_LINK_PROC_LOCKS:-/proc/locks}" 2>/dev/null; then
+      echo 'an update is installing'; return 0
+    fi
+  fi
+  return 1
+}
+
+function wifi_link_backoff_read {
+  local file next backoff
+  WIFI_LINK_NEXT=0 WIFI_LINK_BACKOFF=600
+  file="$(wifi_link_runtime)/sentryusb_wifi_link.backoff"
+  [ -r "$file" ] || return 0
+  read -r next backoff < "$file" || true
+  [[ ${next:-} =~ ^[0-9]+$ && ${backoff:-} =~ ^[0-9]+$ ]] || return 0
+  WIFI_LINK_NEXT=$next WIFI_LINK_BACKOFF=$backoff
+}
+
+# Called right before a recovery changes anything: the next attempt waits the current backoff, and
+# the backoff after that doubles, up to an hour.
+function wifi_link_backoff_commit {
+  local file next backoff
+  wifi_link_backoff_read
+  next=$(( $(wifi_watchdog_uptime) + WIFI_LINK_BACKOFF ))
+  backoff=$((WIFI_LINK_BACKOFF * 2))
+  [ "$backoff" -le 3600 ] || backoff=3600
+  file="$(wifi_link_runtime)/sentryusb_wifi_link.backoff"
+  if ! { printf '%s %s\n' "$next" "$backoff" > "$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null; then
+    log 'Wi-Fi link watchdog: could not record the recovery backoff; recovery skipped'
+    return 1
+  fi
+}
+
+function wifi_link_backoff_maybe_reset {
+  local now=$1 file
+  file="$(wifi_link_runtime)/sentryusb_wifi_link.backoff"
+  [ -e "$file" ] || return 0
+  [ $((now - WIFI_LINK_HEALTHY_SINCE)) -ge "${WIFI_LINK_HEALTHY_RESET:-1800}" ] || return 0
+  rm -f "$file" || return 0
+  log 'Wi-Fi link watchdog: link has worked for 30 minutes; recovery backoff back to 10 minutes'
+}
+
+function wifi_link_cooldown_active {
+  local now=$1 last file
+  file="$(wifi_link_runtime)/sentryusb_wifi_watchdog.attempt"
+  [ -r "$file" ] || return 1
+  read -r last < "$file" || return 1
+  [[ $last =~ ^[0-9]+$ ]] || return 1
+  [ $((now - last)) -lt 600 ]
+}
+
+function wifi_link_capture {
+  local iface=$1 destination=${WIFI_WATCHDOG_DIAGNOSTICS:-/mutable/wifi-health-latest.txt} pattern usb
+  # Only the adapter's own lines: its interface, driver and USB port (the
+  # gadget and USB drives log plenty of their own).
+  pattern="rtw8|$iface"
+  [ -z "$WIFI_LINK_MODULE" ] || pattern="$pattern|$WIFI_LINK_MODULE"
+  usb=$(wifi_link_usb_device "$iface") || usb=$WIFI_LINK_USB
+  [ -z "$usb" ] || pattern="$pattern|(^|[^0-9.-])${usb##*/}:"
+  pattern=${pattern//./\\.}
+  (
+    umask 077
+    {
+      printf 'Wi-Fi link watchdog pre-recovery: %s\nReason: %s\n' "$(date -Is)" "$WIFI_WATCHDOG_REASON"
+      printf 'Interface: %s driver: %s USB: %s\n' "$iface" "${WIFI_LINK_MODULE:-unknown}" "${WIFI_LINK_ID:-no}"
+      printf '\nWi-Fi link\n'
+      timeout -k 1 3 iw dev "$iface" link || true
+      timeout -k 1 2 iw dev "$iface" get power_save || true
+      printf '\nAddresses\n'
+      timeout -k 1 2 ip -br addr || true
+      timeout -k 1 2 ip -4 route || true
+      printf '\nNetworkManager devices\n'
+      timeout -k 1 3 nmcli -t -f DEVICE,TYPE,STATE device || true
+      printf '\nKernel messages\n'
+      timeout -k 1 3 dmesg 2>/dev/null | grep -Ei "$pattern" | tail -n 80 || true
+      printf '\nUSB device\n'
+      if [ -n "$WIFI_LINK_ID" ]; then timeout -k 1 3 lsusb -d "$WIFI_LINK_ID" || true; else timeout -k 1 3 lsusb || true; fi
+      printf '\nLoad and power\n'
+      cat /proc/loadavg 2>/dev/null || true
+      timeout -k 1 2 vcgencmd get_throttled || true
+    } 2>&1 | wifi_watchdog_sanitize | head -c 32768 > "${destination}.tmp" &&
+      mv -f "${destination}.tmp" "$destination"
+  ) || log 'Wi-Fi link watchdog: could not save pre-recovery diagnostics'
+}
+
+function wifi_link_reconnect {
+  local iface=$1 out=${LOG_FILE:-/dev/null}
+  if [ -n "$WIFI_LINK_UUID" ] &&
+     timeout -k 2 35 nmcli --wait 30 connection up uuid "$WIFI_LINK_UUID" ifname "$iface" >> "$out" 2>&1; then
+    return 0
+  fi
+  timeout -k 2 35 nmcli --wait 30 device connect "$iface" >> "$out" 2>&1
+}
+
+function wifi_link_verify {
+  local iface=$1 deadline
+  deadline=$(( $(wifi_watchdog_uptime) + ${2:-45} ))
+  while [ "$(wifi_watchdog_uptime)" -lt "$deadline" ]; do
+    if wifi_link_healthy "$iface"; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+
+# Runs a step that can hang in the kernel (a sysfs write that disconnects
+# a USB device, rmmod, modprobe of a wedged driver) with a deadline. A
+# process stuck in the kernel can't be killed, and timeout would wait for
+# it forever, so it runs in the background without the shared recovery
+# lock (fd 9) and is left behind when it overruns: the lock is released
+# and no further attempt runs until the next boot.
+# $1 seconds, then the command.
+function wifi_link_bounded {
+  local limit=$1 fd line='' rc=0
+  shift
+  exec {fd}< <(
+    exec 9>&-
+    if "$@" >/dev/null 2>&1; then echo rc=0; else echo rc=1; fi
+  )
+  read -r -t "$limit" -u "$fd" line || rc=$?
+  exec {fd}<&-
+  if [ "$rc" -gt 128 ]; then
+    log "Wi-Fi link watchdog: '$*' still hangs after ${limit}s; the driver seems stuck in the kernel; no more recovery attempts until the next boot"
+    ( : > "$(wifi_link_runtime)/sentryusb_wifi_link.wedged" ) 2>/dev/null || true
+    return 124
+  fi
+  [ "$line" = rc=0 ]
+}
+
+function wifi_link_write_now {
+  tee "$1" <<< "$2" >/dev/null
+}
+
+function wifi_link_write {
+  wifi_link_bounded "${WIFI_LINK_WRITE_LIMIT:-20}" wifi_link_write_now "$1" "$2"
+}
+
+# After a USB reset or driver reload, wait up to $3 s for the Wi-Fi
+# interface on the same USB device (off USB: the same name) and print its
+# name; the kernel may name it differently this time, and an adapter that
+# came back on another port (vid:pid $4) counts too.
+function wifi_link_wait_interface {
+  local iface=$1 usb=$2 limit=$3 id=${4:-} deadline candidate cusb
+  deadline=$(( $(wifi_watchdog_uptime) + limit ))
+  while [ "$(wifi_watchdog_uptime)" -lt "$deadline" ]; do
+    for candidate in $(wifi_link_interfaces); do
+      if [ -n "$usb" ]; then
+        cusb=$(wifi_link_usb_device "$candidate") || continue
+        [ "$cusb" = "$usb" ] || { [ -n "$id" ] && [ "$(wifi_link_usb_id "$cusb" || true)" = "$id" ]; } || continue
+      else
+        [ "$candidate" = "$iface" ] || continue
+      fi
+      printf '%s\n' "$candidate"
+      return 0
+    done
+    sleep 1
+  done
+  return 1
+}
+
+# True when a sysfs path sits under the USB gadget controller (the car's
+# drive).
+function wifi_link_on_gadget_controller {
+  local path=$1 udc controller
+  for udc in "${WIFI_SYSFS:-/sys}"/class/udc/*; do
+    [ -e "$udc" ] || continue
+    controller=$(readlink -f "$udc") || continue
+    controller=${controller%/udc/*}
+    case "$path/" in "$controller"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+# A USB reset re-enumerates the whole USB device, so it runs only when
+# every interface of the device belongs to the Wi-Fi driver (or none): not
+# on a hub, not when a Bluetooth or storage interface shares the device,
+# and never on the USB gadget controller (the car's drive). Prints why not.
+function wifi_link_usb_reset_allowed {
+  local usb=$1 driver=$2 intf class protocol bound
+  if [ -z "$usb" ] || [ ! -f "$usb/authorized" ]; then echo 'not a USB device'; return 1; fi
+  if [ "$(cat "$usb/bDeviceClass" 2>/dev/null)" = 09 ]; then echo 'it is a USB hub'; return 1; fi
+  if wifi_link_on_gadget_controller "$usb"; then echo 'it is on the USB gadget controller'; return 1; fi
+  for intf in "$usb/${usb##*/}":*; do
+    [ -d "$intf" ] || continue
+    class=$(cat "$intf/bInterfaceClass" 2>/dev/null) || class=''
+    protocol=$(cat "$intf/bInterfaceProtocol" 2>/dev/null) || protocol=''
+    bound=''
+    if [ -e "$intf/driver" ]; then bound=$(readlink -f "$intf/driver"); bound=${bound##*/}; fi
+    case $class in
+      08) echo 'it also has a storage interface'; return 1 ;;
+      09) echo 'it also has a hub interface'; return 1 ;;
+      e0) if [ "$protocol" = 01 ]; then echo 'it also has a Bluetooth interface'; return 1; fi ;;
+    esac
+    case $bound in
+      ''|"$driver") ;;
+      btusb|bt*) echo 'it also has a Bluetooth interface'; return 1 ;;
+      *) echo "driver $bound also uses it"; return 1 ;;
+    esac
+  done
+  return 0
+}
+
+function wifi_link_usb_reset {
+  local usb=$1
+  wifi_link_write "$usb/authorized" 0 || return 1
+  sleep 2
+  if ! wifi_link_write "$usb/authorized" 1; then
+    [ ! -e "$(wifi_link_runtime)/sentryusb_wifi_link.wedged" ] || return 1
+    sleep 1
+    wifi_link_write "$usb/authorized" 1 || return 1
+  fi
+}
+
+# The hub port a USB device is plugged into: usb2/2-1 -> port 1 of root
+# hub usb2 (usb2/2-0:1.0/usb2-port1); 2-1/2-1.3 -> 2-1/2-1:1.0/2-1-port3.
+function wifi_link_usb_port {
+  local usb=$1 parent name hub number
+  name=${usb##*/} parent=${usb%/*}
+  hub=${parent##*/} number=${name##*[-.]}
+  [[ $number =~ ^[0-9]+$ ]] || return 1
+  if [[ $hub =~ ^usb([0-9]+)$ ]]; then
+    printf '%s\n' "$parent/${BASH_REMATCH[1]}-0:1.0/$hub-port$number"
+  elif [[ $hub =~ ^[0-9]+-[0-9.]+$ ]] && [[ $name == "$hub."* ]]; then
+    printf '%s\n' "$parent/$hub:1.0/$hub-port$number"
+  else
+    return 1
+  fi
+}
+
+# Disable and re-enable the adapter's USB port: a real disconnect, which
+# also brings back an adapter that dropped off the bus. Only the port of
+# the remembered adapter: either the adapter still sits there (and passed
+# wifi_link_usb_reset_allowed) or the port is empty.
+function wifi_link_port_reset {
+  local iface=$1 usb=$2 port
+  if ! port=$(wifi_link_usb_port "$usb") || [ ! -f "$port/disable" ]; then
+    log "Wi-Fi link watchdog: the USB port of ${usb##*/} can't be reset"
+    return 1
+  fi
+  if wifi_link_on_gadget_controller "$port"; then
+    log "Wi-Fi link watchdog: not resetting USB port ${port##*/}: it is on the USB gadget controller"
+    return 1
+  fi
+  log "Wi-Fi link watchdog: step 2: disabling and re-enabling USB port ${port##*/}"
+  if ! wifi_link_write "$port/disable" 1; then
+    log "Wi-Fi link watchdog: could not disable USB port ${port##*/}"
+    return 1
+  fi
+  sleep 3
+  if ! wifi_link_write "$port/disable" 0; then
+    [ ! -e "$(wifi_link_runtime)/sentryusb_wifi_link.wedged" ] || return 1
+    sleep 1
+    if ! wifi_link_write "$port/disable" 0; then
+      log "Wi-Fi link watchdog: could not re-enable USB port ${port##*/}"
+      return 1
+    fi
+  fi
+  wifi_link_bring_back "$iface" "$usb" 'USB port reset'
+}
+
+# Only the interface's own driver, when nothing else needs it. Prints why not.
+function wifi_link_module_reload_allowed {
+  local module=$1 iface=$2 modules=${WIFI_SYSFS:-/sys}/module holder other
+  if [ -z "$module" ]; then echo 'its driver is unknown'; return 1; fi
+  if [[ $module =~ ^(brcmfmac.*|brcmutil|cfg80211|mac80211|dwc2|dwc3|dwc_otg|libcomposite|g_.*|usb_f_.*|udc_core|roles|xhci_.*|ehci_.*|ohci_.*|usbcore|usb_common|usb_storage|uas|bt.*|bluetooth|hci_uart|bnep|rfcomm)$ ]]; then
+    echo "$module is not reloaded by this watchdog"; return 1
+  fi
+  if [ ! -f "$modules/$module/initstate" ]; then echo "$module is built into the kernel"; return 1; fi
+  for holder in "$modules/$module/holders/"*; do
+    [ -e "$holder" ] || continue
+    echo "module ${holder##*/} uses $module"; return 1
+  done
+  for other in $(wifi_link_interfaces); do
+    [ "$other" != "$iface" ] || continue
+    if [ "$(wifi_link_module "$other" || true)" = "$module" ]; then echo "$other also uses $module"; return 1; fi
+  done
+  return 0
+}
+
+# After a USB reset or driver load: wait for the interface, reconnect,
+# verify.
+function wifi_link_bring_back {
+  local iface=$1 usb=$2 step=$3 found
+  if ! found=$(wifi_link_wait_interface "$iface" "$usb" 30 "${WIFI_LINK_ID:-}"); then
+    log "Wi-Fi link watchdog: no Wi-Fi interface came back within 30 s after the $step"
+    return 1
+  fi
+  wifi_link_reconnect "$found" || true
+  if wifi_link_verify "$found" 60; then
+    log "Wi-Fi link watchdog: $found works again after the $step"
+    return 0
+  fi
+  log "Wi-Fi link watchdog: $found still has no working link after the $step"
+  return 1
+}
+
+function wifi_link_wedged {
+  [ -e "$(wifi_link_runtime)/sentryusb_wifi_link.wedged" ]
+}
+
+# Runs under wifi_recovery_guarded, so it shares the lock and cooldown with
+# the kernel-message watchdog and the archive transport check.
+# $1 interface, $2 seconds without a link, $3 why the last check failed.
+function wifi_link_recover {
+  local iface=$1 seconds=$2 why=$3 sys=${WIFI_SYSFS:-/sys} reason usb module driver result=0 present=yes
+  WIFI_WATCHDOG_REASON="no working Wi-Fi link on $iface for ${seconds}s ($why)"
+  wifi_link_capture "$iface"
+  # Things may have changed while the diagnostics ran.
+  if reason=$(wifi_link_block_reason); then
+    log "Wi-Fi link watchdog: $reason; not recovering $iface"
+    return 1
+  fi
+  if wifi_link_find_healthy; then
+    log "Wi-Fi link watchdog: $WIFI_LINK_HEALTHY_IF works again; nothing to recover"
+    return 0
+  fi
+  wifi_link_backoff_commit || return 1
+  wifi_recovery_record || return 1
+  log "Wi-Fi link watchdog: no working Wi-Fi link on $iface for ${seconds}s ($why); starting recovery"
+
+  if [ -e "$sys/class/net/$iface" ]; then
+    log "Wi-Fi link watchdog: step 1: reconnecting $iface through NetworkManager"
+    wifi_link_reconnect "$iface" || true
+    if wifi_link_verify "$iface" 45; then
+      log "Wi-Fi link watchdog: $iface works again after the reconnect"
+      return 0
+    fi
+  else
+    log "Wi-Fi link watchdog: step 1 skipped: $iface is missing"
+  fi
+
+  usb=$(wifi_link_usb_device "$iface") || usb=''
+  if [ -z "$usb" ] && [ "$iface" = "$WIFI_LINK_IF" ] && [ -n "$WIFI_LINK_USB" ]; then
+    if [ ! -f "$WIFI_LINK_USB/idVendor" ]; then
+      usb=$WIFI_LINK_USB present=no
+    elif [ "$(wifi_link_usb_id "$WIFI_LINK_USB" || true)" = "$WIFI_LINK_ID" ]; then
+      usb=$WIFI_LINK_USB
+    else
+      log "Wi-Fi link watchdog: another USB device now sits where the adapter was; not resetting it"
+    fi
+  fi
+  driver=$(wifi_link_driver "$iface") || driver=''
+  [ -n "$driver" ] || [ "$iface" != "$WIFI_LINK_IF" ] || driver=$WIFI_LINK_DRIVER
+  module=$(wifi_link_module "$iface") || module=''
+  [ -n "$module" ] || [ "$iface" != "$WIFI_LINK_IF" ] || module=$WIFI_LINK_MODULE
+
+  if [ -z "$usb" ]; then
+    log "Wi-Fi link watchdog: step 2 skipped: $iface is not a USB adapter"
+  elif [ "$present" = no ]; then
+    log "Wi-Fi link watchdog: the USB adapter ${usb##*/} (${WIFI_LINK_ID:-unknown id}) is no longer on the USB bus"
+    if wifi_link_port_reset "$iface" "$usb"; then return 0; fi
+    wifi_link_wedged && return 1
+  elif reason=$(wifi_link_usb_reset_allowed "$usb" "$driver"); then
+    log "Wi-Fi link watchdog: step 2: resetting USB device ${usb##*/} ($(wifi_link_usb_id "$usb" || echo unknown id))"
+    if wifi_link_usb_reset "$usb"; then
+      if wifi_link_bring_back "$iface" "$usb" 'USB reset'; then return 0; fi
+    else
+      log "Wi-Fi link watchdog: USB reset of ${usb##*/} failed"
+    fi
+    wifi_link_wedged && return 1
+    # authorized 0/1 only rebinds the device; a port reset disconnects it.
+    if wifi_link_port_reset "$iface" "$usb"; then return 0; fi
+    wifi_link_wedged && return 1
+  else
+    log "Wi-Fi link watchdog: step 2 skipped: not resetting USB device ${usb##*/}: $reason"
+  fi
+
+  if [ -n "$usb" ] && [ ! -f "$usb/idVendor" ]; then
+    log "Wi-Fi link watchdog: step 3 skipped: the USB adapter is still not on the USB bus; reloading its driver can't bring it back"
+  elif [[ $module == brcmfmac* ]]; then
+    if [ "$iface" != wlan0 ]; then
+      log "Wi-Fi link watchdog: step 3 skipped: Broadcom chip reset only handles wlan0"
+    else
+      log 'Wi-Fi link watchdog: step 3: resetting the built-in Wi-Fi chip'
+      wifi_watchdog_chip_reset || result=$?
+      case $result in
+        0) if wifi_link_bring_back wlan0 '' 'chip reset'; then return 0; fi ;;
+        1)
+          if wifi_watchdog_module_reload; then
+            if wifi_link_bring_back wlan0 '' 'driver reload'; then return 0; fi
+          fi ;;
+        *) log "Wi-Fi link watchdog: chip reset did not complete (code $result); not touching the driver" ;;
+      esac
+    fi
+  elif [ -n "$module" ] && [ ! -d "$sys/module/$module" ]; then
+    log "Wi-Fi link watchdog: step 3: driver $module is not loaded; loading it"
+    if wifi_link_bounded 60 modprobe "$module"; then
+      if wifi_link_bring_back "$iface" "$usb" 'driver load'; then return 0; fi
+    else
+      log "Wi-Fi link watchdog: driver $module did not load"
+    fi
+  elif reason=$(wifi_link_module_reload_allowed "$module" "$iface"); then
+    log "Wi-Fi link watchdog: step 3: reloading driver $module"
+    if ! wifi_link_bounded 30 rmmod "$module" || [ -d "$sys/module/$module" ]; then
+      log "Wi-Fi link watchdog: could not unload $module; driver left loaded"
+    elif ! wifi_link_bounded 60 modprobe "$module"; then
+      log "Wi-Fi link watchdog: driver $module did not load again; the next attempt loads it"
+    elif wifi_link_bring_back "$iface" "$usb" 'driver reload'; then
+      return 0
+    fi
+  else
+    log "Wi-Fi link watchdog: step 3 skipped: $reason"
+  fi
+
+  wifi_link_wedged && return 1
+  wifi_link_backoff_read
+  log "Wi-Fi link watchdog: $iface still has no working link; next attempt in $(( (WIFI_LINK_NEXT - $(wifi_watchdog_uptime) + 59) / 60 )) min at the earliest"
+  return 1
+}
+
+# Log a waiting reason once per failure streak.
+function wifi_link_note {
+  [ "$WIFI_LINK_NOTED" != "$1" ] || return 0
+  WIFI_LINK_NOTED=$1
+  log "Wi-Fi link watchdog: $2"
+}
+
+function wifi_link_reset_streak {
+  WIFI_LINK_STREAK=0 WIFI_LINK_FIRST_FAIL=0 WIFI_LINK_NOTED='' WIFI_LINK_SCAN_AFTER=0
+}
+
+# Called by wifichecker for each kernel message. A fault from the Wi-Fi
+# adapter's driver, or its USB device disconnecting, shortens the wait to 2
+# failed checks; it never starts a recovery on its own.
+function wifi_link_observe_kernel {
+  local line=$1 now=$2 lower=${1,,} usbname
+  case $lower in
+    *fail*|*timeout*|*timed\ out*|*error*|*crash*|*disconnect*) ;;
+    *) return 1 ;;
+  esac
+  case $lower in *brcmfmac*) return 1 ;; esac
+  if [ $((now - ${WIFI_LINK_STATE_READ:--1000})) -ge 60 ]; then
+    wifi_link_state_load
+    WIFI_LINK_STATE_READ=$now
+  fi
+  usbname=${WIFI_LINK_USB##*/}
+  if [[ $lower == *rtw89* || $lower == *rtw88* ]] ||
+     { [ -n "$WIFI_LINK_MODULE" ] && [[ $line == *"$WIFI_LINK_MODULE"* ]]; } ||
+     { [ -n "$WIFI_LINK_IF" ] && [[ $line == *" $WIFI_LINK_IF:"* ]]; } ||
+     { [ -n "$usbname" ] && [[ $line == *"usb $usbname: USB disconnect"* ]]; }; then
+    ( printf '%s\n' "$now" > "$(wifi_link_runtime)/sentryusb_wifi_link.hint" ) 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+function wifi_link_tick {
+  local now reason target why elapsed hint=-1000 need=5 span=120
+  now=$(wifi_watchdog_uptime)
+  if ! wifi_link_watchdog_enabled || ! command -v nmcli >/dev/null 2>&1; then
+    wifi_link_reset_streak
+    return 0
+  fi
+  if wifi_link_find_healthy; then
+    if [ "$WIFI_LINK_HEALTHY_SINCE" -lt 0 ] || [ "$WIFI_LINK_HEALTHY_IF" != "$WIFI_LINK_IF" ]; then
+      wifi_link_remember "$WIFI_LINK_HEALTHY_IF"
+    fi
+    [ "$WIFI_LINK_HEALTHY_SINCE" -ge 0 ] || WIFI_LINK_HEALTHY_SINCE=$now
+    if [ -n "$WIFI_LINK_NOTED" ]; then log "Wi-Fi link watchdog: $WIFI_LINK_HEALTHY_IF works again"; fi
+    wifi_link_reset_streak
+    wifi_link_backoff_maybe_reset "$now"
+    return 0
+  fi
+  WIFI_LINK_HEALTHY_SINCE=-1
+  if [ "$now" -lt "${WIFI_LINK_BOOT_GRACE:-300}" ] || wifi_link_wired_healthy || ! wifi_link_client_configured; then
+    wifi_link_reset_streak
+    return 0
+  fi
+  WIFI_LINK_STREAK=$((WIFI_LINK_STREAK + 1))
+  [ "$WIFI_LINK_STREAK" -gt 1 ] || WIFI_LINK_FIRST_FAIL=$now
+  if [ -r "$(wifi_link_runtime)/sentryusb_wifi_link.hint" ]; then
+    read -r hint < "$(wifi_link_runtime)/sentryusb_wifi_link.hint" || true
+    [[ $hint =~ ^[0-9]+$ ]] || hint=-1000
+  fi
+  if [ $((now - hint)) -le 300 ]; then need=2 span=30; fi
+  elapsed=$((now - WIFI_LINK_FIRST_FAIL))
+  [ "$WIFI_LINK_STREAK" -ge "$need" ] && [ "$elapsed" -ge "$span" ] || return 0
+  if wifi_link_wedged; then
+    wifi_link_note wedged 'no working Wi-Fi link, but an earlier recovery step hung in the kernel; no more attempts until the next boot'
+    return 0
+  fi
+  if ! target=$(wifi_link_target); then
+    wifi_link_note ambiguous 'no working Wi-Fi link, but it is unclear which Wi-Fi interface should carry it; not recovering'
+    return 0
+  fi
+  why=${WIFI_LINK_REASONS#*|"$target"=}
+  if [ "$why" = "$WIFI_LINK_REASONS" ]; then why='no working link'; else why=${why%%|*}; fi
+  if reason=$(wifi_link_block_reason); then
+    wifi_link_note "blocked $reason" "no working link on $target ($why), but $reason; not recovering"
+    return 0
+  fi
+  wifi_link_backoff_read
+  if [ "$now" -lt "$WIFI_LINK_NEXT" ]; then
+    wifi_link_note backoff "no working link on $target ($why); waiting for the recovery backoff"
+    return 0
+  fi
+  if wifi_link_cooldown_active "$now"; then
+    wifi_link_note cooldown "no working link on $target ($why); another Wi-Fi recovery ran less than 10 minutes ago"
+    return 0
+  fi
+  # Out of range is the normal state of a car away from home: look again
+  # every 2 minutes, but don't touch the adapter.
+  [ "$now" -ge "$WIFI_LINK_SCAN_AFTER" ] || return 0
+  if ! wifi_link_fault_evidence "$target" "$why" "$now" "$hint"; then
+    wifi_link_note "quiet $WIFI_LINK_EVIDENCE" "no working link on $target ($why), but $WIFI_LINK_EVIDENCE; not recovering"
+    WIFI_LINK_SCAN_AFTER=$((now + 120))
+    return 0
+  fi
+  [ "$WIFI_LINK_EVIDENCE" = "$why" ] || why="$why; $WIFI_LINK_EVIDENCE"
+  wifi_recovery_guarded wifi_link_recover "$target" "$elapsed" "$why" || true
+  wifi_link_reset_streak
+}
+
+function wifilinkchecker {
+  echo -n wifilinkchecker > /proc/self/comm
+  wifi_link_init
+  while true; do
+    wifi_link_tick || true
+    sleep "${WIFI_LINK_INTERVAL:-30}"
+  done
 }
 
 function set_sys_param() {
@@ -6250,6 +7150,7 @@ fi
 camdiskworkers &
 logrotator &
 wifichecker &
+wifilinkchecker &
 timesyncloop &
 kmsgmirror &
 
