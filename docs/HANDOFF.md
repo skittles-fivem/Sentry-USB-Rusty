@@ -83,7 +83,7 @@ open after a remote start, a release is installed by itself at most 3 times). A
 stop for a moving trunk or tonneau is cancel, final, then the stop; the telemetry
 poll after such a motion waits 8 s (`crates/tesla_telemetry/src/motion_hold.rs`).
 
-Review of `1d84071a`, findings 3 to 5: battery heat's "check the car" now outlives a restart and a deleted schedule, and the warm-up's own off records nothing once a person's Stop ended that heating.
+Review of `1d84071a`, findings 3 to 5: battery heat's "check the car" now outlives a restart and a deleted schedule until an accepted off, a sleeping car or a new run settles it, and the warm-up's own off records nothing once a person's Stop ended that heating.
 
 Release notes of test.60 tell people to leave battery heating schedules off until
 the next version.

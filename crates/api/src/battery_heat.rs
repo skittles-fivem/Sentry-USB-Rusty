@@ -1084,7 +1084,7 @@ struct Saved {
 pub(crate) struct Entry {
     schedule: Schedule,
     /// Deleted while heating: kept until its stop went out, and if that never
-    /// got through until the owner was told ([`settle_deleted`]). On the page
+    /// got through until the owner was told ([`settle_stop_failed`]). On the page
     /// it is only a message then.
     deleted: bool,
     track: Track,
@@ -1318,16 +1318,21 @@ fn drop_deleted(entries: &mut Vec<Entry>) {
     entries.retain(|e| !e.deleted || !e.track.over() || e.track.stop_failed().is_some());
 }
 
-/// The heating is off for sure: the messages of deleted schedules go too.
-/// Returns whether there were any.
-fn settle_deleted(entries: &mut Vec<Entry>) -> bool {
+/// The heating is off for sure: "check the car" goes, the error of a schedule
+/// and the message of a deleted one. Returns whether there were any.
+fn settle_stop_failed(entries: &mut Vec<Entry>) -> bool {
     let before = entries.len();
     entries.retain(|e| !e.deleted || !e.track.over());
-    entries.len() != before
+    let mut any = entries.len() != before;
+    for e in entries.iter_mut().filter(|e| e.track.stop_failed().is_some()) {
+        e.track.last = None;
+        any = true;
+    }
+    any
 }
 
 /// The car accepted an off of battery heating, whoever sent it: see
-/// [`settle_deleted`].
+/// [`settle_stop_failed`].
 pub(crate) fn off_accepted() {
     if let Some(shared) = SHARED.get() {
         settle_and_save(shared);
@@ -1336,7 +1341,7 @@ pub(crate) fn off_accepted() {
 
 fn settle_and_save(shared: &Shared) {
     let mut entries = lock(&shared.entries);
-    if settle_deleted(&mut entries) {
+    if settle_stop_failed(&mut entries) {
         save(&entries);
     }
 }
@@ -1344,9 +1349,8 @@ fn settle_and_save(shared: &Shared) {
 /// A BCS reading said ASLEEP (E.2 v1.3, Q105, Q110): a sleeping car is not
 /// heating, so every run with heating on record has ended ("the car
 /// finished"), with nothing sent and no wake. Runs still waiting to start are
-/// left alone, without the "may be heating" of an earlier try. The messages of
-/// deleted schedules go ([`settle_deleted`]). Returns whether any of that was on
-/// record.
+/// left alone, without the "may be heating" of an earlier try. "Check the car"
+/// goes ([`settle_stop_failed`]). Returns whether any of that was on record.
 pub(crate) fn heating_ended_asleep() -> bool {
     let shared = shared();
     let ended = {
@@ -1386,7 +1390,7 @@ fn end_heating_runs(entries: &mut Vec<Entry>, now: u64, now_unix: i64, local: Lo
             after_end(entries, index, run.occurrence.is_some(), local);
         }
     }
-    settle_deleted(entries) || any
+    settle_stop_failed(entries) || any
 }
 
 /// Record the result of one command for `schedule`. `asleep`: the stop found
@@ -1421,9 +1425,9 @@ fn record_step(
 /// the lock held.
 async fn tick(shared: &Shared) {
     let gate = tokio::fs::read_to_string(crate::auto_update::GATE_PATH).await.ok();
-    // A deleted schedule's message also ends when the telemetry daemon saw the
-    // car asleep: no read of our own for it.
-    let message = lock(&shared.entries).iter().any(|e| e.deleted && e.track.over());
+    // "Check the car" also ends when the telemetry daemon saw the car asleep: no
+    // read of our own for it.
+    let message = lock(&shared.entries).iter().any(|e| e.track.stop_failed().is_some());
     if message && heat::car_seen_asleep() {
         settle_and_save(shared);
     }
@@ -1957,16 +1961,21 @@ pub async fn seen(Path(id): Path<u64>) -> (StatusCode, Json<serde_json::Value>) 
     reply(result)
 }
 
-/// Whether the message of a deleted schedule is there; `add`: put one there.
+/// How many schedules say "check the car"; `add`: first put a deleted one and
+/// one that still exists there, else take the latter away after.
 #[cfg(test)]
-pub(crate) fn test_deleted_message(add: bool) -> bool {
+pub(crate) fn test_stop_failed(add: bool) -> usize {
     let mut entries = lock(&shared().entries);
-    if add {
-        let schedule = serde_json::from_value(json!({"id": 800_001, "daysOfWeek": 62, "startTime": 360})).unwrap();
+    for (id, deleted) in [(800_001, true), (800_002, false)].into_iter().filter(|_| add) {
+        let schedule = serde_json::from_value(json!({"id": id, "daysOfWeek": 62, "startTime": 360})).unwrap();
         let last = Some(Last { error: true, reason: STOP_FAILED_REASON, detail: None, at: 0 });
-        entries.push(Entry { schedule, deleted: true, track: Track { last, ..Track::default() } });
+        entries.push(Entry { schedule, deleted, track: Track { last, ..Track::default() } });
     }
-    !stop_failed_body(&entries).is_empty()
+    let count = entries.iter().filter(|e| e.track.stop_failed().is_some()).count();
+    if !add {
+        entries.retain(|e| e.schedule.id != 800_002);
+    }
+    count
 }
 
 #[cfg(test)]
@@ -3343,7 +3352,7 @@ mod tests {
         let mut kept = all();
         drop_deleted(&mut kept);
         assert_eq!(ids(&kept), [1, 2, 3]);
-        assert!(settle_deleted(&mut kept) && !settle_deleted(&mut kept));
+        assert!(settle_stop_failed(&mut kept) && !settle_stop_failed(&mut kept));
         assert_eq!(ids(&kept), [2, 3], "an accepted off");
         let mut read = all();
         for id in [1, 2, 3, 9] {
@@ -3360,10 +3369,32 @@ mod tests {
         assert_eq!(stop_failed_body(&entries).len(), 1);
     }
 
-    /// The message goes with an off that the warm-up sent, and with the
+    /// A one-time schedule that ended with "check the car" runs no more by
+    /// itself: an accepted off or a sleeping car settles it, also on disk. Any
+    /// other end stays.
+    #[test]
+    fn check_the_car_of_a_schedule_that_still_exists_is_settled_too() {
+        let mut once = restarted(&gives_up(false));
+        once[0].schedule.one_time = true;
+        once[0].schedule.enabled = false;
+        let refused = Some(Last { error: true, reason: "refused", detail: None, at: 7 });
+        once.push(Entry { schedule: Schedule { id: 2, ..sched() }, deleted: false, track: Track { last: refused.clone(), ..Track::default() } });
+        let settles: [fn(&mut Vec<Entry>) -> bool; 2] = [settle_stop_failed, |e| end_heating_runs(e, NOW, 0, at(1, 9, 10))];
+        for settle in settles {
+            let mut entries = once.clone();
+            assert!(settle(&mut entries) && !settle(&mut entries));
+            assert_eq!(entries.len(), 2);
+            assert_eq!((&entries[0].track.last, &entries[1].track.last), (&None, &refused));
+            assert_eq!(entries[0].schedule, once[0].schedule);
+            assert_eq!(restarted(&entries)[0].track.last, None);
+            assert_eq!(status_body(&entries[0], NOW, 0, at(1, 9, 10), None)["state"], "idle");
+        }
+    }
+
+    /// "Check the car" goes with an off that the warm-up sent, and with the
     /// telemetry daemon's own reading that this car is asleep now.
     #[tokio::test(start_paused = true)]
-    async fn an_off_or_a_sleeping_car_settles_a_deleted_schedule() {
+    async fn an_off_or_a_sleeping_car_settles_check_the_car() {
         use crate::carlink::env::Env as _;
         use crate::carlink::heat::set_test_car;
         use sentryusb_tesla_ble::carlink::read::{Bcs, Sleep};
@@ -3373,14 +3404,23 @@ mod tests {
         let env = std::sync::Arc::new(crate::carlink::env::FakeEnv::new(1_790_000_000_000));
         env.follow_tokio();
         let t = set_test_car(crate::carlink::sim::SimCar::new(env.clone()), env.clone());
-        *lock(&shared().entries) = gives_up(true);
-        assert_eq!(heat::stop(How::Manual, heat::HeatOwner::Warmup, false, &|| true).await, StopOutcome::Sent(Outcome::Ok, None));
-        assert!(lock(&shared().entries).is_empty());
+        // A schedule that still exists, turned off so that it begins no new run.
+        let live = || {
+            let mut e = gives_up(false);
+            e[0].schedule.enabled = false;
+            e
+        };
+        for entries in [gives_up(true), live()] {
+            *lock(&shared().entries) = entries;
+            assert_eq!(heat::stop(How::Manual, heat::HeatOwner::Warmup, false, &|| true).await, StopOutcome::Sent(Outcome::Ok, None));
+            assert!(lock(&shared().entries).iter().all(|e| !e.deleted && e.track.last.is_none()));
+        }
+        lock(&shared().entries).clear();
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("r.json");
         *env.readings.lock().unwrap() = Some(file.clone());
-        let sh = Shared { entries: Mutex::new(gives_up(true)), wake: Notify::new() };
+        let [gone_sh, live_sh] = [gives_up(true), live()].map(|e| Shared { entries: Mutex::new(e), wake: Notify::new() });
         let contact = t.car.ops().len();
         let ours = sentryusb_carlink::keys::vin_h(&env.vin().unwrap()).unwrap();
         for (what, car, sleep, age, gone) in [
@@ -3395,8 +3435,10 @@ mod tests {
             assert_eq!(s.sleep, sleep);
             r.bcs = Some(At { at_mono: env.mono_ms() - age, s });
             r.store(&file).unwrap();
-            tick(&sh).await;
-            assert_eq!(lock(&sh.entries).is_empty(), gone, "{what}");
+            tick(&gone_sh).await;
+            assert_eq!(lock(&gone_sh.entries).is_empty(), gone, "{what}");
+            tick(&live_sh).await;
+            assert_eq!(lock(&live_sh.entries)[0].track.last.is_none(), gone, "{what}");
         }
         assert_eq!(t.car.ops().len(), contact, "the car is not asked");
     }
