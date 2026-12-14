@@ -372,13 +372,18 @@ impl Service {
                 // this state, and a test run Sentry Mate started ends. The
                 // stops of heating the Pi started still go out. Switched under
                 // the core's lock, like the state: a reopen at the same moment
-                // cannot leave the starts blocked (or allowed) for good.
+                // cannot leave the starts blocked (or allowed) for good. The
+                // same goes for the link: a reopen's link is never switched
+                // off by the failure before it.
                 self.warm.block_starts(true);
-                drop(g);
-                self.warm.end_sm_tests(None);
                 self.stop(&StopScope::All);
                 self.link_cfg.send_replace(None);
                 self.outbox.clear();
+                // Last (it waits for the disk), and still under the lock, as
+                // the core's own calls are: a test accepted after a reopen is
+                // not ended.
+                self.warm.end_sm_tests(None);
+                drop(g);
                 Err(e.msg)
             }
             Err(e) => Err(e.msg),
@@ -984,10 +989,12 @@ impl Service {
                 let cfg = core.link_config();
                 *g = Ok(core);
                 self.warm.block_starts(false);
-                drop(g);
+                // Under the core's lock too: a new failure right after this
+                // switches the link off after it was switched on, not before.
                 self.outbox.clear();
                 *lock(&self.log_job) = None;
                 self.link_cfg.send_replace(cfg);
+                drop(g);
                 self.changed(outs);
             }
             Err(e) => {

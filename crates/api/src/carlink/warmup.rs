@@ -127,8 +127,8 @@ pub(crate) trait WarmupCtl: Send + Sync {
     fn plan_test_stop(&self) -> StopPlan;
     /// "Stop heating" ended the warm-up's heating.
     fn stopped(&self, how: How);
-    /// The car refused the off: that ends a start with no usable answer, not
-    /// heating on record.
+    /// The car refused the off: nothing on record ends. For a start with no
+    /// usable answer the warm-up sends its next off only after a while.
     fn stop_refused(&self, how: How);
     /// End the SM test run (`ids` None: whichever SM test runs), one whose
     /// start is still being sent included.
@@ -285,6 +285,9 @@ pub(crate) struct FakeWarm {
     /// Called with every [`WarmupCtl::block_starts`].
     #[allow(clippy::type_complexity)]
     pub on_block: Mutex<Option<Box<dyn Fn(bool) + Send>>>,
+    /// Called with every [`WarmupCtl::end_sm_tests`].
+    #[allow(clippy::type_complexity)]
+    pub on_end: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// The test's own manual turn (a runner holding it, in a test).
     pub turn: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Woken when a start or off stops being sent.
@@ -304,6 +307,8 @@ pub(crate) struct FakeWarmState {
     pub bh_holds_manual: bool,
     pub joined: bool,
     pub stops: u32,
+    /// How often the car refused the off of a Stop.
+    pub stops_refused: u32,
     /// How often an ASLEEP reading ended the heating on record.
     pub asleep_ends: u32,
     /// The Stop's hold (Q111): taken while the warm-up had heating on record.
@@ -536,12 +541,13 @@ impl WarmupCtl for FakeWarm {
         s.test = None;
         s.stops += 1;
     }
-    fn stop_refused(&self, how: How) {
-        if self.st.lock().unwrap().heating.is_none() {
-            self.stopped(how);
-        }
+    fn stop_refused(&self, _: How) {
+        self.st.lock().unwrap().stops_refused += 1;
     }
     fn end_sm_tests(&self, ids: Option<&[Ulid]>) {
+        if let Some(f) = &*self.on_end.lock().unwrap() {
+            f();
+        }
         let mut s = self.st.lock().unwrap();
         if let Some(id) = s.test
             && ids.is_none_or(|ids| ids.contains(&id))

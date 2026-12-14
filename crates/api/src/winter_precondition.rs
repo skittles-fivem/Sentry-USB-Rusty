@@ -1140,9 +1140,11 @@ pub(crate) struct Heating {
 /// "May be heating": a start with this method was written and the car's answer
 /// never came, so the heating is neither on record nor ruled out. Saved right
 /// before the frame goes out ([`start_wanted`]), so a power cut in that moment
-/// leaves it too. Never shown as heating. It ends with an off the car answered
-/// (a refusal included), a release, the car asleep, or a later start with the
-/// same method the car accepted (that is heating on record). The automation's
+/// leaves it too. Never shown as heating. It ends with an off the car accepted, a
+/// release, the car asleep, or a later start with the same method the car
+/// accepted (that is heating on record). A refused off does not say that the car
+/// is not heating: the runner sends the next one after REFUSED_RETRY_SECS, and
+/// only its first refused one past the 2 h cap ends the mark. The automation's
 /// own retry may resolve it; in every other case the runner sends the off
 /// ([`decide_maybe`]), so nothing heats without an end rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1154,6 +1156,9 @@ pub(crate) struct Maybe {
     tried: u64,
     /// The start was a test run's, and whose.
     test: Option<TestFrom>,
+    /// The car refused the off: the runner sends no other before this (not
+    /// saved). Kept here, so it holds back no start, and no Stop of the owner.
+    off_after: Option<u64>,
 }
 
 /// What the controller remembers between passes (monotonic seconds).
@@ -1400,6 +1405,7 @@ fn decide_maybe(i: &Inputs, c: &Control, state: State, wanted: Option<Action>, n
     if c.heating.is_some() && now_action.is_some() {
         return None;
     }
+    let mut past_cap = None;
     for (method, k) in c.maybes() {
         if c.heating.is_some_and(|h| h.method == method) {
             continue;
@@ -1420,6 +1426,14 @@ fn decide_maybe(i: &Inputs, c: &Control, state: State, wanted: Option<Action>, n
             }
             StopWhy::NoAnswer
         };
+        // The car refused the last off: until the next one is due the mark
+        // keeps nothing else back, except a start past the cap.
+        if k.off_after.is_some_and(|t| i.now < t) {
+            if why == StopWhy::Cap && c.heating.is_none() {
+                past_cap = Some((State::Cooldown, None));
+            }
+            continue;
+        }
         let hold = if why.is_safety() { c.safety_hold_until } else { c.hold_until };
         let stop = hold.is_none_or(|t| i.now >= t).then_some(Action::Stop { method, why });
         // Never shown as heating (unless another method's heating is on record).
@@ -1431,7 +1445,7 @@ fn decide_maybe(i: &Inputs, c: &Control, state: State, wanted: Option<Action>, n
         };
         return Some((state, stop));
     }
-    None
+    past_cap
 }
 
 /// The hold of a Stop (Q111) is on for the window occurrence `occurrence`.
@@ -1733,13 +1747,27 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
 /// holds only further safety stops, for the same minute). A start the car
 /// refused isn't sent again with that method for REFUSED_RETRY_SECS. A stop
 /// the car refused (it already ended heating, or can't) counts as done: the
-/// heating is no longer ours, and asking again would only wake the car. A start
-/// with no usable answer is a failure here; its "may be heating" was set before
-/// it went out ([`start_wanted`]) and stays.
+/// heating is no longer ours, and asking again would only wake the car. Not so
+/// for "may be heating" ([`Maybe`]): it stays, and the runner asks again after
+/// REFUSED_RETRY_SECS, until the 2 h cap. A start with no usable answer is a
+/// failure here; its "may be heating" was set before it went out
+/// ([`start_wanted`]) and stays.
 pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, now: u64) {
     if let Action::MarkDone(occurrence) = action {
         c.once_done = Some(occurrence);
         return;
+    }
+    if let (Outcome::Refused, Action::Stop { method, why }) = (outcome, action) {
+        let confirmed = c.heating.is_some_and(|h| h.method == method);
+        if let Some(k) = c.maybe_mut(method).as_mut().filter(|_| !confirmed) {
+            let last = why != StopWhy::Requested && now.saturating_sub(k.since) >= MAX_HEAT_SECS;
+            if !last {
+                k.off_after = Some(now + REFUSED_RETRY_SECS);
+                c.hold_until = None;
+                c.safety_hold_until = None;
+                return;
+            }
+        }
     }
     match (outcome, action) {
         (Outcome::Ok, _) | (Outcome::Refused, Action::Stop { .. } | Action::MarkDone(_)) => {}
@@ -1770,7 +1798,7 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
             if let Some(old) = c.heating.filter(|h| h.method != method) {
                 let since = c.maybe(old.method).map_or(old.since, |k| k.since.min(old.since));
                 let test = c.test.take().map(|t| t.from);
-                *c.maybe_mut(old.method) = Some(Maybe { since, tried: now, test });
+                *c.maybe_mut(old.method) = Some(Maybe { since, tried: now, test, off_after: None });
             }
             c.heating = Some(match c.heating {
                 Some(h) if h.method == method => Heating { last_sent: now, ..h },
@@ -2071,7 +2099,7 @@ fn start_wanted_in(rt: &mut Runtime, seq: u64, method: Method, now: u64) -> (boo
     }
     e.marked = Some((method, before));
     let test = e.owner.or(on_record);
-    *rt.control.maybe_mut(method) = Some(Maybe { since, tried: now, test });
+    *rt.control.maybe_mut(method) = Some(Maybe { since, tried: now, test, off_after: None });
     (true, Some(to_save(&rt.control, now)))
 }
 
@@ -2295,7 +2323,7 @@ fn restore_control(s: &SavedControl, now_mono: u64, now_unix: i64) -> Control {
     for k in &s.maybe {
         if let Some(m) = Method::parse(&k.method) {
             let test = k.test.then(|| TestFrom::restore(k.test_from.as_deref(), k.test_id.as_deref()));
-            maybe[m as usize] = Some(Maybe { since: past(k.since), tried: now_mono, test });
+            maybe[m as usize] = Some(Maybe { since: past(k.since), tried: now_mono, test, off_after: None });
         }
     }
     Control {
@@ -2816,12 +2844,13 @@ fn hold_in(rt: &mut Runtime, seq: u64, occurrence: Option<i32>, synced: bool) ->
     true
 }
 
-/// The car refused the off of a Stop. For a start with no usable answer that
-/// is an answer too: the car is not heating with that method. Heating on record
-/// stays, as for any refused Stop (its own rules end it).
+/// The car refused the off of a Stop. Nothing on record ends: heating on record
+/// has its own end rules, and for a start with no usable answer the runner sends
+/// the next off after REFUSED_RETRY_SECS (another Stop sends one at once).
 pub(crate) fn stop_refused(method: Method) {
-    if lock(runtime()).control.heating.is_none() {
-        stopped_by_request(method);
+    let mut rt = lock(runtime());
+    if rt.control.heating.is_none_or(|h| h.method != method) {
+        after_action(&mut rt.control, Action::Stop { method, why: StopWhy::Requested }, Outcome::Refused, mono_now());
     }
 }
 
@@ -5988,7 +6017,7 @@ mod tests {
         assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), &Control::default()), None);
         // "May be heating" with that method counts (item 1).
         let mut k = Control::default();
-        *k.maybe_mut(Method::Climate) = Some(Maybe { since: 10, tried: 10, test: None });
+        *k.maybe_mut(Method::Climate) = Some(Maybe { since: 10, tried: 10, test: None, off_after: None });
         assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::Unplugged), &k).unwrap().1, State::Unplugged);
         let stop = Action::Stop { method: Method::Climate, why: StopWhy::Window };
         assert_eq!(refused_resend_stop(stop, &Sent::Held(NotSentWhy::NotInPark), h), None);
@@ -6014,7 +6043,7 @@ mod tests {
 
     fn may_heat(method: Method, since: u64, test: Option<TestFrom>) -> Control {
         let mut c = Control::default();
-        *c.maybe_mut(method) = Some(Maybe { since, tried: since, test });
+        *c.maybe_mut(method) = Some(Maybe { since, tried: since, test, off_after: None });
         c
     }
 
@@ -6060,15 +6089,16 @@ mod tests {
         }
         let test = may_heat(Method::Climate, 1000, PAGE);
         assert_eq!(decide(&cold(1100), &test).1, off(StopWhy::TestEnd));
-        // A failed off is tried again a minute later; an accepted or refused
-        // one ends it.
-        for (o, left) in [(Outcome::Failed, true), (Outcome::Unknown, true), (Outcome::Refused, false), (Outcome::Ok, false)] {
+        // A failed off is tried again a minute later, a refused one after ten;
+        // only an accepted one ends it.
+        let quiet = |now| Inputs { in_window: false, occurrence: None, ..cold(now) };
+        for (o, retry) in [(Outcome::Failed, Some(RETRY_SECS)), (Outcome::Unknown, Some(RETRY_SECS)), (Outcome::Refused, Some(REFUSED_RETRY_SECS)), (Outcome::Ok, None)] {
             let mut t = test;
             after_action(&mut t, off(StopWhy::TestEnd).unwrap(), o, 1100);
-            assert_eq!(t.on_record(), left, "{o:?}");
-            if left {
-                assert_eq!(decide(&cold(1159), &t).1, None, "{o:?}");
-                assert_eq!(decide(&cold(1160), &t).1, off(StopWhy::TestEnd), "{o:?}");
+            assert_eq!(t.on_record(), retry.is_some(), "{o:?}");
+            if let Some(s) = retry {
+                assert_eq!(decide(&quiet(1100 + s - 1), &t).1, None, "{o:?}");
+                assert_eq!(decide(&quiet(1100 + s), &t).1, off(StopWhy::TestEnd), "{o:?}");
             }
         }
         // Heating on record with another method is stopped on its own.
@@ -6077,6 +6107,71 @@ mod tests {
         assert_eq!(decide(&cold(1100), &two), (State::Heating, stop(Method::Max, StopWhy::NoAnswer)));
         after_action(&mut two, stop(Method::Max, StopWhy::NoAnswer).unwrap(), Outcome::Ok, 1100);
         assert_eq!(two, heating(Method::Climate, 1000, 1000));
+    }
+
+    /// A refused off: the mark stays, holds back no start meanwhile, and goes
+    /// on until the first refused off of the runner past the 2 h cap.
+    #[test]
+    fn a_refused_off_keeps_a_start_with_no_answer_until_the_cap() {
+        let refuse = |c: &mut Control, why, now| after_action(c, stop(Method::Climate, why).unwrap(), Outcome::Refused, now);
+        let cold = |now| Inputs { min_c: Some(-5.0), ..inputs(now) };
+        let quiet = |now| Inputs { in_window: false, occurrence: None, ..cold(now) };
+
+        // Normal starts go on: the same method, and another one.
+        let mut c = may_heat(Method::Climate, 1000, PAGE);
+        refuse(&mut c, StopWhy::TestEnd, 1100);
+        assert_eq!((c.hold_until, c.start_refused, c.maybe(Method::Climate).unwrap().since), (None, None, 1000));
+        assert_eq!(decide(&cold(1101), &c).1, START);
+        assert_eq!(decide(&Inputs { method: Method::Max, ..cold(1101) }, &c).1, Some(Action::Start(Method::Max)));
+        // One the car accepts ends it.
+        after_action(&mut c, Action::Start(Method::Climate), Outcome::Ok, 1200);
+        assert_eq!(c, heating(Method::Climate, 1000, 1200));
+
+        // It never ends early, and does not go on for ever.
+        let mut c = may_heat(Method::Climate, 1000, None);
+        let (mut now, mut offs) = (1100, 0);
+        while let Some(Action::Stop { why, .. }) = decide(&quiet(now), &c).1 {
+            refuse(&mut c, why, now);
+            offs += 1;
+            assert_eq!(c.on_record(), now < 1000 + MAX_HEAT_SECS, "{now}");
+            assert_eq!(why == StopWhy::Cap, now >= 1000 + MAX_HEAT_SECS, "{now}");
+            now += REFUSED_RETRY_SECS;
+        }
+        assert_eq!(offs, 13);
+        assert!(!c.on_record() && c.cooldown_until.is_some());
+        // Unplugged, the same.
+        let mut c = may_heat(Method::Climate, 1000, None);
+        refuse(&mut c, StopWhy::Unplugged, 1000 + MAX_HEAT_SECS - 1);
+        assert!(c.on_record());
+        refuse(&mut c, StopWhy::Unplugged, 1000 + MAX_HEAT_SECS);
+        assert!(!c.on_record());
+
+        // A Stop of the owner never drops it. Until the runner's own cap off
+        // is due nothing starts.
+        let (cap, mut c) = (1000 + MAX_HEAT_SECS, may_heat(Method::Climate, 1000, None));
+        refuse(&mut c, StopWhy::Requested, cap);
+        assert_eq!(decide(&cold(cap + REFUSED_RETRY_SECS - 1), &c), (State::Cooldown, None));
+        assert_eq!(decide(&cold(cap + REFUSED_RETRY_SECS), &c).1, stop(Method::Climate, StopWhy::Cap));
+
+        // A refused off of confirmed heating ends it, as before, also when a
+        // re-send had no answer.
+        let mut c = may_heat(Method::Climate, 1000, None);
+        c.heating = heating(Method::Climate, 1000, 1000).heating;
+        refuse(&mut c, StopWhy::Window, 1100);
+        assert!(!c.on_record());
+
+        // A new start with no answer gets its off without that wait.
+        let mut rt = Runtime { control: may_heat(Method::Climate, 1000, None), ..Runtime::default() };
+        refuse(&mut rt.control, StopWhy::NoAnswer, 1100);
+        let seq = begin_start(&mut rt, PAGE);
+        assert!(start_wanted_in(&mut rt, seq, Method::Climate, 1200).0);
+        assert_eq!(rt.control.maybe(Method::Climate).unwrap().off_after, None);
+        // One that did not run leaves things as they were.
+        start_not_run_in(&mut rt, seq, 1201);
+        assert_eq!(rt.control.maybe(Method::Climate).unwrap().off_after, Some(1100 + REFUSED_RETRY_SECS));
+        // A restart keeps the mark and may ask again at once.
+        let back = restore_control(&save_control(&rt.control, 1300, 1_700_000_000), 5_000_000, 1_700_000_000);
+        assert_eq!(back.maybe(Method::Climate).map(|k| (k.since, k.off_after)), Some((5_000_000 - 300, None)));
     }
 
     /// Later failures do not end it; an accepted start of the method does, and
@@ -6109,8 +6204,8 @@ mod tests {
         for from in [TestFrom::PiPage, TestFrom::Sm(ulid(SM_ID)), TestFrom::SmUnknown] {
             let mut c = heating(Method::Climate, 2000, 2000);
             c.test = Some(TestRun { since: 2000, from, ending: false, held_back: false });
-            *c.maybe_mut(Method::Max) = Some(Maybe { since: 1900, tried: 1900, test: Some(from) });
-            *c.maybe_mut(Method::Manual) = Some(Maybe { since: 1800, tried: 1900, test: None });
+            *c.maybe_mut(Method::Max) = Some(Maybe { since: 1900, tried: 1900, test: Some(from), off_after: None });
+            *c.maybe_mut(Method::Manual) = Some(Maybe { since: 1800, tried: 1900, test: None, off_after: None });
             let r = restart_at(&c, 2000);
             assert_eq!(r.test.unwrap().from, from);
             let k = r.maybe(Method::Max).unwrap();
@@ -6474,9 +6569,20 @@ mod tests {
             if refused {
                 t.car.outcomes([SendOutcome::Replied(CarReply::Refused("no".into()))]);
             }
-            let _ = page_stop(None, async { Ok(()) }).await;
+            let (code, _) = page_stop(None, async { Ok(()) }).await;
             assert_eq!(sent_cmds(t), [command(How::Climate, false)]);
-            assert!(!control().on_record());
+            assert_eq!((code.is_success(), control().on_record()), (!refused, refused));
+            if refused {
+                // The runner waits, another Stop does not.
+                let sh = automation();
+                lock(&sh.settings).enabled = false;
+                tick(&sh).await;
+                assert_eq!(sent_cmds(t).len(), 1);
+                let (code, _) = page_stop(None, async { Ok(()) }).await;
+                assert_eq!(code, StatusCode::OK);
+                assert_eq!(sent_cmds(t), [command(How::Climate, false), command(How::Climate, false)]);
+                assert!(!control().on_record());
+            }
         }
     }
 
