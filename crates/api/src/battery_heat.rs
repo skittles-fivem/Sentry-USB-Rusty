@@ -708,7 +708,8 @@ fn decide_run(s: &Schedule, deleted: bool, t: &Track, car: &Car, now: u64, local
             }
             return None;
         }
-        let step = decide_waiting(s, deleted, &run, car, now);
+        let unsaved = t.error.as_deref().is_some_and(|e| e.ends_with(heat::NOT_SAVED));
+        let step = decide_waiting(s, deleted, &run, unsaved, car, now);
         let Some(since) = run.maybe_since else { return step };
         // A start had no usable answer, so the car may be heating. Until the
         // next try resolves it, the end rules of a heating run hold, and where
@@ -750,20 +751,24 @@ fn decide_run(s: &Schedule, deleted: bool, t: &Track, car: &Car, now: u64, local
 /// How a run ends whose off never got through (see [`GIVE_UP_SECS`]).
 const STOP_FAILED: Step = Step::End { reason: "stop-failed", error: true };
 
-/// The rules of a run that has no heating on record yet.
-fn decide_waiting(s: &Schedule, deleted: bool, run: &Run, car: &Car, now: u64) -> Option<Step> {
+/// The rules of a run that has no heating on record yet. `unsaved`: its last
+/// start was not sent because the Pi could not save its state.
+fn decide_waiting(s: &Schedule, deleted: bool, run: &Run, unsaved: bool, car: &Car, now: u64) -> Option<Step> {
     if run.cancel || deleted {
         return Some(Step::End { reason: "stopped", error: false });
     }
     if now >= run.start_by {
         // The window passed without a start: say what it waited for.
         // A start the car refused (and never accepted since) is an error.
-        let refused = if run.refused_until.is_some() { "refused" } else { "missed" };
-        let reason = match waiting_for(s, run, car, now) {
-            None | Some("retry" | "asleep") => refused,
-            Some(r) => r,
+        // So is one that only the Pi's own storage held back: the owner has to
+        // free it, or the next runs go the same way.
+        let (reason, error) = match waiting_for(s, run, car, now) {
+            None | Some("retry" | "asleep" | "refused") if unsaved => ("missed", true),
+            None | Some("retry" | "asleep") if run.refused_until.is_some() => ("refused", true),
+            None | Some("retry" | "asleep") => ("missed", false),
+            Some(r) => (r, r == "refused"),
         };
-        return Some(Step::End { reason, error: reason == "refused" });
+        return Some(Step::End { reason, error });
     }
     let waiting = waiting_for(s, run, car, now);
     if matches!(waiting, Some("not-in-park" | "not-plugged-in" | "plug-unknown" | "no-temperature" | "gear-unknown" | "asleep")) {
@@ -3011,6 +3016,30 @@ mod tests {
             let run = entries[0].track.run.unwrap();
             assert_eq!((run.heating_since, run.maybe_since, run.hold_until.is_some()), (None, None, true));
             assert_eq!(entries[0].track.error.as_deref(), Some("Could not start battery heating: the Pi could not save its state (storage full or read-only)"));
+        }
+        // Still full when the start window closes: the run ends as an error that
+        // says so, also after the car was found asleep in between.
+        {
+            let entry = lock(&sh.entries)[0].clone();
+            let end = entry.track.run.unwrap().start_by;
+            for gate in [None, Some("asleep")] {
+                let mut t = entry.track.clone();
+                if let Some(why) = gate {
+                    apply(&entry.schedule, &mut t, Step::Start, Sent::Gated(why), None, end - 10, 0);
+                }
+                let step = decide(&entry.schedule, false, &t, &car(), end, at(1, 7, 0)).unwrap();
+                assert_eq!(step, Step::End { reason: "missed", error: true }, "{gate:?}");
+                assert!(apply(&entry.schedule, &mut t, step, Sent::Nothing, None, end, 9));
+                let body = status_body(&Entry { track: t, ..entry.clone() }, end, 9, at(1, 7, 0), None);
+                assert_eq!(body["state"], "error");
+                assert_eq!(body["detail"], "Could not start battery heating: the Pi could not save its state (storage full or read-only)");
+            }
+            // Unplugged by then: that is why, and no error.
+            let unplugged = Car { plug: Plug::Unplugged, ..car() };
+            assert_eq!(
+                decide(&entry.schedule, false, &entry.track, &unplugged, end, at(1, 7, 0)),
+                Some(Step::End { reason: "not-plugged-in", error: false })
+            );
         }
         // Saved again: it starts.
         winter::test_disk_full(false);

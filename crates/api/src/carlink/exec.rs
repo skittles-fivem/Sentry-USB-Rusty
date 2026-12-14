@@ -783,11 +783,8 @@ impl Exec<'_> {
             Ok(OpReply { r: Reply::Send(o), .. }) => o,
             Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return end(ResStatus::Failed, "ble_down", Some(&msg)),
             Ok(_) => return end(ResStatus::Failed, "internal", Some("unexpected answer to wake")),
-            Err(e) => {
-                self.ran |= open;
-                let e = end(ResStatus::Failed, "ble_down", Some(&e.to_string()));
-                return if open { maybe_done(e) } else { e };
-            }
+            Err(e) if open => broken_send(&e),
+            Err(e) => return end(ResStatus::Failed, "ble_down", Some(&e.to_string())),
         };
         if matches!(o, SendOutcome::Replied(_) | SendOutcome::NotExecuted(_) | SendOutcome::Unknown { .. } | SendOutcome::WaitingForTap) {
             // The wake verb's wake is its action (SPEC-Q65); its after read is owed.
@@ -988,8 +985,7 @@ impl Exec<'_> {
                     return end(ResStatus::Failed, "internal", Some("unexpected answer to send"));
                 }
                 // The helper broke while the send was out: it may have been written.
-                Err(PortError::OpTimeout) => SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() },
-                Err(e) => SendOutcome::Unknown { why: UnknownWhy::Transport, msg: e.to_string() },
+                Err(e) => broken_send(&e),
             };
             let mut wait = RETRY_WAIT_MS;
             match outcome {
@@ -1464,6 +1460,15 @@ fn already_fits(cmd: &CarCmd, reason: &str) -> bool {
     r.contains("already")
         || (r == "is_charging" && *cmd == CarCmd::ChargeStart)
         || (r == "not_charging" && *cmd == CarCmd::ChargeStop)
+}
+
+/// What a send (or the `wake` verb's wake) whose op broke the lease came to: it
+/// may have been written, and nothing usable came back (I.5).
+fn broken_send(e: &PortError) -> SendOutcome {
+    match e {
+        PortError::OpTimeout => SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() },
+        e => SendOutcome::Unknown { why: UnknownWhy::Transport, msg: e.to_string() },
+    }
 }
 
 /// What a wake send's outcome ends, if anything (P3.4 step 2).

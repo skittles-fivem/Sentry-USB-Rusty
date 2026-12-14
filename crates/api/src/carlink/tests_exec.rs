@@ -796,6 +796,38 @@ async fn a_wake_with_no_answer_says_it_may_have_happened() {
     }
 }
 
+/// The lease breaks while the `wake` verb's frame is out: the same as a wake
+/// with no usable answer (counted, its code, looked at again).
+#[tokio::test(start_paused = true)]
+async fn a_wake_whose_helper_breaks_is_a_send_with_no_answer() {
+    const CANCELLED: &str = "cancelled after a send with no reply; it may have happened";
+    use super::port::PortError;
+    let woken = || Some(format!("the car did not wake up{MAYBE_TAIL}"));
+    for (broke, code) in [(PortError::OpTimeout, "timeout"), (PortError::Io("the helper ended".into()), "ble_error")] {
+        for (ends, want) in [
+            ("cancel", (ResStatus::Failed, code, Some(CANCELLED.to_string()))),
+            ("asleep", (ResStatus::Failed, "wake_failed", woken())),
+            ("wakes", (ResStatus::Done, "ok", None)),
+        ] {
+            let t = t();
+            t.car.set(|s| {
+                s.sleep = Sleep::Asleep;
+                s.wakes_after_ms = (ends == "wakes").then_some(3000);
+            });
+            *t.car.0.break_wake.lock().unwrap() = Some(broke.clone());
+            if ends == "cancel" {
+                let c = Arc::clone(&t.cancel);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(3000)).await;
+                    c.set();
+                });
+            }
+            let r = t.run_job(&t.job("wake", "{}", 40_000)).await;
+            assert_eq!((sc(&r), r.msg.clone(), r.attempts), ((want.0, want.1), want.2, 1), "{broke:?} {ends}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_cancel_on_a_later_try_keeps_that_it_may_have_happened() {
     // The code is the last written send's, as before; the words always stay.

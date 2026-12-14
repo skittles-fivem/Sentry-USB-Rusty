@@ -3196,7 +3196,8 @@ differ, this one is right. Nothing on the wire changed.
 - **No start without its saved mark.** The owner's last word before a start's frame is `heat::Ready`: go, no longer
   wanted, or "may be heating" could not be saved. In the last case the mark is taken back, nothing is sent, and the
   start counts as failed (tried again after `RETRY_SECS`) with "the Pi could not save its state (storage full or
-  read-only)"; `warmup-test-start` ends `failed`/`internal` with it. `write_saved` says whether the state is on disk; a
+  read-only)". A run whose start window closes that way ends as an error with the reason `missed` and those words, not
+  as done. `warmup-test-start` ends `failed`/`internal` with it. `write_saved` says whether the state is on disk; a
   failed write no longer counts as the newest one written [`a_full_disk_holds_back_every_start_and_no_stop`,
   `a_full_disk_holds_back_starts_and_no_stop`, `a_test_start_whose_mark_cannot_be_saved_is_not_sent`].
 - **A full disk never blocks a stop.** Battery heat's Stop counts at once and is saved after it; a restart in between
@@ -3205,6 +3206,9 @@ differ, this one is right. Nothing on the wire changed.
 - **Re-lock after a command that may have run (I.6, agreed).** `job_done` starts the watch after `unlock` and
   `remote-start` also when they did not end `done` but `may_have_run`
   [`an_unlock_or_remote_start_that_may_have_run_is_locked_again`].
-- **`wake` and "it may have happened" (I.5).** See Q66 [`a_wake_with_no_answer_says_it_may_have_happened`].
+- **`wake` and "it may have happened" (I.5).** See Q66. A helper that breaks
+  while the wake is out counts as one with no usable answer (`broken_send`): one attempt, and the car is looked at
+  again [`a_wake_with_no_answer_says_it_may_have_happened`,
+  `a_wake_whose_helper_breaks_is_a_send_with_no_answer`].
 - **Not changed:** a Climate or Max stop whose Park read fails still releases the heating (the E.2 stop rule), until
   Sentry Mate sends vectors for a new rule.
