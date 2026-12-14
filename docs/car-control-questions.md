@@ -375,7 +375,8 @@ precondition schedules), `crates/tesla_ble/src/actions.rs` (wake rules).
   count of accepted envelopes in the last hour.
 - **Proposal:** exempt `cancel` (and maybe `ping`, `log-sync`) from "all verbs" and say so; define
   `access_used_hour` as accepted opening-verb envelopes in the last hour.
-- **Since 2026-12-14** there are no fixed caps, and `cancel`, `ping` and `log-sync` are neither limited nor counted (Q126).
+- **Since 2026-12-14** there are no fixed caps, and `cancel`, `ping`, `log-sync`, `lock`,
+  `trunk-stop`, `tonneau` `stop` and `warmup-test-stop` are neither limited nor counted (Q126).
 
 ## Q28. Pi log entries other than `cmd`
 

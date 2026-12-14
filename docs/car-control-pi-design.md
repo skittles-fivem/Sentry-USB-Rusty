@@ -238,10 +238,11 @@ pub struct Limits { pub opening_per_h: Option<u32>, pub risky_per_h: Option<u32>
 impl Caps {
     pub fn full(&self, buckets: &[Bucket], now_ms: u64, limits: &Limits) -> Option<Bucket>;
     pub fn record(&mut self, buckets: &[Bucket], now_ms: u64);
-    pub fn used(&self, b: Bucket, now_ms: u64) -> u32;   // access_used_hour = used(Opening)
+    pub fn used(&self, b: Bucket, now_ms: u64) -> usize;   // access_used_hour = used(Opening)
 }
-// All per minute (every accepted envelope, system verbs included, SPEC-Q27), Opening and Tier2 per hour.
-pub fn buckets(row: &Row, args: &Obj, tier: u8) -> Vec<Bucket>;
+// All per minute (every accepted envelope but the seven exempt commands, SPEC-Q126: ping, cancel, log-sync, lock,
+// trunk-stop, tonneau stop, warmup-test-stop), Opening and Tier2 per hour. Empty for the exempt ones.
+pub fn buckets(r: &Resolved) -> Vec<Bucket>;
 ```
 
 ### `state` (D.3, D.5, I.3 persistence)
@@ -1819,8 +1820,9 @@ line in `lib.rs` names the v1.2 contract and `f2ad7d8`.
 - `carcode::verify`: the clock-step clamp first (a failure stamped > 900 s ahead re-stamped to now, a lock cut to
   ≤ now + 900 s, `last_step` never back); expose a `car_code(slot, code, now) -> slot_after` shape for the vector.
   `cc_rule(tier, cc, pi_switch)` helper for the `cc_rule` op.
-- Caps: counted only at accept for every accepted envelope, system verbs included; `cancel` counted, never refused
-  (since Q126 no limit by default, and `lock` and the stops are never refused either);
+- Caps: counted only at accept, for every accepted envelope but the seven exempt commands (`ping`, `cancel`,
+  `log-sync`, `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`), which no limit refuses; no limit by default
+  (Q126);
   `access_used_hour` = accepted opening envelopes; I.4 clamp for cap stamps, `idem` records and id-cache `recv_ms`.
 
 **A9. I.3 (`src/check.rs`).** (Q22, Q23, Q25, Q26, Q27, Q39, Q43, I.3, `checks.json`)
@@ -1840,7 +1842,7 @@ line in `lib.rs` names the v1.2 contract and `f2ad7d8`.
   format is checked before args and tier); 16 `control_off` (ping/cancel/log-sync exempt) **and** while the BLE
   key's VIN does not match the paired `vin_h` (new `Local.vin_mismatch`, Q43); 17 `group_off`; 18 car code (verify
   whenever `cc` is present, used up even if a later step refuses; `car_code_needed` only with the switch on); 19 caps
-  (never `cancel`); 20 `duplicate_of`; 21 `busy`. Today a malformed field anywhere answers `bad_args` before
+  (never the seven exempt commands, Q126); 20 `duplicate_of`; 21 `busy`. Today a malformed field anywhere answers `bad_args` before
   `clock_unsynced`/`expired`; `Req::from_obj` must keep the parsed fields and the first bad one with its step.
 - A malformed `cc` counts nowhere (no failure, no lock; Q26). An `idem` is recorded only on accept (Q24).
 
