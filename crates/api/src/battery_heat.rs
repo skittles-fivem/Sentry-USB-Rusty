@@ -843,6 +843,12 @@ impl Track {
         self.last.as_ref().filter(|l| l.error && l.reason == STOP_FAILED_REASON)
     }
 
+    /// An off failed or was refused since the last [`Track::end`], and it is
+    /// tried again.
+    fn off_retried(&self) -> bool {
+        self.run.is_some_and(|r| r.off_failed) || self.left.is_some_and(|l| l.off_after > 0)
+    }
+
     /// The owner ends what is on record (see [`Run::end`]): the run, and what an
     /// earlier one left. Returns whether there was anything.
     fn end(&mut self) -> bool {
@@ -1085,7 +1091,8 @@ pub(crate) struct Entry {
     schedule: Schedule,
     /// Deleted while heating: kept until its stop went out, and if that never
     /// got through until the owner was told ([`settle_stop_failed`]). On the page
-    /// it is only a message then.
+    /// it is only a message: from the first off that failed ([`stopping_body`]),
+    /// then when the Pi gave up ([`stop_failed_body`]).
     deleted: bool,
     track: Track,
 }
@@ -1647,6 +1654,13 @@ fn stop_failed_body(entries: &[Entry]) -> Vec<serde_json::Value> {
     gone.filter_map(|e| Some(json!({ "id": e.schedule.id, "name": e.schedule.name, "at": e.track.stop_failed()?.at }))).collect()
 }
 
+/// The deleted schedules whose heating the Pi still tries to stop, once an off
+/// did not work: not in the normal moment between the delete and its off.
+fn stopping_body(entries: &[Entry]) -> Vec<serde_json::Value> {
+    let trying = entries.iter().filter(|e| e.deleted && e.track.off_retried());
+    trying.map(|e| json!({ "id": e.schedule.id, "name": e.schedule.name })).collect()
+}
+
 fn full_body() -> serde_json::Value {
     let gate = std::fs::read_to_string(crate::auto_update::GATE_PATH).ok();
     let now_unix = winter::unix_now();
@@ -1674,6 +1688,7 @@ fn full_body() -> serde_json::Value {
         .collect();
     json!({
         "items": items,
+        "stopping": stopping_body(&entries),
         "stopFailed": stop_failed_body(&entries),
         "maxSchedules": MAX_SCHEDULES,
         // Sentry Mate's broker is set up (Winter battery warm-up), and
@@ -3373,6 +3388,53 @@ mod tests {
         assert_eq!(decide(&sched(), true, &entries[0].track, &car(), NOW, t), Some(Step::Forget));
         record_step(&mut entries, &sched(), Step::Forget, Sent::Nothing, None, false, NOW, 5, t);
         assert_eq!(stop_failed_body(&entries).len(), 1);
+    }
+
+    /// While the offs of a deleted schedule fail, the page says so: from the
+    /// first one that failed until one works or the Pi gives up.
+    #[test]
+    fn a_deleted_schedule_whose_offs_still_fail_is_said() {
+        let t = at(1, 6, 30);
+        let mut maybe = heating_track(NOW);
+        let run = maybe.run.as_mut().unwrap();
+        run.maybe_since = run.heating_since.take();
+        let left = Left { until: NOW + GIVE_UP_SECS, loaded: None, owed: false, off_after: 0 };
+        let left = Track { left: Some(left), ..Track::default() };
+        let stopped = StopWhy::Unanswered(Some(("stopped", false)));
+        for (what, track, failed, why) in [
+            ("heating", heating_track(NOW), Outcome::Failed, StopWhy::Cancelled),
+            ("no answer", heating_track(NOW), Outcome::Unknown, StopWhy::Cancelled),
+            ("may be heating, refused", maybe, Outcome::Refused, stopped),
+            ("left by an earlier run, refused", left, Outcome::Refused, StopWhy::Earlier),
+        ] {
+            let off = |e: &mut Vec<Entry>, o| {
+                let (now, track) = (NOW + 60, &e[0].track);
+                let why = if track.run.is_some() { why } else { StopWhy::Earlier };
+                record_step(e, &sched(), Step::Stop(why), Sent::Command(o), None, false, now, 0, t);
+            };
+            let mut entries = vec![Entry { schedule: sched(), deleted: false, track }];
+            // A schedule that still exists says it itself.
+            let mut earlier = entries.clone();
+            off(&mut earlier, failed);
+            assert!(earlier[0].track.off_retried() && stopping_body(&earlier).is_empty(), "{what}: not deleted");
+            // Deleted, also after an off that failed before: its own off is next.
+            for e in [&mut entries, &mut earlier] {
+                remove(e, 1).unwrap();
+                assert!(stopping_body(e).is_empty(), "{what}: no off failed since the delete");
+                let mut ok = e.clone();
+                off(&mut ok, Outcome::Ok);
+                assert!(ok.is_empty(), "{what}: the normal case");
+                off(e, failed);
+                assert_eq!(stopping_body(e), [json!({"id": 1, "name": "Work"})], "{what}");
+                assert!(stop_failed_body(e).is_empty(), "{what}: not given up");
+                assert!(wire_split(e).0.is_empty() && wire_split(e).1 == 0, "{what}: not for Sentry Mate");
+                off(e, Outcome::Ok);
+                assert!(e.is_empty(), "{what}: it got through");
+            }
+        }
+        let given_up = gives_up(true);
+        assert!(stopping_body(&given_up).is_empty() && stop_failed_body(&given_up).len() == 1);
+        assert!(full_body()["stopping"].is_array(), "the page gets it");
     }
 
     /// A one-time schedule that ended with "check the car" runs no more by

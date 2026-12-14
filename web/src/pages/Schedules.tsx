@@ -1036,6 +1036,11 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
       </p>
       {state.kind === "loading" && <p className="t-sm text-slate-500">Loading…</p>}
       {state.kind === "error" && <p className="t-sm text-red-300" role="alert">{state.message}</p>}
+      {data?.stopping?.map(({ id, name }) => (
+        <div key={id} className="mb-3 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-sm text-amber-300" role="status">
+          “{name.trim() || "Battery heat"}” was deleted. The Pi is still trying to stop its heating.
+        </div>
+      ))}
       {data?.stopFailed?.map(({ id, name, at }) => {
         const title = name.trim() || "Battery heat"
         return (

@@ -85,6 +85,8 @@ poll after such a motion waits 8 s (`crates/tesla_telemetry/src/motion_hold.rs`)
 
 Review of `1d84071a`, findings 3 to 5: battery heat's "check the car" now outlives a restart and a deleted schedule until an accepted off, a sleeping car or a new run settles it, and the warm-up's own off records nothing once a person's Stop ended that heating.
 
+Review of `de6e5bc0`, all points: running install-pi.sh again gives a given-up version its startup steps back, a manual install always runs them (the old "done" marker goes), the staging folders of failed automatic installs are removed, and the Schedules page says when the Pi is still trying to stop the heating of a deleted schedule (`stopping` in `GET /api/battery-heat`).
+
 Release notes of test.60 tell people to leave battery heating schedules off until
 the next version.
 

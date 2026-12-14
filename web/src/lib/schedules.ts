@@ -681,6 +681,8 @@ export interface BatteryHeatResponse {
    * until another one is deleted.
    */
   items: { schedule: BatteryHeatSchedule; status: BatteryHeatStatus; needsFixing?: boolean; overLimit?: boolean }[]
+  /** Schedules deleted while heating whose stop failed; the Pi keeps trying. */
+  stopping?: { id: number; name: string }[]
   /** Schedules deleted while heating whose stop never got through, until the owner puts them away. */
   stopFailed?: { id: number; name: string; at: number }[]
   maxSchedules: number
