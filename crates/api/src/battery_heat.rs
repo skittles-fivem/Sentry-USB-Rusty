@@ -107,6 +107,9 @@ const CAR_DONE_GRACE_SECS: u64 = 2 * 60;
 /// back after a long outage (or a stop that keeps failing) doesn't wake the
 /// car to stop nothing.
 const STALE_GRACE_SECS: u64 = 30 * 60;
+/// How long a start with no usable answer waits for the readings its next try
+/// needs, before the off goes out.
+const MAYBE_NO_DATA_SECS: u64 = 5 * 60;
 /// A manual preconditioning status older than this is not used.
 const PRECON_MAX_AGE_SECS: i64 = 5 * 60;
 const MAX_SCHEDULES: usize = 20;
@@ -141,9 +144,8 @@ pub(crate) async fn manual_turn() -> tokio::sync::MutexGuard<'static, ()> {
     TURN.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
 }
 
-/// [`manual_turn`] for a caller that already holds the BLE (the executor):
-/// it waits at most `limit`, so the lock order (turn, then BLE) of the
-/// runners never deadlocks with it.
+/// [`manual_turn`], waited for at most `limit` (the page's start, the two test
+/// verbs). Never call it while holding the BLE: the order is turn, then BLE.
 pub(crate) async fn try_manual_turn(limit: std::time::Duration) -> Option<tokio::sync::MutexGuard<'static, ()>> {
     tokio::time::timeout(limit, manual_turn()).await.ok()
 }
@@ -514,6 +516,11 @@ pub(crate) struct Run {
     /// Heating since: the car accepted our start, or we joined heating
     /// that was already running.
     heating_since: Option<u64>,
+    /// "May be heating" since: a start was written and the car's answer never
+    /// came (saved right before the frame goes out, so a power cut leaves it
+    /// too). Not heating for the status or the sharing rule, but the run never
+    /// ends without an off while it is set.
+    maybe_since: Option<u64>,
     /// The owner ended the run: Stop, an edit, turned off or deleted.
     cancel: bool,
     /// No command before this, after one failed.
@@ -557,6 +564,8 @@ pub(crate) struct Car {
     /// When the car last said its manual preconditioning is Idle
     /// (monotonic), from the telemetry daemon's own reads.
     precon_idle_at: Option<u64>,
+    /// D.3: no heating start is sent now (a car-control storage failure).
+    starts_blocked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -566,6 +575,10 @@ pub(crate) enum StopWhy {
     Cancelled,
     Unplugged,
     NotInPark,
+    /// A start had no usable answer and is not repeated now: the off goes out
+    /// in case the car is heating. How the run then ends (reason, error), or
+    /// None when it goes on waiting.
+    Unanswered(Option<(&'static str, bool)>),
 }
 
 impl StopWhy {
@@ -581,6 +594,7 @@ impl StopWhy {
             StopWhy::Cancelled => "stopped",
             StopWhy::Unplugged => "unplugged",
             StopWhy::NotInPark => "not-in-park",
+            StopWhy::Unanswered(end) => end.map_or("missed", |(reason, _)| reason),
         }
     }
 }
@@ -651,35 +665,30 @@ pub(crate) fn decide(s: &Schedule, deleted: bool, t: &Track, car: &Car, now: u64
             }
             return None;
         }
-        if run.cancel || deleted {
-            return Some(Step::End { reason: "stopped", error: false });
+        let step = decide_waiting(s, deleted, &run, car, now);
+        let Some(since) = run.maybe_since else { return step };
+        // A start had no usable answer, so the car may be heating. Until the
+        // next try resolves it, the end rules of a heating run hold, and where
+        // the run would end (or not start again) the off goes out first.
+        let limit = u64::from(s.limit_minutes()) * 60;
+        if now >= since + limit + STALE_GRACE_SECS {
+            return Some(Step::End { reason: StopWhy::Limit.reason(s), error: false });
         }
-        if now >= run.start_by {
-            // The window passed without a start: say what it waited for.
-            // A start the car refused (and never accepted since) is an error.
-            let refused = if run.refused_until.is_some() { "refused" } else { "missed" };
-            let reason = match waiting_for(s, &run, car, now) {
-                None | Some("retry" | "asleep") => refused,
-                Some(r) => r,
-            };
-            return Some(Step::End { reason, error: reason == "refused" });
-        }
-        let waiting = waiting_for(s, &run, car, now);
-        if matches!(waiting, Some("not-in-park" | "not-plugged-in" | "plug-unknown" | "no-temperature" | "gear-unknown" | "asleep")) {
-            return None;
-        }
-        // Warm enough already: this occurrence is done without heating.
-        if let (Some(below), Some(t)) = (s.start_below_dc, car.coldest_dc) {
-            if t >= below {
-                return Some(Step::End { reason: "already-warm", error: false });
-            }
-        }
-        if let (Some(target), Some(t)) = (s.target_dc, car.coldest_dc) {
-            if t >= target {
-                return Some(Step::End { reason: "already-warm", error: false });
-            }
-        }
-        return waiting.is_none().then_some(Step::Start);
+        let no_data = matches!(waiting_for(s, &run, car, now), Some("plug-unknown" | "no-temperature" | "gear-unknown"));
+        let why = if car.out_of_park {
+            StopWhy::NotInPark
+        } else if car.plug == Plug::Unplugged {
+            StopWhy::Unplugged
+        } else if let Some(Step::End { reason, error }) = step {
+            StopWhy::Unanswered(Some((reason, error)))
+        } else if now >= since + limit {
+            StopWhy::Limit
+        } else if car.starts_blocked || run.refused_until.is_some_and(|t| now < t) || (no_data && now >= since + MAYBE_NO_DATA_SECS) {
+            StopWhy::Unanswered(None)
+        } else {
+            return step;
+        };
+        return run.hold_until.is_none_or(|h| now >= h).then_some(Step::Stop(why));
     }
     // Q108: a stored schedule that fails S.3 (a hand edit) is kept and shown
     // as needing a fix, but never runs.
@@ -693,6 +702,39 @@ pub(crate) fn decide(s: &Schedule, deleted: bool, t: &Track, car: &Car, now: u64
         }
         _ => None,
     }
+}
+
+/// The rules of a run that has no heating on record yet.
+fn decide_waiting(s: &Schedule, deleted: bool, run: &Run, car: &Car, now: u64) -> Option<Step> {
+    if run.cancel || deleted {
+        return Some(Step::End { reason: "stopped", error: false });
+    }
+    if now >= run.start_by {
+        // The window passed without a start: say what it waited for.
+        // A start the car refused (and never accepted since) is an error.
+        let refused = if run.refused_until.is_some() { "refused" } else { "missed" };
+        let reason = match waiting_for(s, run, car, now) {
+            None | Some("retry" | "asleep") => refused,
+            Some(r) => r,
+        };
+        return Some(Step::End { reason, error: reason == "refused" });
+    }
+    let waiting = waiting_for(s, run, car, now);
+    if matches!(waiting, Some("not-in-park" | "not-plugged-in" | "plug-unknown" | "no-temperature" | "gear-unknown" | "asleep")) {
+        return None;
+    }
+    // Warm enough already: this occurrence is done without heating.
+    if let (Some(below), Some(t)) = (s.start_below_dc, car.coldest_dc) {
+        if t >= below {
+            return Some(Step::End { reason: "already-warm", error: false });
+        }
+    }
+    if let (Some(target), Some(t)) = (s.target_dc, car.coldest_dc) {
+        if t >= target {
+            return Some(Step::End { reason: "already-warm", error: false });
+        }
+    }
+    waiting.is_none().then_some(Step::Start)
 }
 
 /// What the owner's "Run now" begins: a run with the full start window.
@@ -739,11 +781,12 @@ pub(crate) fn apply(s: &Schedule, t: &mut Track, step: Step, sent: Sent, detail:
             let Some(run) = t.run.as_mut() else { return false };
             match sent {
                 Sent::Nothing | Sent::Command(Outcome::Ok) => {
-                    run.heating_since = Some(now);
+                    // A start with no usable answer may have begun it before.
+                    run.heating_since = Some(run.maybe_since.take().unwrap_or(now));
                     run.hold_until = None;
                     t.error = None;
                 }
-                Sent::Command(Outcome::Failed) => {
+                Sent::Command(Outcome::Failed | Outcome::Unknown) => {
                     run.hold_until = Some(now + RETRY_SECS);
                     t.error = detail;
                 }
@@ -760,18 +803,28 @@ pub(crate) fn apply(s: &Schedule, t: &mut Track, step: Step, sent: Sent, detail:
             false
         }
         Step::Stop(why) => match sent {
-            Sent::Command(Outcome::Failed) => {
+            Sent::Command(Outcome::Failed | Outcome::Unknown) => {
                 if let Some(run) = t.run.as_mut() {
                     run.hold_until = Some(now + RETRY_SECS);
                 }
                 t.error = detail;
                 false
             }
+            // The start with no usable answer is dealt with; the run still
+            // waits for a start of its own.
+            _ if why == StopWhy::Unanswered(None) => {
+                if let Some(run) = t.run.as_mut() {
+                    run.maybe_since = None;
+                    run.hold_until = None;
+                }
+                false
+            }
             // Sent, refused (the car already stopped), or left to the other
             // holder: this run is over.
             _ => {
-                t.error = None;
-                end(t, why.reason(s), false, None)
+                let error = matches!(why, StopWhy::Unanswered(Some((_, true))));
+                let detail = t.error.take().filter(|_| error);
+                end(t, why.reason(s), error, detail)
             }
         },
     }
@@ -785,6 +838,9 @@ struct SavedRun {
     occurrence: Option<i32>,
     start_by: i64,
     heating_since: Option<i64>,
+    /// A start with no usable answer ([`Run::maybe_since`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    maybe_since: Option<i64>,
     #[serde(default)]
     cancel: bool,
 }
@@ -828,6 +884,7 @@ fn to_saved(entries: &[Entry], now: u64, now_unix: i64) -> Saved {
                     occurrence: r.occurrence,
                     start_by: unix(r.start_by),
                     heating_since: r.heating_since.map(unix),
+                    maybe_since: r.maybe_since.map(unix),
                     cancel: r.cancel,
                 }),
             })
@@ -852,6 +909,7 @@ fn from_saved(saved: Saved, now: u64, now_unix: i64) -> Vec<Entry> {
                     occurrence: r.occurrence,
                     start_by: future(r.start_by),
                     heating_since: r.heating_since.map(past),
+                    maybe_since: r.maybe_since.map(past),
                     cancel: r.cancel,
                     ..Run::default()
                 }),
@@ -942,6 +1000,36 @@ fn car_now(live: LiveCar, gate: Option<&str>, now: u64, now_unix: i64) -> Car {
         out_of_park: live.out_of_park,
         coldest_dc: live.coldest_dc,
         precon_idle_at: gate.and_then(|g| precon_idle_at(g, now, now_unix)),
+        starts_blocked: heat::starts_blocked(),
+    }
+}
+
+/// Whether a start of a battery heat run had no usable answer, so the car may
+/// be heating with it.
+#[cfg_attr(test, allow(dead_code))] // ProdWarm; the service tests use FakeWarm
+pub(crate) fn may_be_heating() -> bool {
+    lock(&shared().entries).iter().any(|e| e.track.run.is_some_and(|r| r.maybe_since.is_some()))
+}
+
+/// The last word before a start's frame goes out: whether the run it was
+/// decided for is still there and still waiting (not stopped, edited or
+/// deleted meanwhile), and if so "may be heating" is set. The caller saves.
+/// `had`: an earlier start had already left it.
+fn start_wanted(entries: &mut [Entry], id: u64, decided: &Run, now: u64) -> Option<bool> {
+    let e = entries.iter_mut().find(|e| e.schedule.id == id && !e.deleted)?;
+    let run = e.track.run.as_mut()?;
+    if (run.occurrence, run.start_by) != (decided.occurrence, decided.start_by) || run.cancel || run.heating_since.is_some() {
+        return None;
+    }
+    let had = run.maybe_since.is_some();
+    run.maybe_since.get_or_insert(now);
+    Some(had)
+}
+
+/// The start certainly did not run: "may be heating" goes again.
+fn start_not_run(entries: &mut [Entry], id: u64) {
+    if let Some(run) = entries.iter_mut().find(|e| e.schedule.id == id).and_then(|e| e.track.run.as_mut()) {
+        run.maybe_since = None;
     }
 }
 
@@ -974,7 +1062,8 @@ fn after_end(entries: &mut Vec<Entry>, index: usize, scheduled: bool, local: Loc
 /// A BCS reading said ASLEEP (E.2 v1.3, Q105, Q110): a sleeping car is not
 /// heating, so every run with heating on record has ended ("the car
 /// finished"), with nothing sent and no wake. Runs still waiting to start are
-/// left alone. Returns whether any heating was on record.
+/// left alone, without the "may be heating" of an earlier try. Returns whether
+/// any of that was on record.
 pub(crate) fn heating_ended_asleep() -> bool {
     let shared = shared();
     let ended = {
@@ -997,6 +1086,11 @@ fn end_heating_runs(entries: &mut Vec<Entry>, now: u64, now_unix: i64, local: Lo
     for index in (0..entries.len()).rev() {
         let Some(run) = entries[index].track.run else { continue };
         if run.heating_since.is_none() {
+            if run.maybe_since.is_some() {
+                let id = entries[index].schedule.id;
+                start_not_run(entries, id);
+                any = true;
+            }
             continue;
         }
         any = true;
@@ -1098,9 +1192,34 @@ async fn tick(shared: &Shared) {
             // (`manual` is always sent; a sleeping car is not heating).
             let mut asleep = false;
             let (sent, detail) = if step == Step::Start {
-                let occurrence = lock(&shared.entries).iter().find(|e| e.schedule.id == id).and_then(|e| e.track.run).and_then(|r| r.occurrence);
-                match heat::start(How::Manual, HeatKey::BatteryHeat { id, occurrence }).await {
+                let Some(run) = lock(&shared.entries).iter().find(|e| e.schedule.id == id).and_then(|e| e.track.run) else { break };
+                // Whether this start set "may be heating" (not an earlier one).
+                let marked = AtomicBool::new(false);
+                let before_send = || {
+                    let mut entries = lock(&shared.entries);
+                    let Some(had) = start_wanted(&mut entries, id, &run, winter::mono_now()) else { return false };
+                    if !had {
+                        marked.store(true, Ordering::SeqCst);
+                        save(&entries);
+                    }
+                    true
+                };
+                let key = HeatKey::BatteryHeat { id, occurrence: run.occurrence };
+                let r = heat::start(How::Manual, key, heat::StartKind::First, &before_send).await;
+                // Saved below, with the outcome.
+                if marked.load(Ordering::SeqCst) && !matches!(r, StartOutcome::Sent(Outcome::Ok | Outcome::Unknown, _)) {
+                    start_not_run(&mut lock(&shared.entries), id);
+                }
+                match r {
                     StartOutcome::Sent(o, d) => (Sent::Command(o), d),
+                    // Stopped, edited or deleted while it was on its way (or no
+                    // longer on record): the rules look again.
+                    StartOutcome::NotWanted | StartOutcome::Asleep => {
+                        tracing::info!("[battery-heat] schedule {id}: start not sent, no longer wanted");
+                        save(&lock(&shared.entries));
+                        continue;
+                    }
+                    StartOutcome::Blocked => (Sent::Gated("retry"), None),
                     StartOutcome::NotInPark => (Sent::Gated("not-in-park"), None),
                     StartOutcome::GearUnknown => (Sent::Gated("gear-unknown"), None),
                     StartOutcome::NoWake => (Sent::Gated("asleep"), None),
@@ -1108,10 +1227,10 @@ async fn tick(shared: &Shared) {
                     StartOutcome::Unplugged => (Sent::Gated("not-plugged-in"), None),
                 }
             } else {
-                match heat::stop(How::Manual, heat::HeatOwner::BatteryHeat).await {
+                match heat::stop(How::Manual, heat::HeatOwner::BatteryHeat, &|| true).await {
                     StopOutcome::Sent(o, d) => (Sent::Command(o), d),
                     // `manual` is never released.
-                    StopOutcome::Released => (Sent::Command(Outcome::Ok), None),
+                    StopOutcome::Released | StopOutcome::NotWanted => (Sent::Command(Outcome::Ok), None),
                     // A sleeping car is not heating (Q105, Q110): every
                     // battery-heat run on record ends, not only this one.
                     StopOutcome::NothingToStop => {
@@ -1507,7 +1626,7 @@ mod tests {
     }
 
     fn car() -> Car {
-        Car { plug: Plug::Yes, out_of_park: false, coldest_dc: Some(44), precon_idle_at: None }
+        Car { plug: Plug::Yes, out_of_park: false, coldest_dc: Some(44), precon_idle_at: None, starts_blocked: false }
     }
 
     const NOW: u64 = 1_000_000;
@@ -1540,8 +1659,9 @@ mod tests {
         assert!(manual_command_needed(Stop { safety: true }, false));
     }
 
-    #[test]
-    fn a_run_joins_winter_heating_and_leaves_it_running() {
+    #[tokio::test]
+    async fn a_run_joins_winter_heating_and_leaves_it_running() {
+        let _g = winter::test_runtime().await;
         let s = sched();
         let mut entries = vec![Entry { schedule: s.clone(), deleted: false, track: Track::default() }];
         set_winter_holds_manual(true);
@@ -2319,5 +2439,148 @@ mod tests {
             "times": {"fri": 450}, "maxMinutes": 30, "targetDc": 156, "targetF": 60.0, "startBelowF": null,
         }));
         assert_eq!(serde_json::from_value::<Schedule>(v).unwrap(), s);
+    }
+
+    // ---- a start with no usable answer (review item 1)
+
+    /// A run with a start that had no usable answer `ago` seconds before `NOW`.
+    fn unanswered(ago: u64) -> Track {
+        let run = Run { maybe_since: Some(NOW - ago), ..run_now(&sched(), NOW - ago) };
+        Track { run: Some(run), ..Track::default() }
+    }
+
+    /// The next try resolves it; wherever the run would end or not start again
+    /// the off goes out first, and a failed off is tried again.
+    #[test]
+    fn a_run_never_ends_without_an_off_after_a_start_with_no_answer() {
+        let s = sched();
+        let t = at(1, 6, 0);
+        let next = |track: &Track, car: &Car, now| decide(&s, false, track, car, now, t);
+        assert_eq!(next(&unanswered(60), &car(), NOW), Some(Step::Start), "tried again");
+        let stopped = Step::Stop(StopWhy::Unanswered(Some(("stopped", false))));
+        let mut cancelled = unanswered(60);
+        cancelled.run.as_mut().unwrap().cancel = true;
+        assert_eq!(next(&cancelled, &car(), NOW), Some(stopped));
+        assert_eq!(decide(&s, true, &unanswered(60), &car(), NOW, t), Some(stopped), "deleted");
+        // The start window is over.
+        let mut over = unanswered(60);
+        over.run.as_mut().unwrap().start_by = NOW;
+        assert!(matches!(next(&over, &car(), NOW), Some(Step::Stop(StopWhy::Unanswered(Some(("missed", _)))))));
+        // Warm enough by now.
+        let warm = Schedule { target_dc: Some(100), ..sched() };
+        let hot = Car { coldest_dc: Some(120), ..car() };
+        assert_eq!(decide(&warm, false, &unanswered(60), &hot, NOW, t), Some(Step::Stop(StopWhy::Unanswered(Some(("already-warm", false))))));
+        // The safety rules, the limit, a block, a refusal, long without data.
+        assert_eq!(next(&unanswered(60), &Car { plug: Plug::Unplugged, ..car() }, NOW), Some(Step::Stop(StopWhy::Unplugged)));
+        assert_eq!(next(&unanswered(60), &Car { out_of_park: true, ..car() }, NOW), Some(Step::Stop(StopWhy::NotInPark)));
+        let mut long = unanswered(30 * 60);
+        long.run.as_mut().unwrap().start_by = NOW + 600;
+        assert_eq!(next(&long, &car(), NOW), Some(Step::Stop(StopWhy::Limit)));
+        let off = Step::Stop(StopWhy::Unanswered(None));
+        assert_eq!(next(&unanswered(60), &Car { starts_blocked: true, ..car() }, NOW), Some(off));
+        let mut refused = unanswered(60);
+        refused.run.as_mut().unwrap().refused_until = Some(NOW + 60);
+        assert_eq!(next(&refused, &car(), NOW), Some(off));
+        let blind = Car { plug: Plug::Unknown, ..car() };
+        assert_eq!(next(&unanswered(60), &blind, NOW), None, "a short gap waits");
+        assert_eq!(next(&unanswered(MAYBE_NO_DATA_SECS), &blind, NOW), Some(off));
+
+        // The off: failed or unanswered it stays and is tried again in a
+        // minute; accepted or refused it is over.
+        for (o, ended) in [(Outcome::Failed, false), (Outcome::Unknown, false), (Outcome::Refused, true), (Outcome::Ok, true)] {
+            let mut track = cancelled.clone();
+            assert_eq!(apply(&s, &mut track, stopped, Sent::Command(o), None, NOW, 0), ended, "{o:?}");
+            if ended {
+                assert!(track.run.is_none());
+                assert_eq!(track.last.unwrap().reason, "stopped");
+            } else {
+                assert_eq!(next(&track, &car(), NOW + RETRY_SECS - 1), None);
+                assert_eq!(next(&track, &car(), NOW + RETRY_SECS), Some(stopped));
+            }
+        }
+        // An off in the middle of the run: it goes on waiting for a start.
+        let mut track = refused.clone();
+        assert!(!apply(&s, &mut track, off, Sent::Command(Outcome::Ok), None, NOW, 0));
+        assert!(track.run.is_some_and(|r| r.maybe_since.is_none()));
+    }
+
+    /// Accepted later it is heating since the first try; a restart keeps it;
+    /// it is not heating for the sharing rule; asleep ends it.
+    #[test]
+    fn a_start_with_no_answer_is_saved_and_counts_from_its_first_try() {
+        let mut track = unanswered(120);
+        apply(&sched(), &mut track, Step::Start, Sent::Command(Outcome::Ok), None, NOW, 0);
+        let run = track.run.unwrap();
+        assert_eq!((run.heating_since, run.maybe_since), (Some(NOW - 120), None));
+        for o in [Outcome::Failed, Outcome::Unknown, Outcome::Refused] {
+            let mut track = unanswered(120);
+            apply(&sched(), &mut track, Step::Start, Sent::Command(o), None, NOW, 0);
+            assert_eq!(track.run.unwrap().maybe_since, Some(NOW - 120), "{o:?}");
+        }
+        let entry = |track| Entry { schedule: sched(), deleted: false, track };
+        let mut entries = vec![entry(unanswered(120)), Entry { schedule: Schedule { id: 2, ..sched() }, ..entry(Track::default()) }];
+        assert!(!others_hold(&entries, 1), "not heating for the sharing rule");
+        let text = serde_json::to_string(&to_saved(&entries, NOW, 1_700_000_000)).unwrap();
+        let back = from_saved(serde_json::from_str(&text).unwrap(), 5_000_000, 1_700_000_060);
+        assert_eq!(back[0].track.run.unwrap().maybe_since, Some(5_000_000 - 180));
+        assert!(end_heating_runs(&mut entries, NOW, 0, at(1, 6, 0)));
+        assert!(entries[0].track.run.is_some_and(|r| r.maybe_since.is_none()), "the run still waits for its start");
+    }
+
+    /// Through the runner: marked before the frame goes out, kept when the car
+    /// did not answer and taken back when nothing ran; "Stop" then sends the
+    /// off only when the car may be heating.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_with_no_answer_then_stop_sends_the_off() {
+        use crate::carlink::heat::{command, set_test_car};
+        use sentryusb_tesla_ble::carlink::lease::{CarReply, NotSent, SendOutcome, UnknownWhy};
+        for (what, o, may) in [
+            ("not written", SendOutcome::NotSent(NotSent::Connect("out of range".into())), false),
+            ("refused", SendOutcome::Replied(CarReply::Refused("no".into())), false),
+            ("written, no answer", SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() }, true),
+        ] {
+            let _g = winter::test_runtime().await;
+            let env = std::sync::Arc::new(crate::carlink::env::FakeEnv::new(1_790_000_000_000));
+            env.follow_tokio();
+            let t = set_test_car(crate::carlink::sim::SimCar::new(env.clone()), env);
+            let sent = || -> Vec<_> { t.car.sends().into_iter().filter_map(|e| e.cmd).collect() };
+            let track = Track { run: Some(run_now(&sched(), winter::mono_now())), ..Track::default() };
+            let entries = Mutex::new(vec![Entry { schedule: sched(), deleted: false, track }]);
+            let sh = Shared { entries, wake: Notify::new() };
+            t.car.outcomes(vec![o; 4]);
+            tick(&sh).await;
+            let run = lock(&sh.entries)[0].track.run.unwrap();
+            assert_eq!((run.heating_since, run.maybe_since.is_some()), (None, may), "{what}");
+            t.car.0.outcomes.lock().unwrap().clear();
+            let before = sent().len();
+            {
+                let mut entries = lock(&sh.entries);
+                let run = entries[0].track.run.as_mut().unwrap();
+                run.cancel = true;
+                run.hold_until = None;
+            }
+            tick(&sh).await;
+            let want = if may { vec![command(How::Manual, false)] } else { vec![] };
+            assert_eq!(sent()[before..], want, "{what}");
+            assert!(lock(&sh.entries)[0].track.run.is_none(), "{what}");
+        }
+    }
+
+    /// Item 6: a run stopped, edited or deleted while its gate reads sends no
+    /// start, and leaves no mark.
+    #[test]
+    fn a_run_changed_meanwhile_is_not_started() {
+        let run = run_now(&sched(), NOW);
+        let entry = |run| Entry { schedule: sched(), deleted: false, track: Track { run, ..Track::default() } };
+        let mut ok = vec![entry(Some(run))];
+        assert_eq!(start_wanted(&mut ok, 1, &run, NOW), Some(false));
+        assert_eq!(start_wanted(&mut ok, 1, &run, NOW + 5), Some(true), "an earlier try left it");
+        assert_eq!(ok[0].track.run.unwrap().maybe_since, Some(NOW));
+        let gone = Entry { deleted: true, ..entry(Some(run)) };
+        for e in [entry(None), gone, entry(Some(Run { cancel: true, ..run })), entry(Some(Run { start_by: run.start_by + 1, ..run }))] {
+            let mut entries = vec![e];
+            assert_eq!(start_wanted(&mut entries, 1, &run, NOW), None);
+            assert!(entries[0].track.run.is_none_or(|r| r.maybe_since.is_none()));
+        }
     }
 }

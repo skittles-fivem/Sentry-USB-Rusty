@@ -263,9 +263,20 @@ impl Service {
         #[cfg(not(test))]
         let warm: Arc<dyn warmup::WarmupCtl> = Arc::new(warmup::ProdWarm);
         let mut core = core;
-        if let Ok(c) = core.as_mut() {
-            c.set_sched_info(store.info());
-            c.set_warm(Arc::clone(&warm));
+        match core.as_mut() {
+            Ok(c) => {
+                c.set_sched_info(store.info());
+                c.set_warm(Arc::clone(&warm));
+            }
+            // D.3's failed state can outlive a restart: the state of a paired
+            // Pi that does not open here is that state again (the same reopen
+            // every 60 s ends it), so heating starts stay blocked. A Pi that is
+            // not paired has no command behind the failure: nothing is blocked.
+            Err(_) if root.join(sentryusb_carlink::state::PAIRING).exists() => {
+                warm.block_starts(true);
+                warm.end_sm_tests(None);
+            }
+            Err(_) => {}
         }
         let svc = Service {
             root: root.to_path_buf(),
@@ -356,6 +367,11 @@ impl Service {
                 core.stop_flags(&StopScope::All);
                 *g = Err(format!("Car control stopped: {}", e.msg));
                 drop(g);
+                // D.3: no heating start of any kind while the service is in
+                // this state, and a test run Sentry Mate started ends. The
+                // stops of heating the Pi started still go out.
+                self.warm.block_starts(true);
+                self.warm.end_sm_tests(None);
                 self.stop(&StopScope::All);
                 self.link_cfg.send_replace(None);
                 self.outbox.clear();
@@ -433,18 +449,13 @@ impl Service {
 
     async fn run_job(&'static self, job: Job) {
         let fx = ServiceFx(self);
-        // S.3 (v1.3.2): a Stop's hold is taken right after `accepted`, and a
-        // heating start being sent is waited for, both before the BLE is
-        // waited for: that start may need the BLE itself, so the Stop must
-        // not hold it while it waits. The executor takes the hold again (no
-        // harm) before its checks.
-        let early = exec::stop_waits_for_start(&job, &*self.port, &*self.env, &job.cancel, &fx).await;
-        let r = match early {
-            Some(r) => r,
-            None => {
-                let _g = self.ble.lock().await;
-                exec::run(&job, &*self.port, &*self.env, &job.cancel, &fx).await
-            }
+        // The two test verbs wait for what is on its way, and for the shared
+        // manual turn, before they take the BLE (S.3, v1.3.2).
+        let r = if matches!(job.resolved.row.verb, "warmup-test-start" | "warmup-test-stop") {
+            exec::run_warmup(&job, &*self.port, &*self.env, &job.cancel, &fx, &self.ble).await
+        } else {
+            let _g = self.ble.lock().await;
+            exec::run(&job, &*self.port, &*self.env, &job.cancel, &fx).await
         };
         let _ = tokio::task::spawn_blocking(move || self.job_done(&job, r)).await;
     }
@@ -950,6 +961,7 @@ impl Service {
                 let cfg = core.link_config();
                 *g = Ok(core);
                 drop(g);
+                self.warm.block_starts(false);
                 self.outbox.clear();
                 *lock(&self.log_job) = None;
                 self.link_cfg.send_replace(cfg);
@@ -1069,6 +1081,7 @@ impl Service {
                 let cfg = core.link_config();
                 *g = Ok(core);
                 drop(g);
+                self.warm.block_starts(false);
                 self.link_cfg.send_replace(cfg);
                 self.changed(outs);
                 if let Err(e) = noted {
