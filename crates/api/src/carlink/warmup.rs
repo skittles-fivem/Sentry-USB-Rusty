@@ -114,8 +114,9 @@ pub(crate) trait WarmupCtl: Send + Sync {
     /// test run. `cancelled` is asked under the lock that decides.
     fn plan_test_start(&self, id: Ulid, seq: u64, cancelled: &dyn Fn() -> bool) -> TestPlan;
     /// The gate passed and the start's frame goes out next: "may be heating" is
-    /// saved now. False: no longer wanted (a cancel or an off switch came, or
-    /// starts are blocked): nothing may be sent.
+    /// saved now. False: no longer wanted (a cancel or an off switch came, other
+    /// heating went on record since the plan, or starts are blocked): nothing
+    /// may be sent.
     fn before_start(&self, seq: u64, how: How) -> bool;
     /// The start certainly did not run: its "may be heating" goes again.
     fn start_not_run(&self, seq: u64);
@@ -278,9 +279,12 @@ impl WarmupCtl for ProdWarm {
 
 /// A warm-up for the service tests: what the test verbs plan and record.
 #[cfg(test)]
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct FakeWarm {
     pub st: Mutex<FakeWarmState>,
+    /// Called with every [`WarmupCtl::block_starts`].
+    #[allow(clippy::type_complexity)]
+    pub on_block: Mutex<Option<Box<dyn Fn(bool) + Send>>>,
     /// The test's own manual turn (a runner holding it, in a test).
     pub turn: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Woken when a start or off stops being sent.
@@ -491,7 +495,7 @@ impl WarmupCtl for FakeWarm {
     }
     fn before_start(&self, seq: u64, how: How) -> bool {
         let mut s = self.st.lock().unwrap();
-        if s.blocked {
+        if s.blocked || s.heating.is_some() {
             return false;
         }
         let before = s.maybe;
@@ -595,6 +599,9 @@ impl WarmupCtl for FakeWarm {
     }
     fn block_starts(&self, blocked: bool) {
         self.st.lock().unwrap().blocked = blocked;
+        if let Some(f) = &*self.on_block.lock().unwrap() {
+            f(blocked);
+        }
     }
     fn wire_state(&self) -> &'static str {
         if self.st.lock().unwrap().heating.is_some() { "heating" } else { "off" }

@@ -3119,11 +3119,14 @@ differ, this one is right. Nothing on the wire changed.
   held, ended, what it was decided on). A Stop waits for starts from before it; a "Start heating" waits for offs from
   before it and for the runner's own, then plans again; so they never wait for each other. `start_wanted` has the
   last word before the frame: a start decided before a Stop, a cancel or another run is not sent. A cancel while a
-  test's start is out marks it, and the test it records is ending from the start.
+  test's start is out marks it, and the test it records is ending from the start. A test start does not go out when
+  other heating went on record since its plan (it is planned again, mostly "already"); should two starts cross all
+  the same, the heating that lost its place on record stays as "may be heating" and gets its off.
 - **The wait is never made with the BLE in hand (item 8).** `exec::run_warmup`: wait, the shared manual turn, the
   BLE, look again; if something began in between, give both back and wait again. The deadline and a cancel end it.
 - **The page (items 3, 7).** A command runs in its own task (`detached`): the server drops a handler when its
-  connection closes. "Start heating" waits at most 45 s for an off on its way, then 409.
+  connection closes. "Start heating" waits at most 45 s for an off on its way, never with the manual turn in hand,
+  then 409.
 - **Held-back test (item 4).** `held_back` alone decides its re-sends, inside and outside the window.
 - **Saved owner (item 5).** The test's owner and command id are saved. A test an older version saved has neither: it
   counts as Sentry Mate's, ended by cancel all, master off, unpair and the stop flag.

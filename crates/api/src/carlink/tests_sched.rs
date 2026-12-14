@@ -1419,6 +1419,45 @@ async fn a_test_start_waits_for_an_off_then_starts() {
     }
 }
 
+/// Review: other heating goes on record between the test start's plan and its
+/// frame: the frame does not go out, and the record answers.
+#[tokio::test(start_paused = true)]
+async fn a_test_start_sends_nothing_when_heating_was_recorded_meanwhile() {
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().how = Some(How::Climate);
+    *r.car.0.read_ms.lock().unwrap() = 1000;
+    let id = r.send("warmup-test-start", "{}", 0);
+    // BCS is read and the start planned; the charge read is going on.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    r.svc.fake_warm.st.lock().unwrap().heating = Some(How::Max);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "already"));
+    assert!(r.sends().is_empty());
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert_eq!((w.heating, w.test, w.maybe), (Some(How::Max), None, None));
+}
+
+/// Review: the D.3 block is switched while the core is locked, so it can never
+/// end up the other way round than the state.
+#[tokio::test(start_paused = true)]
+async fn the_start_block_changes_together_with_the_state() {
+    let r = rig();
+    let svc: &'static Service = r.svc;
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    *svc.fake_warm.on_block.lock().unwrap() = Some(Box::new(move |blocked| {
+        seen.lock().unwrap().push((blocked, svc.core.try_lock().is_err()));
+    }));
+    let fail = || svc.with_core(|_, _| Err::<(), _>(super::core::CoreError { fatal: true, msg: "test".into() }));
+    let _ = fail();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    r.env.advance(61_000);
+    svc.retry_open();
+    let _ = fail();
+    svc.reset().unwrap();
+    assert_eq!(*calls.lock().unwrap(), [(true, true), (false, true), (true, true), (false, true)]);
+}
+
 /// Item 9: a storage failure of the service (D.3) ends Sentry Mate's test and
 /// blocks every heating start until the state opens again; a paired Pi whose
 /// state does not open at start is in that state too, one that was never

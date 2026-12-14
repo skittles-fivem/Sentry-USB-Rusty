@@ -1758,6 +1758,14 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
             // "May be heating" is now heating on record, counted from when it
             // may have begun.
             let maybe = c.maybe_mut(method).take();
+            // Heating on record with another method was not stopped by this
+            // start (two starts crossed): it stays as "may be heating", so the
+            // runner sends its off too. A test run on record was that one's.
+            if let Some(old) = c.heating.filter(|h| h.method != method) {
+                let since = c.maybe(old.method).map_or(old.since, |k| k.since.min(old.since));
+                let test = c.test.take().map(|t| t.from);
+                *c.maybe_mut(old.method) = Some(Maybe { since, tried: now, test });
+            }
             c.heating = Some(match c.heating {
                 Some(h) if h.method == method => Heating { last_sent: now, ..h },
                 _ => {
@@ -2017,10 +2025,12 @@ async fn wait_until_clear(returned: &Notify, must_wait: impl Fn() -> bool, limit
 
 /// Whether what `seq` was decided for still holds: for the runner's commands
 /// the same run is on record, and for its starts no Stop came since; for a test
-/// start, no cancel or off switch came since.
+/// start, no cancel or off switch came since, and nothing was heating when it
+/// was planned ([`TestPlan::Start`]), so nothing may be now: an automatic start
+/// or another test recorded meanwhile would lose its record to this one.
 fn still_wanted(rt: &Runtime, seq: u64) -> bool {
     let Some(e) = sending(rt, seq) else { return false };
-    let Some(d) = e.decided else { return !e.ended };
+    let Some(d) = e.decided else { return !e.ended && rt.control.heating.is_none() };
     let now = Decided::now(rt);
     if e.off {
         (d.heating, d.test, d.maybe) == (now.heating, now.test, now.maybe)
@@ -2748,8 +2758,14 @@ pub(crate) fn heating_ended_asleep() -> bool {
 
 /// The car is asleep: the heating on record and every "may be heating" ended.
 fn ended_asleep(c: &mut Control, now: u64) {
+    ended_asleep_but(c, None, now);
+}
+
+/// [`ended_asleep`] for every method but `own`, whose own stop is recorded by
+/// the caller.
+fn ended_asleep_but(c: &mut Control, own: Option<Method>, now: u64) {
     let methods: Vec<Method> = c.heating.map(|h| h.method).into_iter().chain(c.maybes().map(|(m, _)| m)).collect();
-    for method in methods {
+    for method in methods.into_iter().filter(|m| Some(*m) != own) {
         record(c, Action::Stop { method, why: StopWhy::Asleep }, Outcome::Ok, now, None);
     }
 }
@@ -3099,8 +3115,14 @@ async fn tick(shared: &Shared) {
         }
         Sent::Asleep => {
             tracing::info!("[winter-precondition] {} not sent: the car is asleep, so it is not heating", action.verb());
-            // Nothing else may be heating either.
-            rt.control.maybe = [None; 3];
+            // Nothing else is heating either (E.2): an off for a start with no
+            // answer can go out while another method's heating is on record.
+            if let Action::Stop { method, .. } = action {
+                ended_asleep_but(&mut rt.control, Some(method), now);
+            }
+            if state == State::Heating {
+                state = State::Waiting;
+            }
             Ok("asleep".to_string())
         }
         Sent::Released => {
@@ -3506,15 +3528,16 @@ pub async fn test(
     axum::extract::State(state): axum::extract::State<crate::router::AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Answer {
-    let (start, method) = match parse_test(&body) {
+    page_command(&body, async move { crate::schedules::ble_ready(&state).await }).await
+}
+
+/// [`test`] for its body. `ready`: the Bluetooth check.
+async fn page_command(body: &serde_json::Value, ready: impl std::future::Future<Output = Result<(), Answer>> + Send + 'static) -> Answer {
+    let (start, method) = match parse_test(body) {
         Ok(v) => v,
         Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &e),
     };
-    detached(async move {
-        let ready = async { crate::schedules::ble_ready(&state).await };
-        if start { page_start(method, ready).await } else { page_stop(method, ready).await }
-    })
-    .await
+    detached(async move { if start { page_start(method, ready).await } else { page_stop(method, ready).await } }).await
 }
 
 /// Run a page command to its end whatever the client does. The server drops a
@@ -3552,10 +3575,11 @@ async fn page_start(method: Option<Method>, ready: impl std::future::Future<Outp
     // The shared manual turn: taken once the plan needs it, then the plan is
     // made again under it (battery heat may have begun or ended meanwhile).
     let mut turn = None;
-    let m = loop {
+    let (m, sent) = loop {
         // An off on its way goes first, or it would end the test it finds. The
-        // turn is never held while waiting (that off may need it).
-        if !wait_clear(seq, left()).await {
+        // turn is never held while waiting (that off may need it): with the
+        // turn the plan looks, and `Wait` gives it back.
+        if turn.is_none() && !wait_clear(seq, left()).await {
             return crate::json_error(StatusCode::CONFLICT, STOP_STILL_SENDING);
         }
         let plan = match tokio::task::spawn_blocking(move || plan_test_start(method, TestFrom::PiPage, seq, &|| false)).await {
@@ -3583,12 +3607,19 @@ async fn page_start(method: Option<Method>, ready: impl std::future::Future<Outp
                 test_started(TestFrom::PiPage, Method::Manual, true, Some(seq));
                 return page_ok("test", "A battery heat schedule is already heating; the test joined it", true);
             }
-            TestPlan::Start(m) => break m,
+            TestPlan::Start(m) => {
+                // P4.11: the start passes the E.2 gate on fresh reads.
+                use crate::carlink::heat::{HeatKey, StartKind};
+                let sent = send_start(m, HeatKey::Test(0), StartKind::First, &|| start_wanted(seq, m)).await;
+                if !matches!(sent, Sent::NotWanted) || left().is_zero() {
+                    break (m, sent);
+                }
+                // Nothing went out: a cancel, or other heating went on record
+                // since the plan. The plan made again says which.
+                start_not_run(seq);
+            }
         }
     };
-    // P4.11: the start passes the E.2 gate on fresh reads.
-    use crate::carlink::heat::{HeatKey, StartKind};
-    let sent = send_start(m, HeatKey::Test(0), StartKind::First, &|| start_wanted(seq, m)).await;
     let answer = match sent {
         Sent::Done(Ok(_)) => {
             test_started(TestFrom::PiPage, m, false, Some(seq));
@@ -6474,6 +6505,116 @@ mod tests {
         let held = control().stopped_occurrence.is_some() || control().stopped_unsynced;
         assert!(body.0.to_string().contains(if held { START_STILL_SENDING } else { START_STILL_SENDING_NO_HOLD }));
         assert_eq!(sent_cmds(t).len(), 1);
+    }
+
+    /// Review: an automatic start is out (nothing on record yet) when "Test
+    /// now" is pressed with another method. The automatic heating goes on
+    /// record first, so the test's frame never goes out and the page is told.
+    #[tokio::test(start_paused = true)]
+    async fn a_test_start_never_takes_the_place_of_heating_recorded_meanwhile() {
+        let _g = test_runtime().await;
+        let (t, sh) = (sim_car(), automation());
+        *t.car.0.read_ms.lock().unwrap() = 1000;
+        let page = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(control().heating.is_none() && t.ble.try_lock().is_err(), "the automatic start is out");
+            page_start(Some(Method::Max), async { Ok(()) }).await
+        };
+        let ((), (code, body)) = tokio::join!(tick(&sh), page);
+        assert_eq!((code, body.0["already"].clone()), (StatusCode::OK, json!(true)));
+        assert_eq!(sent_cmds(t), [command(How::Climate, true)]);
+        let c = control();
+        assert_eq!((c.heating.map(|h| h.method), c.test, c.maybes().count()), (Some(Method::Climate), None, 0));
+    }
+
+    /// Review: should two starts cross all the same, the heating that lost its
+    /// place on record stays as "may be heating", and the runner sends its off.
+    #[tokio::test(start_paused = true)]
+    async fn heating_replaced_on_record_is_still_stopped() {
+        for test in [None, Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: true, held_back: true })] {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            let now = mono_now();
+            let mut c = heating(Method::Climate, now - 5, now - 5);
+            c.test = test;
+            lock(runtime()).control = c;
+            test_started(TestFrom::PiPage, Method::Max, false, None);
+            let c = control();
+            assert_eq!(c.heating.map(|h| h.method), Some(Method::Max));
+            assert_eq!(c.maybe(Method::Climate).map(|k| (k.since, k.test)), Some((now - 5, test.map(|t| t.from))));
+            assert!(c.test.is_some_and(|t| !t.ending && !t.held_back), "the new test is its own run");
+            tick(&sh).await;
+            assert_eq!(sent_cmds(t), [command(How::Climate, false)]);
+            assert_eq!((control().heating.map(|h| h.method), control().maybes().count()), (Some(Method::Max), 0));
+        }
+    }
+
+    /// Review: the page never waits for the runner's off while it holds the
+    /// manual turn, which that off needs.
+    #[tokio::test(start_paused = true)]
+    async fn the_page_start_gives_the_turn_to_an_off_that_began_meanwhile() {
+        let _g = test_runtime().await;
+        let (t, sh) = (sim_car(), automation());
+        lock(&sh.settings).enabled = false;
+        // Battery heat holds the turn; the page queues for it, then the runner
+        // decides the off for a start with no answer.
+        let turn = crate::battery_heat::manual_turn().await;
+        let runner = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            lock(runtime()).control = may_heat(Method::Manual, mono_now(), None);
+            tick(&sh).await;
+            assert_eq!(sent_cmds(t), [command(How::Manual, false)]);
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(turn);
+        };
+        let at = tokio::time::Instant::now();
+        let ((code, _), (), ()) = tokio::join!(page_start(Some(Method::Manual), async { Ok(()) }), runner, release);
+        assert_eq!(code, StatusCode::OK);
+        assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+        assert_eq!(sent_cmds(t), [command(How::Manual, false), command(How::Manual, true)], "then planned again");
+        assert!(control().test.is_some());
+    }
+
+    /// Review: an off for a start with no answer that finds the car asleep ends
+    /// the other heating on record too (E.2).
+    #[tokio::test(start_paused = true)]
+    async fn an_off_that_finds_the_car_asleep_ends_every_heating() {
+        let _g = test_runtime().await;
+        let (t, sh) = (sim_car(), automation());
+        let now = mono_now();
+        {
+            let mut rt = lock(runtime());
+            rt.control = may_heat(Method::Max, now, PAGE);
+            rt.control.heating = heating(Method::Climate, now, now).heating;
+            rt.control.test = Some(TestRun { since: now, from: TestFrom::PiPage, ending: false, held_back: false });
+            rt.heating_since_unix = Some(unix_now());
+        }
+        t.car.set(|s| s.sleep = Sleep::Asleep);
+        tick(&sh).await;
+        assert!(sent_cmds(t).is_empty() && !t.car.ops().contains(&"wake"));
+        assert!(!control().on_record() && control().test.is_none());
+        let rt = lock(runtime());
+        assert_eq!((rt.state, rt.heating_since_unix), (Some(State::Waiting), None));
+    }
+
+    /// Item 3 on the page's own command: its connection closes while the Stop
+    /// waits for a start; the off still goes out once the start returned.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_page_does_not_drop_its_stop() {
+        let _g = test_runtime().await;
+        let t = sim_car();
+        let start = Sending(begin_start(&mut lock(runtime()), PAGE));
+        let seq = start.seq();
+        let body = json!({ "action": "stop" });
+        let page = page_command(&body, async { Ok(()) });
+        assert!(tokio::time::timeout(Duration::from_secs(1), page).await.is_err(), "it waits for the start");
+        test_started(TestFrom::PiPage, Method::Climate, false, Some(seq));
+        drop(start);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(sent_cmds(t), [command(How::Climate, false)]);
+        assert!(!control().on_record());
     }
 
     /// Item 3: the server drops a handler when its connection closes; the page

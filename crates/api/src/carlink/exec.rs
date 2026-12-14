@@ -182,6 +182,8 @@ struct Exec<'a> {
     /// `warmup-test-start`'s own start once it is planned: its number and
     /// method ("may be heating" is saved right before its first send).
     heat_start: Option<(u64, sentryusb_carlink::payload::How)>,
+    /// The warm-up refused that start right before its frame: nothing went out.
+    start_not_wanted: bool,
     last_bcs: Option<Timed<Bcs>>,
     before: Obj,
     /// The `wake` verb's `after`: its last poll.
@@ -248,6 +250,7 @@ impl<'a> Exec<'a> {
             hold_called: false,
             stop_found_asleep: false,
             heat_start: None,
+            start_not_wanted: false,
             last_bcs: None,
             before: Obj::new(),
             after_fixed: None,
@@ -902,6 +905,7 @@ impl Exec<'_> {
                 if let (Some((seq, how)), Some(warm)) = (self.heat_start, self.fx.warm())
                     && !warm.before_start(seq, how)
                 {
+                    self.start_not_wanted = true;
                     return end(ResStatus::Cancelled, "cancelled", None);
                 }
             }
@@ -1311,20 +1315,9 @@ impl Exec<'_> {
         // The answers from the record come before the plug check (I.5 order).
         // The cancel flag is looked at under the lock that decides, so a kill
         // during the reads above never makes a test of what is on record.
-        let cancel = Arc::clone(self.cancel);
-        let how = match warm.plan_test_start(self.job.head.id, seq, &|| cancel.is_set()) {
-            TestPlan::Wait => return None,
-            TestPlan::Cancelled => return Some(end(ResStatus::Cancelled, "cancelled", None)),
-            // Q117: held automatic heating became this job's test; Q119: a
-            // held-back test became this job's test started now (nothing sent).
-            TestPlan::AlreadyAuto | TestPlan::AlreadyTest | TestPlan::AdoptedHeld | TestPlan::RestartedHeld => {
-                return Some(end(ResStatus::Done, "already", None));
-            }
-            TestPlan::Join => {
-                warm.test_started(self.job.head.id, sentryusb_carlink::payload::How::Manual, true, Some(seq));
-                return Some(end(ResStatus::Done, "already", None));
-            }
-            TestPlan::Start(h) => h,
+        let how = match self.plan_start(warm, seq) {
+            Ok(h) => h,
+            Err(e) => return e,
         };
         // The plug pre-read: refused only when positively unplugged.
         let disconnected = matches!(
@@ -1336,6 +1329,13 @@ impl Exec<'_> {
         }
         self.heat_start = Some((seq, how));
         let e = self.send_loop(&super::heat::command(how, true)).await;
+        if self.start_not_wanted {
+            // Nothing went out: a cancel, a block, or other heating went on
+            // record since the plan. The plan made again says which (its own
+            // "already"); one that would only start again ends here.
+            (self.start_not_wanted, self.hold_called) = (false, false);
+            return self.plan_start(warm, seq).map_or_else(|again| again, |_| Some(e));
+        }
         if e.status == ResStatus::Done {
             warm.test_started(self.job.head.id, how, false, Some(seq));
         } else if !self.ran {
@@ -1345,6 +1345,25 @@ impl Exec<'_> {
             warm.start_not_run(seq);
         }
         Some(e)
+    }
+
+    /// The method to start, or what answers without a start (`Err(None)`: an
+    /// off is on its way, see [`Self::warmup_test`]).
+    fn plan_start(&self, warm: &dyn WarmupCtl, seq: u64) -> Result<sentryusb_carlink::payload::How, Option<End>> {
+        match warm.plan_test_start(self.job.head.id, seq, &|| self.cancel.is_set()) {
+            TestPlan::Wait => Err(None),
+            TestPlan::Cancelled => Err(Some(end(ResStatus::Cancelled, "cancelled", None))),
+            // Q117: held automatic heating became this job's test; Q119: a
+            // held-back test became this job's test started now (nothing sent).
+            TestPlan::AlreadyAuto | TestPlan::AlreadyTest | TestPlan::AdoptedHeld | TestPlan::RestartedHeld => {
+                Err(Some(end(ResStatus::Done, "already", None)))
+            }
+            TestPlan::Join => {
+                warm.test_started(self.job.head.id, sentryusb_carlink::payload::How::Manual, true, Some(seq));
+                Err(Some(end(ResStatus::Done, "already", None)))
+            }
+            TestPlan::Start(h) => Ok(h),
+        }
     }
 
     async fn test_stop(&mut self, warm: &dyn WarmupCtl) -> End {

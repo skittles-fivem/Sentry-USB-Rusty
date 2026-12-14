@@ -366,11 +366,13 @@ impl Service {
                 // failed state the owner's master switch can no longer reach it.
                 core.stop_flags(&StopScope::All);
                 *g = Err(format!("Car control stopped: {}", e.msg));
-                drop(g);
                 // D.3: no heating start of any kind while the service is in
                 // this state, and a test run Sentry Mate started ends. The
-                // stops of heating the Pi started still go out.
+                // stops of heating the Pi started still go out. Switched under
+                // the core's lock, like the state: a reopen at the same moment
+                // cannot leave the starts blocked (or allowed) for good.
                 self.warm.block_starts(true);
+                drop(g);
                 self.warm.end_sm_tests(None);
                 self.stop(&StopScope::All);
                 self.link_cfg.send_replace(None);
@@ -960,8 +962,8 @@ impl Service {
                 core.set_warm(Arc::clone(&self.warm));
                 let cfg = core.link_config();
                 *g = Ok(core);
-                drop(g);
                 self.warm.block_starts(false);
+                drop(g);
                 self.outbox.clear();
                 *lock(&self.log_job) = None;
                 self.link_cfg.send_replace(cfg);
@@ -1080,8 +1082,8 @@ impl Service {
                 let noted = core.note_reset(&*self.env);
                 let cfg = core.link_config();
                 *g = Ok(core);
-                drop(g);
                 self.warm.block_starts(false);
+                drop(g);
                 self.link_cfg.send_replace(cfg);
                 self.changed(outs);
                 if let Err(e) = noted {
