@@ -28,8 +28,8 @@ only, `git fetch <url> main`). Nothing new upstream as of this date.
 Boot-speed pass 2, and everything that was pending here before:
 
 - **Sentry Mate's review (11 points, Q122)** and its second list (ids 85, 135,
-  138, 142, 146). How it works now: `docs/car-control-pi-design.md`; what Sentry
-  Mate still has to answer: `docs/car-control-questions.md` (Q123, Q124, Q66).
+  138, 142, 146). How it works now: `docs/car-control-pi-design.md`; the
+  questions and answers: `docs/car-control-questions.md` (up to Q124, all accepted).
 - **Car state in every status** (`vehicle.state`). The telemetry daemon hands
   its readings to the server in `/run/sentryusb-carlink-readings.json`
   (`crates/tesla_ble/src/carlink/readings.rs`). Largest status: 6006 of 6144
@@ -54,6 +54,8 @@ After the update and its restart:
   router's time server (`DHCP4_NTP_SERVERS`).
 - A hand-written `/etc/systemd/timesyncd.conf.d/50-local.conf` is still used first.
 - Boot timings, see below.
+- The 15 s watchdog during first-time setup (apt work), and whether the media and
+  software version reads keep the car awake longer.
 
 ### Known and left as it is
 - The update page gives up after 5 minutes although the patch script may now
@@ -62,6 +64,21 @@ After the update and its restart:
   report is.
 - `web/src/pages/Settings.test.tsx` and `Schedules.test.tsx` can fail on a slow
   disk (fixed short waits).
+
+## After test.60 (not released yet)
+
+Fixes for Sentry Mate's review of `bcaef67`: 15 of its 16 points, mainly
+battery heat never ending without an off (2 h + 30 min bound, full disk, clock
+jump), the re-lock after an unlock or remote-start that may have happened, and
+optional reads that no longer mark Bluetooth as broken.
+
+Open: E.2, a failed drive read at a Climate or Max stop
+(`crates/api/src/carlink/heat.rs`, `stop_on`). Agreed: not a release; try again
+every 60 s; after the 2 h cap release without an off and end as an error that
+says to check the car. Build it when Sentry Mate's heat_stop vectors are there.
+
+Release notes of test.60 tell people to leave battery heating schedules off until
+the next version.
 
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network
