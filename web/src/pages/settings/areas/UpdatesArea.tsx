@@ -82,9 +82,12 @@ function ThisVersion({ updates }: { updates: Updates }) {
           </div>
         </SettingRow>
       )}
-      {idle && installAgain && version && (
-        <OfferRow label="Not finished" hint="Its startup steps could not be completed. It is not installed again automatically."
-          release={{ version, release_url: "", release_notes: "" }} action="Install again" kind="primary" updates={updates} />
+      {idle && installAgain && version && (developerBuild
+        // No release holds a developer build, so there is nothing to download.
+        ? <SettingRow id="installed" label={`Not finished: ${version}`}
+            hint="Its startup steps could not be completed. Install its file again below." />
+        : <OfferRow label="Not finished" hint="Its startup steps could not be completed. It is not installed again automatically."
+            release={{ version, release_url: "", release_notes: "" }} action="Install again" kind="primary" updates={updates} />
       )}
       {idle && stable && (
         <OfferRow label="Stable" hint="Updates server, scripts & BLE daemon." release={stable} action="Install" kind="solid" updates={updates} />

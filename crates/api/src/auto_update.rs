@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{extract::{State, ConnectInfo, Query}, http::StatusCode, Json};
 use serde::Deserialize;
 use std::{net::SocketAddr, path::{Path, PathBuf}, time::Duration};
-use crate::{router::AppState, update_attempt::{self, Attempt}};
+use crate::{router::AppState, update_attempt::{self, Attempt, StartCounter}};
 
 #[path = "auto_update_install.rs"]
 mod install;
@@ -458,37 +458,27 @@ fn queue_outcome(a: &Attempt) -> Result<()> {
 static STARTUP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// What the startup migration of the installed `version` may do; see
 /// [`update_attempt::startup_plan`].
-pub fn startup_plan(version: &str) -> update_attempt::StartupPlan {
+pub fn startup_plan(version: &str, migrated: bool) -> update_attempt::StartupPlan {
     let Some(boot) = crate::update::read_boot_id() else {
         tracing::warn!("Boot ID unavailable; the startup migration waits for the next start");
         return update_attempt::StartupPlan::Skip;
     };
-    update_attempt::startup_plan(&update_attempt::current_path(), &boot, || install::sha256(Path::new("/proc/self/exe")), version)
+    update_attempt::startup_plan(&update_attempt::current_path(), &StartCounter::system(), &boot,
+        || install::sha256(Path::new("/proc/self/exe")), version, migrated)
 }
 pub async fn recover_after_startup(migration_ok: bool) {
     let result = (|| -> Result<()> {
-        let Some(mut a) = update_attempt::load(&update_attempt::current_path())? else { return Ok(()); };
-        let version = crate::update::read_current_version();
-        if a.terminal() {
-            if a.settle("", true, &version, migration_ok) {
-                if a.succeeded() { tracing::info!("[auto-update] The startup steps of {} are done", a.target); }
-                else { tracing::warn!("[auto-update] The startup steps of {} are not done; given up: {}", a.target, a.stopped_trying(&version)); }
-                update_attempt::save(&update_attempt::current_path(), &a)?;
-            }
-        } else {
-            let boot = crate::update::read_boot_id().context("Boot ID unavailable")?;
-            let matches = !a.binary_sha256.is_empty() && install::sha256(Path::new("/proc/self/exe")).ok().as_deref() == Some(a.binary_sha256.as_str());
-            a.settle(&boot, matches, &version, migration_ok);
-            tracing::info!("[auto-update] {} (running the new program: {matches}, startup migration done: {migration_ok})", a.detail);
-            update_attempt::save(&update_attempt::current_path(), &a)?;
-        }
-        if a.succeeded() {
+        let boot = crate::update::read_boot_id();
+        let [record, given_up] = update_attempt::record_start(&update_attempt::current_path(), &StartCounter::system(),
+            &crate::update::read_current_version(), migration_ok, boot.as_deref(),
+            |a| !a.binary_sha256.is_empty() && install::sha256(Path::new("/proc/self/exe")).ok().as_deref() == Some(a.binary_sha256.as_str()))?;
+        if let Some(a) = record.as_ref().filter(|a| a.succeeded()) {
             let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
             if let Err(e) = install::cleanup_uninstalled(Path::new("/opt/sentryusb"), &a.id) {
                 tracing::warn!("Could not remove finished update staging: {e:#}");
             }
         }
-        queue_outcome(&a)
+        record.iter().chain(&given_up).try_for_each(queue_outcome)
     })();
     if let Err(e) = result { tracing::error!("Auto-update recovery: {e:#}"); }
     STARTUP_READY.store(true, std::sync::atomic::Ordering::SeqCst);

@@ -185,7 +185,7 @@ mod tests {
         ).await;
         assert_eq!(recorded.into_inner(), [false, false, true]);
         // So the forced restart ends in a verified update, not an interrupted one.
-        assert_eq!(update_attempt::startup_plan(&path, "new-boot", || Ok("new-program".into()), "v2.0.0"), StartupPlan::Verify);
+        assert_eq!(update_attempt::startup_plan(&path, &update_attempt::StartCounter::beside(&path), "new-boot", || Ok("new-program".into()), "v2.0.0", false), StartupPlan::Verify);
     }
 
     /// Four rounds of the trace with a stand-in for systemctl: the update log

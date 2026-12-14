@@ -18,7 +18,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use sentryusb_api::update_attempt::StartupPlan;
+use sentryusb_api::update_attempt::{StartCounter, StartupPlan};
 use tracing::{info, warn};
 
 const VERSION_FILE: &str = "/opt/sentryusb/version";
@@ -123,20 +123,39 @@ pub async fn run_startup_migration() -> bool {
         return false;
     }
 
-    // Hashes the running program, so not on a worker thread.
+    let marker_file = format!("{}/.migrated-{}", MIGRATE_DIR, current_version);
+    let migrated = tokio::fs::metadata(&marker_file).await.is_ok();
+    // Hashes the running program and saves the count, so not on a worker thread.
     let version = current_version.clone();
-    let plan = tokio::task::spawn_blocking(move || sentryusb_api::auto_update::startup_plan(&version)).await;
+    let plan = tokio::task::spawn_blocking(move || sentryusb_api::auto_update::startup_plan(&version, migrated)).await;
     let plan = match plan {
         Ok(StartupPlan::Skip) => return false,
         Ok(plan) => plan,
         Err(e) => { warn!("Cannot check the automatic update: {e}"); return false; }
     };
-    let marker_file = format!("{}/.migrated-{}", MIGRATE_DIR, current_version);
-    let (automatic, finish) = (plan == StartupPlan::Verify, plan == StartupPlan::Finish);
-    if plan.trusts_marker() && tokio::fs::metadata(&marker_file).await.is_ok() {
+    if plan.trusts_marker() && migrated {
         return true;
     }
+    let counter = StartCounter::system();
+    until_it_ended(counter.clone(), run_counted_migration(counter, current_version, plan, marker_file)).await
+}
 
+/// Runs `migration`, whose start is counted. Once it has come to an end, even
+/// a bad one, a start cut off later is not its doing: the count goes.
+async fn until_it_ended(counter: StartCounter, migration: impl std::future::Future<Output = bool>) -> bool {
+    let done = migration.await;
+    match tokio::task::spawn_blocking(move || counter.clear()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("The start count could not be removed: {e:#}"),
+        Err(e) => warn!("The start count could not be removed: {e}"),
+    }
+    done
+}
+
+/// The migration of an installed version. Its first run is counted already;
+/// the caller ends the count.
+async fn run_counted_migration(counter: StartCounter, current_version: String, plan: StartupPlan, marker_file: String) -> bool {
+    let (automatic, finish) = (plan == StartupPlan::Verify, plan == StartupPlan::Finish);
     info!("[migrate] Running startup migration for {}...", current_version);
     // After the retries: the last run of the script (180 s) and the runtime
     // patches (120 s, and a few to stop them).
@@ -261,7 +280,9 @@ pub async fn run_startup_migration() -> bool {
                         "[migrate] Startup migration attempt {} hit a transient failure ({}); retrying in {:?}",
                         attempt, msg, wait
                     );
-                    tokio::time::sleep(wait).await;
+                    if !counter.wait_uncounted(&current_version, tokio::time::sleep(wait)).await {
+                        return false;
+                    }
                     continue;
                 }
                 break msg;
@@ -813,6 +834,31 @@ mod tests {
         }).await);
         tokio::task::yield_now().await;
         assert!(!started.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_start_counts_as_cut_off_until_its_migration_has_ended() {
+        use sentryusb_api::update_attempt::startup_plan;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sentryusb-count-{}-{nonce}", std::process::id()));
+        let counter = StartCounter::new(dir.join("count.json"), dir.join("other.json"));
+        let plan = || startup_plan(&dir.join("attempt.json"), &counter, "boot", || panic!("not asked"), "v2.0.0", false);
+        // Migrations that end, well or not, are run for as long as it takes.
+        for ok in [false, true].repeat(5) {
+            assert_eq!(plan(), StartupPlan::Ordinary);
+            assert_eq!(until_it_ended(counter.clone(), async { ok }).await, ok);
+            assert!(!dir.join("count.json").exists());
+        }
+        // Those that never come back are not.
+        let mut runs = 0;
+        while runs < 20 && plan() != StartupPlan::Skip {
+            runs += 1;
+            let cut_off = until_it_ended(counter.clone(), std::future::pending());
+            assert!(tokio::time::timeout(Duration::from_millis(20), cut_off).await.is_err());
+        }
+        assert_eq!(runs, 5);
+        assert!(counter.given_up("v2.0.0"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An interrupted update whose patches fail is not a success: it stays to
