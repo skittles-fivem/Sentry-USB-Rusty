@@ -31,7 +31,8 @@ pub struct Attempt {
     /// complete, though its phase stays "interrupted".
     #[serde(default)]
     pub finished: bool,
-    /// Starts whose migration never came to an end, since the last one that did.
+    /// Starts whose migration never came to an end, since the last one that
+    /// did. Counted in `StartCounter`; on the card only in older records.
     #[serde(default)]
     pub cut_off_starts: u32,
     /// The installed version whose startup migration is taken to bring the Pi
@@ -42,11 +43,16 @@ pub struct Attempt {
     /// How often in a row automatic updates have installed `target`.
     #[serde(default)]
     pub installs: u32,
+    /// The installed version that was installed `MAX_INSTALLS` times without
+    /// finishing its startup steps. Handed on like `given_up`, but its steps
+    /// are still tried at a start.
+    #[serde(default)]
+    pub stopped: String,
 }
 
 /// After this many starts in a row that were cut off in the migration, it is
 /// taken to be what brings the Pi down and is not run again (one more is
-/// recorded then).
+/// recorded then). The same for every way a version was installed.
 const MAX_CUT_OFF_STARTS: u32 = 5;
 
 /// A release that was installed this often and still has not finished its
@@ -81,20 +87,21 @@ impl Attempt {
             phase: "preparing".into(), binary_sha256: String::new(), detail: String::new(),
             delivered: BTreeSet::new(), history_recorded: false, verifying_boot_id: String::new(), timestamp: chrono::Utc::now().timestamp(),
             installed: false, restart_unconfirmed: false, finished: false, cut_off_starts: 0,
-            given_up: String::new(), installs: 0 }
+            given_up: String::new(), installs: 0, stopped: String::new() }
     }
     /// Takes over what must outlive the `previous` record, which this one
     /// replaces. `installed` is the version in place now.
     pub fn follow(&mut self, previous: Option<&Attempt>, installed: &str) {
         let Some(previous) = previous else { return; };
         if previous.given_up == installed { self.given_up = previous.given_up.clone(); }
+        else if previous.stopped_trying(installed) { self.stopped = installed.into(); }
         self.installs = if previous.target == self.target && !previous.succeeded() { previous.installs } else { 0 };
     }
     /// `version` is installed but its startup steps could not be completed,
     /// and automatic updates have stopped trying. Only a newer release or an
     /// install by the owner, which removes this record, moves on from it.
     pub fn stopped_trying(&self, version: &str) -> bool {
-        !version.is_empty() && (self.given_up == version
+        !version.is_empty() && (self.given_up == version || self.stopped == version
             || (self.target == version && self.terminal() && !self.succeeded() && self.installs >= MAX_INSTALLS))
     }
     pub fn terminal(&self) -> bool { matches!(self.phase.as_str(), "verified" | "failed" | "interrupted") }
@@ -116,6 +123,14 @@ impl Attempt {
     /// was nothing to record.
     pub fn settle(&mut self, boot: &str, binary_matches: bool, version: &str, migration_ok: bool) -> bool {
         if self.terminal() {
+            // Later attempts replaced the record of its installs, and its
+            // steps were tried once more.
+            if !version.is_empty() && self.stopped == version && (migration_ok || self.cut_off_starts > MAX_CUT_OFF_STARTS) {
+                self.stopped.clear();
+                if !migration_ok { self.given_up = version.into(); }
+                self.cut_off_starts = 0;
+                return true;
+            }
             // An interrupted update whose migration has now run.
             if !self.installed || self.target != version { return false; }
             if migration_ok {
@@ -141,7 +156,7 @@ impl Attempt {
             _ => false,
         };
         self.installed = in_place && !migration_ok && self.cut_off_starts <= MAX_CUT_OFF_STARTS;
-        if in_place && !migration_ok && !self.installed { self.given_up = version.into(); }
+        if !migration_ok && self.cut_off_starts > MAX_CUT_OFF_STARTS { self.given_up = version.into(); }
         self.finished = in_place && migration_ok;
         self.cut_off_starts = 0;
         self.phase = self.boot_outcome(boot, binary_matches, migration_ok).into();
@@ -157,7 +172,8 @@ impl Attempt {
             _ if self.finished => format!("Updated to {}. It was interrupted and finished at the next start.", self.target),
             "verified" => format!("Updated to {} successfully.", self.target),
             _ if self.stopped_trying(&self.target) => format!("{} is installed, but its startup steps could not be completed. \
-                It will not be installed again automatically. Install it again in Settings, or wait for the next release.", self.target),
+                It will not be installed again automatically. Install {} again in Settings, or wait for the next release.", self.target,
+                if crate::update::is_developer_build(&self.target) { "its file" } else { "it" }),
             "interrupted" => "Update was interrupted. Check Notifications for details.".into(),
             _ if self.target.is_empty() => "Automatic update check failed. Check Notifications for details.".into(),
             _ => format!("Update to {} failed. Check Notifications for details.", self.target),
@@ -186,7 +202,14 @@ pub fn preserve_before_manual_repair(path: &Path) -> anyhow::Result<Option<PathB
     Ok(Some(backup))
 }
 
-pub fn clear_after_manual_repair(path: &Path) -> anyhow::Result<()> {
+/// The owner installed a version: no record of an earlier one holds it back,
+/// and its startup steps get all their tries.
+pub fn clear_after_manual_repair(path: &Path, counter: &StartCounter) -> anyhow::Result<()> {
+    counter.clear()?;
+    remove_durably(path)
+}
+
+fn remove_durably(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {
             #[cfg(unix)]
@@ -198,7 +221,160 @@ pub fn clear_after_manual_repair(path: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Decides about the startup migration of `version`, and starts verifying an
+/// The starts of the installed version that were cut off in its migration,
+/// however it was installed.
+#[derive(Clone, Serialize, Deserialize)]
+struct CutOff {
+    version: String,
+    starts: u32,
+    /// Names the one notice that its steps were given up.
+    id: String,
+}
+
+/// Keeps [`CutOff`] on the card: in the first file, or the second when the
+/// first cannot be written (a full data partition must not keep a new version
+/// from its migration).
+#[derive(Clone)]
+pub struct StartCounter { files: [PathBuf; 2] }
+
+impl StartCounter {
+    pub fn new(first: PathBuf, second: PathBuf) -> Self { Self { files: [first, second] } }
+    pub fn system() -> Self {
+        Self::new(directory().join("startup-steps.json"), "/opt/sentryusb/.startup-steps.json".into())
+    }
+    #[cfg(test)]
+    pub(crate) fn beside(record: &Path) -> Self {
+        Self::new(record.with_file_name("startup-steps.json"), record.with_file_name("other-startup-steps.json"))
+    }
+    fn load(&self, version: &str) -> Option<CutOff> {
+        self.files.iter()
+            .filter_map(|file| serde_json::from_slice::<CutOff>(&std::fs::read(file).ok()?).ok())
+            .filter(|c| c.version == version)
+            .max_by_key(|c| c.starts)
+    }
+    fn save(&self, count: &CutOff) -> anyhow::Result<()> {
+        let [first, second] = &self.files;
+        let data = serde_json::to_vec(count)?;
+        match write_durably(first, &data) {
+            Ok(()) => { let _ = self.remove_second(); Ok(()) }
+            Err(e) => {
+                tracing::warn!("The start could not be counted on the data partition: {e:#}");
+                let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+                write_durably(second, &data)
+            }
+        }
+    }
+    fn remove_second(&self) -> anyhow::Result<()> {
+        if !self.files[1].exists() { return Ok(()); }
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        remove_durably(&self.files[1])
+    }
+    fn starts(&self, version: &str) -> u32 { self.load(version).map_or(0, |c| c.starts) }
+    /// The startup steps of `version` are not run any more.
+    pub fn given_up(&self, version: &str) -> bool { self.starts(version) > MAX_CUT_OFF_STARTS }
+    /// Counts a run of the migration as cut off until it has ended. False if
+    /// it may not run: it was cut off too often, or cannot be counted, so
+    /// nothing would ever stop it. `known` is what an older record counted.
+    fn begin(&self, version: &str, known: u32) -> bool {
+        let mut count = self.load(version).unwrap_or_else(|| CutOff {
+            version: version.into(), starts: 0, id: format!("auto-update-start-{:016x}", rand::random::<u64>()),
+        });
+        if count.starts <= MAX_CUT_OFF_STARTS {
+            count.starts = count.starts.max(known).saturating_add(1);
+            if let Err(e) = self.save(&count) {
+                tracing::warn!("The start could not be counted; the startup steps of {version} wait for the next one: {e:#}");
+                return false;
+            }
+        }
+        let may_run = count.starts <= MAX_CUT_OFF_STARTS;
+        if !may_run {
+            tracing::warn!("The startup steps of {version} were cut off {MAX_CUT_OFF_STARTS} times in a row; not running them again");
+        }
+        may_run
+    }
+    /// The migration is not running: a power cut now is not its doing.
+    fn pause(&self, version: &str) {
+        let Some(mut count) = self.load(version) else { return; };
+        count.starts = count.starts.saturating_sub(1);
+        if let Err(e) = self.save(&count) { tracing::warn!("The start count could not be saved: {e:#}"); }
+    }
+    /// Does `work` that changes nothing on the Pi (a download, a wait for the
+    /// network) without it counting as a run of the migration: the car may
+    /// switch the Pi off at any time of it. Once it has succeeded, the run
+    /// after it is counted again; `None` if there is none.
+    pub async fn uncounted<T>(&self, version: &str, work: impl Future<Output = Option<T>>) -> Option<T> {
+        let (counter, name) = (self.clone(), version.to_string());
+        let _ = tokio::task::spawn_blocking(move || counter.pause(&name)).await;
+        let done = work.await?;
+        let (counter, name) = (self.clone(), version.to_string());
+        tokio::task::spawn_blocking(move || counter.begin(&name, 0)).await.unwrap_or(false).then_some(done)
+    }
+    /// The migration came to an end, even a bad one, or the owner installed a version.
+    pub fn clear(&self) -> anyhow::Result<()> {
+        remove_durably(&self.files[0])?;
+        self.remove_second()
+    }
+    /// The notice that the steps of `version` were given up, if `record`
+    /// does not report it: it was not installed by an automatic update.
+    fn notice(&self, version: &str, record: Option<&Attempt>) -> Option<Attempt> {
+        let count = self.load(version).filter(|c| c.starts > MAX_CUT_OFF_STARTS)?;
+        if record.is_some_and(|a| a.stopped_trying(version)) { return None; }
+        let mut notice = Attempt::new("", "", "", version);
+        notice.id = count.id;
+        notice.phase = "interrupted".into();
+        notice.given_up = version.into();
+        notice.detail = format!("The Pi went down {MAX_CUT_OFF_STARTS} times in a row during its startup steps, so it now starts without them.");
+        Some(notice)
+    }
+}
+
+/// `version` is installed, but its startup steps were given up.
+pub fn gave_up_on(path: &Path, counter: &StartCounter, version: &str) -> bool {
+    counter.given_up(version) || load(path).ok().flatten().is_some_and(|a| a.stopped_trying(version))
+}
+
+/// Decides about the startup migration of `version`, and counts its run
+/// before it begins. `migrated` is whether its marker is there: nothing runs
+/// then for an ordinary start.
+pub fn startup_plan(
+    path: &Path, counter: &StartCounter, boot: &str, running: impl FnOnce() -> anyhow::Result<String>, version: &str, migrated: bool,
+) -> StartupPlan {
+    let plan = plan_from_record(path, boot, running, version);
+    if plan == StartupPlan::Skip || (migrated && plan.trusts_marker()) { return plan; }
+    let known = load(path).ok().flatten().filter(|a| a.target == version).map_or(0, |a| a.cut_off_starts);
+    if counter.begin(version, known) { plan } else { StartupPlan::Skip }
+}
+
+/// Records how the startup of the installed `version` went. Returns what the
+/// owner may have to be told: the automatic update's outcome, and that the
+/// steps of a version installed by hand were given up.
+pub(crate) fn record_start(
+    path: &Path, counter: &StartCounter, version: &str, migration_ok: bool,
+    boot: Option<&str>, running_new: impl FnOnce(&Attempt) -> bool,
+) -> anyhow::Result<[Option<Attempt>; 2]> {
+    let mut record = load(path)?;
+    if let Some(a) = &mut record {
+        a.cut_off_starts = a.cut_off_starts.max(counter.starts(version));
+        if a.terminal() {
+            if a.settle("", true, version, migration_ok) {
+                if migration_ok { tracing::info!("[auto-update] The startup steps of {version} are done"); }
+                else { tracing::warn!("[auto-update] The startup steps of {version} are not done; given up: {}", a.stopped_trying(version)); }
+                save(path, a)?;
+            }
+        } else {
+            let boot = boot.ok_or_else(|| anyhow::anyhow!("Boot ID unavailable"))?;
+            let matches = running_new(a);
+            a.settle(boot, matches, version, migration_ok);
+            tracing::info!("[auto-update] {} (running the new program: {matches}, startup migration done: {migration_ok})", a.detail);
+            save(path, a)?;
+        }
+    }
+    let notice = counter.notice(version, record.as_ref());
+    Ok([record, notice])
+}
+
+/// What the record of the last automatic update says about the startup
+/// migration of `version`, and starts verifying an
 /// update whose restart went as expected.
 ///
 /// `running` is the hash of the running program: when it is the attempt's, the
@@ -209,7 +385,7 @@ pub fn clear_after_manual_repair(path: &Path) -> anyhow::Result<()> {
 /// unpacks, so with both in place the migration can do the rest. And it
 /// includes one whose migration was cut off by the car switching the power
 /// off: the migration is safe to run again.
-pub fn startup_plan(path: &Path, boot: &str, running: impl FnOnce() -> anyhow::Result<String>, version: &str) -> StartupPlan {
+fn plan_from_record(path: &Path, boot: &str, running: impl FnOnce() -> anyhow::Result<String>, version: &str) -> StartupPlan {
     let a = match load(path) {
         Ok(None) => return StartupPlan::Ordinary,
         Ok(Some(a)) => a,
@@ -220,7 +396,11 @@ pub fn startup_plan(path: &Path, boot: &str, running: impl FnOnce() -> anyhow::R
         tracing::warn!("The startup steps of {version} were given up; not running them again");
         return StartupPlan::Skip;
     }
-    if a.succeeded() || (a.terminal() && a.target != version) { return StartupPlan::Ordinary; }
+    if a.succeeded() || (a.terminal() && a.target != version) {
+        // Tried again only with everything it needs, or the stop would end
+        // with steps still missing.
+        return if a.stopped == version { StartupPlan::Finish } else { StartupPlan::Ordinary };
+    }
     if a.target != version { return StartupPlan::Skip; }
     let in_place = a.boot_id != boot && !a.binary_sha256.is_empty()
         && running().is_ok_and(|sha| sha == a.binary_sha256);
@@ -241,14 +421,7 @@ pub fn startup_plan(path: &Path, boot: &str, running: impl FnOnce() -> anyhow::R
         _ => false,
     };
     if in_place && to_finish {
-        // Counted before the migration runs, and set back once it has ended.
-        let counted = Attempt { cut_off_starts: a.cut_off_starts.saturating_add(1), ..a };
-        if let Err(e) = save(path, &counted) { tracing::warn!("The update record could not be saved: {e:#}"); }
-        if counted.cut_off_starts > MAX_CUT_OFF_STARTS {
-            tracing::warn!("The startup steps of {version} were cut off {MAX_CUT_OFF_STARTS} times in a row; not running them again");
-            return StartupPlan::Skip;
-        }
-        tracing::info!("All files of {version} are installed; running its startup steps");
+        tracing::info!("All files of {version} are installed; its startup steps are still missing");
         return StartupPlan::Finish;
     }
     tracing::warn!("Previous automatic update is {}; not replaying its migration on a later boot", a.phase);
@@ -288,12 +461,16 @@ pub fn load(path: &Path) -> anyhow::Result<Option<Attempt>> {
 }
 pub fn save(path: &Path, attempt: &Attempt) -> anyhow::Result<()> {
     load(path)?; // Do not discard malformed existing evidence.
+    write_durably(path, &serde_json::to_vec(attempt)?)
+}
+
+fn write_durably(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     let parent = path.parent().ok_or_else(|| anyhow::anyhow!("missing parent"))?;
     std::fs::create_dir_all(parent)?;
     let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), rand::random::<u64>()));
     let result = (|| -> anyhow::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        f.write_all(&serde_json::to_vec(attempt)?)?;
+        f.write_all(data)?;
         f.sync_all()?;
         std::fs::rename(&temp, path)?;
         #[cfg(unix)]
@@ -344,6 +521,149 @@ pub(crate) async fn expect_no_receipt(path: &Path, attempt: &Attempt) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plan at a start without the version's marker, counted beside the record.
+    fn startup_plan(path: &Path, boot: &str, running: impl FnOnce() -> anyhow::Result<String>, version: &str) -> StartupPlan {
+        super::startup_plan(path, &StartCounter::beside(path), boot, running, version, false)
+    }
+    /// What the end of a start records; the count goes only once its migration has ended.
+    fn start_over(path: &Path, boot: &str, version: &str, ended: Option<bool>) -> [Option<Attempt>; 2] {
+        let counter = StartCounter::beside(path);
+        if ended.is_some() { counter.clear().unwrap(); }
+        record_start(path, &counter, version, ended == Some(true), Some(boot), |_| true).unwrap()
+    }
+
+    /// Installed by hand or from a file, with no record or that of an
+    /// earlier update: the migration takes the Pi down at every start.
+    #[test]
+    fn a_manual_installs_migration_that_brings_the_pi_down_is_given_up() {
+        for (version, earlier) in [("v2.0.0", false), ("v2.0.0", true), ("2026.49.5d", false)] {
+            let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+            let counter = StartCounter::beside(&p);
+            if earlier {
+                let mut a = Attempt::new("boot-0", "cycle", "v0.9.0", "v1.0.0");
+                a.phase = "verified".into();
+                save(&p, &a).unwrap();
+            }
+            let plan = |boot: u32| startup_plan(&p, &format!("boot-{boot}"), || panic!("not asked"), version);
+            let mut told = Vec::new();
+            for round in 0..2 {
+                for boot in 1..=MAX_CUT_OFF_STARTS {
+                    assert_eq!(plan(boot), StartupPlan::Ordinary, "{boot}");
+                    assert_eq!(counter.starts(version), boot, "saved before the migration runs");
+                    assert!(!gave_up_on(&p, &counter, version));
+                }
+                for boot in 6..9 {
+                    assert_eq!(plan(boot), StartupPlan::Skip, "the Pi starts without it");
+                    assert!(gave_up_on(&p, &counter, version) && !gave_up_on(&p, &counter, "v1.0.0"));
+                    let [_, notice] = start_over(&p, "boot-9", version, None);
+                    let notice = notice.unwrap();
+                    assert!(notice.summary().contains("will not be installed again automatically"));
+                    assert_eq!(notice.summary().contains("its file again"), version.ends_with('d'));
+                    let queued = d.path().join("outcome.json");
+                    save(&queued, &notice).unwrap();
+                    assert!(load(&queued).unwrap().unwrap().stopped_trying(version));
+                    told.push(notice.id);
+                }
+                // A failed check does not bring the steps back, nor the notice.
+                let mut next = Attempt::new("boot-9", "cycle", version, "");
+                next.follow(load(&p).unwrap().as_ref(), version);
+                next.phase = "failed".into();
+                save(&p, &next).unwrap();
+                assert_eq!(plan(10), StartupPlan::Skip);
+                // A newer release is not held back, whoever installs it.
+                let other = StartCounter { files: [d.path().join(format!("newer-{round}")), d.path().join("none")] };
+                std::fs::copy(&counter.files[0], &other.files[0]).unwrap();
+                assert_eq!(super::startup_plan(&d.path().join("no-record"), &other, "b", || panic!("not asked"), "v3.0.0", false), StartupPlan::Ordinary);
+                // The owner installs it again: all its tries, and told again if they fail.
+                clear_after_manual_repair(&p, &counter).unwrap();
+                assert!(!gave_up_on(&p, &counter, version));
+            }
+            assert!(told[..3].iter().all(|id| *id == told[0]) && told[3..].iter().all(|id| *id == told[3]), "told once");
+            assert_ne!(told[0], told[3]);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_install_whose_migration_ends_is_not_held_back() {
+        let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+        let counter = StartCounter::beside(&p);
+        // One that fails, for as long as it takes.
+        for boot in 0..20 {
+            assert_eq!(startup_plan(&p, &format!("boot-{boot}"), || panic!("not asked"), "v2.0.0"), StartupPlan::Ordinary);
+            assert!(matches!(start_over(&p, "b", "v2.0.0", Some(boot == 19)), [None, None]));
+        }
+        assert!(!counter.files[0].exists());
+        // Migrated: nothing runs, so nothing is counted.
+        assert_eq!(super::startup_plan(&p, &counter, "b", || panic!("not asked"), "v2.0.0", true), StartupPlan::Ordinary);
+        assert!(!counter.files[0].exists());
+    }
+
+    /// The migration tries again while there is no network. The car switching
+    /// the Pi off meanwhile is not its doing, but such a try does not forget
+    /// the starts it did cut off either.
+    #[tokio::test]
+    async fn waiting_for_the_network_is_not_counted() {
+        let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+        let counter = StartCounter::beside(&p);
+        for drive in 0..20 {
+            assert_eq!(startup_plan(&p, &format!("drive-{drive}"), || panic!("not asked"), "v2.0.0"), StartupPlan::Ordinary);
+            let waiting = counter.uncounted("v2.0.0", std::future::pending::<Option<()>>());
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(200), waiting).await.is_err());
+        }
+        assert_eq!(counter.starts("v2.0.0"), 0);
+        for boot in 1..=MAX_CUT_OFF_STARTS {
+            assert_eq!(startup_plan(&p, &format!("boot-{boot}"), || panic!("not asked"), "v2.0.0"), StartupPlan::Ordinary);
+            // Without the source there is no run, and so nothing to count.
+            assert!(counter.uncounted("v2.0.0", async { None::<()> }).await.is_none());
+            assert_eq!(counter.starts("v2.0.0"), boot - 1);
+            assert_eq!(startup_plan(&p, &format!("again-{boot}"), || panic!("not asked"), "v2.0.0"), StartupPlan::Ordinary);
+            assert!(counter.uncounted("v2.0.0", async { Some(()) }).await.is_some());
+            assert_eq!(counter.starts("v2.0.0"), boot);
+        }
+        assert_eq!(startup_plan(&p, "boot-6", || panic!("not asked"), "v2.0.0"), StartupPlan::Skip);
+    }
+
+    #[test]
+    fn a_start_is_counted_elsewhere_when_the_data_partition_is_full() {
+        let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+        // A file where a folder should be: every save there fails.
+        std::fs::write(d.path().join("full"), "").unwrap();
+        let full = d.path().join("full/startup-steps.json");
+        let plan = |counter: &StartCounter| super::startup_plan(&p, counter, "b", || panic!("not asked"), "v2.0.0", false);
+        let counter = StartCounter { files: [full.clone(), d.path().join("other.json")] };
+        for _ in 1..=MAX_CUT_OFF_STARTS { assert_eq!(plan(&counter), StartupPlan::Ordinary); }
+        assert_eq!(plan(&counter), StartupPlan::Skip);
+        // Room again: one count goes on, in one place.
+        let counter = StartCounter { files: [d.path().join("room.json"), counter.files[1].clone()] };
+        counter.pause("v2.0.0");
+        assert_eq!(counter.starts("v2.0.0"), MAX_CUT_OFF_STARTS);
+        assert!(!counter.files[1].exists());
+        // Nowhere to count: nothing would stop it, so it does not run.
+        assert_eq!(plan(&StartCounter { files: [full.clone(), full] }), StartupPlan::Skip);
+    }
+
+    /// Every kind of plan counts, also the first start of an automatic update
+    /// and what the version before counted in the record.
+    #[test]
+    fn every_plan_counts_before_the_migration() {
+        for (phase, known) in [("failed", 0), ("awaiting_reboot", 0), ("verifying", 0), ("verifying", 4)] {
+            let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+            let mut a = Attempt::new("boot-0", "cycle", "v1.0.0", "v2.0.0");
+            (a.phase, a.binary_sha256, a.cut_off_starts) = (phase.into(), "new-program".into(), known);
+            if phase == "verifying" { a.verifying_boot_id = "boot-00".into(); }
+            save(&p, &a).unwrap();
+            let plan = |boot: u32| startup_plan(&p, &format!("boot-{boot}"), || Ok("new-program".into()), "v2.0.0");
+            for boot in known + 1..=MAX_CUT_OFF_STARTS {
+                let first_restart = phase == "failed" && boot == 1;
+                assert_eq!(plan(boot), if first_restart { StartupPlan::Verify } else { StartupPlan::Finish }, "{phase} {boot}");
+                assert_eq!(StartCounter::beside(&p).starts("v2.0.0"), boot);
+            }
+            assert_eq!(plan(6), StartupPlan::Skip, "{phase}");
+            let [record, notice] = start_over(&p, "boot-6", "v2.0.0", None);
+            assert!(record.unwrap().stopped_trying("v2.0.0") && notice.is_none(), "the update's own notice says it");
+        }
+    }
     #[test]
     fn explicit_manual_repair_preserves_invalid_receipt_without_enabling_auto_replay() {
         let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
@@ -352,7 +672,7 @@ mod tests {
         let backup = preserve_before_manual_repair(&p).unwrap().unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "damaged original receipt");
         assert!(load(&p).is_err(), "keep blocking auto updates until manual installation succeeds");
-        clear_after_manual_repair(&p).unwrap(); // successful explicit install supersedes it
+        clear_after_manual_repair(&p, &StartCounter::beside(&p)).unwrap(); // successful explicit install supersedes it
         assert!(load(&p).unwrap().is_none());
         assert!(backup.exists());
     }
@@ -467,14 +787,13 @@ mod tests {
             let plan = |boot: u32| startup_plan(&p, &format!("boot-{boot}"), || Ok("new-program".into()), "v2.0.0");
             for boot in 1..=MAX_CUT_OFF_STARTS { assert_eq!(plan(boot), StartupPlan::Finish, "{phase} {boot}"); }
             // One that came to its end, even a bad one, starts the count again.
-            let mut ended = load(&p).unwrap().unwrap();
-            assert!(ended.settle("boot-5", true, "v2.0.0", false));
-            assert!(ended.installed && ended.cut_off_starts == 0, "{phase}");
+            let [ended, _] = start_over(&p, "boot-5", "v2.0.0", Some(false));
+            assert!(ended.is_some_and(|a| a.installed && a.cut_off_starts == 0), "{phase}");
+            for boot in 1..=MAX_CUT_OFF_STARTS { assert_eq!(plan(boot), StartupPlan::Finish, "{phase} {boot}"); }
             assert_eq!(plan(6), StartupPlan::Skip, "{phase}");
-            let mut a = load(&p).unwrap().unwrap();
-            assert!(a.settle("boot-6", true, "v2.0.0", false), "{phase}");
+            let [a, _] = start_over(&p, "boot-6", "v2.0.0", None);
+            let a = a.unwrap();
             assert!(!a.installed && !a.succeeded(), "{phase}");
-            save(&p, &a).unwrap();
             assert_eq!(plan(7), StartupPlan::Skip, "{phase}");
             assert!(a.stopped_trying("v2.0.0") && !a.stopped_trying("v1.0.0"), "{phase}");
             assert!(a.summary().contains("will not be installed again automatically"), "{}", a.summary());
@@ -496,12 +815,14 @@ mod tests {
             (newer.phase, newer.binary_sha256, newer.restart_unconfirmed) = ("awaiting_reboot".into(), "v3-program".into(), true);
             let q = d.path().join("newer.json");
             save(&q, &newer).unwrap();
-            assert_eq!(startup_plan(&q, "boot-9", || Ok("v3-program".into()), "v3.0.0"), StartupPlan::Verify);
+            assert_eq!(super::startup_plan(&q, &StartCounter { files: [d.path().join("q1"), d.path().join("q2")] }, "boot-9", || Ok("v3-program".into()), "v3.0.0", false), StartupPlan::Verify);
 
-            // The owner installs v2.0.0 again: allowed, and a clean start.
+            // The owner installs v2.0.0 again: allowed, and a clean start,
+            // but not an endless one.
             assert_eq!(load(&p).unwrap().unwrap().blocks_update(Some("boot-7")), None);
-            clear_after_manual_repair(&p).unwrap();
-            assert_eq!(plan(10), StartupPlan::Ordinary, "{phase}");
+            clear_after_manual_repair(&p, &StartCounter::beside(&p)).unwrap();
+            for _ in 1..=MAX_CUT_OFF_STARTS { assert_eq!(plan(10), StartupPlan::Ordinary, "{phase}"); }
+            assert_eq!(plan(10), StartupPlan::Skip, "{phase}");
         }
     }
 
@@ -533,14 +854,38 @@ mod tests {
                         // Still finished at a later start if that works.
                         (false, _) => StartupPlan::Finish,
                     }, "{round}");
-                    let mut a = load(&p).unwrap().unwrap();
-                    a.settle(boot, true, "v2.0.0", false);
-                    save(&p, &a).unwrap();
+                    // The plan that skips runs nothing that could end.
+                    start_over(&p, boot, "v2.0.0", (plan != StartupPlan::Skip).then_some(false));
                 }
             }
             let mut a = load(&p).unwrap().unwrap();
             assert!(a.stopped_trying("v2.0.0"));
             assert!(a.summary().contains("will not be installed again automatically"));
+            // The internet is down at the next check, or a newer release does
+            // not download: v2.0.0 still shows as not finished.
+            let mut last = a.clone();
+            for target in ["", "v3.0.0", ""] {
+                let mut next = Attempt::new("boot-2", "cycle", "v2.0.0", target);
+                next.follow(Some(&last), "v2.0.0");
+                next.phase = "failed".into();
+                assert!(next.stopped_trying("v2.0.0") && !next.stopped_trying(target), "{target:?}");
+                assert!(!next.summary().contains("startup steps"), "told once");
+                last = next;
+            }
+            let q = d.path().join("later/attempt.json");
+            save(&q, &last).unwrap();
+            for (boot, ok) in [("boot-3", false), ("boot-4", true)] {
+                assert!(gave_up_on(&q, &StartCounter::beside(&q), "v2.0.0"));
+                // Tried again, with its patches.
+                assert_eq!(startup_plan(&q, boot, || panic!("not asked"), "v2.0.0"), StartupPlan::Finish);
+                start_over(&q, boot, "v2.0.0", Some(ok));
+            }
+            assert!(!gave_up_on(&q, &StartCounter::beside(&q), "v2.0.0"), "its steps are done");
+            assert_eq!(startup_plan(&q, "boot-5", || panic!("not asked"), "v2.0.0"), StartupPlan::Ordinary);
+            // Gone once another version is installed.
+            let mut after = Attempt::new("boot-6", "cycle", "v3.0.0", "");
+            after.follow(Some(&last), "v3.0.0");
+            assert!(after.stopped.is_empty());
             // A newer release starts its own count.
             let mut newer = Attempt::new("boot-2", "cycle", "v2.0.0", "v3.0.0");
             newer.follow(Some(&a), "v2.0.0");
@@ -679,7 +1024,7 @@ mod tests {
     fn a_record_from_an_earlier_version_still_loads() {
         let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
         let mut v = serde_json::to_value(Attempt::new("a", "c", "v1.0.0", "v2.0.0")).unwrap();
-        for key in ["installed", "restart_unconfirmed", "finished", "cut_off_starts", "given_up", "installs"] { v.as_object_mut().unwrap().remove(key); }
+        for key in ["installed", "restart_unconfirmed", "finished", "cut_off_starts", "given_up", "installs", "stopped"] { v.as_object_mut().unwrap().remove(key); }
         std::fs::write(&p, v.to_string()).unwrap();
         let a = load(&p).unwrap().unwrap();
         assert!(!a.installed && !a.restart_unconfirmed && !a.finished && a.cut_off_starts == 0);

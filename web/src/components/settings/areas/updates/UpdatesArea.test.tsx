@@ -64,10 +64,11 @@ test('a version that automatic updates gave up on can be installed again', async
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
   const oldFetch = globalThis.fetch
   let installAgain = true
+  let developer = false
   const installs: unknown[] = []
   globalThis.fetch = async (input, init) => {
     const url = String(input)
-    if (url === '/api/system/version') return Response.json({ version: 'v3.23.0', boot_id: 'boot', install_again: installAgain })
+    if (url === '/api/system/version') return Response.json({ version: 'v3.23.0', boot_id: 'boot', install_again: installAgain, developer_build: developer })
     if (url === '/api/system/check-internet') return Response.json({ connected: true })
     if (url === '/api/system/update') { installs.push(JSON.parse(String(init?.body))); return Response.json({ error: 'refused' }, { status: 409 }) }
     return Response.json({})
@@ -76,7 +77,7 @@ test('a version that automatic updates gave up on can be installed again', async
   const { default: UpdatesArea } = await import('../../../../pages/settings/areas/UpdatesArea.tsx')
   const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
   try {
-    for (installAgain of [true, false]) {
+    for ([installAgain, developer] of [[true, false], [false, false], [true, true]]) {
       resetConfigDraftForTests()
       const container = win.document.createElement('div')
       win.document.body.append(container)
@@ -84,7 +85,10 @@ test('a version that automatic updates gave up on can be installed again', async
       await act(async () => root.render(createElement(UpdatesArea)))
       await settle()
       const button = [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install again')
-      assert.equal(button !== undefined, installAgain)
+      // A developer build came from a file: no release to download again.
+      assert.equal(button !== undefined, installAgain && !developer)
+      assert.equal(container.textContent.includes('Not finished'), installAgain)
+      assert.equal(container.textContent.includes('Install its file again'), developer)
       if (button) {
         await act(async () => button.click())
         await settle()
