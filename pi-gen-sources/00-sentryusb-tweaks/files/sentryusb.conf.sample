@@ -601,6 +601,24 @@ export TEMPERATURE_POSTARCHIVE=true
 # turn that off.
 # export AUTO_INSTALL_SMARTMONTOOLS=no
 
+# Wi-Fi link watchdog. Every 30 seconds SentryUSB checks that the Wi-Fi
+# interface carrying your network connection (the built-in Wi-Fi or a USB
+# adapter) is connected, has an address and reaches its router. After about
+# 2 minutes without a working link, and only if the problem looks like the
+# adapter rather than the network being out of range (your saved network is
+# visible but won't connect, the adapter can't scan or vanished, or it is
+# connected but can't reach the router), it reconnects through
+# NetworkManager, then resets a USB adapter and its USB port, then reloads
+# the adapter's driver (for the built-in Wi-Fi: resets the Wi-Fi chip, as
+# the existing Wi-Fi watchdog does), stopping as soon as the link works
+# again. Away from home it does nothing. It waits 10 minutes before trying
+# again, doubling up to an hour, never reboots the Pi, and does nothing
+# while the Away Mode hotspot or Travel Mode is on, during setup or an
+# update, in the first 5 minutes after boot, or while a wired connection
+# works. The steps are in /mutable/archiveloop.log and the last diagnostics
+# in /mutable/wifi-health-latest.txt. Uncomment to turn it off.
+# export WIFI_LINK_WATCHDOG=no
+
 # Uncomment if you want to use different vm/cpu parameters.
 # Leave commented to use SentryUSB's defaults, or set to 'default'
 # to use the system defaults.
