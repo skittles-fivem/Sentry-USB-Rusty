@@ -292,21 +292,22 @@ impl StartCounter {
         }
         may_run
     }
-    /// The migration waits for the network: a power cut now is not its doing.
+    /// The migration is not running: a power cut now is not its doing.
     fn pause(&self, version: &str) {
         let Some(mut count) = self.load(version) else { return; };
         count.starts = count.starts.saturating_sub(1);
         if let Err(e) = self.save(&count) { tracing::warn!("The start count could not be saved: {e:#}"); }
     }
-    /// Waits for the network without the wait counting as a run of the
-    /// migration: the car may switch the Pi off at any time of it. The next run
-    /// is counted again; false if it may not start.
-    pub async fn wait_uncounted(&self, version: &str, wait: impl Future<Output = ()>) -> bool {
+    /// Does `work` that changes nothing on the Pi (a download, a wait for the
+    /// network) without it counting as a run of the migration: the car may
+    /// switch the Pi off at any time of it. Once it has succeeded, the run
+    /// after it is counted again; `None` if there is none.
+    pub async fn uncounted<T>(&self, version: &str, work: impl Future<Output = Option<T>>) -> Option<T> {
         let (counter, name) = (self.clone(), version.to_string());
         let _ = tokio::task::spawn_blocking(move || counter.pause(&name)).await;
-        wait.await;
+        let done = work.await?;
         let (counter, name) = (self.clone(), version.to_string());
-        tokio::task::spawn_blocking(move || counter.begin(&name, 0)).await.unwrap_or(false)
+        tokio::task::spawn_blocking(move || counter.begin(&name, 0)).await.unwrap_or(false).then_some(done)
     }
     /// The migration came to an end, even a bad one, or the owner installed a version.
     pub fn clear(&self) -> anyhow::Result<()> {
@@ -607,13 +608,17 @@ mod tests {
         let counter = StartCounter::beside(&p);
         for drive in 0..20 {
             assert_eq!(startup_plan(&p, &format!("drive-{drive}"), || panic!("not asked"), "v2.0.0"), StartupPlan::Ordinary);
-            let waiting = counter.wait_uncounted("v2.0.0", std::future::pending());
+            let waiting = counter.uncounted("v2.0.0", std::future::pending::<Option<()>>());
             assert!(tokio::time::timeout(std::time::Duration::from_millis(200), waiting).await.is_err());
         }
         assert_eq!(counter.starts("v2.0.0"), 0);
         for boot in 1..=MAX_CUT_OFF_STARTS {
             assert_eq!(startup_plan(&p, &format!("boot-{boot}"), || panic!("not asked"), "v2.0.0"), StartupPlan::Ordinary);
-            assert!(counter.wait_uncounted("v2.0.0", async {}).await);
+            // Without the source there is no run, and so nothing to count.
+            assert!(counter.uncounted("v2.0.0", async { None::<()> }).await.is_none());
+            assert_eq!(counter.starts("v2.0.0"), boot - 1);
+            assert_eq!(startup_plan(&p, &format!("again-{boot}"), || panic!("not asked"), "v2.0.0"), StartupPlan::Ordinary);
+            assert!(counter.uncounted("v2.0.0", async { Some(()) }).await.is_some());
             assert_eq!(counter.starts("v2.0.0"), boot);
         }
         assert_eq!(startup_plan(&p, "boot-6", || panic!("not asked"), "v2.0.0"), StartupPlan::Skip);
