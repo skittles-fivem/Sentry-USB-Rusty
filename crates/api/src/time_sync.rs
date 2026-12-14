@@ -415,12 +415,18 @@ async fn ask_servers(servers: &[String]) -> Option<Answer> {
 /// The time most of `clocks` agree on. With as many for one as for another it
 /// is the later one: a clock that is not set is behind, such as at the day the
 /// router's software was made. But one years after `own`, the Pi's clock, is
-/// nonsense. Says how many agree too; None when there is no clock.
-fn agreed_time(clocks: &[f64], own: f64) -> Option<(usize, f64)> {
+/// nonsense. Says how many agree too; None when there is no clock. Each clock
+/// comes with its [`witness`], which counts once however often it is there.
+fn agreed_time(clocks: &[Option<(IpAddr, f64)>], own: f64) -> Option<(usize, f64)> {
     let likely = |at: f64| at < own + TOO_FAR_AHEAD;
+    let witnesses = |at: f64| {
+        let agree = clocks.iter().flatten().filter(|(_, other)| (other - at).abs() <= SAME_TIME);
+        agree.map(|(ip, _)| ip).collect::<std::collections::HashSet<_>>().len()
+    };
     clocks
         .iter()
-        .map(|at| (clocks.iter().filter(|other| (*other - at).abs() <= SAME_TIME).count(), *at))
+        .flatten()
+        .map(|(_, at)| (witnesses(*at), *at))
         .max_by(|a, b| a.0.cmp(&b.0).then(likely(a.1).cmp(&likely(b.1))).then(a.1.total_cmp(&b.1)))
 }
 
@@ -450,16 +456,18 @@ pub struct Round {
     pub answered: Vec<String>,
     /// They answered too, but their time is not that of the others.
     pub wrong: Vec<String>,
-    /// No two servers agree, and these are behind the time the Pi saved.
+    /// No two servers agree, and these are behind the time the Pi saved. Only
+    /// the latest time: of clocks that are behind, it is the likeliest.
     pub doubtful: Vec<String>,
-    /// No two servers agree, and these are older than this program or years
-    /// ahead: never used on their word alone.
+    /// No two servers agree, and these are older than this program, years
+    /// ahead, or behind both the saved time and another server: never used on
+    /// their word alone.
     pub refused: Vec<String>,
     /// Is the Pi's clock off? None when no two servers agree.
     pub clock_off: Option<bool>,
 }
 
-/// What the answers say about each server. `clocks` are the servers' addresses
+/// What the answers say about each server. `clocks` are the servers' witnesses
 /// and times, `own` the Pi's clock; all in seconds since 1900.
 fn judge(servers: &[String], clocks: &[Option<(IpAddr, f64)>], own: f64, floor: Floor) -> Round {
     let built = (floor.built + NTP_1970) as f64;
@@ -468,14 +476,14 @@ fn judge(servers: &[String], clocks: &[Option<(IpAddr, f64)>], own: f64, floor: 
     let saved = floor.saved.map(|at| at as f64 + NTP_1970 as f64).filter(|at| *at < newest + TOO_FAR_AHEAD);
     let newest = newest.max(saved.unwrap_or(0.0));
     let mut round = Round::default();
-    let Some((agree, time)) = agreed_time(&witnesses(clocks), newest) else { return round };
+    let Some((agree, time)) = agreed_time(clocks, newest) else { return round };
     for (server, clock) in servers.iter().zip(clocks) {
         let Some((_, clock)) = clock else { continue };
         // What several servers say counts, whatever the Pi believes.
         let list = if agree < 2 && (*clock < built - FLOOR_SLACK || *clock > newest + TOO_FAR_AHEAD) {
             &mut round.refused
         } else if agree < 2 && saved.is_some_and(|at| *clock < at - FLOOR_SLACK) {
-            &mut round.doubtful
+            if *clock < time - SAME_TIME { &mut round.refused } else { &mut round.doubtful }
         } else if (clock - time).abs() <= SAME_TIME {
             &mut round.answered
         } else {
@@ -487,11 +495,63 @@ fn judge(servers: &[String], clocks: &[Option<(IpAddr, f64)>], own: f64, floor: 
     round
 }
 
-/// One time for each address: a server listed by name and by address, such as
-/// the router, must not vouch for itself.
-fn witnesses(clocks: &[Option<(IpAddr, f64)>]) -> Vec<f64> {
-    let mut seen = std::collections::HashSet::new();
-    clocks.iter().flatten().filter(|(ip, _)| seen.insert(*ip)).map(|(_, at)| *at).collect()
+/// Who vouches for the time from `ip`. A server listed by name and by address
+/// must not vouch for itself. The router has several addresses here, so all
+/// local ones are one witness, the unspecified address: two need a public one.
+/// `networks` are those of the Pi.
+fn witness(ip: IpAddr, networks: &[(IpAddr, IpAddr)]) -> IpAddr {
+    let ip = ip.to_canonical();
+    let local = match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+    };
+    if local || networks.iter().any(|network| in_network(ip, *network)) {
+        return std::net::Ipv4Addr::UNSPECIFIED.into();
+    }
+    ip
+}
+
+/// Is `ip` in the network of the address and mask given?
+fn in_network(ip: IpAddr, network: (IpAddr, IpAddr)) -> bool {
+    match (ip, network) {
+        (_, (_, mask)) if mask.is_unspecified() => false, // everything: not a network
+        (IpAddr::V4(ip), (IpAddr::V4(own), IpAddr::V4(mask))) => (ip.to_bits() ^ own.to_bits()) & mask.to_bits() == 0,
+        (IpAddr::V6(ip), (IpAddr::V6(own), IpAddr::V6(mask))) => (ip.to_bits() ^ own.to_bits()) & mask.to_bits() == 0,
+        _ => false,
+    }
+}
+
+/// The Pi's own addresses, each with the mask of its network.
+fn own_networks() -> Vec<(IpAddr, IpAddr)> {
+    /// SAFETY: `addr` is null or a socket address from getifaddrs.
+    unsafe fn ip(addr: *const libc::sockaddr) -> Option<IpAddr> {
+        if addr.is_null() {
+            return None;
+        }
+        unsafe {
+            match i32::from((*addr).sa_family) {
+                libc::AF_INET => Some(IpAddr::from((*addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr.to_ne_bytes())),
+                libc::AF_INET6 => Some(IpAddr::from((*addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr)),
+                _ => None,
+            }
+        }
+    }
+    let mut networks = Vec::new();
+    let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `first` with a list that stays valid until it is
+    // freed here; its entries are only read before that.
+    unsafe {
+        if libc::getifaddrs(&mut first) != 0 {
+            return networks;
+        }
+        let mut next = first;
+        while let Some(entry) = next.as_ref() {
+            networks.extend(ip(entry.ifa_addr).zip(ip(entry.ifa_netmask)));
+            next = entry.ifa_next;
+        }
+        libc::freeifaddrs(first);
+    }
+    networks
 }
 
 /// Asks all of `servers` at once and tells which ones have the time.
@@ -501,6 +561,10 @@ fn witnesses(clocks: &[Option<(IpAddr, f64)>]) -> Vec<f64> {
 /// Pi knows has passed (`floor`) may speak against it. For
 /// `sentryusb ask-time-servers`, which setup/pi/nm-timesync.sh calls.
 pub async fn ask_all(servers: &[String], port: u16, floor: Floor) -> Round {
+    ask_all_from(servers, port, floor, &own_networks()).await
+}
+
+async fn ask_all_from(servers: &[String], port: u16, floor: Floor, networks: &[(IpAddr, IpAddr)]) -> Round {
     use futures_util::StreamExt;
 
     let servers = &servers[..servers.len().min(ASK_AT_MOST)];
@@ -517,8 +581,8 @@ pub async fn ask_all(servers: &[String], port: u16, floor: Floor) -> Round {
     let mut until = tokio::time::Instant::now() + ASK_ALL_FOR;
     while let Ok(Some((n, (answer, clock)))) = tokio::time::timeout_at(until, asked.next()).await {
         if answer == Answer::Answered {
-            clocks[n] = clock;
-            if agreed_time(&witnesses(&clocks), own()).is_some_and(|(servers, _)| servers >= 2) {
+            clocks[n] = clock.map(|(ip, at)| (witness(ip, networks), at));
+            if agreed_time(&clocks, own()).is_some_and(|(servers, _)| servers >= 2) {
                 until = until.min(tokio::time::Instant::now() + ASK_OTHERS_FOR);
             }
         }
@@ -1477,6 +1541,11 @@ mod tests {
     #[test]
     fn the_time_most_servers_agree_on_counts() {
         let own = 50.0;
+        // Each at an address of its own.
+        let agreed_time = |clocks: &[f64], own| {
+            let clocks: Vec<_> = (1u8..).zip(clocks).map(|(x, at)| Some(([192, 0, 2, x].into(), *at))).collect();
+            super::agreed_time(&clocks, own)
+        };
         assert_eq!(agreed_time(&[], own), None);
         assert_eq!(agreed_time(&[100.0], own), Some((1, 100.0)));
         assert_eq!(agreed_time(&[900.0, 100.0, 102.0], own), Some((2, 102.0)), "the most, not the latest");
@@ -1516,6 +1585,12 @@ mod tests {
             }
         });
         port
+    }
+
+    /// On loopback, as if each were a public server.
+    #[cfg(target_os = "linux")]
+    async fn ask_all(servers: &[String], port: u16, floor: Floor) -> Round {
+        ask_all_from(servers, port, floor, &[]).await
     }
 
     /// The owner's case: the first one is silent and the next ones answer.
@@ -1559,15 +1634,35 @@ mod tests {
         assert_eq!(ask_all(&wrong, port, Floor::default()).await.answered, wrong);
     }
 
+    /// Loopback stands for the Pi's network: the router under two addresses.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_network_of_the_pi_is_one_witness() {
+        let port = serve("127.0.2.1", 0, Some(0), 0).await;
+        serve("127.0.2.2", port, Some(0), 0).await;
+        let both = ["127.0.2.1", "127.0.2.2"].map(String::from);
+        let years_ago = Floor { built: BUILT + 3650 * DAY, saved: None };
+        assert_eq!(super::ask_all(&both, port, years_ago).await, Round { refused: both.to_vec(), ..Round::default() });
+        assert_eq!(super::ask_all(&both, port, Floor::default()).await, Round { answered: both.to_vec(), ..Round::default() });
+    }
+
     const DAY: u64 = 86_400;
     /// A made-up day the program was built, in unix seconds.
     const BUILT: u64 = 1_790_000_000;
 
     /// Judges servers "0", "1", ... at 192.0.2.x, given as (x, unix seconds).
     fn judged(clocks: &[(u8, u64)], own: u64, saved: Option<u64>) -> Round {
+        let clocks: Vec<_> = clocks.iter().map(|(x, unix)| (IpAddr::from([192, 0, 2, *x]), *unix)).collect();
+        judged_at(&clocks, own, saved)
+    }
+
+    /// The same with any addresses; the Pi has 198.51.100.7/24 and 2001:db8:1::7/64.
+    fn judged_at(clocks: &[(IpAddr, u64)], own: u64, saved: Option<u64>) -> Round {
+        let networks = [("198.51.100.7", "255.255.255.0"), ("2001:db8:1::7", "ffff:ffff:ffff:ffff::"), ("192.0.2.99", "0.0.0.0")]
+            .map(|(ip, mask)| (ip.parse().unwrap(), mask.parse().unwrap()));
         let names: Vec<String> = (0..clocks.len()).map(|n| n.to_string()).collect();
         let at = |unix: u64| (unix + NTP_1970) as f64;
-        let clocks: Vec<_> = clocks.iter().map(|(x, unix)| Some(([192, 0, 2, *x].into(), at(*unix)))).collect();
+        let clocks: Vec<_> = clocks.iter().map(|(ip, unix)| Some((witness(*ip, &networks), at(*unix)))).collect();
         judge(&names, &clocks, at(own), Floor { built: BUILT, saved })
     }
 
@@ -1589,7 +1684,10 @@ mod tests {
         assert_eq!(judged(&[(1, now + 3650 * DAY)], 0, None).refused, ["0"], "years ahead of the build date");
         assert_eq!(judged(&[(1, now + 3650 * DAY), (2, saved - DAY)], saved, Some(saved)), round(&[], &[], &["1"], &["0"], None));
         // Two that do not agree: the one behind is not kept as a spare.
-        assert_eq!(judged(&[(1, saved - DAY), (2, now)], saved, Some(saved)), round(&["1"], &[], &["0"], &[], None));
+        assert_eq!(judged(&[(1, saved - DAY), (2, now)], saved, Some(saved)), round(&["1"], &[], &[], &["0"], None));
+        // All behind: the latest may be let in after a while, not the others.
+        assert_eq!(judged(&[(1, saved - 9 * DAY), (2, saved - DAY), (3, saved - 2 * DAY)], saved, Some(saved)),
+            round(&[], &[], &["1"], &["0", "2"], None));
         // The router by address and by name is one server.
         assert_eq!(judged(&[(1, saved - DAY), (1, saved - DAY)], saved, Some(saved)), round(&[], &[], &["0", "1"], &[], None));
         assert_eq!(judged(&[(1, now), (1, now)], saved, Some(saved)), round(&["0", "1"], &[], &[], &[], None));
@@ -1612,6 +1710,30 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             assert_eq!(Floor::from_file(BUILT, &file).saved, saved, "{text:?}");
         }
+    }
+
+    /// The router may be there as the gateway, by IPv6 and as offered by DHCP.
+    #[test]
+    fn local_servers_are_one_witness() {
+        let saved = BUILT + 100 * DAY;
+        let (now, behind) = (saved + 3600, saved - DAY);
+        let at = |ip: &str, unix: u64| (ip.parse::<IpAddr>().unwrap(), unix);
+        let gateway = "198.51.100.1";
+        let local = ["10.0.0.1", "172.16.0.1", "169.254.0.1", "::ffff:10.0.0.1", "fe80::1", "fd00::1", "198.51.100.2", "2001:db8:1::1"];
+        for other in local {
+            let both = |unix| judged_at(&[at(gateway, unix), at(other, unix)], saved, Some(saved));
+            assert_eq!(both(behind), round(&[], &[], &["0", "1"], &[], None), "{other}");
+            assert_eq!(both(BUILT - DAY), round(&[], &[], &[], &["0", "1"], None), "{other}");
+            assert_eq!(both(now), round(&["0", "1"], &[], &[], &[], None), "{other}: plausible, and no word on the Pi's clock");
+        }
+        // One public server that agrees makes it two.
+        for public in ["192.0.2.1", "2001:db8:2::1"] {
+            assert_eq!(judged_at(&[at(gateway, behind), at(public, behind)], behind, Some(saved)),
+                round(&["0", "1"], &[], &[], &[], Some(false)), "{public}");
+        }
+        // However many local ones agree, they do not outvote it.
+        assert_eq!(judged_at(&[at(gateway, behind), at("fe80::1", behind), at("192.0.2.1", now)], behind, None),
+            round(&["2"], &["0", "1"], &[], &[], None));
     }
 
     #[test]

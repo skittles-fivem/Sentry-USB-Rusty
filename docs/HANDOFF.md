@@ -119,9 +119,10 @@ list off. Now:
   in the file) until a later round finds its time right. timesyncd does not ask it
   meanwhile, so the server also asks again without internet, every 5 minutes
   while one is left out and the clock is unsynced. Names for the same address count
-  as one server. Several servers that agree win over all of this. The checkpoint
+  as one server, and so do all local addresses together (private, link-local, the
+  Pi's own networks): the router has several. Several servers that agree win over all of this. The checkpoint
   may be the wrong one, so after 3 minutes online without a sync a lone server that
-  is only behind the checkpoint is used after all; one older than the program or
+  is only behind the checkpoint is used after all (of several the latest); one older than the program or
   years ahead never is.
 - After every new connection a synced clock is compared once with what several
   servers agree on (`sentryusb-compare`), when NetworkManager says the internet
@@ -153,9 +154,7 @@ shows one "restarted systemd-timesyncd" and the first sync right after it;
 
 Known and left (rare, a router that serves a wrong time as a good one, no internet):
 a router silent in the first round is in the list unjudged, so one that starts to
-answer wrongly later is believed until the comparison once online; and after 3
-minutes online all servers behind the saved time are let in together, in list
-order, not the latest one first.
+answer wrongly later is believed until the comparison once online.
 
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network
