@@ -756,6 +756,78 @@ async fn a_refusal_after_a_send_with_no_answer_says_it_may_have_happened() {
     }
 }
 
+/// I.5 for the `wake` verb's one frame: every end that is not `done` after a
+/// wake with no usable answer says that it may have happened; a cancel after
+/// one the car answered OK is `done`.
+#[tokio::test(start_paused = true)]
+async fn a_wake_with_no_answer_says_it_may_have_happened() {
+    const CANCELLED: &str = "cancelled after a send with no reply; it may have happened";
+    let lost = || SendOutcome::Unknown { why: UnknownWhy::Transport, msg: "link lost".into() };
+    let busy = || SendOutcome::NotExecuted("BUSY".into());
+    let ok = || SendOutcome::Replied(CarReply::Ok);
+    let woken = "the car did not wake up";
+    for (outcome, ends, status, code, msg) in [
+        (no_reply(), "cancel", ResStatus::Failed, "timeout", Some(CANCELLED.to_string())),
+        (lost(), "cancel", ResStatus::Failed, "ble_error", Some(CANCELLED.to_string())),
+        (SendOutcome::WaitingForTap, "cancel", ResStatus::Failed, "ble_error", Some(CANCELLED.to_string())),
+        (ok(), "cancel", ResStatus::Done, "ok", None),
+        (busy(), "cancel", ResStatus::Cancelled, "cancelled", None),
+        (no_reply(), "asleep", ResStatus::Failed, "wake_failed", Some(format!("{woken}{MAYBE_TAIL}"))),
+        (ok(), "asleep", ResStatus::Failed, "wake_failed", Some(woken.to_string())),
+        (no_reply(), "deadline", ResStatus::Expired, "expired", Some(MAYBE.to_string())),
+        (ok(), "deadline", ResStatus::Expired, "expired", None),
+        (no_reply(), "wakes", ResStatus::Done, "ok", None),
+    ] {
+        let t = t();
+        t.car.set(|s| {
+            s.sleep = Sleep::Asleep;
+            s.wakes_after_ms = (ends == "wakes").then_some(3000);
+        });
+        t.car.0.wake_outcomes.lock().unwrap().push_back(outcome.clone());
+        if ends == "cancel" {
+            let c = Arc::clone(&t.cancel);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(3000)).await;
+                c.set();
+            });
+        }
+        let r = t.run_job(&t.job("wake", "{}", if ends == "deadline" { 8_000 } else { 40_000 })).await;
+        assert_eq!((sc(&r), r.msg.clone(), r.attempts), ((status, code), msg, 1), "{outcome:?} {ends}");
+    }
+}
+
+/// The lease breaks while the `wake` verb's frame is out: the same as a wake
+/// with no usable answer (counted, its code, looked at again).
+#[tokio::test(start_paused = true)]
+async fn a_wake_whose_helper_breaks_is_a_send_with_no_answer() {
+    const CANCELLED: &str = "cancelled after a send with no reply; it may have happened";
+    use super::port::PortError;
+    let woken = || Some(format!("the car did not wake up{MAYBE_TAIL}"));
+    for (broke, code) in [(PortError::OpTimeout, "timeout"), (PortError::Io("the helper ended".into()), "ble_error")] {
+        for (ends, want) in [
+            ("cancel", (ResStatus::Failed, code, Some(CANCELLED.to_string()))),
+            ("asleep", (ResStatus::Failed, "wake_failed", woken())),
+            ("wakes", (ResStatus::Done, "ok", None)),
+        ] {
+            let t = t();
+            t.car.set(|s| {
+                s.sleep = Sleep::Asleep;
+                s.wakes_after_ms = (ends == "wakes").then_some(3000);
+            });
+            *t.car.0.break_wake.lock().unwrap() = Some(broke.clone());
+            if ends == "cancel" {
+                let c = Arc::clone(&t.cancel);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(3000)).await;
+                    c.set();
+                });
+            }
+            let r = t.run_job(&t.job("wake", "{}", 40_000)).await;
+            assert_eq!((sc(&r), r.msg.clone(), r.attempts), ((want.0, want.1), want.2, 1), "{broke:?} {ends}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_cancel_on_a_later_try_keeps_that_it_may_have_happened() {
     // The code is the last written send's, as before; the words always stay.
@@ -1281,6 +1353,44 @@ async fn remote_start_relocks_after_120_s_without_drive() {
     r.watches_end().await;
     assert!(r.relocks().is_empty());
     assert_eq!(r.car.sends().len(), 1, "only the remote-start");
+}
+
+/// I.6: an unlock or a remote start that may have run but did not end `done`
+/// gets its re-lock as after `done`; one that certainly did not run gets none.
+#[tokio::test(start_paused = true)]
+async fn an_unlock_or_remote_start_that_may_have_run_is_locked_again() {
+    let connect = || SendOutcome::NotSent(NotSent::Connect("no link".into()));
+    for (verb, record) in [("unlock", "relock-unlock.json"), ("remote-start", "relock-remote-start.json")] {
+        for (outcomes, ends, may) in [
+            (vec![no_reply(), connect(), connect()], ResStatus::Failed, true),
+            (vec![connect(), connect(), connect()], ResStatus::Failed, false),
+            (vec![SendOutcome::Replied(CarReply::Refused("no".into()))], ResStatus::Refused, false),
+        ] {
+            let mut r = rig();
+            r.car.outcomes(outcomes);
+            let id = r.send(verb, "{}", 2);
+            r.settle().await;
+            assert_eq!(r.fin(id).status, ends, "{verb}");
+            assert_eq!(r.svc.watch_count(), usize::from(may), "{verb}");
+            assert_eq!(r.root.join(record).exists(), may, "{verb}");
+            // The car did unlock: the answer was lost.
+            r.car.0.outcomes.lock().unwrap().clear();
+            r.car.set(|s| s.lock = LockState::Unlocked);
+            r.watches_end().await;
+            let want = if may { vec![(id, ResStatus::Done, "ok".to_string())] } else { vec![] };
+            assert_eq!(r.relocks(), want, "{verb}");
+            assert_eq!(r.car.state().lock == LockState::Locked, may, "{verb}");
+            // The usual end conditions hold: it never unlocked, or drives off.
+            if may {
+                r.car.outcomes([no_reply(), connect(), connect()]);
+                r.send(verb, "{}", 2);
+                r.settle().await;
+                r.car.set(|s| if verb == "unlock" { s.lock = LockState::Locked } else { s.shift = Some(ShiftFull::D) });
+                r.watches_end().await;
+                assert_eq!(r.relocks(), want, "{verb}");
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

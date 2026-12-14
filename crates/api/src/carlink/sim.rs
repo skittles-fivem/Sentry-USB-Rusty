@@ -160,6 +160,10 @@ pub(crate) struct Inner {
     pub send_ms: Mutex<u64>,
     /// Outcomes for the next written sends (then `Replied(Ok)`).
     pub outcomes: Mutex<VecDeque<SendOutcome>>,
+    /// Outcomes for the next written wakes (then `Replied(Ok)`).
+    pub wake_outcomes: Mutex<VecDeque<SendOutcome>>,
+    /// The next wake is written, then its op breaks with this.
+    pub break_wake: Mutex<Option<PortError>>,
     /// Run on the car state after each written action send.
     #[allow(clippy::type_complexity)]
     pub on_send: Mutex<Option<Box<dyn Fn(&mut CarState) + Send>>>,
@@ -198,6 +202,8 @@ impl SimCar {
             read_ms: Mutex::new(200),
             send_ms: Mutex::new(300),
             outcomes: Mutex::new(VecDeque::new()),
+            wake_outcomes: Mutex::new(VecDeque::new()),
+            break_wake: Mutex::new(None),
             on_send: Mutex::new(None),
             break_send: Mutex::new(None),
             events: Mutex::new(Vec::new()),
@@ -403,7 +409,7 @@ impl SimLease {
                         if st.sleep != Sleep::Awake {
                             st.awake_at = st.wakes_after_ms.map(|d| now + d);
                         }
-                        SendOutcome::Replied(CarReply::Ok)
+                        inner.wake_outcomes.lock().unwrap().pop_front().unwrap_or(SendOutcome::Replied(CarReply::Ok))
                     }
                     Some(c) => {
                         let o = inner.outcomes.lock().unwrap().pop_front().unwrap_or(SendOutcome::Replied(CarReply::Ok));
@@ -452,7 +458,11 @@ impl Lease for SimLease {
     fn op(&mut self, op: Op) -> BoxFut<'_, Result<OpReply, PortError>> {
         Box::pin(async move {
             let breaks = if matches!(op, Op::Send { .. }) { self.car.0.break_send.lock().unwrap().take() } else { None };
+            let wake = if matches!(op, Op::Wake { .. }) { self.car.0.break_wake.lock().unwrap().take() } else { None };
             let r = self.run(op).await;
+            if let Some(e) = wake {
+                return Err(e);
+            }
             match breaks {
                 None => Ok(r),
                 Some(Some(reply)) => Ok(OpReply { r: reply, ..r }),

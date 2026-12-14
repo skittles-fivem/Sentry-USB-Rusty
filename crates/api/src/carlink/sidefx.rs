@@ -265,7 +265,7 @@ impl WatchKind {
         }
     }
 
-    /// The verb whose `done` starts this kind of watch.
+    /// The verb that starts this kind of watch (`done`, or it may have run).
     pub(crate) fn of_verb(verb: &str) -> Option<WatchKind> {
         match verb {
             "unlock" => Some(WatchKind::Unlock),

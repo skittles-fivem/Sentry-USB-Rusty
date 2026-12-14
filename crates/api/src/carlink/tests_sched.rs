@@ -563,6 +563,21 @@ async fn warmup_test_start_is_park_gated_and_refused_when_positively_unplugged()
     assert_fresh_reads(&r.car);
 }
 
+/// "May be heating" cannot be saved (a full disk): nothing is sent, and the
+/// final says why in plain words.
+#[tokio::test(start_paused = true)]
+async fn a_test_start_whose_mark_cannot_be_saved_is_not_sent() {
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().disk_full = true;
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((f.status, f.code.as_str()), (ResStatus::Failed, "internal"));
+    assert_eq!(f.msg.as_deref(), Some("the Pi could not save its state (storage full or read-only)"));
+    assert!(r.car.sends().is_empty());
+    assert!(r.svc.fake_warm.st.lock().unwrap().maybe.is_none());
+}
+
 /// A `warmup-test-start` the car accepted makes no read after the send (the
 /// warm-up page's preconditioning status comes from telemetry): the final
 /// is not held back and no BLE time is spent past the send.

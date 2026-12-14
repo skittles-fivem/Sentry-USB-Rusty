@@ -759,6 +759,7 @@ const BATTERY_HEAT_REASONS: Record<string, string> = {
   "target": "battery reached the target",
   "already-warm": "battery already warm",
   "stopped": "stopped",
+  "stop-failed": "the car never confirmed the stop, so it may still be heating",
   "unplugged": "unplugged",
 }
 

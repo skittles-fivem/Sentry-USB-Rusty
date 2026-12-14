@@ -855,22 +855,26 @@ Entries Q65 to Q85 come from piece 3 (the BLE executor and the car verbs, `docs/
   twice (two honks, two HomeLink presses, a media toggle undone, a PIN attempt burned, a software update moved). It
   also does not say which car answers mean "not run".
 - **What the Pi does (conservative):** at most 3 action sends per command. A send the car answered as not run
-  (SessionInfo refresh, OPERATIONSTATUS_WAIT, MessageFault BUSY, TIMEOUT, INVALID_SIGNATURE,
-  INVALID_TOKEN_OR_COUNTER, INTERNAL, INCORRECT_EPOCH, TIME_EXPIRED, REPEATED_COUNTER) or that never reached the car is
-  retried for every verb. A send with no usable answer is retried only for verbs where a second identical command
-  cannot do more than the first (lock, unlock, explicit open/close/stop, set-to-value verbs, on/off verbs); `honk`,
-  `flash`, `homelink`, `media-*`, `volume` with `delta`, the PIN verbs, `valet-*`, `pin-to-drive*`,
-  `sw-update-schedule`, `remote-start` and `auto-secure` end `failed` (`timeout` or `ble_error`, "it may have
-  happened"). Any other MessageFault is the car's refusal (`car_refused`, "fault <n>: <name>"). Every retry waits 1 s
-  (400 ms after a WAIT) and re-runs the gate.
+  (SessionInfo refresh, OPERATIONSTATUS_WAIT, MessageFault BUSY, INVALID_SIGNATURE, INVALID_TOKEN_OR_COUNTER,
+  INCORRECT_EPOCH, TIME_EXPIRED, REPEATED_COUNTER) or that never reached the car is retried for every verb.
+  MessageFault TIMEOUT and INTERNAL count as "no usable answer", like no reply at all: the car may have run the
+  command. A send with no usable answer is retried only for the verbs whose registry resend class is `safe` (E.3); the
+  verbs whose class is `once` (every powered motion among them) are never sent again after it and end `failed`
+  (`timeout` or `ble_error`, "it may have happened"). Any other MessageFault is the car's refusal (`car_refused`,
+  "fault <n>: <name>"). Every retry waits 1 s (400 ms after a WAIT) and re-runs the gate.
 - **Proposal:** I.5: state the cap, the "not run" answers and the verbs that are never resent after an unanswered
   send.
-- **Proposed wording for I.5 ("it may have happened"):** "Once a try of the command had no usable answer, 'it may have
+- **Accepted by Sentry Mate, wording for I.5 ("it may have happened"):** "Once a try of the command had no usable answer, 'it may have
   happened' holds for the whole command. Every final that is not `done` ends its `msg` with it, also an `expired`,
   `refused` or `cancelled` one; its status and code stay as they are. A later try that was refused, not run or not
   sent does not take it back." The Pi does this now ("<cause>; a send got no usable reply; it may have happened"; for
   a `once` verb and for a cancel right after such a send the I.5 texts). The wait for the key card (`key-add`,
-  `key-temporary`) keeps its own words.
+  `key-temporary`) keeps its own words. The `wake` verb does the same for its one frame: a `wake` with no usable
+  answer that ends `wake_failed` or `expired` says so, and a cancel after it ends `failed`; a cancel after a `wake`
+  the car answered OK ends `done`.
+- **Agreed change of I.6, for the same reason:** the auto-relock after `unlock` and the re-lock after `remote-start`
+  also start when the command did not end `done` but may have run (a written try with no usable answer), with the same
+  window, end conditions and `relock` entry as after `done`. A command that certainly did not run starts none.
 
 ## Q67. `already`: is the command still sent?
 
@@ -1645,8 +1649,10 @@ Entries Q91 to Q98 come from the review of piece 3.
   waits a minute, as always.
 - **The one difference from item 1, the bound at the cap:** once 2 h have passed since the start that had no answer,
   the first off of the Pi's own that the car refuses ends the mark (with the 30 min rest after the cap). A refused
-  Stop does not. For battery heat the bound is the one its runs already have: 30 min past the schedule's limit (2 h
-  when it has none) the mark ends with nothing sent, because the car's manual preconditioning ends by itself.
+  Stop does not. The 30 min rest follows whatever that off was sent for (the cap, unplugged, out of Park). For battery
+  heat the bound is 2 h + 30 min after the start, whatever limit the schedule has: the Pi then gives up, never without
+  an off tried first, and a run whose off never got through ends in an error ("the car never confirmed the stop").
+- **Accepted by Sentry Mate**, with the 2 h + 30 min for battery heat.
 - **Unchanged:** a refused off of heating that is on record. A refused Stop leaves it with its end rules (S.3); a
   refused off of the Pi's own rules counts as stopped.
 - **Proposal:** add the bound to item 1's rule in the spec text.
@@ -1656,7 +1662,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Section:** D.7, D.1 (unknown keys are ignored at the top level and in `vehicle`).
 - **Issue:** `ble` `error` does not say what is wrong, a missing `schedules` in `allow` does not say that only the
   time zone is missing, and the car's state was only known after a command.
-- **Agreed with Sentry Mate:** all three are optional and additive. A server that does not know them ignores them
+- **Accepted by Sentry Mate:** all three are optional and additive. A server that does not know them ignores them
   (D.1), so `v` stays 1 and no vector changes.
 - **`ble_why`** (top level, a string, only with `ble` `error`):
   - `telemetry_off`: Bluetooth telemetry is switched off on the Pi.

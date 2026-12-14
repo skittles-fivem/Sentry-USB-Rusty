@@ -50,7 +50,7 @@ use serde_json::json;
 use sentryusb_carlink::payload::How;
 use tokio::sync::{Notify, watch};
 
-use crate::carlink::heat::Ask;
+use crate::carlink::heat::{Ask, Ready};
 use crate::sentry_mate_mqtt::{self as mqtt, MqttConfig, MqttEvent};
 
 /// The control loop's regular pace; new MQTT data also starts a pass.
@@ -1751,12 +1751,14 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
 /// for "may be heating" ([`Maybe`]): it stays, and the runner asks again after
 /// REFUSED_RETRY_SECS, until the 2 h cap. A start with no usable answer is a
 /// failure here; its "may be heating" was set before it went out
-/// ([`start_wanted`]) and stays.
+/// ([`start_wanted`]) and stays. A refused off past the cap that ends the mark
+/// brings the cap's rest whatever its reason.
 pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, now: u64) {
     if let Action::MarkDone(occurrence) = action {
         c.once_done = Some(occurrence);
         return;
     }
+    let mut capped = matches!(action, Action::Stop { why: StopWhy::Cap, .. });
     if let (Outcome::Refused, Action::Stop { method, why }) = (outcome, action) {
         let confirmed = c.heating.is_some_and(|h| h.method == method);
         if let Some(k) = c.maybe_mut(method).as_mut().filter(|_| !confirmed) {
@@ -1767,6 +1769,7 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
                 c.safety_hold_until = None;
                 return;
             }
+            capped = true;
         }
     }
     match (outcome, action) {
@@ -1810,7 +1813,7 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
             c.last_run = None;
             c.start_refused = None;
         }
-        Action::Stop { method, why } => {
+        Action::Stop { method, .. } => {
             // The off ends what that method is: the heating on record, or a
             // start with no usable answer. Another method's heating goes on.
             let maybe = c.maybe_mut(method).take();
@@ -1818,7 +1821,7 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
             if ours.is_some() {
                 c.heating = None;
             }
-            if why == StopWhy::Cap {
+            if capped {
                 c.cooldown_until = Some(now + COOLDOWN_SECS);
                 c.last_run = None;
             } else if c.heating.is_none() {
@@ -2075,14 +2078,20 @@ fn still_wanted(rt: &Runtime, seq: u64) -> bool {
 
 /// The last word before a start's frame goes out (`carlink::heat`'s hook, the
 /// executor's "before the first send"): whether it is still wanted, and if so
-/// "may be heating" is saved first ([`Maybe`]). Asked again before another
-/// write of the same start, with no further effect.
-pub(crate) fn start_wanted(seq: u64, method: Method) -> bool {
-    let (wanted, saved) = start_wanted_in(&mut lock(runtime()), seq, method, mono_now());
-    if let Some(saved) = saved {
-        write_saved(saved);
+/// "may be heating" is saved first ([`Maybe`]). When it cannot be saved it is
+/// taken back and nothing may be sent. Asked again before another write of the
+/// same start, with no further effect.
+pub(crate) fn start_wanted(seq: u64, method: Method) -> Ready {
+    let now = mono_now();
+    let (wanted, saved) = start_wanted_in(&mut lock(runtime()), seq, method, now);
+    if !wanted {
+        return Ready::NotWanted;
     }
-    wanted
+    if saved.is_none_or(write_saved) {
+        return Ready::Go;
+    }
+    start_not_run_in(&mut lock(runtime()), seq, now);
+    Ready::NotSaved
 }
 
 fn start_wanted_in(rt: &mut Runtime, seq: u64, method: Method, now: u64) -> (bool, Option<ToSave>) {
@@ -2361,42 +2370,63 @@ fn to_save(c: &Control, now_mono: u64) -> ToSave {
 /// newer change (the hold of a Stop included). On a multi-thread runtime the
 /// write runs in `block_in_place`, so a slow SD card does not stall a worker
 /// that other tasks wait on; the caller still waits for it (the hold is on
-/// disk before the Stop goes on).
-fn write_saved(s: ToSave) {
+/// disk before the Stop goes on). Returns whether the change is on disk, with
+/// this snapshot or a newer one.
+fn write_saved(s: ToSave) -> bool {
     static WRITTEN: Mutex<u64> = Mutex::new(0);
-    let write = || {
-        let mut written = lock(&WRITTEN);
-        if take_newer(&mut written, s.generation) {
-            write_file(&s.saved);
-        }
-    };
+    let write = || write_newer(&mut lock(&WRITTEN), s.generation, || write_file(&s.saved));
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(write),
         _ => write(),
     }
 }
 
-/// Whether snapshot `generation` is newer than the last one written (then it
-/// becomes the last one written).
-fn take_newer(written: &mut u64, generation: u64) -> bool {
+/// `write` snapshot `generation`, unless the one written last (`written`; a
+/// failed write does not count) is newer. Whether it or the newer one is on disk.
+fn write_newer(written: &mut u64, generation: u64, write: impl FnOnce() -> bool) -> bool {
     if generation <= *written {
-        return false;
+        return true;
     }
-    *written = generation;
-    true
+    let ok = write();
+    if ok {
+        *written = generation;
+    }
+    ok
 }
 
-fn write_file(saved: &SavedControl) {
-    let path = std::path::Path::new(STATE_PATH);
-    let result = serde_json::to_vec(saved).map_err(std::io::Error::other).and_then(|bytes| {
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-            return Err(std::io::Error::other("bad state path"));
-        };
-        sentryusb_carlink::fsutil::write_atomic(dir, name, &bytes, 0o644)
-    });
-    if let Err(e) = result {
+/// Whether it is on disk.
+fn write_file(saved: &SavedControl) -> bool {
+    let result = serde_json::to_vec(saved).map_err(std::io::Error::other).and_then(|bytes| write_state(STATE_PATH, &bytes));
+    if let Err(e) = &result {
         tracing::warn!("[winter-precondition] could not save the heating state: {e}");
     }
+    result.is_ok()
+}
+
+/// Write a state file (this one or battery heat's) atomically, with fsync.
+#[cfg(not(test))]
+pub(crate) fn write_state(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(std::io::Error::other("bad state path"));
+    };
+    sentryusb_carlink::fsutil::write_atomic(dir, name, bytes, 0o644)
+}
+
+#[cfg(test)]
+static TEST_DISK_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From here on every save of the two state files fails (or works again). Only
+/// with [`test_runtime`]'s guard, which starts with a working disk.
+#[cfg(test)]
+pub(crate) fn test_disk_full(full: bool) {
+    TEST_DISK_FULL.store(full, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The tests write no file.
+#[cfg(test)]
+pub(crate) fn write_state(_: &str, _: &[u8]) -> std::io::Result<()> {
+    if TEST_DISK_FULL.load(std::sync::atomic::Ordering::SeqCst) { Err(std::io::Error::other("no space left on device")) } else { Ok(()) }
 }
 
 fn read_saved() -> Option<SavedControl> {
@@ -2552,7 +2582,7 @@ async fn send_start(
     m: Method,
     key: crate::carlink::heat::HeatKey,
     kind: crate::carlink::heat::StartKind,
-    before_send: &(dyn Fn() -> bool + Send + Sync),
+    before_send: &(dyn Fn() -> Ready + Send + Sync),
 ) -> Sent {
     use crate::carlink::heat::{self, StartOutcome};
     match heat::start(m.how(), key, kind, before_send).await {
@@ -3424,6 +3454,8 @@ fn wire_state(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) -> 
         let msg = match (rt.last_failed, &rt.last_error) {
             // "The car refused to <do it>: <the car's words>", built in `carlink::heat`.
             (Some((_, Outcome::Refused)), Some(e)) if e.starts_with("The car refused ") => e.clone(),
+            // Not the car's doing: the owner has to free the Pi's storage.
+            (Some((Action::Start(_), _)), Some(e)) if e.ends_with(crate::carlink::heat::NOT_SAVED) => e.clone(),
             (Some((Action::Start(m), o)), _) => m.ask(true).outcome(o),
             (Some((Action::Stop { method, .. }, o)), _) => method.ask(false).outcome(o),
             _ => "The car did not answer".to_string(),
@@ -3893,6 +3925,7 @@ pub(crate) async fn test_runtime() -> tokio::sync::MutexGuard<'static, ()> {
     say("json/DI_gear", json!({"value": 1}), now);
     *lock(runtime()) = Runtime { readings: r, ..Runtime::default() };
     crate::battery_heat::set_winter_holds_manual(false);
+    test_disk_full(false);
     g
 }
 
@@ -4378,9 +4411,12 @@ mod tests {
         assert!(hold.generation > tick.generation);
         assert_eq!(hold.saved.stopped_occurrence, Some(OCC));
         let mut written = 0;
-        assert!(take_newer(&mut written, hold.generation));
-        assert!(!take_newer(&mut written, tick.generation), "the older snapshot is skipped");
-        assert!(!take_newer(&mut written, hold.generation));
+        assert!(!write_newer(&mut written, hold.generation, || false), "a full disk");
+        assert_eq!(written, 0, "a failed write does not count as written");
+        assert!(write_newer(&mut written, hold.generation, || true));
+        for old in [tick.generation, hold.generation] {
+            assert!(write_newer(&mut written, old, || unreachable!("the older snapshot is skipped")), "the newer one is on disk");
+        }
     }
 
     /// Q111: the hold survives a restart (saved with the run state).
@@ -6153,6 +6189,15 @@ mod tests {
         assert!(c.on_record());
         refuse(&mut c, StopWhy::Unplugged, 1000 + MAX_HEAT_SECS);
         assert!(!c.on_record());
+        // The rest follows also then, plugged in again at once or not.
+        let cap = 1000 + MAX_HEAT_SECS;
+        for why in [StopWhy::Unplugged, StopWhy::NotInPark] {
+            let mut c = may_heat(Method::Climate, 1000, None);
+            refuse(&mut c, why, cap);
+            assert_eq!((c.on_record(), c.cooldown_until), (false, Some(cap + COOLDOWN_SECS)), "{why:?}");
+            assert_eq!(decide(&cold(cap + COOLDOWN_SECS - 1), &c), (State::Cooldown, None));
+            assert_eq!(decide(&cold(cap + COOLDOWN_SECS), &c).1, START);
+        }
 
         // A Stop of the owner never drops it. Until the runner's own cap off
         // is due nothing starts.
@@ -6410,7 +6455,7 @@ mod tests {
                 let (t, sh) = (sim_car(), automation());
                 t.car.outcomes([o]);
                 let sent = if on {
-                    send_start(m, crate::carlink::heat::HeatKey::Test(0), crate::carlink::heat::StartKind::First, &|| true).await
+                    send_start(m, crate::carlink::heat::HeatKey::Test(0), crate::carlink::heat::StartKind::First, &|| Ready::Go).await
                 } else {
                     send_stop(m, &|| true).await
                 };
@@ -6635,6 +6680,50 @@ mod tests {
                 tick(&sh).await;
                 assert_eq!(sent_cmds(t), [off.clone(), off]);
             }
+        }
+    }
+
+    /// "May be heating" cannot be saved: no start goes out, from the runner, its
+    /// re-send or the page, nothing stays marked, and the owner reads why. Stops
+    /// go out all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_disk_holds_back_every_start_and_no_stop() {
+        const WHY: &str = "Could not turn climate on: the Pi could not save its state (storage full or read-only)";
+        for what in ["automatic", "re-send", "page"] {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            let since = mono_now() - RESEND_SECS;
+            let before = if what == "re-send" { heating(Method::Climate, since, since) } else { Control::default() };
+            lock(runtime()).control = before;
+            lock(runtime()).mqtt = MqttState::Connected;
+            test_disk_full(true);
+            if what == "page" {
+                let (code, body) = page_start(Some(Method::Climate), async { Ok(()) }).await;
+                assert!(!code.is_success() && body.0.to_string().contains(WHY), "{}", body.0);
+            } else {
+                tick(&sh).await;
+                let c = control();
+                assert!(c.hold_until.is_some(), "{what}: not again at once");
+                let rt = lock(runtime());
+                let settings = lock(&sh.settings).clone();
+                assert_eq!(status_body(&settings, &rt, mono_now(), local_now())["lastError"], json!(WHY));
+                if what == "automatic" {
+                    assert_eq!(wire_state(&settings, &rt, mono_now(), local_now()), (State::Error, Some(WHY.into())));
+                }
+            }
+            assert!(sent_cmds(t).is_empty() && t.car.ops().contains(&"drive"), "{what}: {:?}", t.car.ops());
+            assert_eq!((control().heating, control().maybe), (before.heating, [None; 3]), "{what}");
+            // The page's Stop and the runner's.
+            if what == "page" {
+                lock(runtime()).control = heating(Method::Climate, since, since);
+                assert_eq!(page_stop(None, async { Ok(()) }).await.0, StatusCode::OK);
+            } else {
+                lock(runtime()).control = heating(Method::Climate, since, since);
+                lock(&sh.settings).enabled = false;
+                tick(&sh).await;
+            }
+            assert_eq!(sent_cmds(t), [command(How::Climate, false)], "{what}");
+            assert!(!control().on_record(), "{what}");
         }
     }
 

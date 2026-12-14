@@ -295,6 +295,10 @@ test("battery heat status reads in words", () => {
     batteryHeatStatusText({ state: "error", reason: "refused", detail: "The car refused to start battery heating: not allowed", nextRun: null, error: null }),
     "Error: the car refused (The car refused to start battery heating: not allowed)",
   )
+  assert.equal(
+    batteryHeatStatusText({ state: "error", reason: "stop-failed", detail: "Could not stop battery heating: out of range", nextRun: null, error: null }),
+    "Error: the car never confirmed the stop, so it may still be heating (Could not stop battery heating: out of range)",
+  )
   assert.equal(batteryHeatReasonText("safety-limit"), "2-hour safety limit reached")
   assert.equal(batteryHeatReasonText(null), "")
 })

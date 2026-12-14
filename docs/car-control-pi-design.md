@@ -1433,7 +1433,8 @@ answers asleep; GVD reads are made only when the last BCS said awake.
 
 ### Auto-relock (I.6)
 
-- **Start:** a final `unlock` `done` (`ok` or `already`). Replaces any running relock watch. `window =
+- **Start:** a final `unlock` `done` (`ok` or `already`), or one that is not `done` but may have run (a written try
+  with no usable answer, `CarResult::may_have_run`). Replaces any running relock watch. `window =
   settings.relock_s` (new field in `carlink::state::Settings`, default 60, owner-adjustable 30..=300 on the Pi page,
   validated on load; not in SM's status).
 - **Every 5 s** until `t0 + window` (one short lease per poll): `bcs`; when BCS says awake, `read drive` in the same
@@ -1459,7 +1460,7 @@ answers asleep; GVD reads are made only when the last BCS said awake.
 
 ### Remote-start re-lock (I.6)
 
-- **Start:** a final `remote-start` `done`, also when a `cancel` naming it arrived after the car ran it
+- **Start:** a final `remote-start` `done`, or one that may have run (as the auto-relock), also when a `cancel` naming it arrived after the car ran it
   (SPEC-Q96). **Every 5 s for 120 s:** `bcs` + `read drive` (car is awake after remote
   start) and the gate file; any reading of D ends the watch. **At 120 s** without D: `lock` exactly as the relock
   above (no gate, reply checked, same retry rule) and a `relock {id: <remote-start id>, …}` entry. Ends early on
@@ -3142,9 +3143,9 @@ differ, this one is right. Nothing on the wire changed.
   and without this the two would repeat without a pause [`a_refused_off_after_a_held_start_does_not_loop`]. A Stop of the owner (the page's,
   `warmup-test-stop`, for battery heat also an edit or a delete) ignores that time and always sends its off.
   **Bound:** the first off of the runner that the car refuses once 2 h have passed since the start ends the mark,
-  with the cap's cooldown when the cap was its reason; a refused Stop of the owner never does. For battery heat it ends
-  with nothing sent 30 min past the run's limit (`STALE_GRACE_SECS`), as any run of it does. This bound is the one
-  difference from the review's item 1 (Q123). A refused off of confirmed heating is unchanged: the runner counts it
+  with the cap's cooldown whatever its reason was (the cap, unplugged, out of Park); a refused Stop of the owner never
+  does. For battery heat it ends 2 h + 30 min after the start (`GIVE_UP_SECS`), as any run of it does, whatever the
+  schedule's limit is or was. This bound is the one difference from the review's item 1 (Q123, accepted). A refused off of confirmed heating is unchanged: the runner counts it
   as stopped, a refused Stop of the owner leaves it on record with its end rules.
   **Battery heat, a run that is over:** a run that was stopped, edited, or can no longer start ends when the car
   refuses its off, as any run does, and leaves the mark on the schedule instead (`battery_heat::Left`, saved as
@@ -3178,3 +3179,36 @@ differ, this one is right. Nothing on the wire changed.
   before it [`a_fatal_failure_switches_the_link_off_before_it_ends_the_test`].
 - **Re-send to a sleeping car (item 10).** `StartKind::Resend` sends nothing, wakes nothing and ends the heating.
 - **Cable (item 11).** `CP_chargeCablePresent` counts as a fallback only when it says "present".
+
+## Review of bcaef67a (heating and commands)
+
+- **Battery heat gives up 2 h + 30 min after the start, never without an off.** The bound no longer follows the
+  schedule's limit: a limit made shorter while heating used to look long over, and the run ended with no off. The run
+  ends at the bound only once an off was tried and did not get through (`Run::off_failed`, not saved; a Stop, an edit
+  or a delete clears it, so each still gets its own off), as an error with the reason `stop-failed`. A run, or what one
+  left (`Left::owed`), that looks hours old right after a restart therefore gets one off first: the clock may have
+  jumped since it was saved. `maybeUntil` in the file now counts the full bound and says so (`maybeFull`); one that
+  test.59 or test.60 saved is lengthened at load
+  [`shortening_the_limit_while_heating_still_sends_the_off`,
+  `an_off_that_never_gets_through_ends_in_an_error_after_two_and_a_half_hours`,
+  `heating_that_looks_hours_old_after_a_restart_gets_one_off_first`,
+  `a_saved_mark_of_an_older_version_gets_the_full_time`].
+- **No start without its saved mark.** The owner's last word before a start's frame is `heat::Ready`: go, no longer
+  wanted, or "may be heating" could not be saved. In the last case the mark is taken back, nothing is sent, and the
+  start counts as failed (tried again after `RETRY_SECS`) with "the Pi could not save its state (storage full or
+  read-only)". A run whose start window closes that way ends as an error with the reason `missed` and those words, not
+  as done. `warmup-test-start` ends `failed`/`internal` with it. `write_saved` says whether the state is on disk; a
+  failed write no longer counts as the newest one written [`a_full_disk_holds_back_every_start_and_no_stop`,
+  `a_full_disk_holds_back_starts_and_no_stop`, `a_test_start_whose_mark_cannot_be_saved_is_not_sent`].
+- **A full disk never blocks a stop.** Battery heat's Stop counts at once and is saved after it; a restart in between
+  still has the heating on file, with its end rules. A delete or an edit that cannot be saved is refused as before, but
+  the heating it would have ended is stopped, and the answer says both. The warm-up's Stop already worked this way.
+- **Re-lock after a command that may have run (I.6, agreed).** `job_done` starts the watch after `unlock` and
+  `remote-start` also when they did not end `done` but `may_have_run`
+  [`an_unlock_or_remote_start_that_may_have_run_is_locked_again`].
+- **`wake` and "it may have happened" (I.5).** See Q66. A helper that breaks
+  while the wake is out counts as one with no usable answer (`broken_send`): one attempt, and the car is looked at
+  again [`a_wake_with_no_answer_says_it_may_have_happened`,
+  `a_wake_whose_helper_breaks_is_a_send_with_no_answer`].
+- **Not changed:** a Climate or Max stop whose Park read fails still releases the heating (the E.2 stop rule), until
+  Sentry Mate sends vectors for a new rule.

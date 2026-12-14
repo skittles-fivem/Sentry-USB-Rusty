@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use sentryusb_carlink::encoding::Ulid;
 use sentryusb_carlink::payload::{How, WarmupLive, WarmupState};
 
+use super::heat::Ready;
 use crate::winter_precondition::LiveWarm;
 
 /// When the wire `state` last changed (Pi wall ms). Not persisted: a restart
@@ -114,10 +115,10 @@ pub(crate) trait WarmupCtl: Send + Sync {
     /// test run. `cancelled` is asked under the lock that decides.
     fn plan_test_start(&self, id: Ulid, seq: u64, cancelled: &dyn Fn() -> bool) -> TestPlan;
     /// The gate passed and the start's frame goes out next: "may be heating" is
-    /// saved now. False: no longer wanted (a cancel or an off switch came, other
-    /// heating went on record since the plan, or starts are blocked): nothing
-    /// may be sent.
-    fn before_start(&self, seq: u64, how: How) -> bool;
+    /// saved now. Otherwise: no longer wanted (a cancel or an off switch came, other
+    /// heating went on record since the plan, or starts are blocked), or the
+    /// mark could not be saved: nothing may be sent.
+    fn before_start(&self, seq: u64, how: How) -> Ready;
     /// The start certainly did not run: its "may be heating" goes again.
     fn start_not_run(&self, seq: u64);
     /// The start was sent (or the test joined a battery-heat run). `by`: the
@@ -218,8 +219,11 @@ impl WarmupCtl for ProdWarm {
             P::Cancelled => TestPlan::Cancelled,
         }
     }
-    fn before_start(&self, seq: u64, how: How) -> bool {
-        !crate::carlink::heat::starts_blocked() && crate::winter_precondition::start_wanted(seq, method(how))
+    fn before_start(&self, seq: u64, how: How) -> Ready {
+        if crate::carlink::heat::starts_blocked() {
+            return Ready::NotWanted;
+        }
+        crate::winter_precondition::start_wanted(seq, method(how))
     }
     fn start_not_run(&self, seq: u64) {
         crate::winter_precondition::start_not_run(seq);
@@ -329,6 +333,8 @@ pub(crate) struct FakeWarmState {
     pub maybe: Option<(How, Option<Ulid>)>,
     /// D.3: no heating start of any kind.
     pub blocked: bool,
+    /// "May be heating" cannot be saved.
+    pub disk_full: bool,
     /// How often SM tests were ended (a cancel of everything included).
     pub end_calls: u32,
 }
@@ -498,17 +504,20 @@ impl WarmupCtl for FakeWarm {
             (None, _) => TestPlan::Start(how),
         }
     }
-    fn before_start(&self, seq: u64, how: How) -> bool {
+    fn before_start(&self, seq: u64, how: How) -> Ready {
         let mut s = self.st.lock().unwrap();
         if s.blocked || s.heating.is_some() {
-            return false;
+            return Ready::NotWanted;
+        }
+        if s.disk_full {
+            return Ready::NotSaved;
         }
         let before = s.maybe;
-        let Some(e) = s.in_flight.iter_mut().find(|e| e.seq == seq && !e.ended) else { return false };
+        let Some(e) = s.in_flight.iter_mut().find(|e| e.seq == seq && !e.ended) else { return Ready::NotWanted };
         e.marked = Some(before);
         let owner = e.owner;
         s.maybe = Some((how, owner));
-        true
+        Ready::Go
     }
     fn start_not_run(&self, seq: u64) {
         let mut s = self.st.lock().unwrap();
