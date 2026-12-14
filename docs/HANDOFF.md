@@ -53,7 +53,8 @@ After the update and its restart:
 - Settings shows the clock as synced and from which server.
 - A server given by name works (PrivateTmp), and NetworkManager passes the
   router's time server (`DHCP4_NTP_SERVERS`).
-- A hand-written `/etc/systemd/timesyncd.conf.d/50-local.conf` is still used first.
+- A hand-written `/etc/systemd/timesyncd.conf.d/50-local.conf` is still used first
+  (since test.61 only if it answers).
 - Boot timings, see below.
 - The 15 s watchdog during first-time setup (apt work), and whether the media and
   software version reads keep the car awake longer.
@@ -89,6 +90,32 @@ Review of `1d84071a`, findings 3 to 5: battery heat's "check the car" now outliv
 Review of `de6e5bc0`, all points: running install-pi.sh again gives a given-up version its startup steps back, a manual install always runs them (the old "done" marker goes), the staging folders of failed automatic installs are removed, and the Schedules page says when the Pi is still trying to stop the heating of a deleted schedule (`stopping` in `GET /api/battery-heat`).
 
 test.60 said to leave battery heating schedules off; test.61 lifts that.
+
+## After test.61
+
+**Clock synced soon after the network is up.** The owner's Pi stayed "Clock not
+synced" for minutes after a start: its own file names only the router, the
+router does not answer, and a server set in a file turns timesyncd's built-in
+list off. Now:
+
+- One list, always: servers set on the Pi (files by name, the Time server
+  setting), the main gateway, the router's DHCP offer, then Debian's pool,
+  Cloudflare, Google and NIST by name, and two fixed addresses for when names
+  cannot be looked up. `setup/pi/nm-timesync.sh` writes it to
+  `/run/systemd/timesyncd.conf.d/90-sentryusb-dhcp.conf`, which starts with an
+  empty `NTP=` so its order holds. Files on the disk are only read.
+- While unsynced all are asked at once (`sentryusb ask-time-servers`, 2.5 s at
+  most), those that answer go first, then timesyncd is restarted once.
+  Without the program or an answer the list stays in its plain order.
+- While online and unsynced the server does that again after 15, 30 and 60 s,
+  then every 3 minutes (`Retry` in `crates/api/src/time_sync.rs`).
+- archiveloop's `set_time` lets timesyncd do it first (about 10 s) and steps the
+  clock only when that fails, as a stepped clock counts as unsynced.
+- Without NetworkManager nothing of this runs, as before.
+
+To check on the Pi: `journalctl -b -u NetworkManager-dispatcher -u systemd-timesyncd`
+shows one "restarted systemd-timesyncd" and the first sync right after it;
+`cat /run/systemd/timesyncd.conf.d/90-sentryusb-dhcp.conf` shows the list.
 
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network

@@ -14,7 +14,7 @@ export interface TimeSync {
   /** The file that other service takes its servers from. */
   service_file: string | null
   server: string | null
-  source: "setting" | "file" | "router" | "default" | null
+  source: "setting" | "file" | "gateway" | "router" | "default" | null
   source_file: string | null
   file_server: string | null
   /** False with a synced clock: `server` is only being tried, it has not synced it lately. */

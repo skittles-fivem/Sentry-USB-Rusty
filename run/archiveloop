@@ -5810,21 +5810,63 @@ function restore_clock_from_checkpoint () {
   fi
 }
 
+# The network script that asks every time server at once and hands the ones
+# that answer to systemd-timesyncd (setup/pi/nm-timesync.sh).
+TIME_SYNC_HOOK=/etc/NetworkManager/dispatcher.d/60-sentryusb-timesync
+
+function clock_is_synced () {
+  [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
+}
+
+# A clock that is stepped counts as not synced until the NTP daemon sets it
+# again, and car control waits for that. So where systemd-timesyncd runs, it
+# gets the servers that answer and some seconds to set the clock itself.
+function set_time_with_timesyncd () {
+  systemctl -q is-active systemd-timesyncd.service 2>/dev/null || return 1
+  retry_timesyncd
+  for _ in {1..10}
+  do
+    if clock_is_synced
+    then
+      log "Clock set by systemd-timesyncd"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Does nothing where systemd-timesyncd is not used or the clock is synced.
+function retry_timesyncd () {
+  [ ! -x "$TIME_SYNC_HOOK" ] || timeout 40 "$TIME_SYNC_HOOK" none sentryusb-retry &> /dev/null || true
+}
+
 function set_time () {
   # Never step a clock an NTP daemon disciplines right now (systemd's
   # NTPSynchronized: adjtimex ok and maxerror < 16 s). Sentry Mate car control
   # relies on that clock (car-control contract D.4); stepping it is allowed
   # only while it is not synced.
-  if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
+  if clock_is_synced
   then
     save_clock_checkpoint || true
     return
   fi
   log "Trying to set time..."
+  if set_time_with_timesyncd
+  then
+    save_clock_checkpoint || true
+    return
+  fi
   local -r uptime_start=$(awk '{print $1}' /proc/uptime)
   local -r clocktime_start=$(date +%s.%N)
   for _ in {1..5}
   do
+    # The NTP daemon may have been faster during a retry.
+    if clock_is_synced
+    then
+      save_clock_checkpoint || true
+      return
+    fi
     if ntpdig -S time.google.com || sntp -S 129.6.15.28
     # Fall back to NIST time server if DNS resolution fails (DNS over TLS & Cert is invalid because of wrong time)
     then
@@ -5834,6 +5876,8 @@ function set_time () {
       # step itself. A slow answer points at the network, not the clock.
       log "$(awk "BEGIN {printf \"Clock corrected by %.2f seconds (the time server took %.1f seconds to answer)\", ($clocktime_end-$clocktime_start)-($uptime_end-$uptime_start), $uptime_end-$uptime_start}")"
       save_clock_checkpoint || true
+      # timesyncd has to set the clock once more for it to count as synced.
+      retry_timesyncd
       return
     fi
     log "sntp failed, retrying..."

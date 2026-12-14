@@ -6,9 +6,10 @@
 //! owner can act on. The setting is a drop-in of systemd-timesyncd of its own
 //! (`60-sentryusb-time-server.conf`). systemd reads the drop-ins by name and
 //! tries the servers in that order, so a file someone wrote on the Pi (such
-//! as `50-local.conf`) stays first, and the server the router offers
-//! (`90-sentryusb-dhcp.conf` under /run, written by setup/pi/nm-timesync.sh)
-//! is only there while neither sets one.
+//! as `50-local.conf`) stays first. The last one read is
+//! `90-sentryusb-dhcp.conf` under /run, written by setup/pi/nm-timesync.sh: it
+//! holds the whole list (those servers, the main gateway, what the router
+//! offers, internet servers), with the ones that answered in front.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -31,6 +32,8 @@ const ROUTER_FILE: &str = "90-sentryusb-dhcp.conf";
 /// Written by systemd-timesyncd each time it sets the clock right.
 const SYNCED_MARKER: &str = "/run/systemd/timesync/synchronized";
 const DISPATCHER: &str = "/etc/NetworkManager/dispatcher.d/60-sentryusb-timesync";
+/// It waits for its turn, NetworkManager, timesyncd and the time servers.
+const DISPATCHER_FOR: Duration = Duration::from_secs(40);
 const TIMESYNCD: &str = "systemd-timesyncd";
 /// Services that keep the clock synced; `ntp` is another name of `ntpsec`.
 const TIME_SERVICES: [&str; 4] = [TIMESYNCD, "ntpsec", "ntp", "chrony"];
@@ -41,6 +44,16 @@ const DEFAULT_SERVERS: [&str; 4] =
 /// How long the Pi is online without a synced clock before the page warns.
 const WARN_AFTER: Duration = Duration::from_secs(180);
 const WATCH_EVERY: Duration = Duration::from_secs(60);
+/// While online and unsynced, how soon all servers are asked again: one lost
+/// packet, or names that cannot be looked up yet, must not cost minutes. The
+/// last one repeats.
+const RETRY_AFTER: [Duration; 4] =
+    [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(180)];
+/// How long asking all servers at once may take.
+const ASK_ALL_FOR: Duration = Duration::from_millis(2500);
+/// Once one has answered, the others get this long.
+const ASK_OTHERS_FOR: Duration = Duration::from_millis(700);
+const ASK_AT_MOST: usize = 24;
 /// One check of the servers serves every page open meanwhile.
 const CHECK_FOR: Duration = Duration::from_secs(30);
 /// A working timesyncd asks again after 34 minutes at most, so a last sync
@@ -58,6 +71,8 @@ enum Source {
     Setting,
     /// A file someone wrote on the Pi.
     File,
+    /// The main gateway, asked because it may be a time server.
+    Gateway,
     /// Offered by the router (DHCP).
     Router,
     /// The system's own list.
@@ -89,9 +104,18 @@ fn ntp_lines(text: &str) -> Vec<Vec<String>> {
     lines
 }
 
+/// The servers our runtime file says it took from the gateway and the router.
+fn noted<'a>(text: &'a str, what: &str) -> Vec<&'a str> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("# ")?.strip_prefix(what)?.strip_prefix('='))
+        .flat_map(str::split_whitespace)
+        .collect()
+}
+
 /// The servers timesyncd is told to use, in the order it tries them: its main
 /// file, then the drop-ins by name (one in `etc` replaces the same name in
-/// `run`). An empty `NTP=` clears the ones before it.
+/// `run`). An empty `NTP=` clears the ones before it. Our runtime file does
+/// that and lists them all again, so there each keeps where it came from.
 fn configured(etc: &Path, run: &Path) -> Vec<Configured> {
     let mut files = BTreeMap::new();
     for dir in [run, etc] {
@@ -106,6 +130,8 @@ fn configured(etc: &Path, run: &Path) -> Vec<Configured> {
     let main = (String::new(), etc.join("timesyncd.conf"));
     for (name, file) in std::iter::once(main).chain(files) {
         let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let before = if name == ROUTER_FILE { servers.clone() } else { Vec::new() };
+        let (gateway, offered) = (noted(&text, "gateway"), noted(&text, "router"));
         for (n, line) in ntp_lines(&text).into_iter().enumerate() {
             if line.is_empty() {
                 servers.clear();
@@ -118,9 +144,16 @@ fn configured(etc: &Path, run: &Path) -> Vec<Configured> {
                 _ => Source::File,
             };
             for server in line {
-                if !servers.iter().any(|s| s.server == server) {
-                    servers.push(Configured { server, source, file: file.clone() });
+                if servers.iter().any(|s| s.server == server) {
+                    continue;
                 }
+                let known = before.iter().find(|s| s.server == server && s.source != Source::Default);
+                servers.push(match known {
+                    Some(known) => known.clone(),
+                    None if gateway.contains(&server.as_str()) => Configured { server, source: Source::Gateway, file: file.clone() },
+                    None if offered.contains(&server.as_str()) => Configured { server, source: Source::Router, file: file.clone() },
+                    None => Configured { server, source, file: file.clone() },
+                });
             }
         }
     }
@@ -232,6 +265,9 @@ enum Answer {
     NoService,
 }
 
+/// 2025-01-01 in seconds since 1900.
+const NTP_2025: u32 = 3_944_678_400;
+
 /// A client request (SNTP, RFC 4330) carrying `nonce` as its send time, which
 /// the server has to repeat.
 fn ntp_request(nonce: u64) -> [u8; 48] {
@@ -242,13 +278,20 @@ fn ntp_request(nonce: u64) -> [u8; 48] {
 }
 
 /// What `packet` says when it is the answer to the request with `nonce`. The
-/// time services drop an answer that says "not synchronised" (leap 3) or has
-/// no stratum from 1 to 15, so it must not count as a working time server.
+/// time services drop an answer that says "not synchronised" (leap 3), has no
+/// stratum from 1 to 15 or is more than 5 s off by its own account, so it must
+/// not count as a working time server. Nor does one that is years behind.
 fn read_ntp_answer(packet: &[u8], nonce: u64) -> Option<Answer> {
     if packet.len() < 48 || packet[0] & 7 != 4 || packet[24..32] != nonce.to_be_bytes() {
         return None;
     }
-    let usable = packet[0] >> 6 != 3 && (1..=15).contains(&packet[1]);
+    let word = |at: usize| u32::from_be_bytes([packet[at], packet[at + 1], packet[at + 2], packet[at + 3]]);
+    // Both in seconds times 65536.
+    let distance = u64::from(word(4)) / 2 + u64::from(word(8));
+    // Seconds since 1900; from 2036 they start over at 0.
+    let sent = word(40);
+    let time_set = sent != 0 && !(1 << 31..NTP_2025).contains(&sent);
+    let usable = packet[0] >> 6 != 3 && (1..=15).contains(&packet[1]) && distance <= 5 << 16 && time_set;
     Some(if usable { Answer::Answered } else { Answer::NotSet })
 }
 
@@ -307,8 +350,29 @@ fn overall(answers: &[Answer]) -> Option<Answer> {
 }
 
 async fn ask_servers(servers: &[String]) -> Option<Answer> {
-    let answers = futures_util::future::join_all(servers.iter().take(6).map(|s| ask_server(s, 123))).await;
+    let answers = futures_util::future::join_all(servers.iter().take(ASK_AT_MOST).map(|s| ask_server(s, 123))).await;
     overall(&answers)
+}
+
+/// Asks all of `servers` at once and tells which ones have the time, in the
+/// order given. timesyncd asks one at a time and waits ten seconds for each
+/// silent one; this takes 2.5 s at most, and less once one has answered. For
+/// `sentryusb ask-time-servers`, which setup/pi/nm-timesync.sh calls.
+pub async fn answering(servers: &[String], port: u16) -> Vec<String> {
+    use futures_util::StreamExt;
+
+    let servers = &servers[..servers.len().min(ASK_AT_MOST)];
+    let mut asked: futures_util::stream::FuturesUnordered<_> =
+        servers.iter().enumerate().map(|(n, server)| async move { (n, ask_server(server, port).await) }).collect();
+    let mut answered = vec![false; servers.len()];
+    let mut until = tokio::time::Instant::now() + ASK_ALL_FOR;
+    while let Ok(Some((n, answer))) = tokio::time::timeout_at(until, asked.next()).await {
+        if answer == Answer::Answered {
+            answered[n] = true;
+            until = until.min(tokio::time::Instant::now() + ASK_OTHERS_FOR);
+        }
+    }
+    servers.iter().zip(answered).filter(|(_, answered)| *answered).map(|(server, _)| server.clone()).collect()
 }
 
 // ── The running state ───────────────────────────────────────────────────
@@ -370,32 +434,85 @@ impl Reload {
     }
 }
 
-/// Once a minute: notes whether the clock is synced, so the page can tell a
-/// clock that just needs a moment from one that stays unsynced, and restarts
-/// an unsynced timesyncd that does not know the servers set by now. While the
-/// clock is synced this reads one kernel value and sends nothing.
+/// When to ask all time servers again while online and unsynced.
+#[derive(Default)]
+struct Retry {
+    next: Option<Instant>,
+    tries: usize,
+}
+
+impl Retry {
+    /// Is it time? The network script asks at once when a connection comes up,
+    /// so the first time is a while after that.
+    fn due(&mut self, now: Instant, synced: bool, online: bool) -> bool {
+        if synced || !online {
+            *self = Retry::default();
+            return false;
+        }
+        if self.next.is_some_and(|next| now < next) {
+            return false;
+        }
+        let due = self.next.is_some();
+        self.next = Some(now + RETRY_AFTER[self.tries.min(RETRY_AFTER.len() - 1)]);
+        self.tries += 1;
+        due
+    }
+
+    /// How long until the next look.
+    fn wait(&self, now: Instant, synced: bool) -> Duration {
+        match self.next {
+            Some(next) => next.saturating_duration_since(now).min(WATCH_EVERY),
+            None if synced => WATCH_EVERY,
+            None => RETRY_AFTER[0],
+        }
+    }
+}
+
+/// Notes whether the clock is synced, so the page can tell a clock that just
+/// needs a moment from one that stays unsynced. While it is not, asks all time
+/// servers again with growing waits, and restarts a timesyncd that does not
+/// know the servers set by now. While the clock is synced this reads one kernel
+/// value a minute and sends nothing.
 pub fn spawn() {
     tokio::spawn(async {
-        let mut reload = Reload::default();
-        let mut tick = tokio::time::interval(WATCH_EVERY);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (mut reload, mut retry) = (Reload::default(), Retry::default());
         loop {
-            tick.tick().await;
             let synced = kernel_clock_synced();
             let online = !synced && crate::update::internet_reachable().await;
-            WATCH.lock().unwrap_or_else(|e| e.into_inner()).note(Instant::now(), synced, online);
-            if !online || active_service().await != Some(TIMESYNCD) {
-                continue;
+            let now = Instant::now();
+            WATCH.lock().unwrap_or_else(|e| e.into_inner()).note(now, synced, online);
+            let ask_again = retry.due(now, synced, online);
+            if online && active_service().await == Some(TIMESYNCD) && !(ask_again && asked_again().await) {
+                reload_if_due(&mut reload).await;
             }
-            let Some(timesyncd) = ask_timesyncd().await else { continue };
-            let servers = configured(etc(), Path::new("/run/systemd"));
-            // Asked again: it may have synced meanwhile.
-            if reload.due(Instant::now(), kernel_clock_synced(), &servers, &timesyncd.loaded) {
-                tracing::info!("time server: {TIMESYNCD} has an older list of servers, restarting it");
-                restart_timesyncd().await;
-            }
+            tokio::time::sleep(retry.wait(Instant::now(), synced)).await;
         }
     });
+}
+
+/// The network script asks all servers, puts those that answer first and
+/// restarts timesyncd when that helps. True when it did.
+async fn asked_again() -> bool {
+    if !Path::new(DISPATCHER).exists() {
+        return false;
+    }
+    match sentryusb_shell::run_with_timeout(DISPATCHER_FOR, DISPATCHER, &["none", "sentryusb-retry"]).await {
+        Ok(said) if said.contains("restarted") => {
+            tracing::info!("time server: the clock is not synced, asked all time servers and restarted {TIMESYNCD}");
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn reload_if_due(reload: &mut Reload) {
+    let Some(timesyncd) = ask_timesyncd().await else { return };
+    let servers = configured(etc(), Path::new("/run/systemd"));
+    // Asked again: it may have synced meanwhile.
+    if reload.due(Instant::now(), kernel_clock_synced(), &servers, &timesyncd.loaded) {
+        tracing::info!("time server: {TIMESYNCD} has an older list of servers, restarting it");
+        restart_timesyncd().await;
+    }
 }
 
 /// The time service running now.
@@ -650,11 +767,11 @@ pub async fn set_time_server(State(_s): State<AppState>, Json(body): Json<SaveBo
     Json(answer).into_response()
 }
 
-/// The setting replaces the router's server or lets it back in; then the
-/// service starts over with the new list.
+/// Makes the list again with the new setting in it; then the service starts
+/// over with it.
 async fn apply_setting() {
     if Path::new(DISPATCHER).exists() {
-        let _ = sentryusb_shell::run_with_timeout(Duration::from_secs(15), DISPATCHER, &["none", "sentryusb-rebuild"]).await;
+        let _ = sentryusb_shell::run_with_timeout(DISPATCHER_FOR, DISPATCHER, &["none", "sentryusb-rebuild"]).await;
     }
     restart_timesyncd().await;
 }
@@ -740,6 +857,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&own).unwrap(), "[Time]\nNTP=192.0.2.1\n");
         assert_eq!(std::fs::read_dir(etc.join("timesyncd.conf.d")).unwrap().count(), 1, "nothing left behind");
 
+        // The whole list in our runtime file: those that answered are first,
+        // and each is still known by where it came from.
+        write_setting(&etc, "192.0.2.7", &[]).unwrap();
+        put(&run.join("timesyncd.conf.d").join(ROUTER_FILE),
+            "# x\n# gateway=192.0.2.8\n# router=192.0.2.9 192.0.2.8\n[Time]\nNTP=\n\
+             NTP=192.0.2.8 pool.example 192.0.2.1 192.0.2.7 192.0.2.9 0.debian.pool.ntp.org\n");
+        let servers = configured(&etc, &run);
+        assert_eq!(names(&servers), vec![
+            ("192.0.2.8", Source::Gateway),
+            ("pool.example", Source::Default),
+            ("192.0.2.1", Source::File),
+            ("192.0.2.7", Source::Setting),
+            ("192.0.2.9", Source::Router),
+            ("0.debian.pool.ntp.org", Source::Default),
+        ]);
+        assert_eq!(servers[2].file, own);
+        assert_eq!(serde_json::json!(Source::Gateway), "gateway");
+        write_setting(&etc, "", &[]).unwrap();
+
         // The same name in /etc replaces the one in /run; an empty line clears.
         put(&etc.join("timesyncd.conf.d").join(ROUTER_FILE), "");
         put(&etc.join("timesyncd.conf.d/70-x.conf"), "[Other]\nNTP=no.example\n[Time]\nNTP=\nNTP = a.example\n");
@@ -752,7 +888,9 @@ mod tests {
     fn file_names_match_the_network_script() {
         let script = include_str!("../../../setup/pi/nm-timesync.sh");
         assert!(script.contains(&format!("$runtime/{ROUTER_FILE}")));
-        assert!(script.contains("sentryusb-rebuild)"));
+        assert!(script.contains("sentryusb-rebuild)") && script.contains("sentryusb-retry)"));
+        assert!(script.contains("echo \"restarted $unit\""));
+        assert!(script.contains("# gateway=$router\n# router=$("));
         assert!("50-local.conf" < SETTING_FILE && SETTING_FILE < ROUTER_FILE);
         assert!(script.contains(&format!("for unit in {}; do", TIME_SERVICES.join(" "))));
         let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
@@ -871,6 +1009,32 @@ mod tests {
     }
 
     #[test]
+    fn all_servers_are_asked_again_soon_while_unsynced() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut retry = Retry::default();
+        assert!(!retry.due(at(0), false, false), "offline");
+        assert_eq!(retry.wait(at(0), false), Duration::from_secs(15));
+        // Online from here: the network script has just asked.
+        assert!(!retry.due(at(10), false, true));
+        assert_eq!(retry.wait(at(10), false), Duration::from_secs(15));
+        let mut tries = vec![];
+        let mut now = 10;
+        while now < 700 {
+            now += retry.wait(at(now), false).as_secs();
+            if retry.due(at(now), false, true) {
+                tries.push(now - 10);
+            }
+        }
+        assert_eq!(tries, vec![15, 45, 105, 285, 465, 645]);
+        // Synced: nothing, and from the start when it gets lost.
+        assert!(!retry.due(at(2000), true, false));
+        assert_eq!(retry.wait(at(2000), true), WATCH_EVERY);
+        assert!(!retry.due(at(3000), false, true));
+        assert!(retry.due(at(3015), false, true));
+    }
+
+    #[test]
     fn the_watch_starts_over_when_offline_or_synced() {
         let start = Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
@@ -936,6 +1100,7 @@ mod tests {
         let answer = |first: u8, stratum: u8| {
             let mut packet = [0u8; 48];
             (packet[0], packet[1]) = (first, stratum);
+            packet[40..44].copy_from_slice(&(NTP_2025 + 5).to_be_bytes());
             packet[24..32].copy_from_slice(&7u64.to_be_bytes());
             read_ntp_answer(&packet, 7)
         };
@@ -946,6 +1111,23 @@ mod tests {
             assert_eq!(answer(first, stratum), Some(Answer::NotSet), "{first:#x} {stratum}");
         }
         assert_eq!(answer(0x23, 2), None, "not from a server");
+        // (root delay, root dispersion, time sent)
+        let more = |delay: u32, dispersion: u32, sent: u32| {
+            let mut packet = [0u8; 48];
+            (packet[0], packet[1]) = (0x24, 2);
+            for (at, value) in [(4, delay), (8, dispersion), (28, 7), (40, sent)] {
+                packet[at..at + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            read_ntp_answer(&packet, 7)
+        };
+        let second = 1 << 16;
+        for (delay, dispersion, sent) in [(second, second, NTP_2025), (0, 0, 1), (2 * second, 4 * second, NTP_2025)] {
+            assert_eq!(more(delay, dispersion, sent), Some(Answer::Answered));
+        }
+        // No time, 1970 and a server that is unsure by more than 5 s.
+        for (delay, dispersion, sent) in [(0, 0, 0), (0, 0, 2_208_988_800), (0, 6 * second, NTP_2025), (u32::MAX, 0, NTP_2025)] {
+            assert_eq!(more(delay, dispersion, sent), Some(Answer::NotSet));
+        }
         assert_eq!(read_ntp_answer(&[0x24; 47], 7), None);
     }
 
@@ -961,6 +1143,7 @@ mod tests {
                 assert_eq!((n, buf[0]), (48, 0x23));
                 let mut answer = [0u8; 48];
                 (answer[0], answer[1]) = (0x24, 2);
+                answer[40..44].copy_from_slice(&NTP_2025.to_be_bytes());
                 if real {
                     answer[24..32].copy_from_slice(&buf[40..48]);
                 }
@@ -973,5 +1156,45 @@ mod tests {
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         assert_eq!(ask_server("127.0.0.1", silent.local_addr().unwrap().port()).await, Answer::Silent);
         assert_eq!(ask_server("no-such-host.invalid", 123).await, Answer::NameLookup);
+    }
+
+    /// A time server on `ip` that answers after `delay_ms`, or never.
+    async fn serve(ip: &str, port: u16, delay_ms: Option<u64>, leap: u8) -> u16 {
+        let socket = UdpSocket::bind((ip, port)).await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+                let Some(delay) = delay_ms else { continue };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let mut answer = [0u8; 48];
+                (answer[0], answer[1]) = (leap << 6 | 0x24, 2);
+                answer[24..32].copy_from_slice(&buf[40..48]);
+                answer[40..44].copy_from_slice(&NTP_2025.to_be_bytes());
+                let _ = socket.send_to(&answer, from).await;
+            }
+        });
+        port
+    }
+
+    /// The owner's case: the first one is silent and the next ones answer.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn all_servers_are_asked_at_once() {
+        let port = serve("127.0.0.1", 0, None, 0).await;
+        serve("127.0.0.2", port, Some(200), 0).await;
+        serve("127.0.0.3", port, Some(0), 3).await;
+        serve("127.0.0.4", port, Some(0), 0).await;
+        let list = |ips: &[&str]| ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>();
+
+        let start = Instant::now();
+        let all = list(&["127.0.0.1", "no-such-host.invalid", "127.0.0.2", "127.0.0.3", "127.0.0.4"]);
+        assert_eq!(answering(&all, port).await, list(&["127.0.0.2", "127.0.0.4"]), "in the order of the list");
+        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+
+        let start = Instant::now();
+        assert!(answering(&list(&["127.0.0.1"; 10]), port).await.is_empty());
+        assert!(start.elapsed() < Duration::from_millis(3000), "{:?}", start.elapsed());
+        assert!(answering(&[], port).await.is_empty());
     }
 }

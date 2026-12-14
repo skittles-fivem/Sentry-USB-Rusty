@@ -10,7 +10,8 @@ function clockLine(sync: TimeSync): string {
   const state = sync.synced ? `Clock synced${ago}` : "Clock not synced yet"
   if (!sync.setting_used) return `${state}. This Pi keeps its clock with ${sync.service}, which has its own settings.`
   if (!sync.server) return state
-  const from = sync.source === "router" ? ", from your router"
+  const from = sync.source === "gateway" ? ", your router"
+    : sync.source === "router" ? ", from your router"
     : sync.source === "file" ? `, set in ${sync.source_file?.split("/").pop() ?? "a file on the Pi"}` : ""
   const trying = sync.synced && !sync.server_synced ? "trying " : ""
   return `${state} · ${trying}${sync.server}${from}`
@@ -32,7 +33,7 @@ function savedNote(test: TimeAnswer, sync: TimeSync | null) {
 function advice(sync: TimeSync | null): string {
   return serviceAdvice(sync) ?? (sync?.problem === "not_set"
     ? "Set the time on that device, or enter another time server."
-    : "Many routers are a time server themselves: try your router's address.")
+    : "The Pi asked your router and several internet time servers. Allow outbound UDP port 123 in your router, or enter a time server that answers.")
 }
 
 /** The Pi's time server: empty is automatic. Saved on its own, not with the bar, as it applies at once. */
