@@ -1024,11 +1024,16 @@ impl Service {
 
     pub(crate) fn view(&self) -> View {
         let g = lock(&self.core);
-        let mut v = match g.as_ref() {
+        let v = match g.as_ref() {
             Ok(core) => core.view(&*self.env),
             Err(e) => failed_view(e, &*self.env, &self.root),
         };
         drop(g);
+        self.with_connection(v)
+    }
+
+    /// The core's view plus the link's part.
+    fn with_connection(&self, mut v: View) -> View {
         let c = lock(&self.conn).clone();
         if v.paired.is_some() && v.state == "ok" {
             v.connection.state = if c.state.is_empty() { "off" } else { c.state };
@@ -1147,9 +1152,22 @@ impl Service {
     }
 
     pub(crate) fn set_settings(&self, req: SettingsUpdate) -> Result<View, UiError> {
-        let outs = self.ui(|c, e| c.set_settings(&req, e))?;
+        // The answer is made under the same lock: its revision is this
+        // change's own, never that of a newer change the page has not seen.
+        let (outs, v) = self.ui(|c, e| {
+            c.check_settings_rev(&req)?;
+            let was = c.settings_rev();
+            let outs = c.set_settings(&req, e)?;
+            Ok((outs, View { settings_rev_was: Some(was), ..c.view(e) }))
+        })?;
         self.changed(outs);
-        Ok(self.view())
+        Ok(self.with_connection(v))
+    }
+
+    /// [`Service::set_settings`] as a page that shows the current state sends it.
+    #[cfg(test)]
+    pub(crate) fn set_settings_now(&self, req: SettingsUpdate) -> Result<View, UiError> {
+        self.set_settings(SettingsUpdate { settings_rev: self.view().settings_rev, ..req })
     }
 
     /// B.5 Add person: the QR's URI and the secret are shown once.
@@ -1263,6 +1281,8 @@ fn failed_view(error: &str, env: &dyn Env, root: &Path) -> View {
         sentry_hold: sidefx::hold_state(root).map(|since_ms| SentryHoldView { since_ms }),
         busy: None,
         relock_watches: 0,
+        settings_rev: None,
+        settings_rev_was: None,
     }
 }
 

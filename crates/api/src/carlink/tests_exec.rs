@@ -1037,7 +1037,7 @@ fn rig() -> Rig {
     let v = svc.pair(pair_req(&sm_key())).unwrap();
     let pi = PublicKey::parse_text(&v.paired.unwrap().pi_key, KeyRole::Pi).unwrap();
     let groups = sentryusb_carlink::registry::Group::SWITCHABLE.iter().map(|g| (g.as_str().to_string(), true)).collect();
-    svc.set_settings(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
+    svc.set_settings_now(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
     Rig { _dir: dir, root, flag, svc, env, car, n: 0, pi }
 }
 
@@ -1160,7 +1160,7 @@ async fn cancel_and_master_off_stop_the_running_command() {
 
     let id = r.send("climate-on", "{}", 0);
     tokio::time::sleep(Duration::from_millis(1000)).await;
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     r.settle().await;
     assert_eq!(r.fin(id).status, ResStatus::Cancelled);
 }
@@ -1247,7 +1247,7 @@ async fn auto_relock_ends_without_a_send() {
 async fn auto_relock_window_failed_final_read_and_refusal() {
     for secs in [30u32, 300] {
         let mut r = rig();
-        r.svc.set_settings(SettingsUpdate { relock_s: Some(secs), ..Default::default() }).unwrap();
+        r.svc.set_settings_now(SettingsUpdate { relock_s: Some(secs), ..Default::default() }).unwrap();
         r.car.set(|s| s.lock = LockState::Unlocked);
         r.send("unlock", "{}", 2);
         r.settle().await;
@@ -1256,8 +1256,8 @@ async fn auto_relock_window_failed_final_read_and_refusal() {
         let at = r.car.sends().last().unwrap().written.unwrap() - t0;
         assert!(at >= u64::from(secs) * 1000 && at <= u64::from(secs) * 1000 + 2000, "{secs}: {at}");
     }
-    assert!(rig().svc.set_settings(SettingsUpdate { relock_s: Some(29), ..Default::default() }).is_err());
-    assert!(rig().svc.set_settings(SettingsUpdate { relock_s: Some(301), ..Default::default() }).is_err());
+    assert!(rig().svc.set_settings_now(SettingsUpdate { relock_s: Some(29), ..Default::default() }).is_err());
+    assert!(rig().svc.set_settings_now(SettingsUpdate { relock_s: Some(301), ..Default::default() }).is_err());
 
     // The final BCS fails: the lock still goes.
     let mut r = rig();
@@ -1335,7 +1335,7 @@ async fn master_off_and_unpair_drop_the_watches_with_entries() {
     let id = r.send("unlock", "{}", 2);
     r.settle().await;
     tokio::time::sleep(Duration::from_millis(10_000)).await;
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     r.watches_end().await;
     assert_eq!(dropped_relocks(&r), vec![(id, "internal".to_string(), "master_off".to_string(), 0)]);
     assert!(r.relocks().iter().all(|x| x.1 == ResStatus::Failed));
@@ -1349,7 +1349,7 @@ async fn master_off_and_unpair_drop_the_watches_with_entries() {
     // Unpair after a lock try that got no answer: the last try's code, and the
     // relock entry before pair/unpaired.
     let mut r = rig();
-    r.svc.set_settings(SettingsUpdate { relock_s: Some(30), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { relock_s: Some(30), ..Default::default() }).unwrap();
     r.car.set(|s| s.lock = LockState::Unlocked);
     let id = r.send("unlock", "{}", 2);
     r.settle().await;
@@ -1742,7 +1742,7 @@ async fn master_off_or_unpair_between_acceptance_and_start_stops_the_command() {
         if unpair {
             r.svc.unpair().unwrap();
         } else {
-            r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+            r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
         }
         r.svc.dispatch(outs);
         r.settle().await;
@@ -1758,7 +1758,7 @@ async fn master_off_or_unpair_between_acceptance_and_start_stops_the_command() {
 #[tokio::test(start_paused = true)]
 async fn no_watch_starts_while_the_master_switch_is_off() {
     let r = rig();
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     let id = Ulid::new(T0, [9; 10]);
     assert!(!r.svc.start_watch(id, super::sidefx::WatchKind::Unlock, 60_000, None, r.env.now_ms()));
     assert_eq!(r.svc.watch_count(), 0);
@@ -1982,7 +1982,7 @@ async fn a_watch_record_from_a_command_cut_off_mid_send_is_resumed() {
     assert_eq!(r.car.state().lock, LockState::Locked);
     // Unpaired, or the master switch off: nothing resumes.
     let r = rig();
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     super::sidefx::write_watch_record(&r.root, super::sidefx::WatchKind::Unlock, id.as_str(), r.env.now_ms(), None).unwrap();
     let svc3 = Service::for_tests_with(&r.root, r.env.clone(), Arc::new(r.car.clone()), Some(r.flag.clone()));
     wait_until(|| super::sidefx::read_watch_record(&r.root, super::sidefx::WatchKind::Unlock).is_none()).await;

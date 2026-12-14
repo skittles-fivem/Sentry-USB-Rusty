@@ -42,7 +42,7 @@ fn rig() -> Rig {
     let v = svc.pair(pair_req(&sm_key())).unwrap();
     let pi = PublicKey::parse_text(&v.paired.unwrap().pi_key, KeyRole::Pi).unwrap();
     let groups = sentryusb_carlink::registry::Group::SWITCHABLE.iter().map(|g| (g.as_str().to_string(), true)).collect();
-    svc.set_settings(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
+    svc.set_settings_now(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
     // The service loop's 1 s tick: sharing on (a `pi` ver) before the tests start.
     svc.sched_tick();
     Rig { _dir: dir, svc, env, car, n: 0, pi }
@@ -279,11 +279,11 @@ async fn the_queue_busy_expired_cancelled_and_dropped_at_unpair() {
     r.env.advance(61_000);
     let v = r.ver();
     let a = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0);
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     assert_eq!(sc(&r.fin(a)), (ResStatus::Cancelled, "cancelled"));
     assert_eq!(r.svc.sched_queue_len(), 0);
     // Unpair drops the queue silently.
-    r.svc.set_settings(SettingsUpdate { master_on: Some(true), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(true), ..Default::default() }).unwrap();
     let b = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0);
     assert_eq!(r.svc.sched_queue_len(), 1);
     let before = r.svc.outbox().snapshot().len();
@@ -308,10 +308,10 @@ async fn the_page_view_names_why_the_list_is_not_shared() {
     let v = r.svc.sched_view();
     assert!(v.shared && v.paired && v.not_shared.is_none(), "{v:?}");
     let groups = [("schedules".to_string(), false)].into_iter().collect();
-    r.svc.set_settings(SettingsUpdate { groups: Some(groups), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { groups: Some(groups), ..Default::default() }).unwrap();
     r.svc.sched_tick();
     assert_eq!(r.svc.sched_view().not_shared, Some("group_off"));
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     r.svc.sched_tick();
     assert_eq!(r.svc.sched_view().not_shared, Some("control_off"));
     r.svc.unpair().unwrap();
@@ -744,7 +744,7 @@ async fn master_off_and_unpair_end_an_sm_test() {
     let id = r.send("warmup-test-start", "{}", 0);
     r.settle().await;
     assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     assert!(r.svc.fake_warm.st.lock().unwrap().ending);
     assert!(r.log().iter().any(|e| matches!(&e.kind, LogKind::Kill { ids, .. } if ids.contains(&id))));
     r.svc.fake_warm.st.lock().unwrap().ending = false;
@@ -1015,7 +1015,7 @@ async fn a_cancel_or_master_off_that_ends_a_test_sets_the_hold() {
     let id = r.send("warmup-test-start", "{}", 0);
     r.settle().await;
     assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     assert!(r.svc.fake_warm.st.lock().unwrap().held);
 }
 

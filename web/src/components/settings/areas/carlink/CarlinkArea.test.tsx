@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
-import { act, createElement } from "react"
+import { act, createElement, useState, type ReactNode } from "react"
 import { MemoryRouter } from "react-router-dom"
 import { Window } from "happy-dom"
 import CarlinkArea from "../../../../pages/settings/areas/CarlinkArea.tsx"
@@ -64,7 +64,9 @@ interface Dom {
   press: (from: string, target: HTMLInputElement | HTMLButtonElement, whileDown?: () => void) => Promise<void>
 }
 
-async function render(routes: (method: string, url: string, body: unknown) => Answer | Promise<Answer>, run: (dom: Dom) => Promise<void>) {
+async function render(
+  routes: (method: string, url: string, body: unknown) => Answer | Promise<Answer>, run: (dom: Dom) => Promise<void>, area = CarlinkArea as () => ReactNode,
+) {
   const win = new Window({ url: "http://localhost/settings?area=sentry-mate-control" })
   const values = {
     window: win, document: win.document, navigator: win.navigator, Element: win.Element, HTMLElement: win.HTMLElement,
@@ -142,7 +144,7 @@ async function render(routes: (method: string, url: string, body: unknown) => An
     },
   }
   try {
-    await act(async () => root.render(createElement(MemoryRouter, {}, createElement(CarlinkArea))))
+    await act(async () => root.render(createElement(MemoryRouter, {}, createElement(area))))
     await settle()
     await settle()
     await run(dom)
@@ -756,10 +758,21 @@ test("no BLE car key: the page says control is off with the no-key text, never '
   })
 })
 
-/** A Pi whose answers to a change wait for `answer()`; it applies a change when it answers it. */
+/**
+ * A Pi whose answers to a change wait for `answer()`; it applies a change when
+ * it answers it, so the order of the answers is the order in which they came.
+ * It keeps a settings revision as the real one does.
+ */
 function slowPi(first: Record<string, unknown>) {
-  const pi = { view: first, refuse: false }
+  const pi = { view: { ...first, settings_rev: "a-0" } as Record<string, unknown>, refuse: false }
   const held: (() => void)[] = []
+  let n = 0
+  const move = () => { pi.view = { ...pi.view, settings_rev: `a-${++n}` } }
+  const isStale = (url: string, body: unknown) => {
+    const b = body as { master_on?: boolean; groups?: Record<string, boolean>; relock_s?: number; limits?: object; settings_rev?: string }
+    const onlyOff = !b.master_on && !Object.values(b.groups ?? {}).includes(true) && b.relock_s === undefined && !b.limits
+    return url.endsWith("/settings") && !onlyOff && b.settings_rev !== pi.view.settings_rev
+  }
   const apply = (url: string, body: unknown) => {
     const b = body as { master_on?: boolean; groups?: Record<string, boolean>; relock_s?: number; limits?: object; on?: boolean }
     const v = pi.view
@@ -776,19 +789,32 @@ function slowPi(first: Record<string, unknown>) {
     if (method === "GET") return { body: pi.view }
     return new Promise((resolve) => held.push(() => {
       if (pi.refuse) return resolve({ status: 400, body: { error: "The Pi said no", code: "bad_request" } })
+      if (isStale(url, body)) return resolve({ status: 409, body: { error: STALE, code: "stale" } })
+      const was = pi.view.settings_rev
       pi.view = apply(url, body)
-      resolve({ body: pi.view })
+      if (!url.endsWith("/settings")) return resolve({ body: pi.view })
+      move()
+      resolve({ body: { ...pi.view, settings_rev_was: was } })
     }))
   }
-  const answer = async (dom: Dom, onTheirWay = 1) => {
+  const answer = async (dom: Dom, onTheirWay = 1, which = 0) => {
     assert.equal(held.length, onTheirWay, "one change at a time is on its way; only master off does not wait")
-    held.shift()!()
+    held.splice(which, 1)[0]()
     await dom.settle()
   }
-  const changes = (dom: Dom) => dom.sent.filter((call) => call.method !== "GET").map((call) => call.body)
-  return { pi, routes, answer, changes }
+  const changes = (dom: Dom) => dom.sent.filter((call) => call.method !== "GET").map((call) => {
+    const { settings_rev: _, ...body } = call.body as Record<string, unknown>
+    return body
+  })
+  /** Another page's change. */
+  const other = (change: Record<string, unknown>) => {
+    pi.view = { ...pi.view, ...change }
+    move()
+  }
+  return { pi, routes, answer, changes, other }
 }
 
+const STALE = "The settings changed in the meantime. Check what this page shows now, then try again"
 const OPEN_LIMITS = { opening_per_h: 9, risky_per_h: 9, all_per_min: 9 }
 const MASTER = "Accept commands from Sentry Mate"
 
@@ -807,12 +833,9 @@ test("type a number, then press a switch: the press counts, and goes to the Pi a
         await dom.press(box, dom.input(name))
         assert.equal(dom.input(name).checked, false, `${box}, ${name}: the press shows at once`)
         const off = name === MASTER
-        if (off) {
-          assert.deepEqual(changes(dom), [number, change], "master off does not wait")
-          await answer(dom, 2)
-        } else assert.deepEqual(changes(dom), [number], "the switch waits for the number's answer")
-        await answer(dom)
-        assert.deepEqual(changes(dom), off ? [number, change, change] : [number, change], "in its turn after the number")
+        assert.deepEqual(changes(dom), off ? [number, change] : [number], "only master off does not wait for the number's answer")
+        await answer(dom, off ? 2 : 1)
+        assert.deepEqual(changes(dom), [number, change])
         assert.equal(dom.input(name).checked, false, `${box}, ${name}: the number's answer does not turn it back on`)
         assert.equal(dom.input(box).value, "50")
         assert.equal(/Saving\.\.\./.test(dom.text()), off, "the Pi has not turned control off yet")
@@ -875,13 +898,12 @@ test("a later number stays over the answer of an earlier one, and a refused numb
     pi.refuse = true
     await answer(dom, 2)
     pi.refuse = false
-    await answer(dom)
     assert.match(dom.text(), /The Pi said no/)
     assert.equal(dom.input(box).value, "70", "the Pi's number is back")
     const row = dom.input(box).closest("[role=group]")!.textContent
     assert.match(row, /The Pi said no/, "with the number, so that it moves no switch")
     await answer(dom)
-    assert.deepEqual(changes(dom), [{ relock_s: 50 }, { relock_s: 70 }, { relock_s: 90 }, { master_on: false }, { master_on: false }])
+    assert.deepEqual(changes(dom), [{ relock_s: 50 }, { relock_s: 70 }, { relock_s: 90 }, { master_on: false }])
     assert.equal(dom.input(MASTER).checked, false)
     assert.match(dom.text(), /The Pi said no/, "the refusal stays to be read")
   })
@@ -898,7 +920,6 @@ test("master off is sent at once, whatever another card waits for, and an earlie
     await answer(dom, 2)
     assert.equal(dom.input(MASTER).checked, false)
     await answer(dom)
-    await answer(dom)
     assert.equal(dom.input(MASTER).checked, false)
     assert.equal(dom.input("Require a car code for risky commands").checked, true)
     assert.doesNotMatch(dom.text(), /Saving\.\.\./)
@@ -913,9 +934,9 @@ test("master on, then off: the Pi ends with off, and an on that was not sent yet
     await dom.click(dom.input(MASTER))
     assert.deepEqual(started.changes(dom), [{ master_on: true }, off])
     await started.answer(dom, 2)
+    assert.equal(dom.input(MASTER).checked, false, "the on's answer does not show it on")
     await started.answer(dom)
-    assert.deepEqual(started.changes(dom), [{ master_on: true }, off, off], "off again, should the on have come last")
-    await started.answer(dom)
+    assert.deepEqual(started.changes(dom), [{ master_on: true }, off], "an off that was answered is not sent again")
     assert.equal(dom.input(MASTER).checked, false)
     assert.equal(started.pi.view.control_on, false)
   })
@@ -926,8 +947,7 @@ test("master on, then off: the Pi ends with off, and an on that was not sent yet
     await dom.click(dom.input(MASTER))
     await queued.answer(dom, 2)
     await queued.answer(dom)
-    await queued.answer(dom)
-    assert.deepEqual(queued.changes(dom), [{ relock_s: 50 }, off, off])
+    assert.deepEqual(queued.changes(dom), [{ relock_s: 50 }, off])
     assert.equal(dom.input(MASTER).checked, false)
     // An on after the off is a new choice, and is sent.
     await dom.click(dom.input(MASTER))
@@ -1016,3 +1036,329 @@ test("the limits name what is never limited, and charge-stop is not among it", a
     assert.doesNotMatch(text(), /the stop commands/)
   },
 ))
+
+/** The time limit of every call, ended by hand. */
+async function withLimits(run: (end: () => Promise<void>) => Promise<void>) {
+  const realTimeout = AbortSignal.timeout
+  let limits: AbortController[] = []
+  AbortSignal.timeout = () => {
+    const limit = new AbortController()
+    limits.push(limit)
+    return limit.signal
+  }
+  try {
+    await run(() => act(async () => {
+      const now = limits
+      limits = []
+      for (const limit of now) limit.abort()
+    }))
+  } finally {
+    AbortSignal.timeout = realTimeout
+  }
+}
+
+/** The area with a button that leaves it and one that comes back, as Settings mounts it. */
+function AreaWithExit() {
+  const [visit, setVisit] = useState(0)
+  return createElement("div", {},
+    createElement("button", { onClick: () => setVisit((n) => n + 1) }, visit % 2 ? "Come back" : "Leave"),
+    visit % 2 ? null : createElement(CarlinkArea, { key: visit }))
+}
+
+test("an on that comes to the Pi after a newer off is refused, and the page shows off without an error", async () => {
+  const { pi, routes, answer, changes } = slowPi(pairedView())
+  await render(routes, async (dom) => {
+    await dom.click(dom.input(MASTER))
+    await dom.click(dom.input(MASTER))
+    await answer(dom, 2, 1)
+    assert.equal(dom.input(MASTER).checked, false)
+    assert.doesNotMatch(dom.text(), /Saving\.\.\./)
+    await answer(dom)
+    assert.equal(pi.view.control_on, false)
+    assert.equal(dom.input(MASTER).checked, false)
+    assert.deepEqual(changes(dom), [{ master_on: true }, { master_on: false }])
+    assert.doesNotMatch(dom.text(), /The settings changed in the meantime/, "the owner pressed off: nothing to do")
+    // The next on is a new choice, on the newest state.
+    await dom.click(dom.input(MASTER))
+    await answer(dom)
+    assert.equal(pi.view.control_on, true)
+  })
+})
+
+test("a timed-out on that gets to the Pi after the off stays refused", async () => withLimits(async (end) => {
+  const { pi, routes, answer } = slowPi(pairedView())
+  await render(routes, async (dom) => {
+    await dom.click(dom.input(MASTER))
+    await end()
+    await dom.settle()
+    assert.match(dom.text(), /The Pi did not answer in time/)
+    assert.equal(dom.input(MASTER).checked, false, "what the Pi has")
+    // On again, then off, both answered; only then the first on gets there.
+    await dom.click(dom.input(MASTER))
+    await answer(dom, 2, 1)
+    assert.equal(pi.view.control_on, true)
+    await dom.click(dom.input(MASTER))
+    await answer(dom, 2, 1)
+    await answer(dom)
+    assert.equal(pi.view.control_on, false)
+    assert.equal(dom.input(MASTER).checked, false)
+  })
+}))
+
+test("several quick changes in a row all reach the Pi, each on the answer of the one before", async () => {
+  const { pi, routes, answer } = slowPi(pairedView({ limits: OPEN_LIMITS }))
+  await render(routes, async (dom) => {
+    await dom.click(dom.input(MASTER))
+    await dom.click(dom.input("Access"))
+    await dom.click(dom.input("Media"))
+    await dom.type("Relock seconds", "90")
+    await act(async () => dom.input("Relock seconds").blur())
+    for (let i = 0; i < 4; i++) await answer(dom)
+    const revs = dom.sent.filter((call) => call.method === "PUT").map((call) => (call.body as { settings_rev?: string }).settings_rev)
+    assert.deepEqual(revs, ["a-0", "a-1", "a-2", "a-3"])
+    const on = (pi.view.groups as { name: string; on: boolean }[]).filter((g) => g.on).map((g) => g.name)
+    assert.deepEqual([pi.view.control_on, pi.view.relock_s, on], [true, 90, ["access", "media"]])
+    assert.doesNotMatch(dom.text(), /The settings changed/)
+  })
+})
+
+test("two pages: a change on old settings is refused, the real state is shown, and the next press counts", async () => {
+  const { pi, routes, answer, changes, other } = slowPi(pairedView())
+  await render(routes, async (dom) => {
+    other({ relock_s: 120 })
+    await dom.click(dom.input(MASTER))
+    await answer(dom)
+    assert.match(dom.text(), /The settings changed in the meantime\. Check what this page shows now/)
+    assert.equal(dom.input(MASTER).checked, false)
+    assert.equal(dom.input("Relock seconds").value, "120", "read again at once")
+    assert.deepEqual(changes(dom), [{ master_on: true }], "an on is not sent again by itself")
+    await dom.click(dom.input(MASTER))
+    await answer(dom)
+    assert.equal(pi.view.control_on, true)
+    assert.doesNotMatch(dom.text(), /The settings changed/)
+    // An off passes whatever the other page did.
+    other({ relock_s: 130 })
+    await dom.click(dom.input(MASTER))
+    await answer(dom)
+    assert.equal(pi.view.control_on, false)
+  })
+})
+
+test("an on that waits never takes the revision of an off the owner pressed on another page", async () => {
+  const { pi, routes, answer, other } = slowPi(pairedView({
+    car_codes: { required: false, slots: [{ id: "cc-1a2b3c4d", label: "Anna", locked_until_ms: null }], max: 16 },
+  }))
+  let poll: (() => void) | null = null
+  const realSetInterval = globalThis.setInterval
+  globalThis.setInterval = ((fn: () => void) => { poll = fn; return 0 }) as unknown as typeof setInterval
+  try {
+    await render(routes, async (dom) => {
+      await dom.click(dom.input("Require a car code for risky commands"))
+      await dom.click(dom.input(MASTER))
+      other({ control_on: false })
+      await act(async () => poll!())
+      await dom.settle()
+      await answer(dom)
+      await answer(dom)
+      assert.equal(pi.view.control_on, false)
+      assert.equal(dom.input(MASTER).checked, false)
+      assert.match(dom.text(), /The settings changed in the meantime/)
+    })
+  } finally {
+    globalThis.setInterval = realSetInterval
+  }
+})
+
+test("an off from before another page's off does not let the on behind it through", async () => {
+  const first = pairedView({ control_on: true })
+  // Master off, then on.
+  const master = slowPi(first)
+  await render(master.routes, async (dom) => {
+    await dom.click(dom.input(MASTER))
+    await dom.click(dom.input(MASTER))
+    master.other({ control_on: false })
+    await master.answer(dom)
+    await master.answer(dom)
+    assert.equal(master.pi.view.control_on, false, "the newest press anywhere was off")
+    assert.equal(dom.input(MASTER).checked, false)
+    assert.match(dom.text(), /The settings changed in the meantime/)
+    // Pressed on what the page shows now, it counts.
+    await dom.click(dom.input(MASTER))
+    await master.answer(dom)
+    assert.equal(master.pi.view.control_on, true)
+  })
+  // A group off, then master on.
+  const group = slowPi(pairedView({ groups: (first.groups as { name: string }[]).map((g) => ({ ...g, on: g.name === "access" })) }))
+  await render(group.routes, async (dom) => {
+    await dom.click(dom.input("Access"))
+    await dom.click(dom.input(MASTER))
+    group.other({ control_on: false })
+    await group.answer(dom)
+    await group.answer(dom)
+    assert.equal(group.pi.view.control_on, false)
+    assert.deepEqual((group.pi.view.groups as { on: boolean }[]).filter((g) => g.on), [], "the off itself was taken")
+    assert.match(dom.text(), /The settings changed in the meantime/)
+  })
+})
+
+test("a limit that waits behind an off never goes over a newer one set after the return", async () => {
+  const first = pairedView({ control_on: true, limits: OPEN_LIMITS })
+  const { pi, routes, answer } = slowPi({ ...first, groups: (first.groups as { name: string }[]).map((g) => ({ ...g, on: g.name === "access" })) })
+  const box = "All commands per minute, limit"
+  const type = async (dom: Dom, text: string) => {
+    await dom.type(box, text)
+    await act(async () => dom.input(box).blur())
+    await dom.settle()
+  }
+  await render(routes, async (dom) => {
+    await dom.click(dom.input("Access"))
+    await type(dom, "50")
+    await dom.click(dom.button("Leave"))
+    await dom.click(dom.button("Come back"))
+    await type(dom, "2")
+    await answer(dom, 2, 1)
+    await answer(dom)
+    await answer(dom)
+    assert.equal((pi.view.limits as { all_per_min: number }).all_per_min, 2)
+  }, AreaWithExit)
+})
+
+test("quick changes around an off all count, in whatever order the answers come", async () => {
+  // `late` answers reach the page only when let go, after the Pi made the change.
+  for (const second of ["limit", "on"]) {
+    const { pi, routes, answer } = slowPi(pairedView({ control_on: true, limits: OPEN_LIMITS }))
+    let letGo: (() => void) | null = null
+    await render((method, url, body) => {
+      const reply = routes(method, url, body)
+      if ((body as { relock_s?: number } | undefined)?.relock_s === undefined) return reply
+      return Promise.resolve(reply).then((got) => new Promise<Answer>((resolve) => { letGo = () => resolve(got) }))
+    }, async (dom) => {
+      await dom.type("Relock seconds", "90")
+      if (second === "limit") {
+        await dom.press("Relock seconds", dom.input("All commands per minute, limit"))
+        await dom.type("All commands per minute, limit", "5")
+        await dom.press("All commands per minute, limit", dom.input(MASTER))
+      } else await dom.press("Relock seconds", dom.input(MASTER))
+      await dom.click(dom.input(MASTER))
+      // The Pi takes the relock seconds, then the off; the off's answer comes first.
+      await answer(dom, 2)
+      await answer(dom)
+      assert.equal(pi.view.control_on, false)
+      await act(async () => letGo!())
+      await dom.settle()
+      if (second === "limit") await answer(dom)
+      await answer(dom)
+      assert.doesNotMatch(dom.text(), /The settings changed/)
+      assert.deepEqual([pi.view.control_on, pi.view.relock_s], [true, 90], second)
+      assert.equal((pi.view.limits as { all_per_min: number }).all_per_min, second === "limit" ? 5 : 9)
+      assert.equal(dom.input(MASTER).checked, true)
+      assert.equal(dom.input("Relock seconds").value, "90")
+    })
+  }
+})
+
+test("leaving the area drops an on that was not sent yet; the old page turns nothing on after the return", async () => {
+  const { pi, routes, answer, changes } = slowPi(pairedView({ control_on: true }))
+  await render(routes, async (dom) => {
+    await dom.type("Relock seconds", "50")
+    await dom.press("Relock seconds", dom.input(MASTER))
+    await dom.click(dom.input(MASTER))
+    await answer(dom, 2, 1)
+    await dom.click(dom.button("Leave"))
+    await dom.click(dom.button("Come back"))
+    assert.equal(dom.input(MASTER).checked, false)
+    await answer(dom)
+    assert.deepEqual(changes(dom), [{ relock_s: 50 }, { master_on: false }])
+    assert.equal(pi.view.control_on, false)
+  }, AreaWithExit)
+  // The on was on its way already: the off pressed after the return makes it stale.
+  const sent = slowPi(pairedView())
+  await render(sent.routes, async (dom) => {
+    await dom.click(dom.input(MASTER))
+    await dom.click(dom.button("Leave"))
+    sent.pi.view = { ...sent.pi.view, control_on: true }
+    await dom.click(dom.button("Come back"))
+    await dom.click(dom.input(MASTER))
+    await sent.answer(dom, 2, 1)
+    await sent.answer(dom)
+    assert.equal(sent.pi.view.control_on, false)
+  }, AreaWithExit)
+})
+
+test("off while a number hangs: sent at once, and not again once answered, so another page's on stays", async () => withLimits(async (end) => {
+  const { pi, routes, answer, changes, other } = slowPi(pairedView({ control_on: true }))
+  await render(routes, async (dom) => {
+    await dom.type("Relock seconds", "50")
+    await dom.press("Relock seconds", dom.input(MASTER))
+    await answer(dom, 2, 1)
+    assert.equal(pi.view.control_on, false)
+    other({ control_on: true, relock_watches: 1 })
+    await end()
+    await dom.settle()
+    assert.deepEqual(changes(dom), [{ relock_s: 50 }, { master_on: false }])
+    assert.deepEqual([pi.view.control_on, pi.view.relock_watches], [true, 1])
+    assert.equal(dom.input(MASTER).checked, true, "the real state is read again")
+  })
+}))
+
+test("an off without any answer is sent once more, but not after a newer press", async () => withLimits(async (end) => {
+  const lost = slowPi(pairedView({ control_on: true }))
+  await render(lost.routes, async (dom) => {
+    await dom.click(dom.input(MASTER))
+    await end()
+    await dom.settle()
+    assert.deepEqual(lost.changes(dom), [{ master_on: false }, { master_on: false }])
+    assert.equal(dom.input(MASTER).checked, false, "still on its way")
+    await end()
+    await dom.settle()
+    assert.equal(lost.changes(dom).length, 2, "only once more")
+    assert.match(dom.text(), /The Pi did not answer in time/)
+    assert.equal(dom.input(MASTER).checked, true, "what the Pi has")
+  })
+  const newer = slowPi(pairedView({ control_on: true }))
+  await render(newer.routes, async (dom) => {
+    await dom.click(dom.input(MASTER))
+    await dom.click(dom.input(MASTER))
+    await end()
+    await dom.settle()
+    assert.deepEqual(newer.changes(dom), [{ master_on: false }, { master_on: true }])
+  })
+}))
+
+test("a Pi that restarted in between refuses an on from before, and the page reads its new state", async () => {
+  const { pi, routes, answer } = slowPi(pairedView())
+  await render(routes, async (dom) => {
+    pi.view = { ...pi.view, settings_rev: "b-0" }
+    await dom.click(dom.input(MASTER))
+    await answer(dom)
+    assert.equal(pi.view.control_on, false)
+    await dom.click(dom.input(MASTER))
+    await answer(dom)
+    assert.equal(pi.view.control_on, true)
+  })
+})
+
+test("an answer that comes after a newer one does not show control on again", async () => {
+  const on = pairedView({ control_on: true, settings_rev: "a-0" })
+  let late: (() => void) | null = null
+  let answered = false
+  await render((method, url, body) => {
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    // No read covers it up.
+    if (method === "GET") return answered ? new Promise(() => {}) : { body: on }
+    answered = true
+    if ((body as { master_on?: boolean }).master_on === false) {
+      return { body: { ...on, control_on: false, relock_s: 50, settings_rev: "a-2" } }
+    }
+    return new Promise((resolve) => { late = () => resolve({ body: { ...on, relock_s: 50, settings_rev: "a-1" } }) })
+  }, async (dom) => {
+    await dom.type("Relock seconds", "50")
+    await dom.press("Relock seconds", dom.input(MASTER))
+    late!()
+    await dom.settle()
+    assert.equal(dom.input(MASTER).checked, false)
+    assert.equal(dom.input("Relock seconds").value, "50")
+    await dom.click(dom.input(MASTER))
+    assert.deepEqual(dom.sent.at(-1)?.body, { master_on: true, settings_rev: "a-2" })
+  })
+})

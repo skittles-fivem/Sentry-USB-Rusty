@@ -73,6 +73,10 @@ export interface View {
   sentry_hold: { since_ms: number | null } | null
   /** I.6 relock watches running now; master off and unpair drop them. */
   relock_watches: number
+  /** The revision of the switches, limits and relock seconds; a change of them names the one it was made on. Null: an older Pi. */
+  settings_rev: string | null
+  /** Only in the answer to such a change: the revision it was made on top of. */
+  settings_rev_was: string | null
   /** The car command running now. */
   busy: { id: string; verb: string } | null
 }
@@ -144,6 +148,9 @@ export class CarlinkError extends Error {
     this.code = code
   }
 }
+
+/** A call without any answer: the Pi may have got it, or may still get it. */
+export class NoAnswer extends Error {}
 
 const BAD = "Sentry Mate control sent an answer this page does not understand."
 
@@ -259,6 +266,8 @@ export function parseView(value: unknown): View {
     sentry_hold: hold,
     busy,
     relock_watches: v.relock_watches === undefined ? 0 : num(v.relock_watches),
+    settings_rev: strOrNull(v.settings_rev),
+    settings_rev_was: strOrNull(v.settings_rev_was),
   }
 }
 
@@ -309,7 +318,8 @@ export async function carlink<T>(
   const limit = path.startsWith("/log") ? null : AbortSignal.timeout(ANSWER_MS)
   init.signal = limit
   const failed = (err: unknown): never => {
-    throw limit?.aborted ? new Error("The Pi did not answer in time. Check what this page shows, then try again.") : err
+    if (limit?.aborted) throw new NoAnswer("The Pi did not answer in time. Check what this page shows, then try again.")
+    throw new NoAnswer(err instanceof Error ? err.message : String(err))
   }
   const response = await fetch(`/api/carlink${path}`, init).catch(failed)
   const data: unknown = await response.json().catch((err: unknown) => limit?.aborted ? failed(err) : null)

@@ -30,7 +30,7 @@ export default function CarlinkArea() {
     setBlocked(null)
     setNow(Date.now())
   }, [])
-  const { change, startRead, withWaiting } = useChanges(show)
+  const { change, startRead, showRead, withWaiting, again } = useChanges(show)
   const view = saved && withWaiting(saved)
 
   useEffect(() => {
@@ -38,7 +38,7 @@ export default function CarlinkArea() {
     const load = () => {
       const isOld = startRead()
       carlink("GET", "", parseView)
-        .then((next) => { if (current && !isOld()) show(next) })
+        .then((next) => { if (current && !isOld()) showRead(next) })
         .catch((err: unknown) => {
           if (!current || isOld()) return
           if (err instanceof CarlinkError && err.code === "login_required") setBlocked({ kind: "login" })
@@ -51,7 +51,7 @@ export default function CarlinkArea() {
       current = false
       clearInterval(timer)
     }
-  }, [show, startRead])
+  }, [showRead, startRead, again])
 
   if (blocked?.kind === "login") {
     return (
