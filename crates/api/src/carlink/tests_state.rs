@@ -17,7 +17,7 @@ use sentryusb_tesla_ble::carlink::read::{
 };
 use sentryusb_tesla_ble::carlink::readings::{At, Readings};
 
-use super::core::{Out, STATUS_EVERY_MS, seal_status};
+use super::core::{STATUS_EVERY_MS, seal_status};
 use super::env::{Env as _, FakeEnv};
 use super::exec::Observed;
 use super::sidefx::CarCache;
@@ -339,13 +339,17 @@ impl S {
         self.env.mono_ms()
     }
 
-    /// The status one tick of the service puts out, if any.
+    /// The status the service's own tick queues for the link, if any: it is
+    /// `status_tick` that must read the daemon's file before each status.
     fn tick(&self) -> Option<Status> {
-        self.svc.refresh_readings();
-        let o = self.svc.with_core(|c, e| c.status_if_due(e)).unwrap()?;
-        let Out::Status { bytes, .. } = o else { panic!("{o:?}") };
-        assert!(!bytes.windows(4).any(|w| w == b"null"));
-        Some(open_status(&bytes, &self.pi))
+        let queued = || self.svc.outbox().snapshot().into_iter().filter(|m| m.t == Topic::Status).collect::<Vec<_>>();
+        let before = queued().len();
+        self.svc.status_tick();
+        let mut new = queued().split_off(before);
+        assert!(new.len() <= 1, "one status a tick");
+        let m = new.pop()?;
+        assert!(!m.bytes.windows(4).any(|w| w == b"null"));
+        Some(open_status(&m.bytes, &self.pi))
     }
 
     /// The next status that is due whatever happens.
