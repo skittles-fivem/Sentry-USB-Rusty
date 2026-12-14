@@ -16,6 +16,7 @@ import {
 import { Modal } from "@/components/ui/Modal"
 import { SegPicker } from "@/components/ui/SegPicker"
 import { Toggle } from "@/components/ui/Toggle"
+import { useHoldReload } from "@/lib/holdReload"
 import { settingsHref } from "@/lib/settings/areas"
 import { useUnits } from "@/lib/units"
 import { cn } from "@/lib/utils"
@@ -1219,6 +1220,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
   const merged: WinterSettings = { ...draft, lowF: lowF ?? Number.NaN, highF: highF ?? Number.NaN, targetF: targetF ?? Number.NaN }
   const changes = saved ? winterChanges(saved, merged) : {}
   const dirty = Object.keys(changes).length > 0 || pass !== "" || clearPass
+  useHoldReload(dirty)
   // Polls must not overwrite what the user is typing.
   const dirtyRef = useRef(dirty)
   useEffect(() => { dirtyRef.current = dirty })

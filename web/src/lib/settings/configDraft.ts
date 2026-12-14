@@ -1,4 +1,5 @@
 import { useSyncExternalStore, type ChangeEvent, type KeyboardEvent } from "react"
+import { holdReloadWhile } from "@/lib/holdReload"
 import { HOLIDAY_THEME_EVENT, HOLIDAY_THEME_PREF } from "@/lib/holiday"
 import { preferencesChanged, readAllPreferences } from "@/lib/preferences"
 import { detectDestructiveChanges, destructiveKeys, type DestructiveChange } from "@/lib/setup/destructive"
@@ -137,6 +138,8 @@ export function pendingChanges(original: SetupFormData, draft: SetupFormData): P
   }
   return changes
 }
+
+holdReloadWhile(() => pendingChanges(state.original, state.draft).length > 0)
 
 /** The staged changes: every draft key that differs from `original`. A cleared key is "". */
 export function stagedChanges(original: SetupFormData, draft: SetupFormData): SetupFormData {

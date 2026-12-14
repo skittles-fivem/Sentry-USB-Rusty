@@ -3,6 +3,7 @@ import test from "node:test"
 import { act as reactAct, createElement } from "react"
 import { MemoryRouter } from "react-router-dom"
 import { Window } from "happy-dom"
+import { reloadHeld } from "../lib/holdReload.ts"
 import Schedules from "./Schedules.tsx"
 
 const WINTER = {
@@ -168,11 +169,13 @@ test("winter settings wait for Save and send only what changed", async () => {
     assert.equal(page.button("Save")!.disabled, true)
     const low = page.container.querySelector<HTMLInputElement>('[aria-label="Heat when below"]')!
     assert.equal(low.value, "40")
+    assert.equal(reloadHeld(), false)
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")!.set!
       setter.call(low, "35")
       low.dispatchEvent(new page.win.Event("input", { bubbles: true }))
     })
+    assert.equal(reloadHeld(), true, "an updated page must not reload itself over it")
     await act(async () => page.button("Clear")!.click())
     assert.ok(!page.calls.some(c => c.method === "PUT"))
     await act(async () => page.button("Save")!.click())

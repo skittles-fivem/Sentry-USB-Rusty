@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { Link } from "react-router-dom"
 import { NotificationsStep } from "@/components/setup/steps/NotificationsStep"
 import { requiredByProvider } from "@/components/setup/notificationFields"
-
+import { useHoldReload } from "@/lib/holdReload"
 import { isJsonResponse, providerValues, readProviderConfig, type ProviderValues as Values } from "./providerConfig"
 
 export function ProviderConfigSection() {
@@ -66,6 +66,7 @@ export function ProviderConfigSection() {
     finally { setSaving(false) }
   }
   const dirty = original && Object.entries(values).some(([key, value]) => value !== (original[key] ?? ""))
+  useHoldReload(!!dirty)
   return <section className="glass-card p-5" aria-label="Notification providers">
     {loading ? <p role="status" className="text-sm text-slate-400">Loading delivery settings…</p> : original && (
       <fieldset disabled={saving} className="min-w-0">

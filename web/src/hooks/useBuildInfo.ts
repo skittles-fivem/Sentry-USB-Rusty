@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react"
+import { readVersion } from "@/lib/update/pageVersion"
 
 /** What `GET /api/system/version` says about the installed build. */
 export interface BuildInfo {
@@ -33,11 +34,7 @@ export function watermarkText(version: string | null, deviceMark: string | null)
 function load() {
   if (requested) return
   requested = true
-  fetch("/api/system/version", { cache: "no-store" })
-    .then((response) => {
-      if (!response.ok) throw new Error(String(response.status))
-      return response.json()
-    })
+  readVersion()
     .then((data) => {
       info = readBuildInfo(data)
       for (const listener of listeners) listener()

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderName, StatusCode};
 
 use crate::router::AppState;
 use crate::status::get_sbc_model;
@@ -1101,7 +1102,21 @@ pub(crate) fn read_boot_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub async fn get_version() -> (StatusCode, Json<serde_json::Value>) {
+/// The version this process was started from. An install replaces the version
+/// file some time before the reboot, and until then this program still serves
+/// its own web page.
+static RUNNING_VERSION: OnceLock<String> = OnceLock::new();
+
+/// Notes the running version. Call before anything can install another one.
+pub fn note_running_version() {
+    running_version_in(&RUNNING_VERSION, read_current_version);
+}
+
+fn running_version_in(noted: &OnceLock<String>, read: impl FnOnce() -> String) -> &str {
+    noted.get_or_init(read)
+}
+
+pub async fn get_version() -> ([(HeaderName, &'static str); 1], Json<serde_json::Value>) {
     let version = env!("CARGO_PKG_VERSION");
     let sbc_model = get_sbc_model();
 
@@ -1122,8 +1137,10 @@ pub async fn get_version() -> (StatusCode, Json<serde_json::Value>) {
         None
     };
 
-    (StatusCode::OK, Json(serde_json::json!({
+    ([(CACHE_CONTROL, "no-store")], Json(serde_json::json!({
         "version": installed.trim(),
+        // An open page reloads when this one changes, not when the file does.
+        "running_version": running_version_in(&RUNNING_VERSION, read_current_version),
         "release_signature": crate::release_signature::status(),
         "binary_version": version,
         "sbc_model": sbc_model,
@@ -1497,23 +1514,16 @@ fn find_latest_releases(releases: &[ReleaseInfo]) -> (Option<&ReleaseInfo>, Opti
 }
 
 /// Returns the last cached update check; live progress uses the WebSocket channel.
-pub async fn get_update_status(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
-    match std::fs::read_to_string(UPDATE_CHECK_CACHE) {
-        Ok(s) => match serde_json::from_str::<serde_json::Value>(&s) {
-            Ok(v) => (StatusCode::OK, Json(v)),
-            Err(_) => (
-                StatusCode::OK,
-                Json(serde_json::json!({"update_available": false})),
-            ),
-        },
-        Err(_) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "update_available": false,
-                "checked_at": "",
-            })),
-        ),
-    }
+pub async fn get_update_status() -> ([(HeaderName, &'static str); 1], Json<serde_json::Value>) {
+    let found = match std::fs::read_to_string(UPDATE_CHECK_CACHE) {
+        Ok(s) => serde_json::from_str::<serde_json::Value>(&s)
+            .unwrap_or_else(|_| serde_json::json!({"update_available": false})),
+        Err(_) => serde_json::json!({
+            "update_available": false,
+            "checked_at": "",
+        }),
+    };
+    ([(CACHE_CONTROL, "no-store")], Json(found))
 }
 
 /// What the last update check found, without checking again.
@@ -1670,6 +1680,39 @@ mod cached_update_tests {
         // A stable release newer than the prerelease is the latest on both.
         let cache = json!({"latest_version": "v3.28.0", "prerelease": {"version": "v3.28.0-beta.1"}});
         assert_eq!(cached_update_in(&cache, "v3.27.0", true), found(Some(true), Some("v3.28.0")));
+    }
+}
+
+#[cfg(test)]
+mod version_answer_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn the_running_version_stays_when_an_install_replaces_the_file() {
+        let noted = OnceLock::new();
+        assert_eq!(running_version_in(&noted, || "v3.28.10-test.1".into()), "v3.28.10-test.1");
+        assert_eq!(running_version_in(&noted, || "v3.28.10-test.2".into()), "v3.28.10-test.1");
+    }
+
+    #[tokio::test]
+    async fn the_version_answer_names_the_running_version_and_is_never_kept() {
+        let response = get_version().await.into_response();
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(reply["running_version"].as_str().is_some_and(|version| !version.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn the_other_version_answers_are_never_kept() {
+        for (name, response) in [
+            ("update-status", get_update_status().await.into_response()),
+            ("update-file", crate::update_file::status().await.into_response()),
+            ("setup/status", crate::setup::get_setup_status().await.into_response()),
+        ] {
+            assert_eq!(response.headers().get(CACHE_CONTROL).map(|value| value.as_bytes()), Some(&b"no-store"[..]), "{name}");
+        }
     }
 }
 
