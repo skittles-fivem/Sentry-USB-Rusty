@@ -337,7 +337,9 @@ fn more3(op: &str, x: &J) -> J {
         }
         "heat_stop" => {
             let how = How::parse(s(x, "how")).unwrap();
-            json!({"stop": park::heat_stop(how, bcs_of(&x["bcs"]), drive_of(&x["drive"])).word()})
+            // Absent means false; any other type is a broken case.
+            let past_cap = x.get("past_cap").is_some_and(|v| v.as_bool().unwrap());
+            json!({"stop": park::heat_stop(how, bcs_of(&x["bcs"]), drive_of(&x["drive"]), past_cap).word()})
         }
         "fresh" => {
             let drive =

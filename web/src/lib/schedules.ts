@@ -476,9 +476,10 @@ const LAST_ACTIONS: Record<string, string> = {
   "precondition-max-off": "Turn Max (Defrost) off",
 }
 
-/** The last action in words; "released" and "asleep" are explained. */
+/** The last action in words; "released", "gave-up" and "asleep" are explained. */
 export function lastActionText(action: string): string {
   if (action === "released") return "Climate was left on because the car is not in Park"
+  if (action === "gave-up") return "Nothing was sent: the Pi could not tell whether the car is in Park"
   if (action === "asleep") return "Heating ended: the car is asleep. Nothing was sent"
   return LAST_ACTIONS[action] ?? action
 }
@@ -759,7 +760,7 @@ const BATTERY_HEAT_REASONS: Record<string, string> = {
   "target": "battery reached the target",
   "already-warm": "battery already warm",
   "stopped": "stopped",
-  "stop-failed": "the car never confirmed the stop, so it may still be heating",
+  "stop-failed": "the Pi could not confirm that the heating stopped, check the car",
   "unplugged": "unplugged",
 }
 
