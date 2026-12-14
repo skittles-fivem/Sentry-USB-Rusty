@@ -377,6 +377,13 @@ sync_disk_media_to_host() { :; }
 boot_mark() { :; }
 drive_images_attached() { return 1; }
 fix_errors_in_images() { :; }
+release_www_media_mounts() { :; }
+www_media_mounted() { return 1; }
+lock_chime_randomize() { :; }
+record_gadget_bound() { :; }
+recover_one_snapshot_toc() { :; }
+# shellcheck disable=SC2034
+USB_GADGET_DIR="$workdir/no-gadget"
 curl() { :; }
 sleep() { :; }
 sync_user_media_result=0

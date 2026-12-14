@@ -108,51 +108,10 @@ cat "$optfile"
 "#;
 
 /// autofs map script for `/var/www/html/fs` — resolves Music/LightShow/Boombox
-/// to the corresponding backing disk image with an rw mount.
-const AUTO_WWW: &str = r#"#!/bin/dash
-
-case "$1" in
-  Music)
-    diskimage="/backingfiles/music_disk.bin"
-    ;;
-  LightShow)
-    diskimage="/backingfiles/lightshow_disk.bin"
-    ;;
-  Boombox)
-    diskimage="/backingfiles/boombox_disk.bin"
-    ;;
-  *)
-    exit 1
-    ;;
-esac
-
-optfile="${diskimage}.opts"
-
-if [ ! -r "$diskimage" ]
-then
-  exit 1
-fi
-
-if [ -f "$optfile" ] && [ "$diskimage" -nt "$optfile" ]
-then
-  rm -f "$optfile"
-fi
-
-if [ ! -f "$optfile" ]
-then
-  rm -rf "$optfile"
-  /root/bin/mountoptsforimage "${diskimage}" | {
-    read -r fstype opts
-    if [ -z "$fstype" ]
-    then
-      exit 1
-    fi
-    echo "-fstype=${fstype},rw,${opts} :${diskimage}" > "$optfile"
-  }
-fi
-
-cat "$optfile"
-"#;
+/// to the corresponding backing disk image with an rw mount, and refuses while
+/// archiveloop holds the images (checking or presenting them). Installed Pis
+/// get the hold check from apply_auto_www_media_hold.
+const AUTO_WWW: &str = include_str!("../../../run/auto.www");
 
 // ── archiveloop + supporting bash scripts ──────────────────────────────────
 //
@@ -273,5 +232,19 @@ async fn prepare_xfs_repair_tool(emitter: &crate::SetupEmitter) {
         "/root/bin/xfs-repair-tool.py", "--cache-persistent",
     ]).await {
         emitter.progress(&format!("XFS repair tool preparation deferred: {error}. Repair may need internet access."));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Fresh installs get the autofs map that refuses media mounts while
+    /// archiveloop holds the images, at the same path archiveloop creates.
+    #[test]
+    fn auto_www_honours_the_archiveloop_media_hold() {
+        assert!(super::AUTO_WWW.starts_with("#!/bin/dash\n"));
+        assert!(super::AUTO_WWW.contains("if [ -e /run/sentryusb-media-held ]\nthen\n  exit 1\nfi\n"));
+        assert!(super::ARCHIVELOOP.contains("WWW_MEDIA_HOLD=${WWW_MEDIA_HOLD:-/run/sentryusb-media-held}\n"));
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        assert!(patch.contains("run_patch apply_auto_www_media_hold\n"));
     }
 }

@@ -3,6 +3,8 @@
 # recovered and short recordings (same files as the two old finds), and the
 # boot clean trims only when no trim succeeded in the last 24 h; freespace
 # cleans always trim, and every successful cam trim refreshes the stamp.
+# The boot trim skips the logging-only filefrag extent counts. At boot the
+# connect's two media syncs run inside the clean's single cam mount.
 # shellcheck disable=SC2016,SC2317,SC2034
 set -euo pipefail
 
@@ -127,6 +129,168 @@ fstrim_rc=0; trim_free_space "$work/music"
 [ ! -e "$CAM_TRIM_STAMP" ] || fail "a music trim touched the cam stamp"
 fstrim_rc=0; trim_free_space "$CAM_MOUNT"
 [ -e "$CAM_TRIM_STAMP" ] || fail "a successful cam trim did not touch the stamp"
+
+# filefrag (the extent counts) runs on normal trims, never on the boot one.
+filefrag() { echo x >> "$work/filefrag_calls"; echo "x: 3 extents"; }
+rm -f "$work/filefrag_calls"; logs=""
+trim_free_space "$CAM_MOUNT"
+[ "$(wc -l < "$work/filefrag_calls")" = 2 ] || fail "a normal trim must log both extent counts"
+[[ $logs == *'which has 3 extents'* ]] || fail "normal trim lost its extent log"
+rm -f "$work/filefrag_calls"; logs=""
+BOOT_SINGLE_CHECK=1 trim_free_space "$CAM_MOUNT"
+[ ! -e "$work/filefrag_calls" ] || fail "the boot trim ran filefrag"
+[[ $logs == *'Trim complete'* ]] || fail "boot trim completion not logged"
+BOOT_SINGLE_CHECK=0
+
+# --- Boot media syncs inside the clean's single mount ------------------------
+for fn in boot_clean_and_connect_locked connect_usb_drives_to_host_locked \
+  sync_user_media_to_cam sync_user_media_to_cam_mounted sync_disk_media_to_host \
+  sync_disk_media_to_host_mounted boot_sync_media_mounted unmount_mount_point \
+  unmount_cam_file release_www_media_mounts path_is_mounted drive_images_attached \
+  www_media_hold www_media_unhold www_media_mounted log_mount_holders lock_chime_request \
+  lock_chime_randomize record_gadget_bound wait_out_min_bound_time; do
+  src=$(extract "$fn")
+  [ -n "$src" ] || { echo "$fn not found in $script" >&2; exit 1; }
+  src=${src//\/root\/bin\/disable_gadget.sh/test_disable_gadget}
+  src=${src//\/root\/bin\/enable_gadget.sh/test_enable_gadget}
+  src=${src//\/backingfiles\/cam_disk.bin/$work/cam_disk.bin}
+  eval "$src"
+done
+: > "$work/cam_disk.bin"
+USB_GADGET_DIR="$work/no-gadget"
+WWW_MEDIA_FS="$work/fs"
+PROC_MOUNTS="$work/mounts"; : > "$PROC_MOUNTS"
+WWW_MEDIA_HOLD="$work/media-held"
+WWW_MEDIA_UMOUNT_TRIES=5
+GADGET_BOUND_STAMP="$work/bound-uptime"
+GADGET_MIN_BOUND_SECONDS=5
+CAM_MEDIA_SYNC_STAMP="$work/media_stamp"
+EXFAT_RECLAIM_STAMP="$work/reclaim_stamp"
+touch "$CAM_TRIM_STAMP"   # no trim: not what this part is about
+bump() { echo x >> "$work/$1"; }
+count() { [ -e "$work/$1" ] && wc -l < "$work/$1" | tr -d ' ' || echo 0; }
+status_led_archive() { :; }
+clear_archive_status() { :; }
+usb_storage_ready() { return 0; }
+usb_gadget_is_active() { return 0; }
+has_cam_disk() { return 0; }
+boot_mark() { :; }
+recover_one_snapshot_toc() { :; }
+sleep() { :; }
+losetup() { :; }
+test_disable_gadget() { bump disable; }
+test_enable_gadget() { bump enable; }
+fix_errors_in_images() { bump fsck; }
+clear_stale_media_opts_caches() { bump opts; }
+record_cam_media_sync_success() { bump record; }
+ensure_cam_file_is_mounted() { bump mount; IMAGES_CHECKED_GADGET_DOWN=1; }
+ensure_mountpoint_is_mounted() { bump mount; }
+umount_rc=0
+umount() { bump umount; case "$*" in *-l*) return 0 ;; *) return "$umount_rc" ;; esac; }
+user_sync_rc=0
+sync_disk_media_to_host_mounted() { bump reverse_sync; }
+sync_user_media_to_cam_mounted() { bump user_sync; return "$user_sync_rc"; }
+curl_rc=0
+curl() { bump curl; return "$curl_rc"; }
+reset_boot() {
+  rm -f "$work"/{disable,enable,fsck,opts,record,mount,umount,reverse_sync,user_sync,curl,curl_fd209}
+  rm -f "$WWW_MEDIA_HOLD" "$GADGET_BOUND_STAMP"
+  umount_rc=0 user_sync_rc=0 curl_rc=0 logs="" LOCK_CHIME_PID="" BOOT_MEDIA_SYNCED=0
+  rm -f "$CAM_CLEANUP_PENDING" "$CAM_CLEANUP_DEFERRED"
+}
+
+# Boot: one mount/umount pair of the cam drive for the clean and both syncs.
+reset_boot
+boot_clean_and_connect_locked boot || fail "boot clean+connect failed"
+[ "$(count mount)" = 1 ] && [ "$(count umount)" = 1 ] ||
+  fail "boot: expected 1 cam mount/umount pair, got $(count mount)/$(count umount)"
+[ "$(count reverse_sync)" = 1 ] && [ "$(count user_sync)" = 1 ] || fail "boot: each sync must run once"
+[ "$(count curl)" = 1 ] || fail "boot: expected one lock-chime request, got $(count curl)"
+[ "$(count record)" = 1 ] || fail "boot: the synced inventory was not recorded once"
+[ "$(count opts)" = 1 ] || fail "boot: stale media caches not cleared after the unmount"
+[ "$(count enable)" = 1 ] || fail "boot: drive not presented"
+[[ $logs == *'already synced by the boot clean'* ]] || fail "boot: connect did not reuse the boot sync"
+[ "${BOOT_MEDIA_SYNCED:-0}" = 0 ] || fail "boot: BOOT_MEDIA_SYNCED outlived the connect"
+# Order: reverse sync, then the chime wait, then the forward sync.
+[[ $logs == *'Reverse-syncing disk media'*'Syncing user media to cam drive'* ]] || fail "boot: sync order wrong"
+
+# A normal connect keeps today's two mount cycles.
+reset_boot
+connect_usb_drives_to_host_locked || fail "normal connect failed"
+[ "$(count mount)" = 2 ] && [ "$(count umount)" = 2 ] ||
+  fail "normal connect: expected 2 mount/umount pairs, got $(count mount)/$(count umount)"
+[ "$(count curl)" = 1 ] || fail "normal connect: expected one lock-chime request"
+
+# A failed boot sync leaves the flag unset and the connect does the full path.
+reset_boot
+user_sync_rc=1
+boot_clean_and_connect_locked boot || fail "boot with a failed sync failed"
+[ "$(count user_sync)" = 2 ] || fail "failed boot sync: expected the connect to sync again (got $(count user_sync))"
+[ "$(count mount)" = 3 ] || fail "failed boot sync: expected the connect's 2 mounts after the clean's (got $(count mount))"
+[ "$(count record)" = 0 ] || fail "failed boot sync recorded an inventory"
+[[ $logs != *'already synced by the boot clean'* ]] || fail "failed boot sync: connect skipped its syncs"
+
+# A lazy unmount of the clean's mount clears the flag too.
+reset_boot
+umount_rc=1
+boot_clean_and_connect_locked boot || fail "boot with a lazy umount failed"
+[[ $logs != *'already synced by the boot clean'* ]] || fail "lazy umount: connect skipped its syncs"
+[ "$(count opts)" = 1 ] || fail "lazy umount: caches must be cleared by the connect's own sync, once"
+
+# A deferred cleanup (no clean mount) leaves the syncs to the connect, which
+# waits for the background chime request instead of sending a second one.
+reset_boot
+: > "$CAM_CLEANUP_DEFERRED"
+boot_clean_and_connect_locked boot || fail "boot with deferred cleanup failed"
+[ "$(count mount)" = 2 ] || fail "deferred cleanup: expected the connect's 2 mounts (got $(count mount))"
+[ "$(count curl)" = 1 ] || fail "deferred cleanup: expected one chime request, got $(count curl)"
+rm -f "$CAM_CLEANUP_DEFERRED"
+
+# curl's time limit (28) is logged; no connection (7) is retried once.
+reset_boot
+curl_rc=28
+boot_clean_and_connect_locked boot || fail "boot with a slow chime request failed"
+[[ $logs == *'Lock chime randomize took over 10 s'* ]] || fail "curl time-out not logged"
+[ "$(count curl)" = 1 ] || fail "a timed-out chime request was retried"
+reset_boot
+curl_rc=7
+boot_clean_and_connect_locked boot || fail "boot with the server not up failed"
+[ "$(count curl)" = 2 ] || fail "a refused chime request should be retried once (got $(count curl))"
+[[ $logs == *'Lock chime randomize failed (curl exit 7); syncing the current chime'* ]] ||
+  fail "a chime request refused twice is not logged"
+# Any other failure is logged too; success logs nothing.
+reset_boot
+curl_rc=22
+boot_clean_and_connect_locked boot || fail "boot with a chime HTTP error failed"
+[ "$(count curl)" = 1 ] || fail "an HTTP error was retried"
+[[ $logs == *'Lock chime randomize failed (curl exit 22)'* ]] || fail "chime HTTP error not logged"
+reset_boot
+boot_clean_and_connect_locked boot || fail "boot failed"
+[[ $logs != *'Lock chime randomize'* ]] || fail "a successful chime pick logged a failure"
+# The normal connect retries a refused request only when it was the boot's
+# background one (it waits for that instead of sending its own).
+reset_boot
+curl_rc=7
+connect_usb_drives_to_host_locked || fail "normal connect with the server down failed"
+[ "$(count curl)" = 1 ] || fail "normal connect: a refused request was retried"
+
+# The background request does not keep the gadget lock (fd 209): with the
+# lock held on 209, the request sees no fd 209.
+reset_boot
+curl() { bump curl; [ ! -e "/proc/$BASHPID/fd/209" ] || bump curl_fd209; return 0; }
+( exec 209> "$work/lock"; boot_clean_and_connect_locked boot ) || fail "boot under a held fd 209 failed"
+[ "$(count curl)" = 1 ] || fail "fd 209 check: expected one chime request"
+[ "$(count curl_fd209)" = 0 ] || fail "the background chime request inherited the gadget lock fd 209"
+curl() { bump curl; return "$curl_rc"; }
+
+# The boot sync only counts when its inventory was recorded: a failed
+# record leaves the connect to sync again.
+reset_boot
+record_cam_media_sync_success() { bump record; return 1; }
+boot_clean_and_connect_locked boot || fail "boot with a failed inventory record failed"
+[[ $logs != *'already synced by the boot clean'* ]] || fail "failed record: connect skipped its syncs"
+[ "$(count user_sync)" = 2 ] || fail "failed record: expected the connect to sync again (got $(count user_sync))"
+record_cam_media_sync_success() { bump record; }
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures failure(s)" >&2

@@ -25,6 +25,12 @@ cat > "$bin/mount" <<STUB
 #!/bin/sh
 echo "mount \$*" >> "$calls"
 STUB
+cat > "$bin/systemctl" <<STUB
+#!/bin/sh
+# is-enabled display-manager.service answers from a file the test writes.
+if [ "\$1" = is-enabled ]; then cat "$scratch/dm-state" 2>/dev/null || echo disabled; exit 0; fi
+echo "systemctl \$*" >> "$calls"
+STUB
 cat > "$bin/sync" <<'STUB'
 #!/bin/sh
 exit 0
@@ -81,6 +87,45 @@ apply_boot_services_off | grep -q 'next restart: keyboard-setup.service console-
 for u in keyboard-setup.service console-setup.service e2scrub_reap.service; do
     [ "$(readlink "$SENTRYUSB_SYSTEMD_DIR/$u")" = /dev/null ]
 done
+apply_boot_services_off | grep -q 'nothing to turn off'
+
+# 6. Desktop services and display probes, installed, with a display manager
+#    enabled (the alias exists, or systemctl says "alias" or "enabled"): all
+#    left alone.
+for u in udisks2.service accounts-daemon.service packagekit.service; do
+    : > "$scratch/units-b/$u"
+done
+: > "$scratch/units-a/rp1-test.service"
+: > "$scratch/units-a/glamor-test.service"
+ln -s /usr/lib/systemd/system/lightdm.service "$SENTRYUSB_SYSTEMD_DIR/display-manager.service"
+out=$(apply_boot_services_off)
+echo "$out" | grep -q 'nothing to turn off'
+echo "$out" | grep -q 'display manager is enabled; desktop services left on'
+rm "$SENTRYUSB_SYSTEMD_DIR/display-manager.service"
+for state in enabled alias; do
+    echo "$state" > "$scratch/dm-state"
+    apply_boot_services_off | grep -q 'nothing to turn off'
+done
+for u in udisks2.service accounts-daemon.service packagekit.service rp1-test.service glamor-test.service; do
+    [ ! -e "$SENTRYUSB_SYSTEMD_DIR/$u" ] && [ ! -L "$SENTRYUSB_SYSTEMD_DIR/$u" ]
+done
+
+# 7. No display manager: all masked, once; an existing path (someone's own
+#    unit) stays, and how to undo the display probes is logged.
+echo disabled > "$scratch/dm-state"
+printf '[Unit]\n' > "$SENTRYUSB_SYSTEMD_DIR/packagekit.service"
+printf '[Unit]\n' > "$SENTRYUSB_SYSTEMD_DIR/glamor-test.service"
+out=$(apply_boot_services_off)
+echo "$out" | grep -q 'next restart: udisks2.service accounts-daemon.service rp1-test.service$'
+echo "$out" | grep -q "undo the display probes: rm $SENTRYUSB_SYSTEMD_DIR/rp1-test.service"
+for u in udisks2.service accounts-daemon.service rp1-test.service; do
+    [ "$(readlink "$SENTRYUSB_SYSTEMD_DIR/$u")" = /dev/null ]
+done
+[ "$(cat "$SENTRYUSB_SYSTEMD_DIR/packagekit.service")" = '[Unit]' ]
+[ "$(cat "$SENTRYUSB_SYSTEMD_DIR/glamor-test.service")" = '[Unit]' ]
+rm "$SENTRYUSB_SYSTEMD_DIR/glamor-test.service"
+apply_boot_services_off | grep -q 'next restart: glamor-test.service$'
+[ "$(readlink "$SENTRYUSB_SYSTEMD_DIR/glamor-test.service")" = /dev/null ]
 apply_boot_services_off | grep -q 'nothing to turn off'
 
 echo "boot services off: ok"

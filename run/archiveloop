@@ -7,8 +7,19 @@ then
   return 1 # shouldn't use exit when sourced
 fi
 
+# Boot timing before the log exists (LOG_FILE is set below): raw uptime
+# lines, "NAME PID UPTIME", in a /run file that archiveloop_start copies
+# into the log and removes. Diagnostic only; never fails.
+BOOT_UPTIME_PROBES=${BOOT_UPTIME_PROBES:-/run/sentryusb-archiveloop-uptime}
+function boot_uptime_probe () {
+  local up
+  { read -r up _ < /proc/uptime && printf '%s %s %s\n' "$1" "$$" "$up" >> "$BOOT_UPTIME_PROBES"; } 2>/dev/null || true
+}
+boot_uptime_probe script_start
+
 # Unload the module that was loaded by cmdline.txt
 modprobe -r g_ether
+boot_uptime_probe g_ether_unloaded
 
 export LOG_FILE=/mutable/archiveloop.log
 
@@ -77,6 +88,32 @@ function boot_mark () {
   log "boot_phase=$1 uptime=$up"
 }
 
+# Copy the pre-log uptime probes (boot_uptime_probe) into the log once, while
+# the boot marks are active, then drop the file (always, so its lines never
+# turn up in a later start's log).
+function log_boot_uptime_probes () {
+  [ -e "$BOOT_UPTIME_PROBES" ] || return 0
+  local name pid up
+  if [ "${BOOT_MARKS_ACTIVE:-0}" = 1 ]
+  then
+    while read -r name pid up
+    do
+      log "boot_probe=$name pid=$pid uptime=$up"
+    done < "$BOOT_UPTIME_PROBES" 2>/dev/null || true
+  fi
+  rm -f "$BOOT_UPTIME_PROBES" 2>/dev/null || true
+}
+
+# One-line boot forensics: distinguishes a car power-cut from a PMIC
+# brownout or watchdog reset when reconstructing an incident later.
+# power_reset is a Pi 5 PMIC flag (all zeros = clean power-on); throttled
+# bit 0 = undervoltage since boot. Run in the background at archiveloop_start
+# (it forks od, tr, vcgencmd and cut), so it is logged even when the boot
+# connect hangs or fails, without holding up the car's drive.
+function log_boot_reason () {
+  log "Boot reason: power_reset=$(od -An -tx1 /proc/device-tree/chosen/power/power_reset 2>/dev/null | tr -d ' \n' || true) throttled=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2 || true)"
+}
+
 function log_errors_on_exit {
   log "archiveloop exited with code $1. Recent errors follow"
   # The unit is sentryusb-archive (see crates/setup install_archive_service);
@@ -89,8 +126,11 @@ function log_errors_on_exit {
 
 if [ "${FLOCKED:-}" != "$0" ]
 then
+  boot_uptime_probe flock_reexec
   if FLOCKED="$0" flock -en -E 99 "$0" "$0" "$@" || case "$?" in
   99) echo already running
+      # Its own probe lines (this pid) are not the running instance's.
+      sed -i "/^[^ ]* $$ /d" "$BOOT_UPTIME_PROBES" 2>/dev/null || true
       exit 99
       ;;
   *)  log_errors_on_exit $?
@@ -101,6 +141,7 @@ then
     log_errors_on_exit 0
   fi
 fi
+boot_uptime_probe flocked
 
 export CAM_MOUNT=/mnt/cam
 export MUSIC_MOUNT=/mnt/music
@@ -125,8 +166,11 @@ status_led_archive starting
 
 # read the setup variables and define other environment variables and functions
 source /root/bin/envsetup.sh
+boot_uptime_probe envsetup_sourced
 source /root/bin/archive-control.sh
+boot_uptime_probe archive_control_sourced
 source /root/bin/system-temperature.sh
+boot_uptime_probe system_temperature_sourced
 
 # Make sure awake_stop runs no matter how this script exits — set -e
 # is on (bash -eu above), so any unhandled error in archive_clips or
@@ -145,7 +189,7 @@ source /root/bin/system-temperature.sh
 # awake_start and awake_stop still kills the nudge loop instead of
 # leaving it nudging the car every 5 minutes for the rest of the trip.
 # It also ends the boot CPU boost if the service stops inside that window.
-trap 'status_led_archive fault; archive_cycle_end; clear_archive_status; { ! declare -F apply_cpu_governor > /dev/null || apply_cpu_governor; } || true; /root/bin/awake_stop || true' EXIT
+trap 'status_led_archive fault; archive_cycle_end; clear_archive_status; { ! declare -F apply_cpu_governor > /dev/null || apply_cpu_governor; } || true; rm -f "${WWW_MEDIA_HOLD:-/run/sentryusb-media-held}" 2>/dev/null || true; /root/bin/awake_stop || true' EXIT
 
 # Reason passed to awake_start so nudge log lines show what is keeping the car awake.
 export KEEP_AWAKE_REASON=Archive
@@ -196,15 +240,28 @@ function timestamp () {
 # Returns IMAGE_STILL_MOUNTED when the image may still be mounted by a
 # reclaim; callers must then neither mount it again nor present it.
 function fix_errors_in_image () {
-  local image="$1" status=0
+  local image="$1" status=0 loopback
   log "Running fsck on $image..."
   # Never check or touch an image an interrupted reclaim may still hold.
-  if ! release_exfat_reclaim_mount "Unmounting $EXFAT_RECLAIM_MOUNT left by an interrupted reclaim"
+  # (A parallel fix_errors_in_images releases it once, before its workers
+  # start, and sets FSCK_SKIP_RECLAIM_RELEASE: the cam worker's own reclaim
+  # mount must not be unmounted by another image's worker.)
+  if [ "${FSCK_SKIP_RECLAIM_RELEASE:-0}" != 1 ] &&
+     ! release_exfat_reclaim_mount "Unmounting $EXFAT_RECLAIM_MOUNT left by an interrupted reclaim"
   then
     log "ERROR: not checking $image while $EXFAT_RECLAIM_MOUNT is mounted"
     return "$IMAGE_STILL_MOUNTED"
   fi
-  if ! loopback=$(losetup_find_show -P "$image"); then
+  local attach_rc=0
+  if [ -n "${FSCK_ATTACH_LOCK:-}" ]
+  then
+    # Parallel workers attach one at a time (losetup -f picks a free
+    # device; only the fsck itself needs to run concurrently).
+    { flock 8 || true; loopback=$(losetup_find_show -P "$image") || attach_rc=$?; } 8> "$FSCK_ATTACH_LOCK"
+  else
+    loopback=$(losetup_find_show -P "$image") || attach_rc=$?
+  fi
+  if [ "$attach_rc" -ne 0 ]; then
     log "ERROR: losetup failed for $image"
     return 1
   fi
@@ -237,9 +294,30 @@ function fix_errors_in_image () {
   fi
   if ! losetup -d "$loopback"; then
     log "WARNING: failed to detach loopback $loopback for $image"
+  else
+    wait_for_loop_detach "$loopback" "$image"
   fi
   log "Finished fsck on $image."
   return "$status"
+}
+
+# Wait up to 1 s for a detached loop device to let go of its image (a udev
+# probe of the new partitions can briefly hold it), and log it if it does
+# not. Logging only: drive_images_attached decides what that means.
+SYS_BLOCK=${SYS_BLOCK:-/sys/block}
+function wait_for_loop_detach () {
+  local loop="$1" image="$2" tries=0 back
+  local file="$SYS_BLOCK/${loop#/dev/}/loop/backing_file"
+  while back=$(cat "$file" 2>/dev/null) && [[ "$back" == *"/${image##*/}" ]]
+  do
+    if (( tries >= 10 ))
+    then
+      log "loop ${loop#/dev/} still bound to $image"
+      return 0
+    fi
+    tries=$((tries + 1))
+    sleep 0.1
+  done
 }
 
 # -s/--rescue first appeared in exfatprogs 1.2.0. Checked once per process.
@@ -354,77 +432,85 @@ function archive_is_reachable () {
 }
 
 function sync_user_media_to_cam () {
-  local sync_ok=true
   if ! has_cam_disk
   then
     return
   fi
   log "Syncing user media to cam drive..."
 
-  # Wraps & LicensePlate live as folders on the cam drive (no dedicated partition).
   if ensure_mountpoint_is_mounted "$CAM_MOUNT"
   then
-    if [ -d "$CAM_WRAPS_PATH" ]
-    then
-      mkdir -p "$CAM_MOUNT/Wraps"
-      if rsync -a --delete "$CAM_WRAPS_PATH/" "$CAM_MOUNT/Wraps/" >> "$LOG_FILE" 2>&1
-      then
-        # Forward-sync propagated deletions to disk; tombstones no longer needed.
-        rm -rf "$CAM_WRAPS_DELETED_PATH" 2>/dev/null || true
-      else
-        log "Failed to sync Wraps to cam drive"
-        sync_ok=false
-      fi
-    fi
-    # LicensePlate has no deletion tombstones; an empty host directory is not
-    # authoritative because reverse sync may still restore media from cam.
-    if [ -d "$CAM_LICENSE_PLATE_PATH" ] && [ -n "$(ls -A "$CAM_LICENSE_PLATE_PATH" 2>/dev/null)" ]
-    then
-      mkdir -p "$CAM_MOUNT/LicensePlate"
-      if ! rsync -a --delete "$CAM_LICENSE_PLATE_PATH/" "$CAM_MOUNT/LicensePlate/" >> "$LOG_FILE" 2>&1
-      then
-        log "Failed to sync LicensePlate to cam drive"
-        sync_ok=false
-      fi
-    fi
-    # Sync custom chime targets to the root of the cam drive so Tesla reads
-    # them via USB. The staged files include the user's applied volume gain.
-    _active_chime_name=""
-    if [ -f "/mutable/LockChime/.active_name" ]; then
-      _active_chime_name=$(tr -d '\n\r' < "/mutable/LockChime/.active_name")
-    fi
-    if [ -n "$_active_chime_name" ] && [ -f "/mutable/LockChime.wav" ]
-    then
-      if cp -f "/mutable/LockChime.wav" "$CAM_MOUNT/LockChime.wav"; then
-        log "Synced LockChime.wav ($_active_chime_name) to cam drive"
-      else
-        log "Failed to sync LockChime.wav to cam drive"
-      fi
-    else
-      # No active lock chime — remove from cam drive if present
-      rm -f "$CAM_MOUNT/LockChime.wav" 2>/dev/null || true
-    fi
-
-    _ass_chime_name=""
-    if [ -f "/mutable/LockChime/.ass_active_name" ]; then
-      _ass_chime_name=$(tr -d '\n\r' < "/mutable/LockChime/.ass_active_name")
-    fi
-    if [ -n "$_ass_chime_name" ] && [ -f "/mutable/ASSChime.wav" ]
-    then
-      if cp -f "/mutable/ASSChime.wav" "$CAM_MOUNT/ASSChime.wav"; then
-        log "Synced ASSChime.wav ($_ass_chime_name) to cam drive"
-      else
-        log "Failed to sync ASSChime.wav to cam drive"
-      fi
-    else
-      # No active Summon completion chime — remove it from the cam drive.
-      rm -f "$CAM_MOUNT/ASSChime.wav" 2>/dev/null || true
-    fi
+    local rc=0
+    sync_user_media_to_cam_mounted || rc=$?
     unmount_mount_point "$CAM_MOUNT"
     log "Done syncing user media."
+    return "$rc"
   else
     log "Could not mount cam drive to sync user media."
     return 1
+  fi
+}
+
+# The body of sync_user_media_to_cam, for a mounted $CAM_MOUNT (left
+# mounted). Fails when a Wraps or LicensePlate copy failed.
+function sync_user_media_to_cam_mounted () {
+  local sync_ok=true
+  # Wraps & LicensePlate live as folders on the cam drive (no dedicated partition).
+  if [ -d "$CAM_WRAPS_PATH" ]
+  then
+    mkdir -p "$CAM_MOUNT/Wraps"
+    if rsync -a --delete "$CAM_WRAPS_PATH/" "$CAM_MOUNT/Wraps/" >> "$LOG_FILE" 2>&1
+    then
+      # Forward-sync propagated deletions to disk; tombstones no longer needed.
+      rm -rf "$CAM_WRAPS_DELETED_PATH" 2>/dev/null || true
+    else
+      log "Failed to sync Wraps to cam drive"
+      sync_ok=false
+    fi
+  fi
+  # LicensePlate has no deletion tombstones; an empty host directory is not
+  # authoritative because reverse sync may still restore media from cam.
+  if [ -d "$CAM_LICENSE_PLATE_PATH" ] && [ -n "$(ls -A "$CAM_LICENSE_PLATE_PATH" 2>/dev/null)" ]
+  then
+    mkdir -p "$CAM_MOUNT/LicensePlate"
+    if ! rsync -a --delete "$CAM_LICENSE_PLATE_PATH/" "$CAM_MOUNT/LicensePlate/" >> "$LOG_FILE" 2>&1
+    then
+      log "Failed to sync LicensePlate to cam drive"
+      sync_ok=false
+    fi
+  fi
+  # Sync custom chime targets to the root of the cam drive so Tesla reads
+  # them via USB. The staged files include the user's applied volume gain.
+  _active_chime_name=""
+  if [ -f "/mutable/LockChime/.active_name" ]; then
+    _active_chime_name=$(tr -d '\n\r' < "/mutable/LockChime/.active_name")
+  fi
+  if [ -n "$_active_chime_name" ] && [ -f "/mutable/LockChime.wav" ]
+  then
+    if cp -f "/mutable/LockChime.wav" "$CAM_MOUNT/LockChime.wav"; then
+      log "Synced LockChime.wav ($_active_chime_name) to cam drive"
+    else
+      log "Failed to sync LockChime.wav to cam drive"
+    fi
+  else
+    # No active lock chime — remove from cam drive if present
+    rm -f "$CAM_MOUNT/LockChime.wav" 2>/dev/null || true
+  fi
+
+  _ass_chime_name=""
+  if [ -f "/mutable/LockChime/.ass_active_name" ]; then
+    _ass_chime_name=$(tr -d '\n\r' < "/mutable/LockChime/.ass_active_name")
+  fi
+  if [ -n "$_ass_chime_name" ] && [ -f "/mutable/ASSChime.wav" ]
+  then
+    if cp -f "/mutable/ASSChime.wav" "$CAM_MOUNT/ASSChime.wav"; then
+      log "Synced ASSChime.wav ($_ass_chime_name) to cam drive"
+    else
+      log "Failed to sync ASSChime.wav to cam drive"
+    fi
+  else
+    # No active Summon completion chime — remove it from the cam drive.
+    rm -f "$CAM_MOUNT/ASSChime.wav" 2>/dev/null || true
   fi
   [ "$sync_ok" = true ]
 }
@@ -438,28 +524,7 @@ function sync_disk_media_to_host () {
   then
     if ensure_mountpoint_is_mounted "$CAM_MOUNT"
     then
-      if [ -d "$CAM_MOUNT/Wraps" ] && [ -n "$(ls -A "$CAM_MOUNT/Wraps" 2>/dev/null)" ]
-      then
-        mkdir -p /mutable/Wraps
-        # Build exclude list from tombstones to prevent resurrection of deleted wraps
-        _wraps_exclude_file=$(mktemp)
-        if [ -d /mutable/.wraps_deleted ]; then
-          for _tombstone in /mutable/.wraps_deleted/*; do
-            [ -e "$_tombstone" ] && basename "$_tombstone" >> "$_wraps_exclude_file"
-          done
-        fi
-        rsync -a --ignore-existing --exclude-from="$_wraps_exclude_file" "$CAM_MOUNT/Wraps/" "/mutable/Wraps/" >> "$LOG_FILE" 2>&1 \
-          || log "Failed to reverse-sync Wraps from cam drive"
-        rm -f "$_wraps_exclude_file"
-        log "Reverse-synced Wraps from cam drive to /mutable/Wraps."
-      fi
-      if [ -d "$CAM_MOUNT/LicensePlate" ] && [ -n "$(ls -A "$CAM_MOUNT/LicensePlate" 2>/dev/null)" ]
-      then
-        mkdir -p /mutable/LicensePlate
-        rsync -a --ignore-existing "$CAM_MOUNT/LicensePlate/" "/mutable/LicensePlate/" >> "$LOG_FILE" 2>&1 \
-          || log "Failed to reverse-sync LicensePlate from cam drive"
-        log "Reverse-synced LicensePlate from cam drive."
-      fi
+      sync_disk_media_to_host_mounted
       unmount_mount_point "$CAM_MOUNT"
     fi
   fi
@@ -467,6 +532,34 @@ function sync_disk_media_to_host () {
   clear_stale_media_opts_caches /backingfiles
 
   log "Done reverse-syncing disk media to host paths."
+}
+
+# The body of sync_disk_media_to_host, for a mounted $CAM_MOUNT (left
+# mounted). Copy failures are logged, as before; it never fails.
+function sync_disk_media_to_host_mounted () {
+  if [ -d "$CAM_MOUNT/Wraps" ] && [ -n "$(ls -A "$CAM_MOUNT/Wraps" 2>/dev/null)" ]
+  then
+    mkdir -p /mutable/Wraps
+    # Build exclude list from tombstones to prevent resurrection of deleted wraps
+    _wraps_exclude_file=$(mktemp)
+    if [ -d /mutable/.wraps_deleted ]; then
+      for _tombstone in /mutable/.wraps_deleted/*; do
+        [ -e "$_tombstone" ] && basename "$_tombstone" >> "$_wraps_exclude_file"
+      done
+    fi
+    rsync -a --ignore-existing --exclude-from="$_wraps_exclude_file" "$CAM_MOUNT/Wraps/" "/mutable/Wraps/" >> "$LOG_FILE" 2>&1 \
+      || log "Failed to reverse-sync Wraps from cam drive"
+    rm -f "$_wraps_exclude_file"
+    log "Reverse-synced Wraps from cam drive to /mutable/Wraps."
+  fi
+  if [ -d "$CAM_MOUNT/LicensePlate" ] && [ -n "$(ls -A "$CAM_MOUNT/LicensePlate" 2>/dev/null)" ]
+  then
+    mkdir -p /mutable/LicensePlate
+    rsync -a --ignore-existing "$CAM_MOUNT/LicensePlate/" "/mutable/LicensePlate/" >> "$LOG_FILE" 2>&1 \
+      || log "Failed to reverse-sync LicensePlate from cam drive"
+    log "Reverse-synced LicensePlate from cam drive."
+  fi
+  return 0
 }
 
 # Clear stale autofs mount-option cache files for media disks.
@@ -506,6 +599,102 @@ function clear_stale_media_opts_caches () {
 # cam_disk.bin mounted for a sync (two writers on one block device —
 # filesystem corruption, car stops recording).
 GADGET_CYCLE_LOCK=/tmp/sentryusb_gadget_cycle.lock
+# The configfs gadget disable_gadget.sh removes ("already released" when
+# it is absent).
+USB_GADGET_DIR=${USB_GADGET_DIR:-/sys/kernel/config/usb_gadget/sentryusb}
+# autofs (auto.www) mounts the media images here, read-write, for the web UI.
+WWW_MEDIA_FS=${WWW_MEDIA_FS:-/var/www/html/fs}
+PROC_MOUNTS=${PROC_MOUNTS:-/proc/self/mounts}
+
+# True when $1 is a mount point (not counting an autofs trigger). Reads the
+# mount table instead of stat-ing the path: a lookup under the autofs
+# directory would itself mount the image.
+function path_is_mounted () {
+  local src target fstype _rest
+  while read -r src target fstype _rest
+  do
+    [ "$target" = "$1" ] && [ "$fstype" != autofs ] && return 0
+  done < "$PROC_MOUNTS"
+  return 1
+}
+
+# While this file exists auto.www refuses to mount a media image (the web
+# UI's lookup fails, as for a missing image), so none can be mounted again
+# between its release and the check, or the bind. Created by
+# release_www_media_mounts; removed when the gadget lock is let go
+# (with_gadget_lock), at startup and on exit. /run: never survives a reboot.
+# Must match run/auto.www.
+WWW_MEDIA_HOLD=${WWW_MEDIA_HOLD:-/run/sentryusb-media-held}
+# Attempts at unmounting a busy web UI media mount, 1 s apart.
+WWW_MEDIA_UMOUNT_TRIES=${WWW_MEDIA_UMOUNT_TRIES:-5}
+
+function www_media_hold () {
+  [ ! -e "$WWW_MEDIA_HOLD" ] || return 0
+  : > "$WWW_MEDIA_HOLD" 2>/dev/null ||
+    log "WARNING: could not create $WWW_MEDIA_HOLD; the web UI can mount media images during the check"
+}
+
+function www_media_unhold () {
+  rm -f "$WWW_MEDIA_HOLD" 2>/dev/null || true
+}
+
+# True when any web UI media mount (Music, LightShow, Boombox) is present.
+function www_media_mounted () {
+  local d
+  for d in Music LightShow Boombox
+  do
+    path_is_mounted "$WWW_MEDIA_FS/$d" && return 0
+  done
+  return 1
+}
+
+# Logs what holds a busy mount point (fuser, when installed).
+function log_mount_holders () {
+  if command -v fuser > /dev/null
+  then
+    fuser -vm "$1" >> "$LOG_FILE" 2>&1 || true
+  fi
+}
+
+# Unmount the media images autofs mounted for the web UI (Music, LightShow,
+# Boombox), so no image is checked or presented while the Pi has it
+# mounted read-write; from the first call on, auto.www is held off
+# (WWW_MEDIA_HOLD). Never lazily: a busy mount is retried
+# WWW_MEDIA_UMOUNT_TRIES times, 1 s apart, logging its holders, and then
+# fails; the caller then neither checks nor presents the drives (its retry
+# path takes over). Sets WWW_MEDIA_RELEASED=1 when it unmounted anything:
+# an image mounted since an earlier check must be checked again.
+function release_www_media_mounts () {
+  local d mnt n
+  WWW_MEDIA_RELEASED=0
+  www_media_hold
+  for d in Music LightShow Boombox
+  do
+    mnt="$WWW_MEDIA_FS/$d"
+    n=0
+    while path_is_mounted "$mnt"
+    do
+      n=$((n + 1))
+      if [ "$n" -gt "$WWW_MEDIA_UMOUNT_TRIES" ]
+      then
+        log "ERROR: $mnt is busy; not checking or presenting the drives"
+        return 1
+      fi
+      [ "$n" != 1 ] || log "Unmounting $mnt (web UI media mount) before checking the drives"
+      if umount -- "$mnt" >> "$LOG_FILE" 2>&1
+      then
+        WWW_MEDIA_RELEASED=1
+      else
+        if [ "$n" = 1 ]
+        then
+          log "$mnt is busy; retrying for up to $((WWW_MEDIA_UMOUNT_TRIES - 1)) s. Held by:"
+          log_mount_holders "$mnt"
+        fi
+        [ "$n" -ge "$WWW_MEDIA_UMOUNT_TRIES" ] || sleep 1
+      fi
+    done
+  done
+}
 # Shared with snapshot creation/release while changing the snapshot link farm.
 SNAPSHOT_LOCK_DIR=/backingfiles/snapshots
 # Contains a digest of host media inventory after a successful full connect.
@@ -539,6 +728,10 @@ function with_gadget_lock () {
     return
   fi
   (
+    # The web UI may mount media images again once the lock is let go
+    # (however this subshell ends): the images were presented by then, or
+    # are released and checked again before they are.
+    trap www_media_unhold EXIT
     flock 209
     GADGET_LOCK_HELD=1
     "$@"
@@ -549,13 +742,15 @@ function connect_usb_drives_to_host() {
   with_gadget_lock connect_usb_drives_to_host_locked
 }
 
-# Rebuild one missing or empty snapshot TOC per boot, while the drive is
-# still disconnected from the car, so the scan can't compete with its USB
-# I/O. The Pi loses power whenever the car sleeps, and a cut soon after a
-# snapshot can leave its image intact but its TOC missing or zero bytes.
-# Cleanup re-points clips using TOCs only, so such a snapshot's footage
-# would become unreachable once the car's own copy rotates away. Newest
-# first, one per boot, with short caps so the car isn't kept waiting.
+# Rebuild one missing or empty snapshot TOC per boot, after the boot
+# snapshot, outside the gadget lock and at the lowest best-effort I/O
+# priority (recover_snapshot_toc_at_low_priority): it only reads a snapshot
+# image, so neither the car nor the boot snapshot waits for it, and it
+# yields to the car's own writes. The Pi loses power whenever the car
+# sleeps, and a cut soon after a snapshot can leave its image intact but its
+# TOC missing or zero bytes. Cleanup re-points clips using TOCs only, so
+# such a snapshot's footage would become unreachable once the car's own copy
+# rotates away. Newest first, one per boot, with short caps.
 TOC_RECOVERY_DONE=/tmp/.sentryusb-toc-recovery-done
 function recover_one_snapshot_toc () {
   [ ! -e "$TOC_RECOVERY_DONE" ] || return 0
@@ -593,18 +788,17 @@ function recover_one_snapshot_toc () {
   log "snapshot TOC recovery: rebuilding the TOC for $name"
   local mnt ok=false status=0
   mnt=$(mktemp -d /tmp/toc-recover.XXXXXX)
-  # The car is waiting for its drive, so the scan (15 s) and its cleanup
-  # (4 s) each run under a hard deadline in a worker that holds no locks. A
-  # worker still running at its deadline is killed with everything it
-  # started and the drive is presented anyway: the scan only ever reads a
-  # snapshot image, never the car's live one.
+  # The scan (15 s) and its cleanup (4 s) each run under a hard deadline in
+  # a worker that holds no locks. A worker still running at its deadline is
+  # killed with everything it started: the scan only ever reads a snapshot
+  # image, never the car's live one.
   run_bounded 15 "$lockfd" scan_snapshot_image "$snapdir" "$mnt" || status=$?
   if [ "$status" = 0 ]
   then
     ok=true
   elif [ "$status" = 124 ]
   then
-    log "snapshot TOC recovery: $name took over 15 s; stopping it so the car gets its drive"
+    log "snapshot TOC recovery: $name took over 15 s; stopping it"
   fi
   if ! run_bounded 4 "$lockfd" release_scan_mount "$mnt"
   then
@@ -627,6 +821,16 @@ function recover_one_snapshot_toc () {
     log "snapshot TOC recovery: could not rebuild $name; will retry next boot"
   fi
   exec {lockfd}<&-
+}
+
+# recover_one_snapshot_toc in a subshell at the lowest best-effort I/O
+# priority (best-effort rather than idle: under constant Sentry writes the
+# idle class could starve it into its deadline every boot).
+function recover_snapshot_toc_at_low_priority () {
+  (
+    ionice -c2 -n7 -p "$BASHPID" > /dev/null 2>&1 || true
+    recover_one_snapshot_toc
+  ) || log "snapshot TOC recovery failed (exit $?)"
 }
 
 # Run "$@" in a subshell that holds neither the snapshot lock (fd $2) nor
@@ -711,6 +915,62 @@ function scan_snapshot_image () {
   return "$rc"
 }
 
+# The lock-chime pick, before the forward sync copies the chime: waits for
+# the boot's background request (LOCK_CHIME_PID) or sends one now. No
+# connection (curl 7) means the server was not listening yet when the
+# background request started: it is asked once more. Bounded (1 s to
+# connect, 10 s in all): the car is waiting and the gadget lock is held. On
+# any failure the previously active chime is synced. Never fails.
+function lock_chime_request () {
+  curl -sf --connect-timeout 1 --max-time 10 -X POST "http://127.0.0.1:${SENTRYUSB_PORT:-80}/api/lockchime/randomize-on-connect" > /dev/null 2>&1
+}
+
+function lock_chime_randomize () {
+  local rc=0
+  if [ -n "${LOCK_CHIME_PID:-}" ]
+  then
+    wait "$LOCK_CHIME_PID" || rc=$?
+    LOCK_CHIME_PID=""
+    if [ "$rc" = 7 ]
+    then
+      rc=0
+      lock_chime_request || rc=$?
+    fi
+  else
+    lock_chime_request || rc=$?
+  fi
+  case "$rc" in
+    0) ;;
+    # curl's own time limit. The server may still finish the pick later.
+    28) log "Lock chime randomize took over 10 s; syncing the current chime" ;;
+    *) log "Lock chime randomize failed (curl exit $rc); syncing the current chime" ;;
+  esac
+  return 0
+}
+
+# The drive was just handed to the car: when (uptime), for
+# wait_out_min_bound_time.
+GADGET_BOUND_STAMP=${GADGET_BOUND_STAMP:-/run/sentryusb-gadget-bound-uptime}
+# The car gets at least this long with a just-presented drive before an
+# archiveloop disconnect takes it back (a plug then an unplug within a
+# second confuses it). Only the disconnect waits; never the car.
+GADGET_MIN_BOUND_SECONDS=${GADGET_MIN_BOUND_SECONDS:-5}
+
+function record_gadget_bound () {
+  local up
+  { read -r up _ < /proc/uptime && echo "$up" > "$GADGET_BOUND_STAMP"; } 2>/dev/null || true
+}
+
+function wait_out_min_bound_time () {
+  local since now left
+  { read -r since < "$GADGET_BOUND_STAMP" && read -r now _ < /proc/uptime; } 2>/dev/null || return 0
+  left=$(awk -v s="$since" -v n="$now" -v m="$GADGET_MIN_BOUND_SECONDS" \
+    'BEGIN { w = m - (n - s); if (w > 0 && w <= m) printf "%.1f", w }')
+  [ -n "$left" ] || return 0
+  log "The car got its drive under ${GADGET_MIN_BOUND_SECONDS} s ago; waiting ${left} s before disconnecting"
+  sleep "$left"
+}
+
 function connect_usb_drives_to_host_locked() {
   status_led_archive working 2>/dev/null || true
   clear_archive_status
@@ -725,8 +985,32 @@ function connect_usb_drives_to_host_locked() {
   # mounting cam_disk.bin for the sync below would give the Pi and the car
   # simultaneous access to the same block device, corrupting the filesystem
   # and causing the Tesla to stop writing dashcam footage.
-  if /root/bin/disable_gadget.sh 2>/dev/null; then
-    log "Disabled stale USB gadget before sync"
+  # At boot the clean's disconnect, in this same lock hold, has already
+  # released the gadget: with no gadget directory there is nothing to do.
+  local gadget_released=false
+  if [ "${IMAGES_CHECKED_GADGET_DOWN:-0}" = 1 ] && [ ! -d "$USB_GADGET_DIR" ]
+  then
+    log "USB gadget already released"
+    gadget_released=true
+  elif /root/bin/disable_gadget.sh 2>/dev/null; then
+    log "USB gadget released (or not present)"
+    gadget_released=true
+  fi
+  if [ "$gadget_released" = true ]; then
+    # Never check or present an image the Pi itself still has mounted.
+    if ! release_www_media_mounts
+    then
+      IMAGES_CHECKED_GADGET_DOWN=0
+      BOOT_MEDIA_SYNCED=0
+      return 1
+    fi
+    # A media image the web UI mounted since the clean's check (one already
+    # under way when the hold began) was mounted after that check.
+    if [ "${WWW_MEDIA_RELEASED:-0}" = 1 ] && [ "${IMAGES_CHECKED_GADGET_DOWN:-0}" = 1 ]
+    then
+      log "a web UI media mount appeared after the first check; checking the images again"
+      IMAGES_CHECKED_GADGET_DOWN=0
+    fi
     # At boot the clean (run under the same lock hold) has already checked
     # every image with the gadget down, and unmounted the cam drive cleanly
     # since; anything else (a failed umount, an image still attached)
@@ -739,45 +1023,50 @@ function connect_usb_drives_to_host_locked() {
       boot_mark fsck2_start
       if ! fix_errors_in_images
       then
+        BOOT_MEDIA_SYNCED=0
         log "ERROR: a disk image may still be mounted; not presenting the drive"
         return 1
       fi
       boot_mark fsck2_done
     fi
   else
+    BOOT_MEDIA_SYNCED=0
     log "ERROR: could not release USB gadget; skipping disk maintenance and reconnect"
     return 1
   fi
-  sync_disk_media_to_host
-  # Randomize lock chime BEFORE sync_user_media_to_cam so the fresh random pick
-  # (recorded in /mutable/LockChime/.active_name) gets copied into the cam disk
-  # during the sync step.
-  local port="${SENTRYUSB_PORT:-80}"
-  # Bounded: the car is waiting for its drive and the gadget lock is held. On
-  # a timeout the previously active chime is synced, as when the server is down.
-  local chime_rc=0
-  curl -sf --connect-timeout 1 --max-time 10 -X POST "http://127.0.0.1:${port}/api/lockchime/randomize-on-connect" > /dev/null 2>&1 || chime_rc=$?
-  # 28 = curl's own time limit. The server may still finish the pick later.
-  [ "$chime_rc" != 28 ] || log "Lock chime randomize took over 10 s; syncing the current chime"
-  if sync_user_media_to_cam
+  if [ "${BOOT_MEDIA_SYNCED:-0}" = 1 ]
   then
-    record_cam_media_sync_success || log "ERROR: failed to record synced user-media inventory"
+    # The boot clean did both syncs (and the lock-chime pick) in its own
+    # single mount of the cam drive, unmounted cleanly since.
+    log "user media already synced by the boot clean"
   else
-    rm -f "$CAM_MEDIA_SYNC_STAMP"
-    log "ERROR: user-media sync failed; leaving inventory dirty for retry"
+    sync_disk_media_to_host
+    # Randomize lock chime BEFORE sync_user_media_to_cam so the fresh random pick
+    # (recorded in /mutable/LockChime/.active_name) gets copied into the cam disk
+    # during the sync step.
+    lock_chime_randomize
+    if sync_user_media_to_cam
+    then
+      record_cam_media_sync_success || log "ERROR: failed to record synced user-media inventory"
+    else
+      rm -f "$CAM_MEDIA_SYNC_STAMP"
+      log "ERROR: user-media sync failed; leaving inventory dirty for retry"
+    fi
   fi
-  # Pre-trigger autofs mounts for media directories while disk images
-  # are free (before the gadget takes over). This ensures the web UI
-  # can display Music/LightShow/Boombox files immediately after boot.
-  for d in Music LightShow Boombox
-  do
-    ls "/var/www/html/fs/$d" > /dev/null 2>&1 || true
-  done
+  BOOT_MEDIA_SYNCED=0
+  # The web UI's Music/LightShow/Boombox listings mount on demand (autofs);
+  # they are not pre-mounted here, so the drives are never presented while
+  # the Pi has them mounted from a boot-time listing.
   # Once the car has the drive again, the next period needs a new reclaim.
   rm -f "$EXFAT_RECLAIM_STAMP"
-  # First connect after boot only (its marker lives in /tmp).
-  recover_one_snapshot_toc || log "snapshot TOC recovery failed (exit $?)"
   IMAGES_CHECKED_GADGET_DOWN=0
+  # Last look before the bind: auto.www has been held off since the
+  # release, but a mount it had already begun then can land later.
+  if www_media_mounted
+  then
+    log "ERROR: a web UI media mount appeared before the bind; not presenting the drive"
+    return 1
+  fi
   boot_mark enable_gadget
   if /root/bin/enable_gadget.sh; then
     if ! usb_gadget_is_active; then
@@ -785,6 +1074,7 @@ function connect_usb_drives_to_host_locked() {
       return 1
     fi
     boot_mark gadget_bound
+    record_gadget_bound
   else
     local result=$?
     log "ERROR: enable_gadget.sh failed (exit $result); drive was not presented"
@@ -792,7 +1082,6 @@ function connect_usb_drives_to_host_locked() {
   fi
   log "Connected usb to host."
   status_led_archive ready 2>/dev/null || true
-  sleep 5
 }
 
 # Inventory digest of watched host media: relative path, type, size, mtime.
@@ -1552,8 +1841,9 @@ function unmount_mount_point () {
     log "Unmounted $mount_point."
   else
     # The image may still be live behind a lazy unmount: never skip the
-    # second boot fsck after this.
+    # second boot fsck after this, nor the connect's own media syncs.
     IMAGES_CHECKED_GADGET_DOWN=0
+    BOOT_MEDIA_SYNCED=0
     log "Failed to unmount $mount_point, trying lazy unmount."
     if umount -l "$mount_point" >> "$LOG_FILE" 2>&1
     then
@@ -1634,12 +1924,24 @@ function trim_free_space() {
   if found=$(findmnt -n --mountpoint "$mount_point")
   then
     loop=$(echo "$found" | awk '{print $2}')
-    image=$(losetup -l -n --output=BACK-FILE "$loop")
-    log "Trimming free space in $mount_point, which has $(filefrag "$image" | awk '{print $2}') extents"
+    # At boot the car is waiting: skip the two extent counts (filefrag
+    # walks the whole image's extent map), which are logging only.
+    if [ "${BOOT_SINGLE_CHECK:-0}" = 1 ]
+    then
+      log "Trimming free space in $mount_point"
+    else
+      image=$(losetup -l -n --output=BACK-FILE "$loop")
+      log "Trimming free space in $mount_point, which has $(filefrag "$image" | awk '{print $2}') extents"
+    fi
     if fstrim "$mount_point" >> "$LOG_FILE" 2>&1
     then
       [ "$mount_point" != "$CAM_MOUNT" ] || touch "$CAM_TRIM_STAMP" 2>/dev/null || true
-      log "Trim complete, image now has $(filefrag "$image" | awk '{print $2}') extents"
+      if [ "${BOOT_SINGLE_CHECK:-0}" = 1 ]
+      then
+        log "Trim complete"
+      else
+        log "Trim complete, image now has $(filefrag "$image" | awk '{print $2}') extents"
+      fi
     else
       log "Trimming free space in $mount_point failed."
     fi
@@ -1648,20 +1950,81 @@ function trim_free_space() {
   fi
 }
 
-# Returns IMAGE_STILL_MOUNTED, and stops, as soon as an image may still be
-# mounted by a reclaim. Other fsck problems are logged but not returned.
+# Per-check scratch directories (RAM-backed /tmp) for the parallel fsck's
+# per-image logs; leftovers from a killed run are removed at startup.
+FSCK_WORK_PREFIX=${FSCK_WORK_PREFIX:-/tmp/sentryusb-fsck.}
+
+# Returns IMAGE_STILL_MOUNTED when an image may still be mounted by a
+# reclaim. Other fsck problems are logged but not returned.
+#
+# The images are checked in parallel, each on its own loop device; their
+# output is appended to the log afterwards, one block per image in the
+# fixed order. The shared state is handled first, serially: the reclaim
+# mount is released once (workers then skip it, since the cam worker may
+# mount it for its own reclaim), and the fsck.exfat --rescue probe is
+# cached for the process. SENTRYUSB_SERIAL_FSCK=1 keeps the old one-by-one
+# loop (stops at the first still-mounted image), for diagnosis; boards with
+# less memory than FSCK_PARALLEL_MIN_MEM_KB (a Zero 2 W) use it too, so
+# four concurrent checks can't run them out of memory while the server
+# starts.
+FSCK_PARALLEL_MIN_MEM_KB=${FSCK_PARALLEL_MIN_MEM_KB:-786432}
+PROC_MEMINFO=${PROC_MEMINFO:-/proc/meminfo}
+function fsck_parallel_fits_memory () {
+  local kb
+  kb=$(awk '/^MemTotal:/ { print $2; exit }' "$PROC_MEMINFO" 2>/dev/null) || return 1
+  [[ "$kb" =~ ^[0-9]+$ ]] && [ "$kb" -ge "$FSCK_PARALLEL_MIN_MEM_KB" ]
+}
+
 function fix_errors_in_images () {
-  local rc
+  local rc i img fsck_dir
+  local -a images=() pids=()
   for i in cam music boombox lightshow wraps
   do
     img="/backingfiles/${i}_disk.bin"
-    if [ -e "$img" ]
-    then
-      rc=0
-      fix_errors_in_image "$img" || rc=$?
-      [ "$rc" -ne "$IMAGE_STILL_MOUNTED" ] || return "$IMAGE_STILL_MOUNTED"
-    fi
+    [ ! -e "$img" ] || images+=("$i")
   done
+  [ "${#images[@]}" -gt 0 ] || return 0
+  if [ "${SENTRYUSB_SERIAL_FSCK:-0}" = 1 ] || [ "${#images[@]}" -eq 1 ] ||
+     ! fsck_parallel_fits_memory ||
+     ! fsck_dir=$(mktemp -d "${FSCK_WORK_PREFIX}XXXXXX" 2>/dev/null)
+  then
+    for i in "${images[@]}"
+    do
+      rc=0
+      fix_errors_in_image "/backingfiles/${i}_disk.bin" || rc=$?
+      [ "$rc" -ne "$IMAGE_STILL_MOUNTED" ] || return "$IMAGE_STILL_MOUNTED"
+    done
+    return 0
+  fi
+  if ! release_exfat_reclaim_mount "Unmounting $EXFAT_RECLAIM_MOUNT left by an interrupted reclaim"
+  then
+    log "ERROR: not checking the disk images while $EXFAT_RECLAIM_MOUNT is mounted"
+    rm -rf "$fsck_dir"
+    return "$IMAGE_STILL_MOUNTED"
+  fi
+  exfat_fsck_supports_rescue || true
+  for i in "${images[@]}"
+  do
+    (
+      LOG_FILE="$fsck_dir/$i.log"
+      FSCK_SKIP_RECLAIM_RELEASE=1
+      FSCK_ATTACH_LOCK="$fsck_dir/attach.lock"
+      rc=0
+      fix_errors_in_image "/backingfiles/${i}_disk.bin" || rc=$?
+      exit "$rc"
+    ) &
+    pids+=("$!")
+  done
+  local status=0 n
+  for n in "${!images[@]}"
+  do
+    rc=0
+    wait "${pids[$n]}" || rc=$?
+    cat "$fsck_dir/${images[$n]}.log" >> "$LOG_FILE" 2>/dev/null || true
+    [ "$rc" -ne "$IMAGE_STILL_MOUNTED" ] || status=$IMAGE_STILL_MOUNTED
+  done
+  rm -rf "$fsck_dir"
+  return "$status"
 }
 
 function disconnect_usb_drives_from_host () {
@@ -1672,8 +2035,25 @@ function disconnect_usb_drives_from_host_locked () {
   status_led_archive working 2>/dev/null || true
   log "Disconnecting usb from host..."
   IMAGES_CHECKED_GADGET_DOWN=0
+  # Never check an image the Pi itself still has mounted (web UI media).
+  # Released while the car still has its drives: a busy one (the web UI
+  # streaming or uploading a media file) leaves the drives with the car and
+  # fails this disconnect, to be retried, instead of leaving the car with
+  # no drive at all.
+  if ! release_www_media_mounts
+  then
+    log "ERROR: a web UI media mount is busy; leaving the drives with the car"
+    return 1
+  fi
+  wait_out_min_bound_time
   if /root/bin/disable_gadget.sh
   then
+    # Again with the gadget down: catches a mount auto.www had already
+    # begun when the hold started.
+    if ! release_www_media_mounts
+    then
+      return 1
+    fi
     boot_mark fsck1_start
     if ! fix_errors_in_images
     then
@@ -1694,12 +2074,53 @@ function disconnect_usb_drives_from_host_locked () {
   log "Disconnected usb from host."
 }
 
+# How long drive_images_attached waits for loop devices that are still
+# detaching (e.g. a udev probe still holding a just-detached loop), in
+# tenths of a second.
+DRIVE_IMAGES_DETACH_WAIT_TENTHS=${DRIVE_IMAGES_DETACH_WAIT_TENTHS:-15}
+
 # True when any drive image is attached to a loop device (mounted, lazily
 # unmounted, or a loop left behind), or when that can't be determined.
+# A loop that goes away within DRIVE_IMAGES_DETACH_WAIT_TENTHS counts as
+# detached; one still there at the deadline is logged with its holders.
 function drive_images_attached () {
-  local list
-  list=$(losetup -l -n -O BACK-FILE 2>/dev/null) || return 0
-  [[ "$list" == *_disk.bin* ]]
+  local list tries=0
+  while true
+  do
+    list=$(losetup -l -n -O BACK-FILE 2>/dev/null) || return 0
+    [[ "$list" == *_disk.bin* ]] || return 1
+    (( tries < DRIVE_IMAGES_DETACH_WAIT_TENTHS )) || break
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  log_attached_drive_images
+  return 0
+}
+
+# Diagnostic for drive_images_attached: which loop still holds an image,
+# and what holds the loop (a mount of it, or a web UI media mount in use).
+function log_attached_drive_images () {
+  local name back autoclear p
+  log "WARNING: a disk image is still attached to a loop device after $((DRIVE_IMAGES_DETACH_WAIT_TENTHS / 10)).$((DRIVE_IMAGES_DETACH_WAIT_TENTHS % 10)) s; checking the images again"
+  while read -r name back autoclear
+  do
+    [[ "$back" == *_disk.bin* ]] || continue
+    log "attached: $name -> $back autoclear=${autoclear:-?}"
+    for p in "$name" "$name"p*
+    do
+      [ -b "$p" ] || continue
+      findmnt -rn -S "$p" >> "$LOG_FILE" 2>&1 || true
+    done
+  done < <(losetup -l -n -O NAME,BACK-FILE,AUTOCLEAR 2>/dev/null || true)
+  for p in Music LightShow Boombox
+  do
+    path_is_mounted "$WWW_MEDIA_FS/$p" || continue
+    log "web UI media mount still present: $WWW_MEDIA_FS/$p"
+    if command -v fuser > /dev/null
+    then
+      fuser -vm "$WWW_MEDIA_FS/$p" >> "$LOG_FILE" 2>&1 || true
+    fi
+  done
 }
 
 # Boot: clean the cam drive and present the drives in one gadget-lock hold,
@@ -1709,7 +2130,14 @@ function drive_images_attached () {
 function boot_clean_and_connect_locked () {
   BOOT_SINGLE_CHECK=1
   IMAGES_CHECKED_GADGET_DOWN=0
+  BOOT_MEDIA_SYNCED=0
   boot_mark boot_clean_start
+  # The lock-chime pick (a local API call) runs while the clean checks the
+  # images; boot_sync_media_mounted (or the connect) waits for it before
+  # copying the chime. Without the gadget lock's fd: a connect that fails
+  # before it waits must not leave the lock held by this request.
+  lock_chime_request 209>&- &
+  LOCK_CHIME_PID=$!
   clean_cam_mount "$1" || log "ERROR: boot cam cleanup ($1) failed"
   boot_mark boot_clean_done
   BOOT_SINGLE_CHECK=0
@@ -4200,6 +4628,33 @@ function clean_empty_cam_directories {
   archive_run_command find "${roots[@]}" -mindepth 1 -type d -empty -delete
 }
 
+# Boot only, from clean_cam_mount with $CAM_MOUNT mounted: what the connect
+# would otherwise do in two more mount cycles. Reverse-sync, wait for the
+# lock-chime pick started at boot_clean_start, then forward-sync and record
+# the inventory. Sets BOOT_MEDIA_SYNCED=1 only when all of it succeeded;
+# otherwise the connect runs its own full sync path.
+function boot_sync_media_mounted () {
+  BOOT_MEDIA_SYNCED=0
+  log "Reverse-syncing disk media to host paths..."
+  sync_disk_media_to_host_mounted
+  log "Done reverse-syncing disk media to host paths."
+  lock_chime_randomize
+  log "Syncing user media to cam drive..."
+  if ! sync_user_media_to_cam_mounted
+  then
+    rm -f "$CAM_MEDIA_SYNC_STAMP"
+    log "boot user-media sync incomplete; the connect syncs again"
+    return 0
+  fi
+  log "Done syncing user media."
+  if ! record_cam_media_sync_success
+  then
+    log "ERROR: failed to record synced user-media inventory"
+    return 0
+  fi
+  BOOT_MEDIA_SYNCED=1
+}
+
 function clean_cam_mount {
   archive_cancel_requested && return 0
   if [ -e "${CAM_CLEANUP_DEFERRED:-/mutable/sentryusb_cam_cleanup_deferred}" ]; then
@@ -4270,6 +4725,13 @@ function clean_cam_mount {
   # delete directories that are now empty
   clean_empty_cam_directories || { ARCHIVE_ALL_STAGES_OK=0; [ -z "${ARCHIVE_STAGE_FAILURE_FILE:-}" ] || touch "$ARCHIVE_STAGE_FAILURE_FILE"; }
 
+  # Boot: the connect's two media syncs, in this same mount (the gadget is
+  # down and the lock held until the bind).
+  if [ "${BOOT_SINGLE_CHECK:-0}" = 1 ] && ! archive_cancel_requested
+  then
+    boot_sync_media_mounted
+  fi
+
   # Trim the camera archive to reduce the number of blocks in the snapshot.
   # At boot only once a day (the car is waiting for its drive); trimming
   # never affects data, and archive cycles still trim every time.
@@ -4284,6 +4746,11 @@ function clean_cam_mount {
   fi
 
   unmount_cam_file
+  # Still set only if that unmount was clean (a lazy one clears it).
+  if [ "${BOOT_MEDIA_SYNCED:-0}" = 1 ]
+  then
+    clear_stale_media_opts_caches /backingfiles
+  fi
 
   log "done cleaning cam mount"
   if [ "$mode" = "freespace" ] && ! archive_cancel_requested
@@ -7364,14 +7831,11 @@ echo "==============================================" >> "$LOG_FILE"
 # Before the first log line, so the log, snapshots and status file aren't
 # dated weeks in the past on a boot without network time.
 restore_clock_from_checkpoint || true
+boot_uptime_probe clock_restored
 log "Starting archiveloop at $(awk '{print $1}' /proc/uptime) seconds uptime..."
 boot_mark archiveloop_start
-
-# One-line boot forensics: distinguishes a car power-cut from a PMIC
-# brownout or watchdog reset when reconstructing an incident later.
-# power_reset is a Pi 5 PMIC flag (all zeros = clean power-on); throttled
-# bit 0 = undervoltage since boot.
-log "Boot reason: power_reset=$(od -An -tx1 /proc/device-tree/chosen/power/power_reset 2>/dev/null | tr -d ' \n' || true) throttled=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2 || true)"
+log_boot_uptime_probes
+log_boot_reason &
 
 set_sys_param /proc/sys/vm/dirty_background_bytes DIRTY_BACKGROUND_BYTES 65536
 set_sys_param /proc/sys/vm/dirty_ratio DIRTY_RATIO 80
@@ -7427,6 +7891,10 @@ function camdiskworkers {
 # it is gone.
 # The car may have had the drive since any earlier reclaim.
 rm -f "$EXFAT_RECLAIM_STAMP"
+# Per-image fsck logs left by a run killed mid-check, and a media hold
+# (auto.www off) left by a run killed while holding the gadget lock.
+rm -rf "$FSCK_WORK_PREFIX"* 2>/dev/null || true
+www_media_unhold
 release_exfat_reclaim_mount "Unmounting $EXFAT_RECLAIM_MOUNT left by an interrupted reclaim" ||
   log "ERROR: disk images stay unpresented until $EXFAT_RECLAIM_MOUNT is released"
 
@@ -7492,13 +7960,16 @@ else
   if has_cam_disk
   then
     # Snapshot immediately — no waitforidle. In sentry mode the car never
-    # idles for the 5s gap, so waitforidle would burn its full 90s cap on
-    # every boot AND widen the window in which the car can rotate away
-    # clips before this snapshot captures them. A mid-write copy is fine:
-    # make_snapshot fscks the copy (default mode), and a partial in-flight
-    # clip was always possible across the power-loss boundary anyway.
+    # pauses its writes long enough for waitforidle's idle interval, so it
+    # would burn its full 90s cap on every boot AND widen the window in
+    # which the car can rotate away clips before this snapshot captures
+    # them. A mid-write copy is fine: make_snapshot fscks the copy (default
+    # mode), and a partial in-flight clip was always possible across the
+    # power-loss boundary anyway.
     /root/bin/make_snapshot.sh || log "ERROR: boot make_snapshot.sh failed (exit $?)"
     save_clock_checkpoint || true
+    # Once per boot (its marker lives in /tmp); after the boot snapshot.
+    recover_snapshot_toc_at_low_priority
   fi
 fi
 

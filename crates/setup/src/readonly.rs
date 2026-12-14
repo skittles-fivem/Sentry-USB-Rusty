@@ -105,12 +105,15 @@ pub async fn make_readonly(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
     }
 
     // ---- tune2fs: how often each partition gets a full check at boot ----
-    // The data partition gates the web server and the archive loop, and a
-    // full check of it took about five seconds of every start. Its journal
-    // is replayed on every start regardless; the full check runs every
-    // tenth.
+    // Each full check took about five seconds, and the archive loop (so the
+    // car's drive) waits for both partitions. ext4 replays its journal at
+    // every mount, read-only included, and the boot check still runs in full
+    // after an unclean unmount or with the error flag set. The system drive
+    // is read-only apart from updates and settings saves, so it relies on
+    // that alone: no mount-count or time trigger (there is no real-time
+    // clock). The data partition gets a full check every tenth start.
     if let Some(root_dev) = &env.root_partition {
-        if let Err(e) = sentryusb_shell::run("tune2fs", &["-c", "1", root_dev]).await {
+        if let Err(e) = sentryusb_shell::run("tune2fs", &root_check_args(root_dev)).await {
             info!("tune2fs failed for rootfs ({}): {}", root_dev, e);
         }
     }
@@ -532,6 +535,13 @@ fn remove_unused_swap_file_in(swap_file: &Path, proc_swaps: &Path, sys_block: &P
 /// uses the same number.
 pub const MUTABLE_FULL_CHECK_EVERY: &str = "10";
 
+/// tune2fs arguments that turn off the mount-count and time triggers for the
+/// system drive's full check. The after-update patch
+/// apply_root_check_interval does the same on installed Pis.
+fn root_check_args(root_dev: &str) -> [&str; 5] {
+    ["-c", "-1", "-i", "0", root_dev]
+}
+
 /// Stock services that only cost boot time on a Sentry USB: registering
 /// extra program formats, a bootloader firmware check that also installs
 /// whatever is waiting, the local keyboard layout and console font (the HDMI
@@ -544,6 +554,21 @@ const UNUSED_BOOT_SERVICES: &[&str] = &[
     "keyboard-setup.service",
     "console-setup.service",
     "e2scrub_reap.service",
+];
+
+/// Desktop services, masked only when no display manager is enabled (no
+/// display-manager.service alias in the systemd folder): udisks2 (disk
+/// automounting; it also probes every loop device the archive loop
+/// attaches), accounts-daemon (login-screen user list), packagekit (software
+/// updates) and the display probes rp1-test and glamor-test (X
+/// configuration). The same list as the display branch of
+/// apply_boot_services_off.
+const DESKTOP_DISPLAY_SERVICES: &[&str] = &[
+    "udisks2.service",
+    "accounts-daemon.service",
+    "packagekit.service",
+    "rp1-test.service",
+    "glamor-test.service",
 ];
 
 /// Turns off the stock boot services a Sentry USB has no use for. Returns
@@ -564,7 +589,9 @@ fn disable_unused_boot_services_in(
     cloud_state: &Path,
 ) -> Vec<&'static str> {
     let mut turned_off = Vec::new();
-    for unit in UNUSED_BOOT_SERVICES {
+    let display_manager = systemd_dir.join("display-manager.service").symlink_metadata().is_ok();
+    let display_units: &[&'static str] = if display_manager { &[] } else { DESKTOP_DISPLAY_SERVICES };
+    for unit in UNUSED_BOOT_SERVICES.iter().chain(display_units) {
         let mask = systemd_dir.join(unit);
         // Anything already at that path (a mask, or someone's own unit) stays.
         if mask.symlink_metadata().is_ok() || !unit_dirs.iter().any(|dir| dir.join(unit).exists()) {
@@ -1198,5 +1225,63 @@ mod tests {
             .split_whitespace()
             .collect();
         assert_eq!(listed, UNUSED_BOOT_SERVICES);
+        let display = body.lines().find(|l| l.trim_start().starts_with("for display_unit in ")).unwrap();
+        let display: Vec<&str> = display
+            .trim()
+            .trim_start_matches("for display_unit in ")
+            .trim_end_matches("; do")
+            .split_whitespace()
+            .collect();
+        assert_eq!(display, DESKTOP_DISPLAY_SERVICES);
+    }
+
+    #[test]
+    fn desktop_services_are_masked_only_without_a_display_manager() {
+        let root = std::env::temp_dir().join(format!("sentryusb-desktop-services-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let systemd = root.join("etc-systemd");
+        let units = root.join("units");
+        let cloud = root.join("cloud");
+        std::fs::create_dir_all(&systemd).unwrap();
+        std::fs::create_dir_all(&units).unwrap();
+        let run = || disable_unused_boot_services_in(&systemd, &[&units], &cloud, &cloud);
+
+        // Not installed: nothing happens.
+        assert!(run().is_empty());
+
+        // With a display manager enabled every desktop service stays.
+        for unit in ["udisks2.service", "accounts-daemon.service", "packagekit.service", "rp1-test.service", "glamor-test.service"] {
+            std::fs::write(units.join(unit), "").unwrap();
+        }
+        std::os::unix::fs::symlink("/usr/lib/systemd/system/lightdm.service", systemd.join("display-manager.service")).unwrap();
+        assert!(run().is_empty());
+        for unit in DESKTOP_DISPLAY_SERVICES {
+            assert!(systemd.join(unit).symlink_metadata().is_err(), "{unit} masked on a desktop");
+        }
+
+        // No display manager: all are masked, once; packagekit, which has
+        // someone's own unit, stays.
+        std::fs::remove_file(systemd.join("display-manager.service")).unwrap();
+        std::fs::write(systemd.join("packagekit.service"), "[Unit]\n").unwrap();
+        assert_eq!(run(), vec!["udisks2.service", "accounts-daemon.service", "rp1-test.service", "glamor-test.service"]);
+        for unit in ["udisks2.service", "accounts-daemon.service", "rp1-test.service", "glamor-test.service"] {
+            assert_eq!(std::fs::read_link(systemd.join(unit)).unwrap(), Path::new("/dev/null"));
+        }
+        assert_eq!(std::fs::read_to_string(systemd.join("packagekit.service")).unwrap(), "[Unit]\n");
+        assert!(run().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The system drive loses its mount-count and time triggers, matching
+    /// the runtime patch for installed Pis.
+    #[test]
+    fn root_full_check_triggers_are_off() {
+        assert_eq!(root_check_args("/dev/mmcblk0p2"), ["-c", "-1", "-i", "0", "/dev/mmcblk0p2"]);
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        assert!(patch.contains(r#"tune2fs -c -1 -i 0 "$dev""#));
+        assert!(patch.contains("run_patch apply_root_check_interval\n"));
+        let script = include_str!("../../../setup/pi/make-root-fs-readonly.sh");
+        assert!(script.contains(r#"tune2fs -c -1 -i 0 "$ROOT_PARTITION_DEVICE""#));
+        assert!(!script.contains(r#"tune2fs -c 1 "$ROOT_PARTITION_DEVICE""#));
     }
 }

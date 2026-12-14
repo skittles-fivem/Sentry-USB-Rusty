@@ -23,6 +23,10 @@ paths () {
       -e "s@/tmp/toc-recover@$work/toc-recover@g"
 }
 stub () { printf '#!/bin/bash\n%s\n' "$2" > "$work/bin/$1"; chmod +x "$work/bin/$1"; }
+# Links into the RecentClips day folder fail while $work/ln-fail exists (a
+# read-only folder would not stop root, which runs this on CI and devices).
+real_ln=$(command -v ln)
+stub ln 'for a; do [[ -e '"$work"'/ln-fail && $a == */RecentClips/2026-10-30/* ]] && exit 1; done; exec '"$real_ln"' "$@"'
 stub ionice 'while [[ ${1:-} == -* ]]; do [[ $1 == -p ]] && exit 0; shift 2; done; exec "$@"'
 stub cp 'args=(); for a; do [[ $a == --reflink=* ]] || args+=("$a"); done; exec /bin/cp "${args[@]}"'
 stub losetup 'case "$1" in -d) exit 0 ;; *) echo /dev/fakeloop ;; esac'
@@ -89,11 +93,11 @@ grep -q 'could not list files' "$LOG"
 # 3. Links that could not all be made stay owed and are retried.
 : > "$LOG"
 clip snap-000014 9 "$b"
-chmod a-w "$farm/RecentClips/2026-10-30"
+: > "$work/ln-fail"
 run_snapshot
 [[ -e $snaps/snap-000014/snap.bin.relink_pending ]]
 grep -q 'link(s) for .*snap-000014 could not be made' "$LOG"
-chmod u+w "$farm/RecentClips/2026-10-30"
+rm -f "$work/ln-fail"
 : > "$LOG"
 clip snap-000015 9 "$b"   # same files: a duplicate, discarded
 # A real snapshot copy keeps the car's file times; so must this fixture.

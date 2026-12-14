@@ -85,10 +85,14 @@ append_cmdline_txt_param fsck.mode=auto
 append_cmdline_txt_param noswap
 append_cmdline_txt_param ro
 
-# root is checked every boot; the data partition gets a full check every tenth
-# start (its journal is replayed on the others), since that check holds up
-# the web server and the archive loop
-tune2fs -c 1 "$ROOT_PARTITION_DEVICE" || log_progress "tune2fs failed for rootfs"
+# A full check holds up the web server and the archive loop (and so the car's
+# drive) by about five seconds. ext4 replays its journal at every mount,
+# read-only included, and the boot check still runs in full after an unclean
+# unmount or with the error flag set. root is read-only apart from updates
+# and settings saves, so it relies on that alone (no mount-count or time
+# trigger; there is no real-time clock). The data partition gets a full
+# check every tenth start.
+tune2fs -c -1 -i 0 "$ROOT_PARTITION_DEVICE" || log_progress "tune2fs failed for rootfs"
 tune2fs -c 10 /dev/disk/by-label/mutable || log_progress "tune2fs failed for mutable"
 
 # we're not using swap, so delete the swap file for some extra space

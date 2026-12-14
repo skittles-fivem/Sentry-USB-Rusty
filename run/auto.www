@@ -1,5 +1,13 @@
 #!/bin/dash
 
+# archiveloop is checking the drive images, or about to hand them to the
+# car: no media mount until it is done (the lookup fails, as for a missing
+# image). Must match WWW_MEDIA_HOLD in run/archiveloop.
+if [ -e /run/sentryusb-media-held ]
+then
+  exit 1
+fi
+
 case "$1" in
   Music)
     diskimage="/backingfiles/music_disk.bin"

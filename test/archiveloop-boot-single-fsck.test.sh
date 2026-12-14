@@ -7,7 +7,16 @@
 #  - a normal (non-boot) connect still checks the images;
 #  - nested with_gadget_lock calls don't deadlock;
 #  - a failed boot connect falls back to the normal retrying path;
-#  - the lock-chime request before the bind is bounded in time.
+#  - the lock-chime request before the bind is bounded in time;
+#  - a loop device that detaches within the poll window still lets the
+#    second pass be skipped; one that stays is logged and checked again;
+#  - the boot connect skips its redundant disable_gadget only while the
+#    gadget directory is absent, and never sleeps after the bind;
+#  - snapshot TOC recovery is not part of the connect (it runs after the
+#    boot snapshot, outside the lock, at low I/O priority);
+#  - a failed connect never leaves the skip or the boot-sync flag set for a
+#    later connect in the same lock hold;
+#  - wait_for_loop_detach waits up to 1 s for a detached loop to let go.
 # Production functions are extracted and run against stubs; nothing touches
 # a real gadget, loop device or mount.
 # shellcheck disable=SC2016,SC2317,SC2034
@@ -24,7 +33,10 @@ for fn in with_gadget_lock run_bounded disconnect_usb_drives_from_host \
   disconnect_usb_drives_from_host_locked drive_images_attached \
   boot_clean_and_connect_locked boot_clean_and_connect connect_usb_drives_to_host \
   connect_usb_drives_to_host_locked connect_usb_at_startup unmount_mount_point \
-  unmount_cam_file ensure_cam_file_is_mounted clean_cam_mount cam_trim_due; do
+  unmount_cam_file ensure_cam_file_is_mounted clean_cam_mount cam_trim_due \
+  release_www_media_mounts path_is_mounted log_attached_drive_images boot_sync_media_mounted \
+  www_media_hold www_media_unhold www_media_mounted log_mount_holders lock_chime_request \
+  lock_chime_randomize record_gadget_bound wait_out_min_bound_time wait_for_loop_detach; do
   src=$(extract "$fn")
   [ -n "$src" ] || { echo "$fn not found in $script" >&2; exit 1; }
   src=${src//\/root\/bin\/disable_gadget.sh/test_disable_gadget}
@@ -50,6 +62,15 @@ CAM_MEDIA_SYNC_STAMP="$work/media_stamp"
 EXFAT_RECLAIM_STAMP="$work/reclaim_stamp"
 CAM_TRIM_STAMP="$work/trim_stamp"
 mkdir -p "$CAM_MOUNT"
+USB_GADGET_DIR="$work/gadget"
+WWW_MEDIA_FS="$work/fs"
+PROC_MOUNTS="$work/mounts"
+: > "$PROC_MOUNTS"
+DRIVE_IMAGES_DETACH_WAIT_TENTHS=15
+WWW_MEDIA_HOLD="$work/media-held"
+WWW_MEDIA_UMOUNT_TRIES=5
+GADGET_BOUND_STAMP="$work/bound-uptime"
+GADGET_MIN_BOUND_SECONDS=5
 
 # Lock state seen by a different process, from inside the stubs.
 lock_is_held() { ! flock -n "$GADGET_CYCLE_LOCK" true; }
@@ -65,10 +86,14 @@ trim_free_space() { bump trim; }
 clear_cam_cleanup_pending() { :; }
 sync_disk_media_to_host() { :; }
 sync_user_media_to_cam() { :; }
+sync_disk_media_to_host_mounted() { :; }
+sync_user_media_to_cam_mounted() { :; }
+clear_stale_media_opts_caches() { :; }
 record_cam_media_sync_success() { :; }
-recover_one_snapshot_toc() { :; }
+# TOC recovery is no longer part of the connect.
+recover_one_snapshot_toc() { bump toc; }
 wait_for_usb_storage() { bump wait_storage; }
-sleep() { if [ "${REAL_SLEEP:-0}" = 1 ]; then command sleep "$@"; fi; }
+sleep() { echo "$*" >> "$work/sleeps"; if [ "${REAL_SLEEP:-0}" = 1 ]; then command sleep "$@"; fi; }
 ls() { :; }
 curl() { :; }
 has_cam_disk() { return 0; }
@@ -93,10 +118,20 @@ umount() {
     *) return "$(cat "$work/umount_result" 2>/dev/null || echo 0)" ;;
   esac
 }
-losetup() { cat "$work/losetup" 2>/dev/null || true; }
+# Lists $work/losetup's back files; the diagnostic's NAME,BACK-FILE,AUTOCLEAR
+# query gets a loop name and autoclear column too.
+default_losetup() {
+  case "$*" in
+    *NAME*) sed 's#^#/dev/loop5 #; s#$# 1#' "$work/losetup" 2>/dev/null || true ;;
+    *) cat "$work/losetup" 2>/dev/null || true ;;
+  esac
+}
+losetup() { default_losetup "$@"; }
 
 reset() {
-  rm -f "$work"/{fsck,fsck_unlocked,disable,enable,enable_unlocked,mount,umount,trim,active,umount_result,losetup,enable_result,wait_storage}
+  rm -f "$work"/{fsck,fsck_unlocked,disable,enable,enable_unlocked,mount,umount,trim,active,umount_result,losetup,enable_result,wait_storage,sleeps,losetup_calls,toc}
+  rm -f "$WWW_MEDIA_HOLD" "$GADGET_BOUND_STAMP"
+  rm -rf "$USB_GADGET_DIR"
   : > "$LOG_FILE"
 }
 
@@ -123,10 +158,27 @@ bounded boot_clean_and_connect || rc=$?
 [ "$(count fsck)" = 1 ] || fail "boot ran fix_errors_in_images $(count fsck) times, expected 1"
 [ "$(count fsck_unlocked)" = 0 ] || fail "an image check ran without the gadget lock"
 [ "$(count enable_unlocked)" = 0 ] || fail "the bind ran without the gadget lock"
-[ "$(count disable)" = 2 ] || fail "expected the gadget to be disabled by both the clean and the connect"
+# The clean released the gadget; with no gadget directory left the connect
+# does not run disable_gadget.sh a second time.
+[ "$(count disable)" = 1 ] || fail "expected only the clean's disable_gadget (got $(count disable))"
+grep -q 'USB gadget already released' "$LOG_FILE" || fail "skipped second disable not logged"
 [ "$(count enable)" = 1 ] || fail "expected one bind"
 grep -q 'skipping second fsck' "$LOG_FILE" || fail "skip not logged"
 lock_is_held && fail "lock still held after boot"
+[ "$(count toc)" = 0 ] || fail "TOC recovery ran inside the boot connect"
+[ ! -e "$WWW_MEDIA_HOLD" ] || fail "media hold left after the boot lock hold"
+# B1: no fixed wait after the bind (nothing else sleeps on this path).
+grep -qx 5 "$work/sleeps" 2>/dev/null && fail "connect still sleeps 5 s after the bind"
+[ ! -s "$work/sleeps" ] || fail "unexpected sleeps on the boot path: $(tr '\n' ' ' < "$work/sleeps")"
+
+# 1b. A gadget directory present at the connect (something re-created it):
+# the connect disables it again, as before.
+reset
+test_disable_gadget() { bump disable; [ "$(count disable)" != 1 ] || mkdir -p "$USB_GADGET_DIR"; return 0; }
+bounded boot_clean_and_connect || fail "boot with a gadget dir failed"
+[ "$(count disable)" = 2 ] || fail "gadget dir present: expected the connect to disable again (got $(count disable))"
+[ "$(count fsck)" = 1 ] || fail "gadget dir present: expected 1 fsck pass, got $(count fsck)"
+test_disable_gadget() { bump disable; return 0; }
 
 # 2. A failed plain umount (lazy umount succeeds) brings back the second pass.
 reset
@@ -141,12 +193,29 @@ printf '/backingfiles/cam_disk.bin\n' > "$work/losetup"
 bounded boot_clean_and_connect || fail "boot with attached image failed"
 [ "$(count fsck)" = 2 ] || fail "attached image: expected 2 fsck passes, got $(count fsck)"
 
+grep -q 'still attached to a loop device after 1.5 s' "$LOG_FILE" || fail "attached image: diagnostic not logged"
+grep -q 'attached: .*cam_disk.bin' "$LOG_FILE" || fail "attached image: holder line not logged"
+[ "$(grep -cx 0.1 "$work/sleeps")" -ge 15 ] || fail "attached image: expected the 0.1 s poll, sleeps: $(sort "$work/sleeps" | uniq -c | tr '\n' ' ')"
+
+# 3a. A loop still detaching (listed for the first 3 polls, then gone)
+# still lets the connect skip the second pass.
+reset
+losetup() {
+  echo x >> "$work/losetup_calls"
+  [ "$(count losetup_calls)" -gt 3 ] || echo /backingfiles/cam_disk.bin
+}
+bounded boot_clean_and_connect || fail "boot with a detaching loop failed"
+[ "$(count fsck)" = 1 ] || fail "detaching loop: expected 1 fsck pass, got $(count fsck)"
+grep -q 'skipping second fsck' "$LOG_FILE" || fail "detaching loop: skip not logged"
+grep -q 'still attached' "$LOG_FILE" && fail "detaching loop: diagnostic logged although it detached"
+losetup() { default_losetup "$@"; }
+
 # 3b. losetup itself failing counts as attached.
 reset
 losetup() { return 1; }
 bounded boot_clean_and_connect || fail "boot with failing losetup failed"
 [ "$(count fsck)" = 2 ] || fail "losetup failure: expected 2 fsck passes, got $(count fsck)"
-losetup() { cat "$work/losetup" 2>/dev/null || true; }
+losetup() { default_losetup "$@"; }
 
 # 3c. Each attached-image guard on its own. An image attached after the
 # clean's check (here: during the clean, after the flag was set) must bring
@@ -167,7 +236,7 @@ losetup() { [ ! -e "$work/attached_until_trim" ] || echo /backingfiles/cam_disk.
 bounded boot_clean_and_connect || fail "boot with image attached during the check failed"
 [ "$(count fsck)" = 2 ] || fail "image attached during the clean's check: expected 2 fsck passes, got $(count fsck)"
 trim_free_space() { bump trim; }
-losetup() { cat "$work/losetup" 2>/dev/null || true; }
+losetup() { default_losetup "$@"; }
 
 # 3d. The skip covers one connect only: a later connect in the same lock
 # hold (and process) checks the images again.
@@ -256,9 +325,9 @@ bounded boot_clean_and_connect || fail "no-cam boot failed"
 has_cam_disk() { return 0; }
 
 # 11. The lock-chime request before the bind has a time limit.
-grep -q 'curl -sf --connect-timeout 1 --max-time 10 -X POST "http://127.0.0.1:${port}/api/lockchime/randomize-on-connect"' "$script" ||
+grep -q 'curl -sf --connect-timeout 1 --max-time 10 -X POST "http://127.0.0.1:${SENTRYUSB_PORT:-80}/api/lockchime/randomize-on-connect"' "$script" ||
   fail "lock-chime curl must be bounded"
-grep -q '\[ "$chime_rc" != 28 \] || log "Lock chime randomize took over 10 s' "$script" ||
+grep -q '28) log "Lock chime randomize took over 10 s' "$script" ||
   fail "a lock-chime time-out must be logged"
 # The log line must not mark the stage as failed (log() matches "timed out").
 grep 'Lock chime randomize took' "$script" | grep -qv 'timed out' ||
@@ -290,6 +359,73 @@ PY
   wait "$server" 2>/dev/null || true
   [ "$elapsed" -le 12 ] || fail "bounded curl took ${elapsed}s against a wedged server"
 fi
+
+# 12. TOC recovery runs once, in the main boot path after the boot snapshot,
+# outside the gadget lock, at the lowest best-effort I/O priority.
+main_boot=$(awk '/^  boot_clean_and_connect$/ {k=1} k {print} k && /^fi$/ {exit}' "$script")
+[[ "$main_boot" == *'make_snapshot.sh || log "ERROR: boot make_snapshot.sh failed'*'recover_snapshot_toc_at_low_priority'* ]] ||
+  fail "TOC recovery is not after the boot snapshot"
+[ "$(grep -c '^ *recover_snapshot_toc_at_low_priority$' "$script")" = 1 ] || fail "TOC recovery should have one call site"
+[ "$(grep -c '^ *recover_one_snapshot_toc$' "$script")" = 1 ] || fail "recover_one_snapshot_toc should only run from the low-priority wrapper"
+low=$(extract recover_snapshot_toc_at_low_priority)
+[[ "$low" == *'ionice -c2 -n7 -p "$BASHPID"'*'recover_one_snapshot_toc'* ]] || fail "TOC recovery not at low I/O priority"
+
+# 13. A connect that fails in the same lock hold (no subshell between them)
+# leaves neither the skip nor the boot-sync flag behind.
+reset
+printf '/dev/loop7 %s/Music vfat rw 0 0\n' "$WWW_MEDIA_FS" > "$PROC_MOUNTS"
+umount() { return 32; }
+IMAGES_CHECKED_GADGET_DOWN=1 BOOT_MEDIA_SYNCED=1
+GADGET_LOCK_HELD=1
+connect_usb_drives_to_host_locked && fail "connect with a busy media mount succeeded"
+[ "$IMAGES_CHECKED_GADGET_DOWN" = 0 ] && [ "$BOOT_MEDIA_SYNCED" = 0 ] ||
+  fail "busy media mount: flags left set ($IMAGES_CHECKED_GADGET_DOWN/$BOOT_MEDIA_SYNCED)"
+: > "$PROC_MOUNTS"
+umount() { bump umount; case "$*" in *-l*) return 0 ;; *) return "$(cat "$work/umount_result" 2>/dev/null || echo 0)" ;; esac; }
+# fsck2 finding a still-mounted image.
+fix_errors_in_images() { return 3; }
+IMAGES_CHECKED_GADGET_DOWN=0 BOOT_MEDIA_SYNCED=1
+connect_usb_drives_to_host_locked && fail "connect with a still-mounted image succeeded"
+[ "$BOOT_MEDIA_SYNCED" = 0 ] || fail "still-mounted image: BOOT_MEDIA_SYNCED left set"
+fix_errors_in_images() { bump fsck; lock_is_held || bump fsck_unlocked; }
+# The gadget cannot be released.
+mkdir -p "$USB_GADGET_DIR"
+test_disable_gadget() { return 1; }
+IMAGES_CHECKED_GADGET_DOWN=0 BOOT_MEDIA_SYNCED=1
+connect_usb_drives_to_host_locked && fail "connect without a released gadget succeeded"
+[ "$BOOT_MEDIA_SYNCED" = 0 ] || fail "gadget not released: BOOT_MEDIA_SYNCED left set"
+test_disable_gadget() { bump disable; return 0; }
+GADGET_LOCK_HELD=
+rm -rf "$USB_GADGET_DIR"
+
+# 14. The production detach poll is 1.5 s (tests pin their own value).
+grep -q '^DRIVE_IMAGES_DETACH_WAIT_TENTHS=${DRIVE_IMAGES_DETACH_WAIT_TENTHS:-15}$' "$script" ||
+  fail "drive_images_attached's production wait changed"
+
+# 15. wait_for_loop_detach: a loop that lets go within the second returns
+# quietly; one still bound after 10 polls is logged; a loop already reused
+# for another file is not waited for. fix_errors_in_image calls it after a
+# successful detach.
+reset
+SYS_BLOCK="$work/sys"
+mkdir -p "$SYS_BLOCK/loop3/loop"
+echo /backingfiles/music_disk.bin > "$SYS_BLOCK/loop3/loop/backing_file"
+polls=0
+sleep() { echo "$*" >> "$work/sleeps"; polls=$((polls + 1)); [ "$polls" -lt 3 ] || : > "$SYS_BLOCK/loop3/loop/backing_file"; }
+wait_for_loop_detach /dev/loop3 /backingfiles/music_disk.bin
+[ "$(count sleeps)" = 3 ] || fail "detaching loop: expected 3 polls, got $(count sleeps)"
+grep -q 'still bound' "$LOG_FILE" && fail "detaching loop logged as still bound"
+reset
+echo /backingfiles/music_disk.bin > "$SYS_BLOCK/loop3/loop/backing_file"
+sleep() { echo "$*" >> "$work/sleeps"; }
+wait_for_loop_detach /dev/loop3 /backingfiles/music_disk.bin
+[ "$(count sleeps)" = 10 ] || fail "bound loop: expected 10 polls of 0.1 s, got $(count sleeps)"
+grep -q 'loop loop3 still bound to /backingfiles/music_disk.bin' "$LOG_FILE" || fail "bound loop not logged"
+reset
+echo /backingfiles/snapshots/snap-000001/snap.bin > "$SYS_BLOCK/loop3/loop/backing_file"
+wait_for_loop_detach /dev/loop3 /backingfiles/music_disk.bin
+[ "$(count sleeps)" = 0 ] || fail "reused loop: waited for another file"
+grep -q 'wait_for_loop_detach "$loopback" "$image"' "$script" || fail "fix_errors_in_image no longer waits for the detach"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures failure(s)" >&2

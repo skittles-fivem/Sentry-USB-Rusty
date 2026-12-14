@@ -1774,6 +1774,65 @@ apply_archive_runtime() {
     log "archive-runtime: installed matching archive scripts for the next boot"
 }
 
+# ── auto.www holds off while archiveloop checks or presents the images ───
+#
+# archiveloop unmounts the web UI's media mounts (Music, LightShow, Boombox
+# under /var/www/html/fs) before it checks the drive images and hands them
+# to the car. Without this, a web UI listing in between made autofs mount an
+# image again: checked while mounted (two writers) or presented to the car
+# while the Pi had it mounted read-write. archiveloop now creates
+# /run/sentryusb-media-held while it holds the images, and auto.www refuses
+# the mount while it exists. Fresh installs get run/auto.www, which has the
+# same block; this inserts it after the first line of an installed copy.
+AUTO_WWW_HOLD_BLOCK='# archiveloop is checking the drive images, or about to hand them to the
+# car: no media mount until it is done (the lookup fails, as for a missing
+# image). Must match WWW_MEDIA_HOLD in run/archiveloop.
+if [ -e /run/sentryusb-media-held ]
+then
+  exit 1
+fi
+'
+apply_auto_www_media_hold() {
+    local map=${SENTRYUSB_AUTO_WWW:-/root/bin/auto.www}
+    if [ ! -f "$map" ]; then
+        log "auto-www-hold: no $map — not applicable"
+        return 0
+    fi
+    if grep -q '/run/sentryusb-media-held' "$map" 2>/dev/null; then
+        log "auto-www-hold: already patched"
+        return 0
+    fi
+    if ! head -1 "$map" | grep -q '^#!'; then
+        err "auto-www-hold: $map does not start with #! — left alone"
+        return 1
+    fi
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    local written=no
+    # Staged + atomic rename, so autofs never runs a half-written map.
+    if { head -1 "$map" && printf '\n%s' "$AUTO_WWW_HOLD_BLOCK" && tail -n +2 "$map"; } > "$map.sentryusb-new" 2>/dev/null \
+        && chmod 755 "$map.sentryusb-new" 2>/dev/null \
+        && sh -n "$map.sentryusb-new" 2>/dev/null \
+        && mv -f "$map.sentryusb-new" "$map" 2>/dev/null; then
+        written=yes
+    fi
+    rm -f "$map.sentryusb-new" 2>/dev/null || true
+    if [ "$ro_before" = yes ]; then
+        sync
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    if [ "$written" != yes ]; then
+        err "auto-www-hold: could not update $map (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    log "auto-www-hold: $map refuses media mounts while archiveloop holds the images"
+    return 0
+}
+
 # ── Run all patches ─────────────────────────────────────────────────────
 
 apply_status_led_cleanup() {
@@ -2061,6 +2120,56 @@ apply_mutable_check_interval() {
     return 0
 }
 
+# ── The system drive is no longer fully checked after every unlock ───────
+#
+# Setup asked for a full check of the system drive whenever it had been
+# mounted once since the last check (maximum mount count 1). The drive is
+# unlocked (remounted writable) for every update and settings save, so the
+# next start always ran a full check, about five seconds, and every other
+# partition, the archive loop and so the car's drive waited for it. The
+# system drive is read-only nearly all the time and ext4 replays its journal
+# at every mount, read-only included; the boot check still runs in full when
+# the drive was not cleanly unmounted or has its error flag set. Only the
+# mount-count trigger goes (and the time trigger, which means nothing without
+# a real-time clock). Only the old value of 1 is changed, so a count someone
+# chose stays. tune2fs changes this on a mounted drive; nothing is remounted
+# (that would itself count as a mount) and nothing is written to root.
+# "max mount count N, check interval I" as tune2fs -l reports them.
+root_check_triggers() {
+    tune2fs -l "$1" 2>/dev/null | awk -F: '
+        /^Maximum mount count/ { gsub(/ /, "", $2); c = $2 }
+        /^Check interval/ { sub(/^ +/, "", $2); i = $2 }
+        END { printf "max mount count %s, check interval %s", (c == "" ? "?" : c), (i == "" ? "?" : i) }'
+}
+
+apply_root_check_interval() {
+    local dev=${SENTRYUSB_ROOT_DEV:-$(findmnt -no SOURCE / 2>/dev/null)}
+    local fstype=${SENTRYUSB_ROOT_FSTYPE:-$(findmnt -no FSTYPE / 2>/dev/null)}
+    local now
+    # The real device must be a block device; a test override may be a file.
+    if [ -z "$dev" ] || { [ ! -b "$dev" ] && { [ -z "${SENTRYUSB_ROOT_DEV:-}" ] || [ ! -e "$dev" ]; }; }; then
+        log "root-check: no system drive device found (${dev:-none}), left alone"
+        return 0
+    fi
+    if [ "$fstype" != ext4 ]; then
+        log "root-check: system drive is ${fstype:-unknown}, not ext4, left alone"
+        return 0
+    fi
+    now=$(tune2fs -l "$dev" 2>/dev/null | awk -F: '/^Maximum mount count/ { gsub(/ /, "", $2); print $2 }')
+    if [ "$now" != 1 ]; then
+        log "root-check: interval is ${now:-unknown}, left alone"
+        return 0
+    fi
+    local before
+    before=$(root_check_triggers "$dev")
+    if tune2fs -c -1 -i 0 "$dev" > /dev/null 2>&1; then
+        log "root-check: the system drive is no longer fully checked after every unlock (from the next start): $before -> $(root_check_triggers "$dev")"
+    else
+        err "root-check: tune2fs could not change the interval"
+    fi
+    return 0
+}
+
 # ── The old swap file is removed ────────────────────────────────────────
 #
 # rpi-swap's earlier default left a swap file on the system drive (about as
@@ -2195,6 +2304,14 @@ WantedBy=backingfiles.mount'
 #                      set, on the first boot; after that it runs at every
 #                      boot and fails, because its records are on the
 #                      read-only system drive
+# and, only when no display manager (desktop login screen) is enabled:
+#   udisks2            desktop disk automounting over D-Bus; nothing here
+#                      uses it, and it probes every loop device the archive
+#                      loop attaches
+#   accounts-daemon    user account details for desktop login screens
+#   packagekit         desktop software-update service
+#   rp1-test,          desktop display probes (X configuration for the
+#   glamor-test        desktop)
 # All but cloud-init are masked when installed. cloud-init is turned off
 # with its own off switch, and only once its first boot has finished. Same
 # list as
@@ -2218,6 +2335,32 @@ apply_boot_services_off() {
         done
         [ "$installed" = yes ] && todo="$todo $unit"
     done
+    # The desktop services only matter to a desktop. A display manager is
+    # enabled through the display-manager.service alias in $systemd_dir
+    # (systemctl answers "alias" for it, "enabled" on older systemd).
+    local display=no
+    if [ -e "$systemd_dir/display-manager.service" ] || [ -L "$systemd_dir/display-manager.service" ]; then
+        display=yes
+    else
+        case "$(systemctl is-enabled display-manager.service 2>/dev/null)" in
+            enabled|alias) display=yes ;;
+        esac
+    fi
+    if [ "$display" = yes ]; then
+        log "boot-services: a display manager is enabled; desktop services left on"
+    else
+        local display_unit
+        for display_unit in udisks2.service accounts-daemon.service packagekit.service rp1-test.service glamor-test.service; do
+            if [ -e "$systemd_dir/$display_unit" ] || [ -L "$systemd_dir/$display_unit" ]; then
+                continue
+            fi
+            installed=no
+            for dir in $unit_dirs; do
+                [ -e "$dir/$display_unit" ] && installed=yes
+            done
+            [ "$installed" = yes ] && todo="$todo $display_unit"
+        done
+    fi
     local cloud_off=no
     if [ -d "$cloud_conf" ] && [ ! -e "$cloud_conf/cloud-init.disabled" ] \
         && [ -e "$cloud_state/instance/boot-finished" ]; then
@@ -2252,6 +2395,10 @@ apply_boot_services_off() {
         return 1
     fi
     log "boot-services: turned off from the next restart:$todo"
+    case "$todo" in
+        *rp1-test*|*glamor-test*)
+            log "boot-services: before enabling a desktop later, undo the display probes: rm $systemd_dir/rp1-test.service $systemd_dir/glamor-test.service" ;;
+    esac
     return 0
 }
 
@@ -2383,6 +2530,7 @@ apply_server_unit_trim() {
 # let the device reboot onto the uncapped scripts and keep deleting
 # snapshots. It is two small awk passes, so it costs nothing here.
 run_patch apply_archive_runtime
+run_patch apply_auto_www_media_hold
 run_patch apply_status_led_cleanup
 run_patch apply_inode_reserve_cap
 run_patch apply_fstab_bind_nofail
@@ -2404,6 +2552,7 @@ run_patch apply_wifi_powersave_off
 run_patch apply_swap_off
 run_patch apply_swap_file_removed
 run_patch apply_mutable_check_interval
+run_patch apply_root_check_interval
 run_patch apply_archive_service_shutdown
 run_patch apply_boot_services_off
 run_patch apply_boot_priority_dropins

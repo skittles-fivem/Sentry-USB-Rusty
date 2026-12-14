@@ -9,7 +9,7 @@ extract() {
 }
 
 for fn in exfat_fsck_supports_rescue release_exfat_reclaim_mount reclaim_exfat_lost_found \
-  fix_errors_in_images ensure_music_file_is_mounted copy_music_files
+  fix_errors_in_images ensure_music_file_is_mounted copy_music_files wait_for_loop_detach
 do
   src=$(extract "$fn")
   [ -n "$src" ] || { echo "function $fn not found in $script" >&2; exit 1; }
@@ -76,6 +76,7 @@ fstype=exfat
 rescue_help='  -s | --rescue        Assign orphaned clusters to files'
 fsck_rc=0 reclaim_rc=0 reclaim_calls=0 losetup_calls=0
 losetup_find_show() { losetup_calls=$((losetup_calls + 1)); echo /dev/loop9; }
+wait_for_loop_detach() { :; }
 losetup() { :; }
 blkid() { echo "$fstype"; }
 fsck.exfat() { echo help >> "$workdir/help-calls"; echo "$rescue_help"; }
@@ -146,21 +147,32 @@ for img in cam music boombox; do fix_errors_in_image "/backingfiles/${img}_disk.
 [ "$(wc -l < "$workdir/help-calls")" -eq 1 ] || fail "fsck.exfat --help ran $(wc -l < "$workdir/help-calls") times for 3 images"
 
 # --- fix_errors_in_images -----------------------------------------------------
-checked=""
+# (Parallel workers are subshells: they record into a file. The parallel
+# path has its own tests in archiveloop-parallel-fsck.test.sh.)
+# shellcheck disable=SC2034
+FSCK_WORK_PREFIX="$workdir/fsck."
+checked() { tr '\n' ' ' < "$workdir/checked" 2>/dev/null || true; }
 image_rc_for() { case "$1" in *music*) echo "$music_rc" ;; *) echo 0 ;; esac; }
-fix_errors_in_image() { checked+="${1##*/} "; return "$(image_rc_for "$1")"; }
+fix_errors_in_image() { echo "${1##*/}" >> "$workdir/checked"; return "$(image_rc_for "$1")"; }
 images_dir="$workdir/backingfiles"; mkdir -p "$images_dir"
 for i in cam music boombox; do : > "$images_dir/${i}_disk.bin"; done
 fix_errors_in_images_source=$(extract fix_errors_in_images)
 eval "${fix_errors_in_images_source//\/backingfiles/$images_dir}"
+fsck_parallel_fits_memory() { return 0; }
 
-checked="" music_rc=1
-fix_errors_in_images || fail "an ordinary fsck problem failed the image set"
-[ "$checked" = "cam_disk.bin music_disk.bin boombox_disk.bin " ] || fail "images checked: '$checked'"
-checked="" music_rc=$IMAGE_STILL_MOUNTED rc=0
-fix_errors_in_images || rc=$?
-[ "$rc" -eq "$IMAGE_STILL_MOUNTED" ] || fail "still-mounted image returned $rc"
-[ "$checked" = "cam_disk.bin music_disk.bin " ] || fail "kept checking after a still-mounted image: '$checked'"
+for mode in 0 1; do
+  export SENTRYUSB_SERIAL_FSCK=$mode
+  rm -f "$workdir/checked"; music_rc=1
+  fix_errors_in_images || fail "serial=$mode: an ordinary fsck problem failed the image set"
+  [ "$(tr '\n' ' ' < "$workdir/checked" | xargs -n1 | sort | xargs)" = "boombox_disk.bin cam_disk.bin music_disk.bin" ] ||
+    fail "serial=$mode: images checked: '$(checked)'"
+  rm -f "$workdir/checked"; music_rc=$IMAGE_STILL_MOUNTED rc=0
+  fix_errors_in_images || rc=$?
+  [ "$rc" -eq "$IMAGE_STILL_MOUNTED" ] || fail "serial=$mode: still-mounted image returned $rc"
+done
+# Serial (diagnostic) mode keeps the old early stop.
+[ "$(checked)" = "cam_disk.bin music_disk.bin " ] || fail "serial mode kept checking after a still-mounted image: '$(checked)'"
+unset SENTRYUSB_SERIAL_FSCK
 
 # --- callers fail closed ----------------------------------------------------
 fix_errors_in_images() { return "$images_rc"; }
@@ -176,6 +188,15 @@ eval "${connect_source//\/root\/bin\/enable_gadget.sh/test_enable_gadget}"
 disconnect_source=$(extract disconnect_usb_drives_from_host_locked)
 eval "${disconnect_source//\/root\/bin\/disable_gadget.sh/test_disable_gadget}"
 clear_archive_status() { :; }
+release_www_media_mounts() { :; }
+www_media_mounted() { return 1; }
+wait_out_min_bound_time() { :; }
+lock_chime_randomize() { :; }
+record_gadget_bound() { :; }
+boot_mark() { :; }
+recover_one_snapshot_toc() { :; }
+# shellcheck disable=SC2034
+USB_GADGET_DIR="$workdir/no-gadget"
 usb_storage_ready() { return 0; }
 usb_gadget_is_active() { return 0; }
 sync_disk_media_to_host() { gadget_calls+="sync "; }

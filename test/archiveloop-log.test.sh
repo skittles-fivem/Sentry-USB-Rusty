@@ -89,6 +89,56 @@ for phase in archiveloop_start storage_ready boot_clean_start boot_clean_done fs
   grep -q "boot_mark $phase\$" "$script" || fail "missing boot_mark $phase"
 done
 
+# Pre-log uptime probes: written to a /run file before LOG_FILE exists,
+# copied into the log at archiveloop_start (while boot marks are active),
+# then removed.
+probe_src=$(awk '/^function boot_uptime_probe / {k=1} k {print} k && /^}/ {exit}' "$script")
+dump_src=$(awk '/^function log_boot_uptime_probes / {k=1} k {print} k && /^}/ {exit}' "$script")
+[ -n "$probe_src" ] && [ -n "$dump_src" ] || fail "boot uptime probe functions missing"
+: > "$work/out.log"
+run UTC C "$probe_src
+$dump_src
+BOOT_UPTIME_PROBES='$work/probes'
+boot_uptime_probe script_start; boot_uptime_probe flocked
+BOOT_MARKS_ACTIVE=1; log_boot_uptime_probes"
+grep -Eq ': boot_probe=script_start pid=[0-9]+ uptime=[0-9]+\.[0-9]+$' "$work/out.log" || fail "probe line wrong: $(cat "$work/out.log")"
+grep -q 'boot_probe=flocked' "$work/out.log" || fail "second probe not logged"
+[ ! -e "$work/probes" ] || fail "probe file not removed after the dump"
+# An unwritable probe file never fails the script.
+run UTC C "$probe_src
+BOOT_UPTIME_PROBES='$work/no/such/dir/probes'; boot_uptime_probe x" || fail "unwritable probe file failed"
+for probe in script_start g_ether_unloaded flock_reexec flocked envsetup_sourced \
+  archive_control_sourced system_temperature_sourced clock_restored; do
+  grep -q "boot_uptime_probe $probe\$" "$script" || fail "missing boot_uptime_probe $probe"
+done
+grep -q '^log_boot_uptime_probes$' "$script" || fail "probes are never copied into the log"
+# Probes are never carried into a later start's log: the file is removed
+# even when the boot marks are off, and a rejected second instance
+# ("already running") removes its own lines (its pid) only.
+: > "$work/out.log"
+run UTC C "$probe_src
+$dump_src
+BOOT_UPTIME_PROBES='$work/probes'
+boot_uptime_probe script_start
+BOOT_MARKS_ACTIVE=0; log_boot_uptime_probes"
+[ ! -e "$work/probes" ] || fail "probe file kept when the boot marks are off"
+[ ! -s "$work/out.log" ] || fail "probes logged with the boot marks off"
+reject=$(awk '/^  99\) echo already running$/ {k=1} k {print} k && /exit 99/ {exit}' "$script")
+[[ "$reject" == *'sed -i "/^[^ ]* $$ /d" "$BOOT_UPTIME_PROBES"'* ]] || fail "a rejected instance leaves its probe lines"
+printf 'script_start 100 1.0\nscript_start 200 1.1\nflocked 100 1.2\n' > "$work/probes"
+pid=200 bash -c "sed -i \"/^[^ ]* \$pid /d\" '$work/probes'"
+[ "$(cat "$work/probes")" = "$(printf 'script_start 100 1.0\nflocked 100 1.2')" ] || fail "pid filter removed the wrong lines: $(cat "$work/probes")"
+
+# The boot-reason line (forks od, tr, vcgencmd, cut) is started in the
+# background right at archiveloop_start, so it is logged even when the boot
+# connect hangs or fails, without holding up the car's drive; nowhere else.
+reason_lines=$(grep -n '^ *log_boot_reason' "$script" | cut -d: -f1 | tr '\n' ' ')
+probes_line=$(grep -n '^log_boot_uptime_probes$' "$script" | cut -d: -f1)
+[ "$(echo "$reason_lines" | wc -w)" = 1 ] || fail "expected one log_boot_reason call, got lines: $reason_lines"
+grep -q '^log_boot_reason &$' "$script" || fail "boot reason not started in the background"
+[ "$(grep -n '^log_boot_reason &$' "$script" | cut -d: -f1)" = $((probes_line + 1)) ] ||
+  fail "boot reason not started right after archiveloop_start's probe dump"
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures failure(s)" >&2
   exit 1
