@@ -2016,6 +2016,9 @@ brackets.
 - A `once` verb is never resent after a send with no usable answer; a cancel after such a send ends `failed`
   ("…it may have happened"), not `cancelled` [`a_powered_motion_with_no_usable_answer_is_never_resent`,
   `a_cancel_after_a_send_with_no_answer_is_failed`].
+- After any send with no usable answer, every final that is not `done` ends its `msg` with "it may have happened"; its
+  status and code stay, and a later try that was not run or not sent does not clear it
+  [`the_last_try_after_a_send_with_no_answer_says_it_may_have_happened` and the three tests after it].
 - `sentry-off` while asleep: `done`/`already`, `before`/`after` `{sentry_on:false}`, nothing sent, hold kept; the hold
   is removed only when the command ended not done **and** nothing may have run
   [`sentry_off_while_asleep_is_already_with_nothing_sent`, `sentry_hold_set_kept_cleared`].

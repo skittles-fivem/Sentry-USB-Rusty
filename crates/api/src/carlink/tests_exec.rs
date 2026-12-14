@@ -638,7 +638,8 @@ async fn a_cancel_after_a_send_with_no_answer_is_failed() {
     assert_eq!((sc(&r), r.attempts), ((ResStatus::Failed, "timeout"), 1));
     assert_eq!(r.msg.as_deref(), Some("cancelled after a send with no reply; it may have happened"));
     assert_eq!(t.car.sends().len(), 1);
-    // After a "not run" answer the cancel is `cancelled` (nothing ran).
+    // After a "not run" answer the code is `cancelled`, but the first send
+    // may still have run, and the final says so.
     let t = super::tests_exec::t();
     t.car.outcomes([
         SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no reply".into() },
@@ -654,6 +655,104 @@ async fn a_cancel_after_a_send_with_no_answer_is_failed() {
     }));
     let r = t.run("climate-on", "{}").await;
     assert_eq!((sc(&r), r.attempts), ((ResStatus::Cancelled, "cancelled"), 2));
+    assert_eq!(r.msg.as_deref(), Some("cancelled after a send with no reply; it may have happened"));
+}
+
+fn no_reply() -> SendOutcome {
+    SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no reply".into() }
+}
+
+const MAYBE: &str = "no usable reply from the car; it may have happened";
+const MAYBE_TAIL: &str = "; a send got no usable reply; it may have happened";
+
+#[tokio::test(start_paused = true)]
+async fn the_last_try_after_a_send_with_no_answer_says_it_may_have_happened() {
+    let busy = || SendOutcome::NotExecuted("BUSY".into());
+    let connect = || SendOutcome::NotSent(NotSent::Connect("no link".into()));
+    let handshake = || SendOutcome::NotSent(NotSent::Handshake("no session".into()));
+    let guard = || SendOutcome::NotSent(NotSent::Guard);
+    for (outcomes, code, cause, attempts) in [
+        (vec![no_reply(), no_reply(), no_reply()], "timeout", "no reply", 3),
+        (vec![busy(), busy(), no_reply()], "timeout", "no reply", 3),
+        // A later try that was not run or not sent does not clear the first.
+        (vec![no_reply(), busy(), busy()], "ble_error", "BUSY", 3),
+        (vec![no_reply(), connect(), connect()], "ble_down", "no link", 1),
+        (vec![no_reply(), busy(), handshake()], "no_session", "no session", 2),
+        (vec![no_reply(), guard(), guard(), guard()], "ble_error", "the car could not be reached in time", 1),
+    ] {
+        let t = t();
+        t.car.outcomes(outcomes);
+        let r = t.run("climate-on", "{}").await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Failed, code), attempts), "{cause}");
+        assert_eq!(r.msg, Some(format!("{cause}{MAYBE_TAIL}")));
+        assert!(r.may_have_run);
+    }
+    // With no such send the words stay away.
+    for (outcomes, cause) in [(vec![busy(), busy(), busy()], "BUSY"), (vec![connect(), connect(), connect()], "no link")] {
+        let t = t();
+        t.car.outcomes(outcomes);
+        assert_eq!(t.run("climate-on", "{}").await.msg.as_deref(), Some(cause));
+    }
+    // And from a `done`.
+    let t = t();
+    t.car.outcomes([no_reply()]);
+    let r = t.run("climate-on", "{}").await;
+    assert_eq!((r.status, r.attempts, r.msg), (ResStatus::Done, 2, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_after_a_send_with_no_answer_says_it_may_have_happened() {
+    for outcomes in [vec![no_reply(), no_reply(), no_reply()], vec![no_reply(), SendOutcome::NotExecuted("BUSY".into())]] {
+        let t = t();
+        t.car.outcomes(outcomes);
+        let job = t.job("lock", "{}", 5_500);
+        let r = t.run_job(&job).await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Expired, "expired"), 2));
+        assert_eq!(r.msg.as_deref(), Some(MAYBE));
+    }
+    let t = t();
+    t.car.outcomes((0..3).map(|_| SendOutcome::NotExecuted("BUSY".into())));
+    let job = t.job("lock", "{}", 5_500);
+    let r = t.run_job(&job).await;
+    assert_eq!((sc(&r), r.msg.as_deref()), ((ResStatus::Expired, "expired"), None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_send_with_no_answer_says_it_may_have_happened() {
+    // The Park gate on the retry.
+    for (moves, code) in [(true, "not_in_park"), (false, "gear_unknown")] {
+        let t = t();
+        t.car.outcomes([no_reply()]);
+        *t.car.0.on_send.lock().unwrap() = Some(Box::new(move |s| if moves { s.shift = Some(ShiftFull::D) } else { s.drive_fail = 2 }));
+        let r = t.run("climate-on", "{}").await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Refused, code), 1));
+        assert_eq!(r.msg.as_deref(), Some(MAYBE));
+    }
+    // The car's own refusal: its words stay, within 200 characters.
+    for (said, kept) in [("vehicle is moving".to_string(), 17), ("\u{e9}".repeat(300), 200 - MAYBE_TAIL.len())] {
+        let t = t();
+        t.car.outcomes([no_reply(), SendOutcome::Replied(CarReply::Refused(said.clone()))]);
+        let r = t.run("climate-on", "{}").await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Refused, "car_refused"), 2));
+        let msg = r.msg.unwrap();
+        assert_eq!(msg, format!("{}{MAYBE_TAIL}", said.chars().take(kept).collect::<String>()));
+        assert!(msg.chars().count() <= 200);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_on_a_later_try_keeps_that_it_may_have_happened() {
+    // The code is the last written send's, as before; the words always stay.
+    for (later, want) in [
+        (vec![SendOutcome::NotSent(NotSent::Cancelled)], (ResStatus::Failed, "timeout")),
+        (vec![SendOutcome::NotExecuted("BUSY".into()), SendOutcome::NotSent(NotSent::Cancelled)], (ResStatus::Cancelled, "cancelled")),
+    ] {
+        let t = t();
+        t.car.outcomes(std::iter::once(no_reply()).chain(later));
+        let r = t.run("climate-on", "{}").await;
+        assert_eq!(sc(&r), want);
+        assert_eq!(r.msg.as_deref(), Some("cancelled after a send with no reply; it may have happened"));
+    }
 }
 
 #[tokio::test(start_paused = true)]
