@@ -1640,11 +1640,13 @@ Entries Q91 to Q98 come from the review of piece 3.
   the car is not heating, so it must not end the mark; but then the Pi would ask for ever.
 - **What the Pi does:** as item 1 says: a refused off leaves the mark, whoever sent it. The Pi asks again every
   10 min, and a Stop (the page's or `warmup-test-stop`) always sends an off at once, whatever was refused before.
-  Normal starts are not held back by this.
+  Normal starts are not held back by this: after a battery heat run that was stopped, Run now and the next due start
+  begin as usual while the Pi goes on asking. Only a start that the car's own readings refuse (unplugged, out of Park)
+  waits a minute, as always.
 - **The one difference from item 1, the bound at the cap:** once 2 h have passed since the start that had no answer,
   the first off of the Pi's own that the car refuses ends the mark (with the 30 min rest after the cap). A refused
   Stop does not. For battery heat the bound is the one its runs already have: 30 min past the schedule's limit (2 h
-  when it has none) the run ends with nothing sent, because the car's manual preconditioning ends by itself.
+  when it has none) the mark ends with nothing sent, because the car's manual preconditioning ends by itself.
 - **Unchanged:** a refused off of heating that is on record. A refused Stop leaves it with its end rules (S.3); a
   refused off of the Pi's own rules counts as stopped.
 - **Proposal:** add the bound to item 1's rule in the spec text.

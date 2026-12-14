@@ -3122,12 +3122,13 @@ async fn tick(shared: &Shared) {
     let mut _off = None;
     let refused = {
         let mut rt = lock(runtime());
-        let stop = refused_resend_stop(action, &result, &rt.control);
+        let stop = refused_resend_stop(action, &result, &rt.control, mono_now());
         if stop.is_some() {
             _off = Some(Sending(begin_off(&mut rt, true)));
         }
         stop
     };
+    let after_held_start = refused.is_some();
     if let Some((stop @ Action::Stop { method, .. }, stop_state)) = refused {
         tracing::warn!("[winter-precondition] {} refused by its own reads while heating: sending {}", action.verb(), stop.verb());
         action = stop;
@@ -3180,8 +3181,7 @@ async fn tick(shared: &Shared) {
         }
     };
     if matches!(action, Action::Stop { why: StopWhy::NotInPark | StopWhy::Unplugged, .. }) && rt.control.on_record() {
-        // The stop that followed a refused re-send: no new start for a while
-        // (the next pass would only be refused again).
+        // A safety stop that fails: no new start for a while.
         rt.control.hold_until = Some(now + RETRY_SECS);
     }
     if matches!(action, Action::Start(_)) {
@@ -3194,6 +3194,12 @@ async fn tick(shared: &Shared) {
     };
     let once_before = rt.control.once_done;
     record(&mut rt.control, action, outcome, now, once_occurrence);
+    if after_held_start {
+        // The stop that followed a start its own reads refused: no new start
+        // for a while, whatever came of the stop. The readings decided on may
+        // still be the old ones, so the next pass would only be refused again.
+        rt.control.hold_until = Some(now + RETRY_SECS);
+    }
     note_once_clock(&mut rt.control, once_before, synced);
     publish_manual_hold(&rt.control);
     rt.last_action = Some(match &result {
@@ -3255,10 +3261,12 @@ fn returned_control(rt: &Runtime) -> Control {
 /// A start re-sent while heating (or while an earlier start had no usable
 /// answer) that its own fresh reads refused because the car is positively out
 /// of Park or unplugged: the safety stop for that method (E.2 stop rule), and
-/// the state to show.
-fn refused_resend_stop(action: Action, sent: &Sent, c: &Control) -> Option<(Action, State)> {
+/// the state to show. Not while the car's last refusal of that off keeps the
+/// next one back ([`Maybe::off_after`]).
+fn refused_resend_stop(action: Action, sent: &Sent, c: &Control, now: u64) -> Option<(Action, State)> {
     let (Action::Start(m), Sent::Held(why)) = (action, sent) else { return None };
-    let method = c.heating.map(|h| h.method).or(c.maybe(m).map(|_| m))?;
+    let unanswered = c.maybe(m).filter(|k| k.off_after.is_none_or(|t| now >= t));
+    let method = c.heating.map(|h| h.method).or(unanswered.map(|_| m))?;
     match why {
         NotSentWhy::NotInPark => Some((Action::Stop { method, why: StopWhy::NotInPark }, State::NotInPark)),
         NotSentWhy::Unplugged => Some((Action::Stop { method, why: StopWhy::Unplugged }, State::Unplugged)),
@@ -6002,25 +6010,25 @@ mod tests {
         let h = &heating(Method::Climate, 10, 10);
         let start = Action::Start(Method::Climate);
         assert_eq!(
-            refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), h),
+            refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), h, 100),
             Some((Action::Stop { method: Method::Climate, why: StopWhy::NotInPark }, State::NotInPark))
         );
         assert_eq!(
-            refused_resend_stop(start, &Sent::Held(NotSentWhy::Unplugged), h),
+            refused_resend_stop(start, &Sent::Held(NotSentWhy::Unplugged), h, 100),
             Some((Action::Stop { method: Method::Climate, why: StopWhy::Unplugged }, State::Unplugged))
         );
         assert!(Action::Stop { method: Method::Climate, why: StopWhy::NotInPark }.is_safety_stop());
         for why in [NotSentWhy::GearUnknown, NotSentWhy::NoWake, NotSentWhy::Busy, NotSentWhy::Blocked] {
-            assert_eq!(refused_resend_stop(start, &Sent::Held(why), h), None);
+            assert_eq!(refused_resend_stop(start, &Sent::Held(why), h, 100), None);
         }
         // Not heating (a first start), or not a start: nothing to stop.
-        assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), &Control::default()), None);
+        assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), &Control::default(), 100), None);
         // "May be heating" with that method counts (item 1).
         let mut k = Control::default();
         *k.maybe_mut(Method::Climate) = Some(Maybe { since: 10, tried: 10, test: None, off_after: None });
-        assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::Unplugged), &k).unwrap().1, State::Unplugged);
+        assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::Unplugged), &k, 100).unwrap().1, State::Unplugged);
         let stop = Action::Stop { method: Method::Climate, why: StopWhy::Window };
-        assert_eq!(refused_resend_stop(stop, &Sent::Held(NotSentWhy::NotInPark), h), None);
+        assert_eq!(refused_resend_stop(stop, &Sent::Held(NotSentWhy::NotInPark), h, 100), None);
     }
 
     #[test]
@@ -6582,6 +6590,50 @@ mod tests {
                 assert_eq!(code, StatusCode::OK);
                 assert_eq!(sent_cmds(t), [command(How::Climate, false), command(How::Climate, false)]);
                 assert!(!control().on_record());
+            }
+        }
+    }
+
+    /// The readings still say plugged in, the car is unplugged and refuses the
+    /// off: one off, then no start for RETRY_SECS and no second off before
+    /// REFUSED_RETRY_SECS.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_off_after_a_held_start_does_not_loop() {
+        for confirmed in [false, true] {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            let began = mono_now();
+            lock(runtime()).control =
+                if confirmed { heating(Method::Climate, began - RESEND_SECS, began - RESEND_SECS) } else { may_heat(Method::Climate, began, None) };
+            t.car.set(|s| s.charge.plugged = Some(false));
+            t.car.outcomes(vec![SendOutcome::Replied(CarReply::Refused("no".into())); 10]);
+            let off = command(How::Climate, false);
+            tick(&sh).await;
+            assert_eq!(sent_cmds(t), std::slice::from_ref(&off), "{confirmed}");
+            assert_eq!(control().maybe(Method::Climate).is_some(), !confirmed);
+            let until = control().hold_until.unwrap();
+            assert!(until >= began + RETRY_SECS);
+            // The passes the refused off wakes: nothing is read or sent.
+            let contact = t.car.ops().len();
+            for _ in 0..3 {
+                tick(&sh).await;
+            }
+            assert_eq!(t.car.ops().len(), contact, "{confirmed}");
+            // The hold is over: the start is read and held again, no off yet.
+            lock(runtime()).control.hold_until = None;
+            tick(&sh).await;
+            assert!(t.car.ops().len() > contact, "{confirmed}");
+            assert!(control().hold_until.is_some(), "{confirmed}");
+            assert_eq!(sent_cmds(t).len(), 1, "{confirmed}");
+            if !confirmed {
+                // The next off is due.
+                {
+                    let mut rt = lock(runtime());
+                    rt.control.hold_until = None;
+                    rt.control.maybe_mut(Method::Climate).as_mut().unwrap().off_after = Some(0);
+                }
+                tick(&sh).await;
+                assert_eq!(sent_cmds(t), [off.clone(), off]);
             }
         }
     }

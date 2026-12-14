@@ -669,6 +669,8 @@ export interface BatteryHeatStatus {
   at?: number | null
   nextRun: number | null
   error: string | null
+  /** The last run is over, but the car refused its stop after a start it never answered. */
+  maybeHeating?: boolean
 }
 
 export interface BatteryHeatResponse {

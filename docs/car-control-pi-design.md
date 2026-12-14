@@ -3136,13 +3136,22 @@ differ, this one is right. Nothing on the wire changed.
   sends the off. It never shows as heating; the Pi page gets `maybeHeating`.
 - **A refused off does not end the mark (item 1).** A refusal does not prove that the car is not heating. The runner
   asks again after `REFUSED_RETRY_SECS` (10 min), a time kept on the mark (`Maybe::off_after`, `Run::off_after`; not
-  saved, so a restart may ask at once), so it holds back no normal start. A Stop of the owner (the page's,
+  saved, so a restart may ask at once), so it holds back no normal start. When the runner's start is held by its own
+  fresh reads (unplugged, out of Park) and the off that follows is refused, the next start waits `RETRY_SECS` as after
+  any held start, and no other off follows one before `off_after`: the readings decided on may be up to 15 min old,
+  and without this the two would repeat without a pause [`a_refused_off_after_a_held_start_does_not_loop`]. A Stop of the owner (the page's,
   `warmup-test-stop`, for battery heat also an edit or a delete) ignores that time and always sends its off.
   **Bound:** the first off of the runner that the car refuses once 2 h have passed since the start ends the mark,
-  with the cap's cooldown when the cap was its reason; a refused Stop of the owner never does. A battery heat run
-  ends with nothing sent 30 min past its limit (`STALE_GRACE_SECS`), as any run of it does. This bound is the one
+  with the cap's cooldown when the cap was its reason; a refused Stop of the owner never does. For battery heat it ends
+  with nothing sent 30 min past the run's limit (`STALE_GRACE_SECS`), as any run of it does. This bound is the one
   difference from the review's item 1 (Q123). A refused off of confirmed heating is unchanged: the runner counts it
   as stopped, a refused Stop of the owner leaves it on record with its end rules.
+  **Battery heat, a run that is over:** a run that was stopped, edited, or can no longer start ends when the car
+  refuses its off, as any run does, and leaves the mark on the schedule instead (`battery_heat::Left`, saved as
+  `maybeUntil`, which an older build ignores). So Run now and a due start begin at once, with their own full limit. The
+  off is sent again only when the schedule has no step of its own; a later start answered OK, an accepted off or the
+  car asleep ends the mark. The page gets `maybeHeating` with the ended run's status and shows Stop beside Run now. A
+  deleted schedule is kept, hidden, until the mark ends [`a_refused_off_of_a_stopped_run_blocks_no_other_run`].
   [`a_refused_off_keeps_a_start_with_no_answer_until_the_cap`, `the_page_stop_ends_a_start_with_no_answer`,
   `a_refused_stop_does_not_end_a_start_with_no_answer`, `a_run_never_ends_without_an_off_after_a_start_with_no_answer`]
 - **Commands in flight (items 2, 6, 7, 8).** `Runtime::in_flight` lists starts and offs (`InFlight`: number, owner,
