@@ -58,6 +58,7 @@ export ARCHIVE_SYSTEM=cifs ARCHIVE_MOUNT="$workdir/share"
 export ARCHIVE_RECENTCLIPS=true
 ARCHIVE_VERIFY_QUEUE="$workdir/mutable/archive_verify_pending"
 ARCHIVE_VERIFY_LEDGER="$workdir/mutable/archive_verified.tsv"
+ARCHIVE_VERIFY_NOW_FLAG="$workdir/mutable/archive_verify_now"
 ARCHIVE_VERIFY_WORK="$workdir/work"
 ARCHIVE_REENCODED_SAMPLE_ENTRY=' 73 74 73 64( [0-9a-f]{2}){12} (68 76 63 31|68 65 76 31|61 76 30 31)'
 # An MP4 stsd box whose one sample entry is $1 (hvc1, avc1, ...).
@@ -825,6 +826,31 @@ assert os.path.getsize(sys.argv[1]) < 256 * 1024, os.path.getsize(sys.argv[1])
 assert all(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", e["name"]) for e in s if "name" in e)
 PYCAP
 rm -f "$SNAPSHOT_LOG"
+
+# "Verify now": the second check runs at once instead of after the gap,
+# only while auto-delete is on, and the request is used up by one cycle.
+echo 'export ARCHIVE_AUTO_DELETE_VERIFIED=true ARCHIVE_VERIFY_RECHECK_SECONDS=3600' > "$workdir/sentryusb.conf"
+rm -f "$ARCHIVE_VERIFY_QUEUE"
+vn="SentryClips/2026-12-01_10-00-00/2026-12-01_10-00-00-front.mp4"
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$vn" 123456 abc "$(date +%s)" ok 1 /nowhere >> "$ARCHIVE_VERIFY_LEDGER"
+ARCHIVE_VERIFY_NOW=0
+queue_archive_rechecks
+! grep -q "^$vn"$'\t' "$ARCHIVE_VERIFY_QUEUE" 2>/dev/null || fail "a clip verified just now must wait out the gap"
+ARCHIVE_VERIFY_NOW=1
+queue_archive_rechecks
+grep -q "^$vn"$'\t' "$ARCHIVE_VERIFY_QUEUE" || fail "Verify now should queue the second check at once"
+rm -f "$ARCHIVE_VERIFY_QUEUE"
+: > "$ARCHIVE_VERIFY_NOW_FLAG"
+logs=""
+verify_archived_clips || true
+[ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "the Verify now request should be used up by one cycle"
+grep -q "Verify now: checking" <<< "$logs" || fail "Verify now not logged: $logs"
+echo 'export ARCHIVE_AUTO_DELETE_VERIFIED=false' > "$workdir/sentryusb.conf"
+: > "$ARCHIVE_VERIFY_NOW_FLAG"
+logs=""
+verify_archived_clips || true
+[ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "a Verify now request with auto-delete off should still be cleared"
+! grep -q "Verify now: checking" <<< "$logs" || fail "Verify now must do nothing with auto-delete off"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)" >&2

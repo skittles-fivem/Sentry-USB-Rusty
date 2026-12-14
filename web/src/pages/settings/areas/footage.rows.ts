@@ -35,6 +35,7 @@ export const rows: SearchRow[] = [
 
   { id: "archive-verify", label: "Verify archived clips", hint: "Compare each clip on the archive server with the Pi’s copy (SHA-256)", group: VERIFY, keywords: "verify verification sha-256 sha256 checksum archive check" },
   { id: "archive-verify-delete", label: "Delete snapshots once verified twice", group: VERIFY, keywords: "auto delete verified snapshots free space" },
+  { id: "archive-verify-now", label: "Verify now", group: VERIFY, keywords: "verify now check again free space delete old footage remove snapshots" },
   { id: "archive-verify-mode", label: "Verification method", group: VERIFY, keywords: "quick basic checksum frames samples verify" },
   { id: "archive-verify-parallel", label: "Clips checked at once", group: VERIFY, keywords: "parallel verify ARCHIVE_VERIFY_PARALLEL" },
   { id: "archive-verify-trust", label: "Trust Sentry Manager's earlier conversions", group: VERIFY, keywords: "unconfirmed re-encoded conversions sentry manager verify" },

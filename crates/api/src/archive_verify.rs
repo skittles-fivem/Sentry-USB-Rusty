@@ -28,6 +28,9 @@
 //!
 //!   * `GET  /api/archive-verify/settings` — the two toggles + context
 //!   * `POST /api/archive-verify/settings` — `{"verify"?: bool, "auto_delete"?: bool}`
+//!   * `POST /api/archive-verify/now` — "Verify now": run the second check at
+//!     once (no waiting out ARCHIVE_VERIFY_RECHECK_SECONDS) and release the
+//!     snapshots it fully verifies
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,6 +46,8 @@ use crate::router::AppState;
 
 pub const LEDGER: &str = "/mutable/archive_verified.tsv";
 pub const QUEUE: &str = "/mutable/archive_verify_pending";
+/// One-shot request read by archiveloop's verify_archived_clips.
+pub const VERIFY_NOW_FLAG: &str = "/mutable/archive_verify_now";
 /// Relpaths archiveloop has moved to the archive (one per line). A clip on
 /// this list with no ledger line was sent before verification existed (or
 /// while it was off) and is queued for its first check at the next cycle.
@@ -427,6 +432,59 @@ pub async fn get_settings(State(_s): State<AppState>) -> (StatusCode, Json<serde
     }
 }
 
+/// What "Verify now" does, given the settings and whether a cycle runs.
+#[derive(Debug, PartialEq, Eq)]
+enum VerifyNow {
+    Refuse(&'static str),
+    StartCycle,
+    AfterCurrentCycle,
+}
+
+fn verify_now_plan(s: &ArchiveSettings, cycle_active: bool) -> VerifyNow {
+    if s.archive_system.is_empty() || s.archive_system == "none" {
+        return VerifyNow::Refuse("No archive server is set up");
+    }
+    if !s.verify {
+        return VerifyNow::Refuse("Turn on archive verification first");
+    }
+    if !s.auto_delete {
+        return VerifyNow::Refuse("Turn on \"Delete snapshots once verified twice\" first");
+    }
+    if cycle_active { VerifyNow::AfterCurrentCycle } else { VerifyNow::StartCycle }
+}
+
+/// POST /api/archive-verify/now — check clips verified once a second time
+/// straight away, then release the snapshots that are fully verified twice.
+/// Leaves a one-shot flag for archiveloop and starts an archive cycle (or,
+/// when one is already running, leaves the flag for the next one).
+pub async fn verify_now(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let Ok(Some(settings)) = tokio::task::spawn_blocking(ArchiveSettings::read).await else {
+        return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the configuration");
+    };
+    let active = sentryusb_drives::archive_control::ArchiveControl::default().active_cycle().is_some();
+    let plan = verify_now_plan(&settings, active);
+    if let VerifyNow::Refuse(why) = plan {
+        return crate::json_error(StatusCode::BAD_REQUEST, why);
+    }
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if let Err(e) = std::fs::write(VERIFY_NOW_FLAG, format!("{now}\n")) {
+        return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not save the request: {e}"));
+    }
+    let started = plan == VerifyNow::StartCycle;
+    if started {
+        crate::system::start_archive_cycle();
+    }
+    (StatusCode::OK, Json(serde_json::json!({
+        "success": true,
+        "started": started,
+        "message": if started {
+            "Verifying now. Snapshots verified twice are removed from the Pi when it finishes."
+        } else {
+            "An archive is running. Verify now runs with the next one."
+        },
+    })))
+}
+
 #[derive(Deserialize)]
 pub struct SettingsUpdate {
     #[serde(default)]
@@ -554,6 +612,22 @@ mod tests {
         assert_eq!(c.last_checked_unix, Some(20));
         // Same data with auto-delete off: verified, never "ready".
         assert!(!coverage(TOC, &l, &HashSet::new(), &HashSet::new(), &settings(true, false)).ready_to_delete);
+    }
+
+    #[test]
+    fn verify_now_needs_verify_and_auto_delete() {
+        let mut s = settings(false, true);
+        s.archive_system = "cifs".into();
+        assert_eq!(verify_now_plan(&s, false), VerifyNow::StartCycle);
+        assert_eq!(verify_now_plan(&s, true), VerifyNow::AfterCurrentCycle);
+        s.auto_delete = false;
+        assert!(matches!(verify_now_plan(&s, false), VerifyNow::Refuse(_)));
+        s.auto_delete = true;
+        s.verify = false;
+        assert!(matches!(verify_now_plan(&s, false), VerifyNow::Refuse(_)));
+        s.verify = true;
+        s.archive_system = "none".into();
+        assert!(matches!(verify_now_plan(&s, false), VerifyNow::Refuse(_)));
     }
 
     #[test]
