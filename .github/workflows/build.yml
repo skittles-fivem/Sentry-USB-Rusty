@@ -400,6 +400,7 @@ jobs:
           bash test/fstab-bind-nofail.test.sh
           bash test/hardware-watchdog.test.sh
           bash test/patches-root-rw.test.sh
+          bash test/patches-failed-write.test.sh
           bash test/stuck-guard.test.sh
           bash test/ble-adv-helper.test.sh
           bash test/cifs-compatibility.test.sh
