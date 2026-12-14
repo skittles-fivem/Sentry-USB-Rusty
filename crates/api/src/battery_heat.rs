@@ -1824,8 +1824,10 @@ fn remove(entries: &mut Vec<Entry>, id: u64) -> Result<u64, (StatusCode, String)
     // A run in progress is kept (hidden) until the next pass ends it: with a
     // stop if it is heating, or once a start that is on its way to the car right
     // now has landed (then it is heating, and stopped). So is what an earlier
-    // run left.
-    if entries[index].track.end() {
+    // run left, and "check the car" from a run already given up: whoever deletes
+    // the schedule in Sentry Mate never saw it.
+    let track = &mut entries[index].track;
+    if track.end() || track.stop_failed().is_some() {
         entries[index].deleted = true;
     } else {
         entries.remove(index);
@@ -3361,6 +3363,10 @@ mod tests {
         assert_eq!(ids(&read), [2, 3], "the owner");
         let mut asleep = entries.clone();
         assert!(end_heating_runs(&mut asleep, NOW, 0, t) && asleep.is_empty(), "asleep");
+        // Deleted only after it was given up: the same message.
+        let mut later = restarted(&gives_up(false));
+        assert!(remove(&mut later, 1).is_ok());
+        assert_eq!(stop_failed_body(&restarted(&later)).len(), 1);
         // What a refused off left ends the same way.
         let left = Left { until: NOW, loaded: None, owed: false, off_after: 0 };
         let mut entries = vec![Entry { schedule: sched(), deleted: true, track: Track { left: Some(left), ..Track::default() } }];

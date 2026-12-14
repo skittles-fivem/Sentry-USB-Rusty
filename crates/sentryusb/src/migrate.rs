@@ -165,7 +165,8 @@ async fn run_counted(
 struct SourceDir(std::path::PathBuf);
 
 impl SourceDir {
-    fn new() -> Self { Self(format!("/tmp/sentryusb-source-{}", std::process::id()).into()) }
+    /// One fixed name: what a killed server left there is replaced, not added to.
+    fn new() -> Self { Self("/tmp/sentryusb-source".into()) }
 }
 
 impl Drop for SourceDir {
@@ -427,6 +428,7 @@ fn build_migration_script(repo: &str, release_ref: &str, payload: Payload) -> St
 # wizard rewrites the fstab on first run, but already-set-up installs
 # never re-run it, so they need this one-shot migration instead.
 # Idempotent: skipped entirely when no `mount.ctts#` entry exists.
+# A release fetched from GitHub gets here at its first start with internet.
 if grep -qE '^[^#]*mount\.ctts#' /etc/fstab 2>/dev/null; then
   /root/bin/remountfs_rw 2>/dev/null || mount -o remount,rw / 2>/dev/null || true
   # Strip the legacy entry AND any prior bind-mount line targeting the
