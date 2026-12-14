@@ -510,7 +510,7 @@ pub fn safe_provider_error(error: &anyhow::Error, secrets: &[&str]) -> String {
 }
 
 /// Redact a credential assignment, not a diagnostic mentioning its field name.
-fn redact_credential_values(mut text: String) -> String {
+pub fn redact_credential_values(mut text: String) -> String {
     for key in ["authorization", "x-device-secret", "device_secret", "access_token", "password", "api_key", "token", "secret"] {
         let mut cursor = 0;
         while let Some(found) = text[cursor..].to_ascii_lowercase().find(key) {

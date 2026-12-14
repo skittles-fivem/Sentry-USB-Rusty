@@ -106,7 +106,7 @@ pub(super) async fn stage(hub: &sentryusb_ws::Hub, a: &Attempt) -> Result<Staged
         "Selected release is no longer a published stable release");
     // Writable for as long as the staged update exists; dropped on failure,
     // cancel, or after the commit.
-    let rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    let rw = tokio::task::spawn_blocking(sentryusb_config::rootfs::WritableRoot::acquire).await?;
     ensure!(rw.is_held(), "Could not make the filesystem writable for the update");
     let free = sentryusb_shell::run("df", &["-Pk", "/opt/sentryusb"]).await?;
     let available = free.lines().nth(1).and_then(|l| l.split_whitespace().nth(3))
@@ -116,7 +116,7 @@ pub(super) async fn stage(hub: &sentryusb_ws::Hub, a: &Attempt) -> Result<Staged
     std::fs::create_dir(&dir)?;
     // Post-quantum release signature, when this build carries a release key.
     let signed = crate::release_signature::fetch(&repo, Some(&release), Some(&a.target), &dir.join(".signature")).await?;
-    hub.broadcast("update_status", serde_json::json!({"status":"downloading", "message":format!("Preparing {}", a.target)}));
+    crate::update_log::status(hub, serde_json::json!({"status":"downloading", "message":format!("Preparing {}", a.target)}));
     let mut files = Vec::new();
     for component in ["sentryusb", "sentryusb-tesla-telemetry", "sentryusb-ble-action"] {
         let name = format!("{component}-{suffix}");

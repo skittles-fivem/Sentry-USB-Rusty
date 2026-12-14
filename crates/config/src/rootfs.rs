@@ -14,10 +14,46 @@
 //! only it restores read-only. What was read-only is recorded in `.state`
 //! by the first holder, so a holder that dies mid-write (its locks go with
 //! it) still gets read-only restored by the next one to finish.
+//!
+//! Putting read-only back flushes the card, which a failing one can stall
+//! for minutes. It runs on its own thread and the guard waits for it only so
+//! long (see [`set_release_wait`]), so a stalled card cannot take the web
+//! server's worker threads one by one.
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// How long a dropped guard waits for read-only to be back. Long by default:
+/// a short-lived command that exits sooner takes the thread with it.
+static RELEASE_WAIT_MS: AtomicU64 = AtomicU64::new(120_000);
+
+/// How long taking the bookkeeping lock may wait for another holder's
+/// remount before the guard fails closed.
+const LOCK_WAIT: Duration = Duration::from_secs(20);
+
+/// Sets how long a dropped guard waits for read-only to be back. For the web
+/// server, which drops guards on its worker threads and lives on to let the
+/// restore finish behind it.
+pub fn set_release_wait(wait: Duration) {
+    RELEASE_WAIT_MS.store(wait.as_millis().try_into().unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// `lock.lock()` that gives up after `wait`.
+fn lock_within(lock: &File, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return true,
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return false,
+        }
+    }
+}
 
 /// Boot partition mount points, in the order `remountfs_rw` checks them.
 const BOOT_CANDIDATES: [&str; 4] = ["/sentryusb", "/teslausb", "/boot/firmware", "/boot"];
@@ -51,6 +87,8 @@ impl Restore {
 trait Mounts: Send + Sync {
     /// /proc/mounts text.
     fn mounts(&self) -> String;
+    /// Writes what is pending for this one filesystem to the card.
+    fn flush(&self, mount_point: &Path);
     fn remount(&self, mount_point: &Path, read_only: bool) -> bool;
     fn canonicalize(&self, path: &Path) -> Option<PathBuf>;
 }
@@ -62,11 +100,15 @@ impl Mounts for System {
         std::fs::read_to_string("/proc/self/mounts").unwrap_or_default()
     }
 
+    fn flush(&self, mount_point: &Path) {
+        // Flush just this filesystem; a plain sync would also wait on a
+        // stalled CIFS/NFS archive mount.
+        let _ = std::process::Command::new("sync").arg("-f").arg(mount_point).status();
+    }
+
     fn remount(&self, mount_point: &Path, read_only: bool) -> bool {
         if read_only {
-            // Flush just this filesystem; a plain sync would also wait on a
-            // stalled CIFS/NFS archive mount.
-            let _ = std::process::Command::new("sync").arg("-f").arg(mount_point).status();
+            self.flush(mount_point);
         }
         std::process::Command::new("mount")
             .arg("-o")
@@ -184,6 +226,8 @@ pub struct WritableRoot {
     holder: Option<File>,
     paths: Paths,
     mounts: Arc<dyn Mounts>,
+    /// How long Drop waits for read-only to be back.
+    wait: Duration,
 }
 
 impl WritableRoot {
@@ -198,6 +242,7 @@ impl WritableRoot {
     }
 
     fn hold_with(mounts: Arc<dyn Mounts>, paths: Paths, unlock: bool) -> Self {
+        let wait = Duration::from_millis(RELEASE_WAIT_MS.load(Ordering::Relaxed));
         let (Ok(lock), Ok(holder)) = (open(&paths.lock), open(&paths.holders)) else {
             if unlock && development_host() {
                 let _ = mounts.remount(Path::new("/"), false);
@@ -206,11 +251,11 @@ impl WritableRoot {
                 // this guard exists to fix. The write fails instead.
                 tracing::warn!("rootfs lock files unavailable; leaving the filesystem as it is");
             }
-            return WritableRoot { holder: None, paths, mounts };
+            return WritableRoot { holder: None, paths, mounts, wait };
         };
-        if lock.lock().is_err() {
+        if !lock_within(&lock, LOCK_WAIT) {
             tracing::warn!("could not take the rootfs lock; leaving the filesystem as it is");
-            return WritableRoot { holder: None, paths, mounts };
+            return WritableRoot { holder: None, paths, mounts, wait };
         }
         // Registered as a holder before anything is unlocked, so a failure
         // here leaves nothing writable.
@@ -219,13 +264,13 @@ impl WritableRoot {
             // Without a record or a lease nobody could restore safely.
             tracing::warn!("could not register as a rootfs writer; leaving the filesystem as it is");
             let _ = lock.unlock();
-            return WritableRoot { holder: None, paths, mounts };
+            return WritableRoot { holder: None, paths, mounts, wait };
         }
         if unlock {
             make_writable(mounts.as_ref());
         }
         let _ = lock.unlock();
-        WritableRoot { holder: Some(holder), paths, mounts }
+        WritableRoot { holder: Some(holder), paths, mounts, wait }
     }
 
     /// Like [`WritableRoot::acquire`] but makes nothing writable: it records
@@ -242,30 +287,55 @@ impl WritableRoot {
     }
 }
 
+/// Leaves as a holder and, as the last one, puts back what was read-only.
+fn release(holder: File, paths: &Paths, mounts: &dyn Mounts) {
+    // The slow part first, before the bookkeeping lock: whoever wants to
+    // write meanwhile is not kept waiting by a slow card.
+    if let Ok(text) = std::fs::read_to_string(&paths.state) {
+        let restore = Restore::decode(&text);
+        for p in restore.boot.iter().map(PathBuf::as_path).chain(restore.root.then_some(Path::new("/"))) {
+            mounts.flush(p);
+        }
+    }
+    // Without the bookkeeping lock, just leave: the record stays and a
+    // later holder restores read-only.
+    let Ok(lock) = open(&paths.lock) else { return };
+    if lock.lock().is_err() {
+        return;
+    }
+    drop(holder);
+    // Any other holder, in any process, still has its shared lock.
+    if let Ok(probe) = open(&paths.holders) {
+        if probe.try_lock().is_ok() {
+            if let Ok(text) = std::fs::read_to_string(&paths.state) {
+                // Partly restored: keep the whole record, so whoever
+                // unlocks next relocks everything it covers.
+                if finish(mounts, &Restore::decode(&text)) == Restore::default() {
+                    let _ = std::fs::remove_file(&paths.state);
+                }
+            }
+            let _ = probe.unlock();
+        }
+    }
+    let _ = lock.unlock();
+}
+
 impl Drop for WritableRoot {
     fn drop(&mut self) {
         let Some(holder) = self.holder.take() else { return };
-        // Without the bookkeeping lock, just leave: the record stays and a
-        // later holder restores read-only.
-        let Ok(lock) = open(&self.paths.lock) else { return };
-        if lock.lock().is_err() {
-            return;
+        let (paths, mounts) = (self.paths.clone(), self.mounts.clone());
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        // If no thread can be started, the holder leaves with the closure and
+        // the record stays for the next holder to restore.
+        let started = std::thread::Builder::new().name("rootfs-relock".into()).spawn(move || {
+            release(holder, &paths, mounts.as_ref());
+            let _ = done.send(());
+        });
+        if let Err(e) = started {
+            tracing::warn!("could not start making the filesystem read-only again: {e}");
+        } else if finished.recv_timeout(self.wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            tracing::warn!("the card is slow to write; it is made read-only again in the background");
         }
-        drop(holder);
-        // Any other holder, in any process, still has its shared lock.
-        if let Ok(probe) = open(&self.paths.holders) {
-            if probe.try_lock().is_ok() {
-                if let Ok(text) = std::fs::read_to_string(&self.paths.state) {
-                    // Partly restored: keep the whole record, so whoever
-                    // unlocks next relocks everything it covers.
-                    if finish(self.mounts.as_ref(), &Restore::decode(&text)) == Restore::default() {
-                        let _ = std::fs::remove_file(&self.paths.state);
-                    }
-                }
-                let _ = probe.unlock();
-            }
-        }
-        let _ = lock.unlock();
     }
 }
 
@@ -282,6 +352,9 @@ mod tests {
         /// Mount points whose read-only remount fails.
         busy: Mutex<Vec<String>>,
         links: Vec<(&'static str, &'static str)>,
+        /// While true, a flush (or a read-only remount) does not return.
+        stalled: std::sync::atomic::AtomicBool,
+        flush_stalled: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -291,7 +364,14 @@ mod tests {
                 log: Mutex::new(Vec::new()),
                 busy: Mutex::new(Vec::new()),
                 links: vec![("/sentryusb", "/boot/firmware"), ("/boot/firmware", "/boot/firmware"), ("/boot", "/boot")],
+                stalled: Default::default(),
+                flush_stalled: Default::default(),
             })
+        }
+        fn wait_while(flag: &std::sync::atomic::AtomicBool) {
+            while flag.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         fn log(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
@@ -307,7 +387,13 @@ mod tests {
                 .map(|(p, ro)| format!("/dev/x {p} ext4 {},noatime 0 0\n", if *ro { "ro" } else { "rw" }))
                 .collect()
         }
+        fn flush(&self, _: &Path) {
+            Fake::wait_while(&self.flush_stalled);
+        }
         fn remount(&self, p: &Path, ro: bool) -> bool {
+            if ro {
+                Fake::wait_while(&self.stalled);
+            }
             let p = p.display().to_string();
             if ro && self.busy.lock().unwrap().contains(&p) {
                 return false;
@@ -463,6 +549,8 @@ mod tests {
             log: Mutex::new(Vec::new()),
             busy: Mutex::new(Vec::new()),
             links: vec![("/sentryusb", "/boot"), ("/boot", "/boot")],
+            stalled: Default::default(),
+            flush_stalled: Default::default(),
         });
         assert_eq!(capture(m.as_ref()), Restore { root: true, boot: None });
     }
@@ -475,6 +563,64 @@ mod tests {
         assert!(!g.is_held());
         drop(g);
         assert!(m.log().is_empty(), "fails closed: the write itself will fail instead");
+    }
+
+    /// Waits up to two seconds for `done`.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        (0..400).any(|_| done() || { std::thread::sleep(Duration::from_millis(5)); false })
+    }
+
+    fn drop_on_a_stalled_card(stalled: fn(&Fake) -> &std::sync::atomic::AtomicBool) {
+        let (m, paths) = (Fake::new(READ_ONLY), temp_paths());
+        let mut g = guard(&m, &paths);
+        g.wait = Duration::from_millis(100);
+        stalled(&m).store(true, Ordering::SeqCst);
+        let dropped = Instant::now();
+        drop(g);
+        assert!(dropped.elapsed() < Duration::from_secs(2), "the caller's thread is free again");
+        assert!(!m.is_ro("/"), "not restored yet");
+        assert!(paths.state.exists(), "the record stays until it is");
+        stalled(&m).store(false, Ordering::SeqCst);
+        assert!(eventually(|| !paths.state.exists()), "restored once the card answers");
+        assert!(m.is_ro("/") && m.is_ro("/boot/firmware"));
+    }
+
+    #[test]
+    fn a_stalled_flush_holds_a_drop_only_so_long_and_still_ends_read_only() {
+        drop_on_a_stalled_card(|m| &m.flush_stalled);
+    }
+
+    #[test]
+    fn a_stalled_remount_holds_a_drop_only_so_long_and_still_ends_read_only() {
+        drop_on_a_stalled_card(|m| &m.stalled);
+    }
+
+    #[test]
+    fn a_stalled_flush_does_not_keep_the_next_writer_waiting() {
+        let (m, paths) = (Fake::new(READ_ONLY), temp_paths());
+        let mut g = guard(&m, &paths);
+        g.wait = Duration::from_millis(50);
+        m.flush_stalled.store(true, Ordering::SeqCst);
+        drop(g);
+        let asked = Instant::now();
+        let mut next = guard(&m, &paths);
+        next.wait = Duration::from_millis(50);
+        assert!(next.is_held() && asked.elapsed() < Duration::from_secs(2));
+        m.flush_stalled.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!m.is_ro("/"), "the second writer still holds it");
+        drop(next);
+        assert!(eventually(|| m.is_ro("/") && !paths.state.exists()));
+    }
+
+    #[test]
+    fn a_taken_lock_is_given_up_on() {
+        let paths = temp_paths();
+        let held = open(&paths.lock).unwrap();
+        held.lock().unwrap();
+        assert!(!lock_within(&open(&paths.lock).unwrap(), Duration::from_millis(60)));
+        held.unlock().unwrap();
+        assert!(lock_within(&open(&paths.lock).unwrap(), Duration::from_millis(60)));
     }
 
     #[test]

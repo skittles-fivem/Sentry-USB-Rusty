@@ -18,6 +18,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use sentryusb_api::update_attempt::StartupPlan;
 use tracing::{info, warn};
 
 const VERSION_FILE: &str = "/opt/sentryusb/version";
@@ -25,6 +26,8 @@ const MIGRATE_DIR: &str = "/opt/sentryusb";
 #[cfg(test)]
 const MIGRATE_REPO: &str = "Sentry-Six/Sentry-USB-Rusty";
 const MIGRATE_BRANCH: &str = "main";
+/// The source an automatic update stages with the programs.
+const AUTOMATIC_SOURCE: &str = "/opt/sentryusb/auto-update-source.tar.gz";
 const REPAIR_TOOL_SELECTOR: &str = include_str!("../../../run/xfs-repair-tool.py");
 
 /// Optional upgrade preparation, separate from the required migration's
@@ -98,24 +101,17 @@ pub async fn run_startup_migration() -> bool {
         return false;
     }
 
-    let automatic = match sentryusb_api::update_attempt::load(&sentryusb_api::update_attempt::current_path()) {
-        Ok(Some(a)) if !a.terminal() => {
-            if a.phase != "awaiting_reboot" || a.target != current_version { return false; }
-            if let Err(e) = sentryusb_api::auto_update::prepare_startup_verification() {
-                warn!("Automatic update did not complete an expected shutdown: {e:#}");
-                return false;
-            }
-            true
-        }
-        Ok(Some(a)) if a.phase != "verified" && a.target == current_version => {
-            warn!("Previous automatic update failed; not replaying its migration on a later boot");
-            return false;
-        }
-        Ok(_) => false,
-        Err(e) => { warn!("Cannot verify automatic update receipt: {e:#}"); return false; }
+    // Hashes the running program, so not on a worker thread.
+    let version = current_version.clone();
+    let plan = tokio::task::spawn_blocking(move || sentryusb_api::auto_update::startup_plan(&version)).await;
+    let plan = match plan {
+        Ok(StartupPlan::Skip) => return false,
+        Ok(plan) => plan,
+        Err(e) => { warn!("Cannot check the automatic update: {e}"); return false; }
     };
     let marker_file = format!("{}/.migrated-{}", MIGRATE_DIR, current_version);
-    if !automatic && tokio::fs::metadata(&marker_file).await.is_ok() {
+    let (automatic, finish) = (plan == StartupPlan::Verify, plan == StartupPlan::Finish);
+    if plan.trusts_marker() && tokio::fs::metadata(&marker_file).await.is_ok() {
         return true;
     }
 
@@ -151,7 +147,8 @@ pub async fn run_startup_migration() -> bool {
         sentryusb_api::update_file::kept_source(Path::new(MIGRATE_DIR), &current_version).filter(|p| p.is_file())
     };
     let payload = match &kept_source {
-        _ if automatic => Payload::Automatic,
+        // The source staged with the programs, so this needs no network.
+        _ if automatic || (finish && Path::new(AUTOMATIC_SOURCE).is_file()) => Payload::Automatic,
         Some(source) => Payload::UpdateFile(source),
         None => Payload::Download,
     };
@@ -181,7 +178,10 @@ pub async fn run_startup_migration() -> bool {
         )
         .await
         {
-            Ok(_) => {
+            Ok(output) => {
+                for line in output.lines().filter(|l| !l.trim().is_empty()) {
+                    sentryusb_api::update_log::line("migrate", line);
+                }
                 // Re-apply runtime patches AFTER the migration. The migration
                 // script unconditionally rewrites /root/bin/sentryusb-ble.py
                 // from the upstream tarball — which silently undoes board-
@@ -194,13 +194,7 @@ pub async fn run_startup_migration() -> bool {
                 // an info log — the OTA flow's bootstrap path will populate
                 // it on the next update.
                 if std::path::Path::new("/usr/local/bin/sentryusb-apply-runtime-patches").exists() {
-                    match sentryusb_shell::run_with_timeout(
-                        Duration::from_secs(30),
-                        "/usr/local/bin/sentryusb-apply-runtime-patches",
-                        &[],
-                    )
-                    .await
-                    {
+                    match sentryusb_api::runtime_patches::run("/usr/local/bin/sentryusb-apply-runtime-patches").await {
                         Ok(_) => info!("[migrate] runtime-patches re-applied post-migration"),
                         Err(e) => { warn!(
                             "[migrate] runtime-patches post-migration run failed: {} — BLE pairing may be broken on Rock 4C+",
@@ -308,7 +302,7 @@ fn migration_script_for_mode(repo: &str, tarball_url: &str, release_ref: &str, p
         Payload::Download => None,
         // The payload was validated/staged with the target binary. Never fetch
         // main or resume a partial installation after an unexpected power cut.
-        Payload::Automatic => Some(("/opt/sentryusb/auto-update-source.tar.gz".to_string(), "SENTRYUSB_AUTOMATIC_UPDATE=1\n")),
+        Payload::Automatic => Some((AUTOMATIC_SOURCE.to_string(), "SENTRYUSB_AUTOMATIC_UPDATE=1\n")),
         // A build installed from a file has no tag on GitHub, and main is
         // not its source.
         Payload::UpdateFile(source) => Some((source.display().to_string(), "SENTRYUSB_UPDATE_FILE=1\n")),

@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils"
 const logTabs = [
   { id: "archiveloop", label: "Archiveloop", url: "/api/logs/archiveloop" },
   { id: "setup", label: "Setup Log", url: "/api/logs/setup" },
+  { id: "update", label: "Update", url: "/api/logs/update" },
   { id: "diagnostics", label: "Diagnostics", url: "/api/logs/diagnostics" },
   // Live BLE state dump — service status, adapter pick, what the
   // car-state observer thinks, sample DB counts, and the recently-
@@ -46,6 +47,7 @@ interface ParsedLine {
   message: string
   level: LogLevel
   raw: string
+  boot: string // which start of the Pi the line is from (update log only)
   fullTs: number // full timestamp in ms, used to detect clock jumps
 }
 
@@ -53,6 +55,11 @@ interface ParsedLine {
 // Captures: (DD) (Mon) (HH:MM:SS) (YYYY)
 const TIMESTAMP_RE =
   /^[A-Z][a-z]{2}\s+(\d{1,2})\s+([A-Z][a-z]{2})\s+(\d{2}:\d{2}:\d{2})\s+\w+\s+(\d{4}):\s*/
+
+// Update log: "2026-03-20T21:27:22-07:00 up=12.3s boot=1a2b3c4d [tag] message"
+// Captures: (YYYY) (MM) (DD) (HH:MM:SS) (boot)
+const UPDATE_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2})\S*\s+up=\S+\s+boot=(\S+)\s+/
 
 const MONTH_INDEX: Record<string, number> = {
   Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
@@ -174,6 +181,7 @@ function parseLine(raw: string): ParsedLine {
   let date = ""
   let time = ""
   let tag = ""
+  let boot = ""
   let fullTs = 0
 
   // Extract timestamp — captures (DD) (Mon) (HH:MM:SS) (YYYY)
@@ -189,6 +197,18 @@ function parseLine(raw: string): ParsedLine {
     rest = rest.slice(tsMatch[0].length)
   }
 
+  const updateMatch = rest.match(UPDATE_TIMESTAMP_RE)
+  if (updateMatch) {
+    const month = Number(updateMatch[2]) - 1
+    const day = Number(updateMatch[3])
+    time = updateMatch[4]
+    boot = updateMatch[5]
+    date = `${Object.keys(MONTH_INDEX)[month] ?? ""} ${day}`
+    const [h, m, s] = time.split(":").map(Number)
+    fullTs = new Date(Number(updateMatch[1]), month, day, h, m, s).getTime()
+    rest = rest.slice(updateMatch[0].length)
+  }
+
   // Extract [tag]
   const tagMatch = rest.match(TAG_RE)
   if (tagMatch) {
@@ -199,7 +219,7 @@ function parseLine(raw: string): ParsedLine {
   const message = rest
   const level = classifyLevel(message, tag)
 
-  return { date, time, tag, message, level, raw, fullTs }
+  return { date, time, tag, message, level, raw, boot, fullTs }
 }
 
 // Colors for each level
@@ -244,6 +264,7 @@ function FormattedLog({ content }: { content: string }) {
   // Plain loop (not a .map closure) so the accumulators stay render-local.
   const rows: ReactNode[] = []
   let prevDate = ""
+  let prevBoot = ""
   let inBootCycle = false // becomes true after we see the first entry
 
   for (let i = 0; i < lines.length; i++) {
@@ -261,6 +282,18 @@ function FormattedLog({ content }: { content: string }) {
         <span key={i} className="block border-b border-slate-700/40 my-3" />
       )
       continue
+    }
+
+    // The update log has no separator line; its lines name their boot.
+    if (parsed.boot && parsed.boot !== prevBoot) {
+      if (prevBoot) {
+        prevDate = ""
+        inBootCycle = false
+        rows.push(
+          <span key={`boot-${i}`} className="block border-b border-slate-700/40 my-3" />
+        )
+      }
+      prevBoot = parsed.boot
     }
 
     // Show a date header when:
@@ -341,10 +374,10 @@ export default function Logs() {
     setSearchParams(next, { replace: true })
   }
 
-  // Format archiveloop, setup and Bluetooth logs (same timestamp format;
+  // Format archiveloop, setup, update and Bluetooth logs (known timestamps;
   // lines without one render as they are). Diagnostics is a structured
   // system-info dump — keep it raw.
-  const shouldFormat = activeTab === "archiveloop" || activeTab === "setup" || activeTab === "bluetooth"
+  const shouldFormat = activeTab === "archiveloop" || activeTab === "setup" || activeTab === "update" || activeTab === "bluetooth"
 
   // With flex-direction: column-reverse, scrollTop is 0 at the bottom
   // and becomes negative as you scroll up.

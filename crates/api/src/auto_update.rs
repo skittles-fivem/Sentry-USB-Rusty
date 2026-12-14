@@ -341,6 +341,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
             return Ok(());
         }
         attempt.target = target;
+        tracing::info!("[auto-update] Updating from {current} to {}", attempt.target);
         update_attempt::save(&update_attempt::current_path(), &attempt)?;
         let staged = tokio::select! {
             staged = install::stage(&state.hub, &attempt) => staged?,
@@ -363,20 +364,32 @@ async fn coordinate(state: &AppState) -> Result<()> {
             Path::new("/tmp/archive-cycle.lock"), Duration::from_secs(5))).await??;
         ensure!(valid_cycle(&c), "Archive cancellation accepted before installation");
         install::commit(&staged, &mut attempt).await?;
-        install::arm_shutdown_receipt(&attempt).await?;
-        // No automatic replay after power loss; this phase means all required
-        // files were installed and the expected reboot has been requested.
-        attempt.phase = "awaiting_reboot".into();
-        update_attempt::save(&update_attempt::current_path(), &attempt)?;
-        state.hub.broadcast("update_status", serde_json::json!({"status":"restarting"}));
-        sentryusb_shell::run("reboot", &[]).await?;
-        // Keep admission closed until shutdown; if reboot never happens, report
-        // failure instead of leaving an everlasting in-progress state. A slow
-        // shutdown must not mark the attempt failed: the receipt helper and
-        // startup verification both require "awaiting_reboot".
-        Err(crate::update::await_reboot().await)
+        // No automatic replay after power loss; only the restart is missing
+        // now, and the next start must still run the migration. So there is
+        // no `?` from here to the restart.
+        let staged_as = attempt.clone();
+        update_attempt::installed(&update_attempt::current_path(), &mut attempt, install::arm_shutdown_receipt(&staged_as)).await;
+        // Root read-only again and on the card before the restart.
+        let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
+        crate::update_log::status(&state.hub, serde_json::json!({"status":"restarting"}));
+        // Keep admission closed until shutdown; if reboot never happens, say
+        // so instead of leaving an everlasting in-progress state. A slow
+        // shutdown must not end the attempt: the receipt helper and startup
+        // verification both require "awaiting_reboot".
+        Err(crate::update_restart::restart(update_attempt::expect_no_receipt(&update_attempt::current_path(), &attempt)).await)
     }.await;
     if let Err(e) = result {
+        tracing::error!("[auto-update] {e:#}");
+        if attempt.phase == "awaiting_reboot" {
+            attempt.restart_unconfirmed = true;
+            attempt.detail = sentryusb_notify::safe_provider_error(&e, &[]);
+            let saved = update_attempt::save(&update_attempt::current_path(), &attempt);
+            crate::update_log::status(&state.hub, serde_json::json!({"status":"error", "error":crate::update_restart::NOT_RESTARTED}));
+            let _ = crate::notifications::dispatch_and_record("SentryUSB:", crate::update_restart::NOT_RESTARTED,
+                Some("update"), Some("error"), None, Some(crate::update_restart::NOT_RESTARTED)).await;
+            saved?;
+            return Err(e);
+        }
         if attempt.phase == "preparing" {
             let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
             if let Err(cleanup) = install::cleanup_uninstalled(Path::new("/opt/sentryusb"), &attempt.id) {
@@ -430,21 +443,29 @@ fn queue_outcome(a: &Attempt) -> Result<()> {
 }
 
 static STARTUP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn prepare_startup_verification() -> Result<Attempt> {
-    let path = update_attempt::current_path();
-    let a = update_attempt::load(&path)?.context("Missing update receipt")?;
-    ensure!(!a.binary_sha256.is_empty() && install::sha256(Path::new("/proc/self/exe"))? == a.binary_sha256,
-        "Running executable does not match staged update");
-    update_attempt::begin_verification(&path, &crate::update::read_boot_id().context("Boot ID unavailable")?)
+/// What the startup migration of the installed `version` may do; see
+/// [`update_attempt::startup_plan`].
+pub fn startup_plan(version: &str) -> update_attempt::StartupPlan {
+    let Some(boot) = crate::update::read_boot_id() else {
+        tracing::warn!("Boot ID unavailable; the startup migration waits for the next start");
+        return update_attempt::StartupPlan::Skip;
+    };
+    update_attempt::startup_plan(&update_attempt::current_path(), &boot, || install::sha256(Path::new("/proc/self/exe")), version)
 }
 pub async fn recover_after_startup(migration_ok: bool) {
     let result = (|| -> Result<()> {
         let Some(mut a) = update_attempt::load(&update_attempt::current_path())? else { return Ok(()); };
-        if !a.terminal() {
+        let version = crate::update::read_current_version();
+        if a.terminal() {
+            if a.settle("", true, &version, migration_ok) {
+                tracing::info!("[auto-update] The startup steps of {} are done", a.target);
+                update_attempt::save(&update_attempt::current_path(), &a)?;
+            }
+        } else {
             let boot = crate::update::read_boot_id().context("Boot ID unavailable")?;
             let matches = !a.binary_sha256.is_empty() && install::sha256(Path::new("/proc/self/exe")).ok().as_deref() == Some(a.binary_sha256.as_str());
-            a.phase = a.boot_outcome(&boot, matches, migration_ok).into();
-            a.detail = format!("Update from {} to {}; startup outcome: {}", a.source, a.target, a.phase);
+            a.settle(&boot, matches, &version, migration_ok);
+            tracing::info!("[auto-update] {} (running the new program: {matches}, startup migration done: {migration_ok})", a.detail);
             update_attempt::save(&update_attempt::current_path(), &a)?;
         }
         if a.phase == "verified" {
