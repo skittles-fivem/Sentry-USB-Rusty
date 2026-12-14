@@ -13,6 +13,7 @@
 //! a hang is on it. The file is open only while a batch is written, which
 //! lets `/mutable` unmount.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -126,31 +127,42 @@ fn status_line(data: &serde_json::Value) -> String {
     line
 }
 
-/// What the log must not keep: it stays on the card and goes into the
-/// diagnostics people share, and a failed command brings all its output with
-/// it (the Bluetooth action names the car and its address there).
-fn without_private_data(message: &str) -> String {
+/// Colour codes and other terminal sequences.
+pub(crate) static COLOURS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("a constant pattern"));
+
+/// What the logs on the card and the diagnostics people share must not hold: a
+/// failed command brings all its output with it (the Bluetooth action names
+/// the car and its address there). A value may run to the end of `message`, so
+/// a whole report goes through this line by line.
+pub(crate) fn without_private_data(message: &str) -> String {
     static PRIVATE: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
         let re = |pattern: &str| Regex::new(pattern).expect("a constant pattern");
         [
             // A download link's query can hold a signature.
-            (re(r"(https?://[^\s?]+)\?[^\s)]+"), "$1?[hidden]"),
+            (re(r#"(https?://[^\s?"]+)\?[^\s)"]+"#), "$1?[hidden]"),
             // Also the shortened form, `vin=abc…1234`.
-            (re(r#"(?i)\b(vin)(["']?\s*[=:]\s*)[^\s,;)]+"#), "$1$2[hidden]"),
-            (re(r"(?i)\b[A-HJ-NPR-Z0-9]{17}\b"), "[VIN]"),
+            (re(r#"(?i)\b(vin["']?\s*[=:]\s*["']?)[^\s,;)}"']+"#), "$1[hidden]"),
+            // The digits at the end tell a VIN from a 17-letter word.
+            (re(r"(?i)\b[A-HJ-NPR-Z0-9]{13}[0-9]{4}\b"), "[VIN]"),
             // The name the car sends over Bluetooth is made from its VIN.
             (re(r"\bS[0-9a-fA-F]{16}[A-Z]\b"), "[car]"),
-            (re(r"(?i)(?:[0-9a-f]{2}[:_-]){5}[0-9a-f]{2}"), "[address]"),
+            // Also within `dev_AA_BB_…`. One kind of separator and whole
+            // groups: the time in a clip's name is no address.
+            (re(r"(?i)(\b|_)(?:(?:[0-9a-f]{2}:){5,}|(?:[0-9a-f]{2}_){5,}|(?:[0-9a-f]{2}-){5,})[0-9a-f]{2}(\b|_)"), "$1[address]$2"),
         ]
     });
-    let text = sentryusb_notify::redact_credential_values(message.to_string());
-    PRIVATE.iter().fold(text, |text, (pattern, with)| pattern.replace_all(&text, *with).into_owned())
+    let mut text = sentryusb_notify::redact_credential_values(message.to_string());
+    for (pattern, with) in PRIVATE.iter() {
+        if let Cow::Owned(cleaned) = pattern.replace_all(&text, *with) {
+            text = cleaned;
+        }
+    }
+    text
 }
 
 /// One log line: local time, seconds since boot, the boot, then the message.
 /// The clock can be wrong until the network is up; the uptime never is.
 fn format_line(now: chrono::DateTime<chrono::Local>, uptime: f64, boot: &str, tag: &str, message: &str) -> String {
-    static COLOURS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("a constant pattern"));
     let message = without_private_data(&COLOURS.replace_all(message, ""));
     // The patch script starts its lines with the tag they already have.
     let message = message.trim();
@@ -342,6 +354,28 @@ mod tests {
         // Nothing an update needs is taken for a private value.
         let plain = format!("v2026.49.4 at 2026-12-14T10:11:12+00:00, sha256 {}, unit sentryusb-auto-update-1765708272123-811", "0a".repeat(32));
         assert_eq!(logged("t", &plain), plain);
+    }
+
+    #[test]
+    fn only_whole_private_values_are_hidden() {
+        for (message, kept) in [
+            ("5YJFAKE1EF0000001 of XX", "[VIN] of XX"),
+            (r#"{"vin":"5YJ...0001","state":"asleep"}"#, r#"{"vin":"[hidden]","state":"asleep"}"#),
+            (r#"{"url":"https://example.com/a?sig=made-up","size":7}"#, r#"{"url":"https://example.com/a?[hidden]","size":7}"#),
+            ("dev_aa_bb_cc_dd_ee_ff/service0010", "dev_[address]/service0010"),
+            ("dev_AA_BB_CC_DD_EE_FF_x", "dev_[address]_x"),
+            ("peer AA-BB-CC-DD-EE-FF.", "peer [address]."),
+            ("DUID 00:01:00:01:2a:2b:aa:bb:cc:dd:ee:ff", "DUID [address]"),
+        ] {
+            assert_eq!(without_private_data(message), kept);
+        }
+        for plain in [
+            "2026-12-14_10-11-12-front.mp4", "SentryClips/2026-12-14_10-11-12/2026-12-14_10-11-12-back.mp4",
+            "2026-12-14 10:11:12.123456789", "2026_12_14_10_11_12", "backgroundstepped", "AA:BB:CC:DD:EE",
+            r#""vin": """#,
+        ] {
+            assert_eq!(without_private_data(plain), plain);
+        }
     }
 
     #[test]
