@@ -20,6 +20,7 @@ members = [
     "crates/disk_reader",
     "crates/pqc",
     "crates/tls",
+    "crates/carlink",
 ]
 
 [workspace.package]

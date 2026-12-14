@@ -3632,6 +3632,43 @@ https://github.com/RustCrypto/signatures/tree/master/ecdsa
 Copyright (c) 2018-2022 RustCrypto Developers
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+ed25519 (Apache-2.0 OR MIT)
+https://github.com/RustCrypto/signatures
+Copyright (c) 2018-2026 RustCrypto Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+ed25519-dalek (BSD-3-Clause)
+https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek
+--- ed25519-dalek: LICENSE ---
+Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 either (MIT OR Apache-2.0)
 https://github.com/rayon-rs/either
 Copyright (c) 2015
@@ -4345,6 +4382,11 @@ prost-types (Apache-2.0)
 https://github.com/tokio-rs/prost
 Apache-2.0: the standard text in "Standard licence texts: Apache-2.0", above.
 
+qrcodegen (MIT)
+https://github.com/nayuki/QR-Code-generator
+Copyright (c) Project Nayuki
+Used under MIT; it is published without a licence file, so its terms are the standard text in "Standard licence texts: MIT", above.
+
 quote (MIT OR Apache-2.0)
 https://github.com/dtolnay/quote
 MIT: the standard text in "Standard licence texts: MIT", above.
@@ -5039,6 +5081,10 @@ tinystr (Unicode-3.0)
 https://github.com/unicode-org/icu4x
 tinystr: LICENSE: the same text as icu_collections: LICENSE, above.
 
+tinyvec (Zlib OR Apache-2.0 OR MIT)
+https://github.com/Lokathor/tinyvec
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 tokio (MIT)
 https://github.com/tokio-rs/tokio
 Copyright (c) Tokio Contributors
@@ -5167,6 +5213,11 @@ https://github.com/seanmonstar/unicase
 Copyright (c) 2014-2026 Sean McArthur
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+unicode-general-category (Apache-2.0)
+https://github.com/yeslogic/unicode-general-category
+Copyright {yyyy} {name of copyright owner}
+Apache-2.0: the standard text in "Standard licence texts: Apache-2.0", above.
+
 unicode-ident ((MIT OR Apache-2.0) AND Unicode-3.0)
 https://github.com/dtolnay/unicode-ident
 Apache-2.0: the standard text in "Standard licence texts: Apache-2.0", above.
@@ -5213,6 +5264,24 @@ Except as contained in this notice, the name of a copyright holder shall
 not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
+
+unicode-normalization ((MIT OR Apache-2.0) AND Unicode-3.0)
+https://github.com/unicode-rs/unicode-normalization
+--- unicode-normalization: COPYRIGHT ---
+Licensed under the Apache License, Version 2.0
+<LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT
+license <LICENSE-MIT or http://opensource.org/licenses/MIT>,
+at your option. All files in the project carrying such
+notice may not be copied, modified, or distributed except
+according to those terms.
+
+Apache-2.0: the standard text in "Standard licence texts: Apache-2.0", above.
+
+Copyright (c) 2015 The Rust Project Developers
+MIT: the standard text in "Standard licence texts: MIT", above.
+
+unicode-normalization: LICENSE-UNICODE: the same text as unicode-ident: LICENSE-UNICODE, above.
 
 universal-hash (MIT OR Apache-2.0)
 https://github.com/RustCrypto/traits

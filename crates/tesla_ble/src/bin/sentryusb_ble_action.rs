@@ -69,6 +69,13 @@
 //!   pair               - pair as Owner (prompts for NFC tap)
 //!   pair-driver        - pair as Driver (experimental; may restrict functions)
 //!   keygen             - generate the BLE P-256 keypair (replaces tesla-keygen)
+//!   carlink-lease      - Sentry Mate car control: one lease (JSON lines on
+//!                        stdin/stdout, see sentryusb_tesla_ble::carlink::lease).
+//!                        Through the daemon when its socket answers (the
+//!                        daemon's first line is passed on, never bypassed),
+//!                        else over our own PersistentSession. The first line
+//!                        out is always a `{"lease":"ok"|"err",…}`. Exit 0
+//!                        when the lease ran, 2 on a config error, 3 otherwise.
 //!
 //! `session-info` is not an action: it prints exactly one stdout token
 //! — `PAIRED`, `NOT_PAIRED`, or `UNREACHABLE` — and exits 0 for all
@@ -107,6 +114,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use sentryusb_tesla_ble::{
     actions::{self, ActionPayload},
+    carlink::lease::{self, LeaseStart},
     command,
     keys::KeyPair,
     manager::{PairingStatus, PersistentSession},
@@ -142,6 +150,10 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Car control's lease: its own protocol on stdin/stdout.
+    if verb == lease::LEASE_VERB {
+        return run_carlink_lease().await;
+    }
     // `session-info` is a pairing probe, not an action — it reports a
     // stdout token rather than running a command. Handle it on its own
     // IPC-first / direct-fallback path before the action dispatch.
@@ -442,6 +454,13 @@ async fn run_session_info() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let _radio = match direct_ble_guard(Path::new(DIRECT_BLE_LOCK), DIRECT_VERB_WAIT).await {
+        Ok(g) => g,
+        Err(e) => {
+            error!("{e:#}");
+            return ExitCode::from(3);
+        }
+    };
     let session = PersistentSession::start(keypair, vin, adapter);
     let status = session.check_pairing().await;
     session.shutdown().await;
@@ -508,6 +527,13 @@ async fn run_pair(role: PairingRole) -> ExitCode {
         Err(e) => {
             error!("loading BLE key file {KEY_FILE}: {e:#}");
             return ExitCode::from(2);
+        }
+    };
+    let _radio = match direct_ble_guard(Path::new(DIRECT_BLE_LOCK), DIRECT_VERB_WAIT).await {
+        Ok(g) => g,
+        Err(e) => {
+            error!("{e:#}");
+            return ExitCode::from(3);
         }
     };
     let session = PersistentSession::start(keypair, vin, adapter);
@@ -628,6 +654,13 @@ async fn run_state_query(verb: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let _radio = match direct_ble_guard(Path::new(DIRECT_BLE_LOCK), DIRECT_VERB_WAIT).await {
+        Ok(g) => g,
+        Err(e) => {
+            error!("{e:#}");
+            return ExitCode::from(3);
+        }
+    };
     let session = PersistentSession::start(keypair, vin, adapter);
     let result = tokio::time::timeout(Duration::from_secs(60), async {
         if verb == "schedules" || verb == "schedules-wake" {
@@ -731,6 +764,7 @@ async fn run(verb: &str, action: Option<ActionPayload>) -> Result<String> {
 
     let keypair = KeyPair::load(Path::new(KEY_FILE))
         .with_context(|| format!("loading BLE key file {KEY_FILE}"))?;
+    let _radio = direct_ble_guard(Path::new(DIRECT_BLE_LOCK), DIRECT_VERB_WAIT).await?;
     let session = PersistentSession::start(keypair, vin, adapter);
 
     // One-shot — wrap in an outer timeout so the script doesn't hang
@@ -750,6 +784,148 @@ async fn run(verb: &str, action: Option<ActionPayload>) -> Result<String> {
     let payload = resp??;
     info!("action OK (car confirmed): {verb}");
     Ok(payload)
+}
+
+/// `carlink-lease`: the daemon's lease when its socket answers, else our own.
+async fn run_carlink_lease() -> ExitCode {
+    match tokio::time::timeout(Duration::from_millis(1000), UnixStream::connect(IPC_SOCKET)).await {
+        Ok(Ok(stream)) => proxy_lease(stream).await,
+        Ok(Err(e)) => {
+            info!("carlink-lease: telemetry IPC unavailable ({e}); serving the lease over direct BLE");
+            direct_lease().await
+        }
+        Err(_) => {
+            info!("carlink-lease: connecting to {IPC_SOCKET} timed out; serving the lease over direct BLE");
+            direct_lease().await
+        }
+    }
+}
+
+/// Write one JSON line to stdout.
+async fn write_stdout_line<T: serde::Serialize>(out: &mut tokio::io::Stdout, v: &T) -> bool {
+    let Ok(mut line) = serde_json::to_string(v) else { return false };
+    line.push('\n');
+    out.write_all(line.as_bytes()).await.is_ok() && out.flush().await.is_ok()
+}
+
+/// Copy lines both ways between stdin/stdout and the daemon until the daemon
+/// closes the lease. The daemon's first line (its `LeaseStart`) is passed on
+/// as it is: a daemon that refuses is not bypassed (the direct path would meet
+/// the same gate).
+async fn proxy_lease(stream: UnixStream) -> ExitCode {
+    let (sock_r, mut sock_w) = stream.into_split();
+    let mut out = tokio::io::stdout();
+    if let Err(e) = sock_w.write_all(format!("{}\n", lease::LEASE_VERB).as_bytes()).await {
+        let start = LeaseStart::Err { kind: "other".into(), msg: format!("writing to the daemon: {e}") };
+        write_stdout_line(&mut out, &start).await;
+        return ExitCode::from(3);
+    }
+    let upstream = tokio::spawn(async move {
+        let mut stdin = tokio::io::stdin();
+        let _ = tokio::io::copy(&mut stdin, &mut sock_w).await;
+        let _ = sock_w.shutdown().await;
+    });
+    let mut sock_r = sock_r;
+    let copied = tokio::io::copy(&mut sock_r, &mut out).await;
+    let _ = out.flush().await;
+    upstream.abort();
+    match copied {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("carlink-lease: daemon connection failed: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+/// One direct BLE session at a time on this Pi: every direct (no-daemon)
+/// path of this binary holds an exclusive `flock` on this file while its
+/// PersistentSession runs. The lock goes with the process.
+const DIRECT_BLE_LOCK: &str = "/tmp/sentryusb-ble-direct.lock";
+/// How long a direct verb waits for another direct session to end (a car-
+/// control lease lasts at most 150 s; keep-awake's verbs are short).
+const DIRECT_VERB_WAIT: Duration = Duration::from_secs(60);
+/// How long a direct car-control lease waits (the API waits 30 s for its
+/// first line).
+const DIRECT_LEASE_WAIT: Duration = Duration::from_secs(20);
+
+/// Holds the direct-BLE lock until dropped.
+struct DirectBleGuard(#[allow(dead_code)] std::fs::File);
+
+async fn direct_ble_guard(path: &Path, wait: Duration) -> Result<DirectBleGuard> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(DirectBleGuard(f));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(e).with_context(|| format!("locking {}", path.display()));
+        }
+        if tokio::time::Instant::now() >= until {
+            anyhow::bail!("radio busy: another direct Bluetooth session is using the car");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Serve the lease over our own PersistentSession (no telemetry daemon).
+async fn direct_lease() -> ExitCode {
+    let mut out = tokio::io::stdout();
+    let (vin, adapter) = match load_config() {
+        Ok(c) => c,
+        Err(e) => {
+            let start = LeaseStart::Err { kind: "no_vin".into(), msg: lease::one_line(&format!("{e:#}")) };
+            write_stdout_line(&mut out, &start).await;
+            return ExitCode::from(2);
+        }
+    };
+    let keypair = match KeyPair::load(Path::new(KEY_FILE)) {
+        Ok(k) => k,
+        Err(e) => {
+            let start = LeaseStart::Err { kind: "no_key".into(), msg: lease::one_line(&format!("{e:#}")) };
+            write_stdout_line(&mut out, &start).await;
+            return ExitCode::from(2);
+        }
+    };
+    // No two direct sessions on the adapter at once (keep-awake's direct
+    // verbs, another helper): wait a little, then refuse.
+    let _radio = match direct_ble_guard(Path::new(DIRECT_BLE_LOCK), DIRECT_LEASE_WAIT).await {
+        Ok(g) => g,
+        Err(e) => {
+            let start = LeaseStart::Err { kind: "radio_busy".into(), msg: lease::one_line(&format!("{e:#}")) };
+            write_stdout_line(&mut out, &start).await;
+            return ExitCode::from(3);
+        }
+    };
+    let session = PersistentSession::start(keypair, vin, adapter);
+    if !write_stdout_line(&mut out, &LeaseStart::Ok { via: "direct".into() }).await {
+        session.shutdown().await;
+        return ExitCode::from(3);
+    }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let end = lease::serve_lines(
+        BufReader::new(tokio::io::stdin()),
+        &mut out,
+        &session,
+        "direct",
+        lease::LIMITS,
+        cancel,
+    )
+    .await;
+    info!("carlink-lease: direct lease ended: {end:?}");
+    session.shutdown().await;
+    ExitCode::SUCCESS
 }
 
 /// Read TESLA_BLE_VIN and (optionally) BLE_ADAPTER from sentryusb.conf.
@@ -785,5 +961,21 @@ fn unquote(s: &str) -> String {
         t[1..t.len() - 1].to_string()
     } else {
         t.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_sessions_take_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("direct.lock");
+        let first = direct_ble_guard(&p, Duration::from_millis(100)).await.unwrap();
+        let e = direct_ble_guard(&p, Duration::from_millis(300)).await.err().expect("busy while held");
+        assert!(format!("{e:#}").contains("radio busy"), "{e:#}");
+        drop(first);
+        assert!(direct_ble_guard(&p, Duration::from_millis(100)).await.is_ok());
     }
 }

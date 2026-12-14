@@ -6,13 +6,14 @@ import { LOCAL_UI_ACTIONS } from "./uiActions.ts"
 
 const path = (id: string) => LOCAL_UI_ACTIONS[id]?.path
 
-test("the nine-area Settings buttons open their area, and their group's row", () => {
+test("the ten-area Settings buttons open their area, and their group's row", () => {
   const expected: Record<string, [string, string]> = {
     "open-settings-footage": ["Open Footage & Archive settings", "/settings?area=footage"],
     "open-settings-car": ["Open Car settings", "/settings?area=car"],
     "open-settings-network": ["Open Network & Remote Access settings", "/settings?area=network"],
     "open-settings-notifications": ["Open Notification settings", "/settings?area=notifications"],
     "open-settings-integrations": ["Open Integrations settings", "/settings?area=integrations"],
+    "open-settings-sentry-mate-control": ["Open Sentry Mate control settings", "/settings?area=sentry-mate-control"],
     "open-settings-display": ["Open Display & Units settings", "/settings?area=display"],
     "open-settings-updates": ["Open Updates", "/settings?area=updates"],
     "open-settings-security": ["Open Security & Privacy settings", "/settings?area=security"],
@@ -28,7 +29,7 @@ test("the nine-area Settings buttons open their area, and their group's row", ()
     "open-settings-community": ["Open Community features", "/settings?area=integrations&row=community-wraps"],
     "open-settings-backup": ["Open Backup & restore", "/settings?area=system&row=backup_location"],
   }
-  assert.equal(Object.keys(expected).length, 19)
+  assert.equal(Object.keys(expected).length, 20)
   for (const [id, [label, target]] of Object.entries(expected)) {
     assert.deepEqual(LOCAL_UI_ACTIONS[id], { kind: "navigate", label, path: target }, id)
   }

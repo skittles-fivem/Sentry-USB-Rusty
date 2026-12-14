@@ -120,6 +120,8 @@ export function areaSummaries(input: SummaryInput): Record<AreaId, string> {
     network: network(input),
     notifications: notifications(input),
     integrations: homeAssistantEnabled(input.config) ? "Home Assistant on" : "Home Assistant off",
+    // Its state is on its own routes, not in the config; the area shows it.
+    "sentry-mate-control": "",
     display: display(input),
     updates: updates(input),
     security: security(input),

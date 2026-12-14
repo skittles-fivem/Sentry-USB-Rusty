@@ -28,6 +28,15 @@ const AI_FILE_CONSENT_VERSION: &str = "diagnostic-upload-v1";
 const AI_MAX_MESSAGE_CHARS: usize = 5_000;
 const AI_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// The installed build's version text as written by the installer (trimmed),
+/// or None when neither version file can be read.
+pub(crate) fn installed_version_raw() -> Option<String> {
+    std::fs::read_to_string("/opt/sentryusb/version")
+        .or_else(|_| std::fs::read_to_string("/root/.sentryusb_version"))
+        .ok()
+        .map(|v| v.trim().to_string())
+}
+
 fn installed_client_version() -> String {
     const UNKNOWN_VERSION: &str = "unknown";
     let version = std::fs::read_to_string("/opt/sentryusb/version")

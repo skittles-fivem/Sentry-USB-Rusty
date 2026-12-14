@@ -17,14 +17,56 @@ use crate::proto::universal_message::{
 };
 use crate::proto::vcsec::{
     FromVcsecMessage, InformationRequest, InformationRequestType, UnsignedMessage,
-    unsigned_message, VehicleStatus,
+    VehicleStatus, WhitelistEntryInfo, WhitelistInfo, from_vcsec_message::SubMessage,
+    information_request, unsigned_message,
 };
 
 /// Run a `body-controller-state` query and return the parsed
 /// VehicleStatus (closures, lock state, sleep status, user presence).
 pub async fn query(conn: &mut Connection) -> Result<VehicleStatus> {
-    let payload = build_request();
-    info!("body-controller-state: TX {} bytes", payload.len());
+    let msg = info_request(conn, InformationRequestType::GetStatus, None, "body-controller-state").await?;
+    let Some(SubMessage::VehicleStatus(status)) = msg.sub_message else {
+        bail!("FromVCSECMessage did not contain VehicleStatus");
+    };
+    debug!("parsed VehicleStatus: {:?}", status);
+    Ok(status)
+}
+
+/// The car's whitelist summary (GET_WHITELIST_INFO): the slot mask of the keys
+/// it holds. Unauthenticated, like `query`; never wakes the car.
+pub async fn whitelist_info(conn: &mut Connection) -> Result<WhitelistInfo> {
+    let msg = info_request(conn, InformationRequestType::GetWhitelistInfo, None, "whitelist-info").await?;
+    match msg.sub_message {
+        Some(SubMessage::WhitelistInfo(w)) => Ok(w),
+        other => bail!("FromVCSECMessage did not contain WhitelistInfo: {other:?}"),
+    }
+}
+
+/// One whitelist slot (GET_WHITELIST_ENTRY_INFO with `key.slot`): its public
+/// key and role.
+pub async fn whitelist_entry(conn: &mut Connection, slot: u32) -> Result<WhitelistEntryInfo> {
+    let msg = info_request(
+        conn,
+        InformationRequestType::GetWhitelistEntryInfo,
+        Some(information_request::Key::Slot(slot)),
+        "whitelist-entry",
+    )
+    .await?;
+    match msg.sub_message {
+        Some(SubMessage::WhitelistEntryInfo(e)) => Ok(e),
+        other => bail!("FromVCSECMessage did not contain WhitelistEntryInfo for slot {slot}: {other:?}"),
+    }
+}
+
+/// One unauthenticated VCSEC information request and its decoded reply.
+async fn info_request(
+    conn: &mut Connection,
+    kind: InformationRequestType,
+    key: Option<information_request::Key>,
+    what: &str,
+) -> Result<FromVcsecMessage> {
+    let payload = build_request(kind, key);
+    info!("{what}: TX {} bytes", payload.len());
     // Correlate the response to our request: it must originate from the
     // VEHICLE_SECURITY domain we addressed and echo our per-request
     // routing address. Without this, a late Infotainment straggler on the
@@ -37,20 +79,18 @@ pub async fn query(conn: &mut Connection) -> Result<VehicleStatus> {
         })
         .await
         .context("BLE round-trip")?;
-    info!("body-controller-state: RX {} bytes", response_bytes.len());
+    info!("{what}: RX {} bytes", response_bytes.len());
     parse_response(&response_bytes)
 }
 
 /// Build the request byte payload (Routable wrapping an UnsignedMessage
-/// wrapping an InformationRequest with type GET_STATUS).
-fn build_request() -> Vec<u8> {
-    // Inner: empty InformationRequest (default request type 0 = GET_STATUS).
+/// wrapping an InformationRequest of `kind`).
+fn build_request(kind: InformationRequestType, key: Option<information_request::Key>) -> Vec<u8> {
     let unsigned = UnsignedMessage {
         sub_message: Some(unsigned_message::SubMessage::InformationRequest(
             InformationRequest {
-                information_request_type:
-                    InformationRequestType::GetStatus as i32,
-                key: None,
+                information_request_type: kind as i32,
+                key,
             },
         )),
     };
@@ -81,9 +121,8 @@ fn build_request() -> Vec<u8> {
     msg.encode_to_vec()
 }
 
-/// Decode the Routable wrapper, then the VCSEC FromVCSECMessage,
-/// then extract the VehicleStatus.
-fn parse_response(bytes: &[u8]) -> Result<VehicleStatus> {
+/// Decode the Routable wrapper, then the VCSEC FromVCSECMessage.
+fn parse_response(bytes: &[u8]) -> Result<FromVcsecMessage> {
     debug!("RX hex: {}", hex::encode(bytes));
     let routable =
         RoutableMessage::decode(bytes).context("decode outer Routable")?;
@@ -96,19 +135,40 @@ fn parse_response(bytes: &[u8]) -> Result<VehicleStatus> {
             routable.signed_message_status
         ),
     };
-    let vcsec_msg =
-        FromVcsecMessage::decode(inner.as_slice()).context("decode FromVCSECMessage")?;
-    let Some(crate::proto::vcsec::from_vcsec_message::SubMessage::VehicleStatus(status)) =
-        vcsec_msg.sub_message
-    else {
-        bail!("FromVCSECMessage did not contain VehicleStatus");
-    };
-    debug!("parsed VehicleStatus: {:?}", status);
-    Ok(status)
+    FromVcsecMessage::decode(inner.as_slice()).context("decode FromVCSECMessage")
 }
 
 fn random_uuid_bytes() -> [u8; 16] {
     let mut out = [0u8; 16];
     rand::rng().fill_bytes(&mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inner(payload: &[u8]) -> InformationRequest {
+        let rm = RoutableMessage::decode(payload).unwrap();
+        let Some(routable_message::Payload::ProtobufMessageAsBytes(b)) = rm.payload else { panic!() };
+        let Some(unsigned_message::SubMessage::InformationRequest(r)) =
+            UnsignedMessage::decode(b.as_slice()).unwrap().sub_message
+        else {
+            panic!()
+        };
+        r
+    }
+
+    #[test]
+    fn information_requests_carry_their_type_and_slot() {
+        let r = inner(&build_request(InformationRequestType::GetStatus, None));
+        assert_eq!((r.information_request_type, r.key), (0, None));
+        let r = inner(&build_request(InformationRequestType::GetWhitelistInfo, None));
+        assert_eq!((r.information_request_type, r.key), (5, None));
+        let r = inner(&build_request(
+            InformationRequestType::GetWhitelistEntryInfo,
+            Some(information_request::Key::Slot(3)),
+        ));
+        assert_eq!((r.information_request_type, r.key), (6, Some(information_request::Key::Slot(3))));
+    }
 }

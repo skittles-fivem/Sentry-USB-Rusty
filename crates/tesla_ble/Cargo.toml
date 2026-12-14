@@ -46,7 +46,8 @@ name = "typed_query"
 path = "examples/typed_query.rs"
 
 [dependencies]
-tokio = { workspace = true }
+# io-std: `sentryusb-ble-action carlink-lease` speaks the lease on stdin/stdout.
+tokio = { workspace = true, features = ["io-std"] }
 anyhow = { workspace = true }
 # Charge/precondition schedules travel as JSON over the one-line IPC
 # protocol (src/schedules.rs).
@@ -57,6 +58,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 sentryusb-ble-health = { path = "../ble_health", package = "sentryusb-ble-health" }
 sentryusb-config = { path = "../config", package = "sentryusb-config" }
+# Car control (docs/car-control-pi-design.md, piece 3): the name rules of
+# `set-vehicle-name` and the Park gate's gear type, shared with the API.
+sentryusb-carlink = { path = "../carlink", package = "sentryusb-carlink" }
 
 btleplug = "0.13"
 futures = "0.3"

@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod auth;
 pub mod body_controller;
+pub mod carlink;
 pub mod command;
 pub mod correlate;
 pub mod crypto;

@@ -1,6 +1,7 @@
-/** The nine Settings areas, in the order the page lists them. The id is what `?area=` holds. */
+/** The ten Settings areas, in the order the page lists them. The id is what `?area=` holds. */
 export const AREA_IDS = [
-  "footage", "car", "network", "notifications", "integrations", "display", "updates", "security", "system",
+  "footage", "car", "network", "notifications", "integrations", "sentry-mate-control", "display", "updates", "security",
+  "system",
 ] as const
 
 export type AreaId = (typeof AREA_IDS)[number]
@@ -11,6 +12,7 @@ export const AREA_NAMES: Record<AreaId, string> = {
   network: "Network & Remote Access",
   notifications: "Notifications",
   integrations: "Integrations",
+  "sentry-mate-control": "Sentry Mate control",
   display: "Display & Units",
   updates: "Updates",
   security: "Security & Privacy",

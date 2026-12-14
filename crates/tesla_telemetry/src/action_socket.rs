@@ -32,12 +32,21 @@
 //! `ERR car refused the command: <reason>`. `manual-precondition-start` may
 //! answer `OK manual_precon_status=<Idle|Heating|KeepHot>`.
 //! The socket is mode 0600.
+//!
+//! A first line `carlink-lease` instead starts a car-control lease
+//! (`sentryusb_tesla_ble::carlink::lease`): the connection is handed to the
+//! main loop, which answers `{"lease":"ok"|"err",…}` and then serves only
+//! that connection's ops, with no sampler tick in between, until `bye`, end
+//! of input, 10 s idle or 150 s in all. A `{"op":"cancel"}` line takes effect
+//! at once, even while an op waits on the car.
 
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sentryusb_tesla_ble::actions::{self, ActionPayload};
+use sentryusb_tesla_ble::carlink::lease;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -51,8 +60,14 @@ pub struct ActionRequest {
     pub reply: oneshot::Sender<Result<String>>,
 }
 
+/// One car-control lease: the connection, handed to the main loop.
+pub struct LeaseRequest {
+    pub reader: BufReader<OwnedReadHalf>,
+    pub writer: OwnedWriteHalf,
+}
+
 /// Spawns the mode-0600 listener and forwards one request per connection.
-pub fn spawn(action_tx: mpsc::Sender<ActionRequest>) {
+pub fn spawn(action_tx: mpsc::Sender<ActionRequest>, lease_tx: mpsc::Sender<LeaseRequest>) {
     // `UnixListener::bind` refuses stale paths.
     let _ = std::fs::remove_file(SOCKET_PATH);
 
@@ -96,19 +111,28 @@ pub fn spawn(action_tx: mpsc::Sender<ActionRequest>) {
                 }
             };
             let tx = action_tx.clone();
-            tokio::spawn(handle_connection(stream, tx));
+            let ltx = lease_tx.clone();
+            tokio::spawn(handle_connection(stream, tx, ltx));
         }
     });
 }
 
 /// Reads one verb, forwards it, writes one reply, and closes.
-async fn handle_connection(stream: UnixStream, action_tx: mpsc::Sender<ActionRequest>) {
-    if let Err(e) = process(stream, action_tx).await {
+async fn handle_connection(
+    stream: UnixStream,
+    action_tx: mpsc::Sender<ActionRequest>,
+    lease_tx: mpsc::Sender<LeaseRequest>,
+) {
+    if let Err(e) = process(stream, action_tx, lease_tx).await {
         debug!("action socket connection ended: {:#}", e);
     }
 }
 
-async fn process(stream: UnixStream, action_tx: mpsc::Sender<ActionRequest>) -> Result<()> {
+async fn process(
+    stream: UnixStream,
+    action_tx: mpsc::Sender<ActionRequest>,
+    lease_tx: mpsc::Sender<LeaseRequest>,
+) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
@@ -119,6 +143,17 @@ async fn process(stream: UnixStream, action_tx: mpsc::Sender<ActionRequest>) -> 
         .await
         .context("read verb from client")?;
     let verb = line.trim().to_string();
+    if verb == lease::LEASE_VERB {
+        if let Err(e) = lease_tx.send(LeaseRequest { reader, writer: write_half }).await {
+            // The main loop is gone (shutting down): say so on the lease's
+            // first line.
+            let mut req = e.0;
+            let start = lease::LeaseStart::Err { kind: "other".into(), msg: "the daemon is shutting down".into() };
+            let line = format!("{}\n", serde_json::to_string(&start)?);
+            let _ = req.writer.write_all(line.as_bytes()).await;
+        }
+        return Ok(());
+    }
     if verb.is_empty() {
         let _ = write_half.write_all(b"ERR empty verb\n").await;
         return Ok(());

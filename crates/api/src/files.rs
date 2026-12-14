@@ -60,6 +60,9 @@ fn lexical_normalize(req_path: &str) -> PathBuf {
 /// blocks traversal, and this API cannot create symlinks.
 fn is_path_allowed(req_path: &str) -> (PathBuf, bool) {
     let clean = lexical_normalize(req_path);
+    if is_hidden(&clean) {
+        return (clean, false);
+    }
     let clean_str = clean.to_str().unwrap_or("");
     for base in ALLOWED_BASES {
         // Require a path boundary so `/mutable` cannot match `/mutable-secret`.
@@ -68,6 +71,38 @@ fn is_path_allowed(req_path: &str) -> (PathBuf, bool) {
         }
     }
     (clean, false)
+}
+
+/// Sentry Mate car control's state folder (keys, pairing, broker password,
+/// car-code secrets; docs/car-control-pi-design.md P2.2). The file manager
+/// never lists, reads, zips, moves, copies or deletes it or anything in it.
+const CONTROL_DIR_NAME: &str = "sentry-mate-control";
+
+/// True for the car-control folder and everything under it. Compared
+/// without case, in case `/mutable` is ever on a case-insensitive filesystem.
+fn is_hidden(clean: &Path) -> bool {
+    let roots = [
+        format!("/mutable/{CONTROL_DIR_NAME}"),
+        format!("{}/{CONTROL_DIR_NAME}", sentryusb_config::mutable_dir()),
+    ];
+    let Some(p) = clean.to_str() else { return false };
+    let p = p.to_ascii_lowercase();
+    #[cfg(test)]
+    let roots = {
+        let mut roots = roots.to_vec();
+        TEST_HIDDEN.with(|t| roots.extend(t.borrow().clone()));
+        roots
+    };
+    roots.iter().any(|r| {
+        let r = r.to_ascii_lowercase();
+        p == r || p.starts_with(&format!("{r}/"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A further hidden folder for this test thread (a temp dir stands in for `/mutable`).
+    static TEST_HIDDEN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 fn is_optional_media_root(path: &Path) -> bool {
@@ -166,6 +201,7 @@ fn list_files_blocking(params: ListParams) -> (StatusCode, Json<serde_json::Valu
         Ok(None) => Vec::new(),
         Ok(Some(entries)) => entries
             .filter_map(|e| e.ok())
+            .filter(|e| !is_hidden(&lexical_normalize(&e.path().to_string_lossy())))
             .map(|e| (e.file_name().to_string_lossy().to_string(), e.path().is_dir()))
             .collect(),
         Err(error) => {
@@ -368,6 +404,23 @@ async fn publish_upload(source: &Path, destination: &Path, overwrite: bool) -> s
     result
 }
 
+/// Where an upload goes: the folder must be allowed, and so must the final
+/// target, which is checked again after `relative` is joined (a relative path
+/// such as `sentry-mate-control/pairing.json` must not reach a hidden folder).
+fn upload_destination(dest_dir: &str, relative: &str) -> Result<PathBuf, (StatusCode, &'static str)> {
+    let relative = upload_relative_path(relative).map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+    let (base, allowed) = is_path_allowed(dest_dir);
+    if !allowed {
+        return Err((StatusCode::FORBIDDEN, "Access denied"));
+    }
+    let destination = base.join(relative);
+    let (clean, allowed) = is_path_allowed(&destination.to_string_lossy());
+    if !allowed || clean != destination || is_hidden(&clean) {
+        return Err((StatusCode::FORBIDDEN, "Access denied"));
+    }
+    Ok(destination)
+}
+
 /// Multipart upload with optional `relative_path` and explicit `overwrite=true`.
 /// An existing destination is preserved by default, including concurrent uploads.
 pub async fn upload_file(
@@ -427,13 +480,10 @@ pub async fn upload_file(
     let Some(dest_dir) = dest_dir.filter(|p: &String| !p.is_empty()) else {
         return crate::json_error(StatusCode::BAD_REQUEST, "Missing path parameter");
     };
-    let relative = match upload_relative_path(relative_path.as_deref().unwrap_or(&filename)) {
+    let destination = match upload_destination(&dest_dir, relative_path.as_deref().unwrap_or(&filename)) {
         Ok(path) => path,
-        Err(message) => return crate::json_error(StatusCode::BAD_REQUEST, message),
+        Err((status, message)) => return crate::json_error(status, message),
     };
-    let (base, allowed) = is_path_allowed(&dest_dir);
-    if !allowed { return crate::json_error(StatusCode::FORBIDDEN, "Access denied"); }
-    let destination = base.join(relative);
     if let Err(e) = publish_upload(&temp.0, &destination, overwrite).await {
         let status = if e.kind() == std::io::ErrorKind::AlreadyExists { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR };
         let message = if status == StatusCode::CONFLICT { "A file with this name already exists. Choose Replace to overwrite it.".to_owned() } else { e.to_string() };
@@ -734,6 +784,9 @@ fn walk_dir(
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if is_hidden(&lexical_normalize(&path.to_string_lossy())) {
+            continue;
+        }
         if path.is_dir() {
             walk_dir(z, central, &path, base)?;
         } else {
@@ -971,6 +1024,18 @@ mod tests {
         assert!(!is_path_allowed("/mutable/TeslaCam/../../../../etc/shadow").1);
         assert!(!is_path_allowed("/etc/passwd").1);
         assert!(!is_path_allowed("/mutable-secret/data").1);
+        // Sentry Mate car control's folder is never reachable, by any spelling.
+        for p in [
+            "/mutable/sentry-mate-control",
+            "/mutable/sentry-mate-control/",
+            "/mutable/sentry-mate-control/pi.key",
+            "/mutable/./sentry-mate-control/link.json",
+            "/mutable/TeslaCam/../sentry-mate-control/log/cmd.log",
+            "/mutable/Sentry-Mate-Control/carcodes.json",
+        ] {
+            assert!(!is_path_allowed(p).1, "{p}");
+        }
+        assert!(is_path_allowed("/mutable/sentry-mate-control-notes.txt").1);
     }
 
     #[test]
@@ -1068,6 +1133,56 @@ mod tests {
 #[cfg(test)]
 mod upload_tests {
     use super::*;
+
+    #[test]
+    fn zips_and_listings_skip_the_car_control_folder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mutable = dir.path();
+        let ctl = mutable.join(CONTROL_DIR_NAME);
+        std::fs::create_dir_all(ctl.join("log")).unwrap();
+        std::fs::write(ctl.join("pi.key"), [7u8; 32]).unwrap();
+        std::fs::write(ctl.join("log/cmd.log"), b"secret log").unwrap();
+        std::fs::write(mutable.join("keep.txt"), b"kept").unwrap();
+        TEST_HIDDEN.with(|t| *t.borrow_mut() = Some(ctl.to_string_lossy().into_owned()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+        let mut z = ZipStream { tx, offset: 0, limits: Zip64Thresholds::default() };
+        let mut central = Vec::new();
+        walk_dir(&mut z, &mut central, mutable, mutable).unwrap();
+        let names: Vec<&[u8]> = central.iter().map(|e| e.name.as_slice()).collect();
+        assert_eq!(names, vec![&b"keep.txt"[..]]);
+        drop(z);
+        let mut bytes = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            bytes.extend(chunk);
+        }
+        assert!(!bytes.windows(10).any(|w| w == b"secret log"));
+        assert!(is_hidden(&ctl.join("pi.key")));
+        TEST_HIDDEN.with(|t| *t.borrow_mut() = None);
+    }
+
+    #[test]
+    fn uploads_never_reach_the_car_control_folder() {
+        for rel in [
+            "sentry-mate-control/pairing.json",
+            "Sentry-Mate-Control/pi.key",
+            "SENTRY-MATE-CONTROL/log/cmd.log",
+            "sentry-mate-control",
+        ] {
+            let e = upload_destination("/mutable", rel).unwrap_err();
+            assert_eq!(e.0, StatusCode::FORBIDDEN, "{rel}");
+        }
+        // The folder itself as the destination, by any spelling.
+        for dir in ["/mutable/sentry-mate-control", "/mutable/TeslaCam/../sentry-mate-control/log"] {
+            assert_eq!(upload_destination(dir, "x.bin").unwrap_err().0, StatusCode::FORBIDDEN, "{dir}");
+        }
+        assert_eq!(
+            upload_destination("/mutable", "Music/sentry-mate-control/x.mp3").unwrap(),
+            PathBuf::from("/mutable/Music/sentry-mate-control/x.mp3")
+        );
+        assert_eq!(upload_destination("/mutable", "a.txt").unwrap(), PathBuf::from("/mutable/a.txt"));
+        assert_eq!(upload_destination("/mutable", "../x").unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(upload_destination("/etc", "x").unwrap_err().0, StatusCode::FORBIDDEN);
+    }
 
     #[test]
     fn rejects_traversal_and_preserves_folder_hierarchy() {
