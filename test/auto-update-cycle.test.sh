@@ -67,7 +67,7 @@ python3 - "$root/run/archiveloop" "$root/run/post-archive-process.sh" "$work" <<
 import re,sys
 from pathlib import Path
 archive,post,work=map(Path,sys.argv[1:])
-for source,names,dest in [(archive,['log'],'archive-log'),(post,['log','process_clips_dir'],'post-functions')]:
+for source,names,dest in [(archive,['log_date','log'],'archive-log'),(post,['log','process_clips_dir'],'post-functions')]:
  functions=[]
  for name in names:
   m=re.search(r'^function '+name+r'\s*\([^\n]*\n.*?^}',source.read_text(),re.M|re.S)

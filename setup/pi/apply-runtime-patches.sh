@@ -2187,12 +2187,17 @@ WantedBy=backingfiles.mount'
 #   systemd-binfmt     registers extra program formats; nothing here uses them
 #   rpi-eeprom-update  checks the bootloader firmware and installs whatever
 #                      is waiting, at every boot
+#   keyboard-setup,    set the local keyboard layout and console font; the
+#   console-setup      car Pi is headless and the HDMI console still works
+#                      with the kernel defaults
+#   e2scrub_reap       removes leftover LVM scrub snapshots; there is no LVM
 #   cloud-init         applies the Wi-Fi and user that Raspberry Pi Imager
 #                      set, on the first boot; after that it runs at every
 #                      boot and fails, because its records are on the
 #                      read-only system drive
-# The first two are masked. cloud-init is turned off with its own off switch,
-# and only once its first boot has finished. Same list as
+# All but cloud-init are masked when installed. cloud-init is turned off
+# with its own off switch, and only once its first boot has finished. Same
+# list as
 # UNUSED_BOOT_SERVICES in crates/setup/src/readonly.rs. Takes effect from the
 # next restart.
 apply_boot_services_off() {
@@ -2202,7 +2207,7 @@ apply_boot_services_off() {
     local cloud_state=${SENTRYUSB_CLOUD_STATE_DIR:-/var/lib/cloud}
 
     local todo="" unit dir installed
-    for unit in systemd-binfmt.service rpi-eeprom-update.service; do
+    for unit in systemd-binfmt.service rpi-eeprom-update.service keyboard-setup.service console-setup.service e2scrub_reap.service; do
         # Anything already at that path (a mask, or someone's own unit) stays.
         if [ -e "$systemd_dir/$unit" ] || [ -L "$systemd_dir/$unit" ]; then
             continue
@@ -2250,6 +2255,127 @@ apply_boot_services_off() {
     return 0
 }
 
+# ── Lower CPU/I/O priority for the Bluetooth daemons at boot ────────────
+#
+# The BLE GATT daemon, the raw-HCI advertiser and the telemetry sampler all
+# start in the same seconds as archiveloop, which is checking the drive
+# images and handing the car its USB drive. On a single SD card they compete
+# for the same queue. Nice=10 lowers their CPU priority and, because the bfq
+# scheduler is used for mmcblk*/sd* (apply_backingfiles_bfq) and no ionice
+# class is set, their I/O priority too (best-effort level 6), so the car gets
+# its drive first. Nothing about start order changes, so Wi-Fi onboarding and
+# pairing on a new Pi work as before; GATT and keep-awake latency on a
+# multi-core Pi barely change. Fresh installs carry the same line in the unit
+# files (server/ble/*.service, setup/pi/sentryusb-ble-adv.service); the
+# drop-in covers units written by older releases (apply_ble_adv_helper
+# fetches the advertiser unit from upstream). Units that are not installed
+# get no drop-in. Takes effect on each service's next start.
+apply_boot_priority_dropins() {
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local unit_dirs=${SENTRYUSB_UNIT_DIRS:-/usr/lib/systemd/system /lib/systemd/system}
+    local want='# Managed by Sentry USB: let archiveloop hand the car its drive first.
+[Service]
+Nice=10'
+    local todo="" unit dir installed conf
+    for unit in sentryusb-ble.service sentryusb-ble-adv.service sentryusb-telemetry.service; do
+        conf="$systemd_dir/$unit.d/boot-priority.conf"
+        if [ "$(cat "$conf" 2>/dev/null)" = "$want" ]; then
+            continue
+        fi
+        installed=no
+        for dir in "$systemd_dir" $unit_dirs; do
+            [ -e "$dir/$unit" ] && installed=yes
+        done
+        [ "$installed" = yes ] && todo="$todo $unit"
+    done
+    if [ -z "$todo" ]; then
+        log "boot-priority: drop-ins already current"
+        return 0
+    fi
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    local failed=""
+    for unit in $todo; do
+        conf="$systemd_dir/$unit.d/boot-priority.conf"
+        if mkdir -p "$systemd_dir/$unit.d" 2>/dev/null \
+            && printf '%s\n' "$want" > "$conf.sentryusb-new" 2>/dev/null \
+            && mv -f "$conf.sentryusb-new" "$conf" 2>/dev/null; then
+            :
+        else
+            rm -f "$conf.sentryusb-new" 2>/dev/null || true
+            failed="$failed $unit"
+        fi
+    done
+    if [ "$ro_before" = yes ]; then
+        sync
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    if [ -n "$failed" ]; then
+        err "boot-priority: could not write drop-ins for$failed (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    log "boot-priority: Nice=10 from the next start of:$todo"
+    return 0
+}
+
+# ── Web server unit: drop the nginx ExecStartPre lines ──────────────────
+#
+# Units written by older install-pi.sh / setup-sentryusb ran
+# `systemctl stop nginx` and `systemctl disable nginx` before every start of
+# the web server: two systemctl round trips on the way to the web UI
+# answering at boot. Conflicts=nginx.service (kept) already stops nginx when
+# the server starts, and setup disables it. Only removed when no nginx unit
+# is installed at all; a box that still has nginx keeps the lines. Takes
+# effect on the server's next start.
+apply_server_unit_trim() {
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local unit_dirs=${SENTRYUSB_UNIT_DIRS:-/usr/lib/systemd/system /lib/systemd/system}
+    local unit=$systemd_dir/sentryusb.service
+    [ -f "$unit" ] || { log "server-unit-trim: no server unit — skipping"; return 0; }
+    if ! grep -qE '^ExecStartPre=-/bin/systemctl (stop|disable) nginx$' "$unit"; then
+        log "server-unit-trim: already trimmed"
+        return 0
+    fi
+    local dir
+    for dir in "$systemd_dir" $unit_dirs; do
+        if [ -e "$dir/nginx.service" ]; then
+            log "server-unit-trim: nginx is installed — keeping its ExecStartPre lines"
+            return 0
+        fi
+    done
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    local written=no
+    if grep -vE '^ExecStartPre=-/bin/systemctl (stop|disable) nginx$' "$unit" > "$unit.sentryusb-new" 2>/dev/null \
+        && grep -q '^ExecStart=' "$unit.sentryusb-new" \
+        && mv -f "$unit.sentryusb-new" "$unit" 2>/dev/null; then
+        written=yes
+    fi
+    rm -f "$unit.sentryusb-new" 2>/dev/null || true
+    if [ "$ro_before" = yes ]; then
+        sync
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    if [ "$written" != yes ]; then
+        err "server-unit-trim: failed to edit $unit (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    log "server-unit-trim: nginx ExecStartPre lines removed from $unit"
+    return 0
+}
+
 # The offline refresh comes first; then cap inode reserves to prevent data loss
 # on single-disk installs
 # running v3.20.0-v3.20.8, and the updater bounds this whole script
@@ -2280,6 +2406,8 @@ run_patch apply_swap_file_removed
 run_patch apply_mutable_check_interval
 run_patch apply_archive_service_shutdown
 run_patch apply_boot_services_off
+run_patch apply_boot_priority_dropins
+run_patch apply_server_unit_trim
 
 # Future patches that must survive an OTA update get appended here. Each
 # one self-checks board / precondition / marker so the whole script stays

@@ -374,6 +374,11 @@ async fn create_drive(
 
     emitter.progress(&format!("Allocating {}K for {}...", size_kb, filename));
     let _ = std::fs::remove_file(&filename);
+    // The autofs mount-option cache describes the old image's partition
+    // layout and filesystem. archiveloop keeps a cache whose image is not
+    // newer than it, so drop it here rather than rely on mtimes alone (a
+    // clock stepped back can make a recreated image look older).
+    let _ = std::fs::remove_file(format!("{}.opts", filename));
     sentryusb_shell::run("truncate", &["--size", &format!("{}K", size_kb), &filename]).await
         .context("truncate failed")?;
 

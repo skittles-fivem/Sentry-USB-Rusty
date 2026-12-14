@@ -349,6 +349,11 @@ impl Schedule {
     }
 }
 
+
+/// `systemctl` arguments for the upgrade-recovery start of the GATT
+/// daemon at telemetry startup. Queued only (`--no-block`), never waited on.
+const BLE_RECOVERY_START_ARGS: &[&str] = &["start", "--no-block", "sentryusb-ble"];
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -374,10 +379,14 @@ async fn main() -> Result<()> {
     // Best-effort with a short timeout so a hung systemctl doesn't
     // block startup; sentryusb-ble.service has Restart=always anyway
     // so systemd will recover on the next start attempt regardless.
+    // --no-block: only queue the start job. At boot sentryusb-ble is
+    // usually still starting in the same transaction, and waiting for its
+    // job held this daemon's start (DB open, first poll) for up to 5 s
+    // for a nudge that only matters on upgrades.
     let _ = sentryusb_shell::run_with_timeout(
         Duration::from_secs(5),
         "systemctl",
-        &["start", "sentryusb-ble"],
+        BLE_RECOVERY_START_ARGS,
     )
     .await;
 
@@ -2191,6 +2200,13 @@ mod tests {
         let got = serve_answering_busy(lease, &mut rx).await;
         let e = got.expect_err("refused");
         assert!(e.to_string().starts_with("busy:"), "{e}");
+    }
+
+    // The startup nudge must only queue the GATT daemon's start: waiting
+    // for its job held telemetry's own start at boot.
+    #[test]
+    fn ble_recovery_start_does_not_block() {
+        assert_eq!(BLE_RECOVERY_START_ARGS, &["start", "--no-block", "sentryusb-ble"]);
     }
 
     // `should_enter_quiet` is the gate's sleep decision. Quiet = "let the

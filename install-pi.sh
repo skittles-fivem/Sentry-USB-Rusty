@@ -312,6 +312,14 @@ fi
 
 info "Installing systemd service..."
 
+# The unit used to stop and disable nginx in ExecStartPre on every start,
+# which cost two systemctl round trips before the web UI could answer.
+# Conflicts=nginx.service still keeps the two apart; turn a leftover nginx
+# off once here instead.
+if systemctl cat nginx.service >/dev/null 2>&1; then
+    systemctl disable --now nginx >/dev/null 2>&1 || true
+fi
+
 cat > /etc/systemd/system/sentryusb.service << 'EOF'
 [Unit]
 Description=SentryUSB Web Server
@@ -321,8 +329,6 @@ Conflicts=nginx.service
 
 [Service]
 Type=simple
-ExecStartPre=-/bin/systemctl stop nginx
-ExecStartPre=-/bin/systemctl disable nginx
 # Re-pick the best per-CPU binary on every start so a hardware swap
 # (re-flashing the SD card into a different Pi) is handled automatically.
 ExecStartPre=/usr/local/bin/sentryusb-pick-binary

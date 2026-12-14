@@ -117,6 +117,9 @@ ExecStartPre=-/bin/bash -c 'for d in /sys/kernel/debug/bluetooth/hci*/; do [ -d 
 ExecStart=/bin/bash -c 'set -a; for f in /root/sentryusb.conf /boot/firmware/sentryusb.conf; do [ -f "$$f" ] && bash -n "$$f" && source "$$f"; done; set +a; exec /root/bin/sentryusb-tesla-telemetry'
 Restart=always
 RestartSec=10
+# Lower CPU and (under bfq) I/O priority so archiveloop hands the car its
+# drive first at boot. Same as the boot-priority.conf runtime drop-in.
+Nice=10
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sentryusb-telemetry

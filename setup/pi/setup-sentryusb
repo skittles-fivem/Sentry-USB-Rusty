@@ -500,6 +500,11 @@ function update_sentryusb_binary () {
 
 function update_sentryusb_service () {
   setup_progress "Updating sentryusb systemd service definition..."
+  # Conflicts=nginx.service keeps nginx away; turn a leftover one off here
+  # once instead of in ExecStartPre on every server start.
+  if systemctl cat nginx.service >/dev/null 2>&1; then
+    systemctl disable --now nginx >/dev/null 2>&1 || true
+  fi
   cat > /etc/systemd/system/sentryusb.service << 'EOF'
 [Unit]
 Description=SentryUSB Web Server
@@ -513,8 +518,6 @@ Type=simple
 # per-arena free lists that hold RSS after burst workloads like clip
 # ingest. Pairs with the periodic malloc_trim in main.rs.
 Environment=MALLOC_ARENA_MAX=2
-ExecStartPre=-/bin/systemctl stop nginx
-ExecStartPre=-/bin/systemctl disable nginx
 ExecStart=/opt/sentryusb/sentryusb --port 80
 ExecStopPost=-/opt/sentryusb/sentryusb status-led-restore
 Restart=always

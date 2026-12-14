@@ -46,6 +46,9 @@ ExecStartPre=-/bin/bash -c 'for hci in /sys/class/bluetooth/hci*; do [ -d "$hci"
 ExecStart=/usr/bin/python3 /root/bin/sentryusb-ble.py
 Restart=always
 RestartSec=5
+# Lower CPU and (under bfq) I/O priority so archiveloop hands the car its
+# drive first at boot. Same as the boot-priority.conf runtime drop-in.
+Nice=10
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sentryusb-ble

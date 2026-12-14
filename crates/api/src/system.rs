@@ -137,6 +137,13 @@ pub async fn trigger_sync(State(_s): State<AppState>) -> (StatusCode, Json<serde
     if sentryusb_drives::archive_control::ArchiveControl::default().active_cycle().is_some() {
         return crate::json_error(StatusCode::CONFLICT, "archive cycle is still active");
     }
+    start_archive_cycle();
+    crate::json_ok()
+}
+
+/// Ask archiveloop to start an archive cycle now (the canary handshake the
+/// "Archive now" button uses). The caller checks no cycle is active.
+pub(crate) fn start_archive_cycle() {
     tokio::spawn(async {
         let unreachable = std::path::Path::new("/tmp/archive_is_unreachable");
         let reachable = std::path::Path::new("/tmp/archive_is_reachable");
@@ -153,7 +160,6 @@ pub async fn trigger_sync(State(_s): State<AppState>) -> (StatusCode, Json<serde
         // Start sync even when the ordinary reachability probe is failing.
         let _ = std::fs::File::create(reachable);
     });
-    crate::json_ok()
 }
 
 #[derive(serde::Deserialize)]
