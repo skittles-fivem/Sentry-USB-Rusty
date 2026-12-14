@@ -1355,6 +1355,87 @@ async fn remote_start_relocks_after_120_s_without_drive() {
     assert_eq!(r.car.sends().len(), 1, "only the remote-start");
 }
 
+/// I.6: the fresh check before the lock after a remote start sends nothing
+/// when a door, the trunk or the frunk is open.
+#[tokio::test(start_paused = true)]
+async fn remote_start_sends_no_lock_while_something_is_open() {
+    type Change = fn(&mut super::sim::CarState);
+    let opens: [(&str, Change); 7] = [
+        ("driver door", |s| s.closures.front_driver_door = ClosureState::Open),
+        ("passenger door", |s| s.closures.front_passenger_door = ClosureState::Ajar),
+        ("rear driver door", |s| s.closures.rear_driver_door = ClosureState::Open),
+        ("rear passenger door", |s| s.closures.rear_passenger_door = ClosureState::Open),
+        ("trunk", |s| s.closures.trunk = ClosureState::Open),
+        ("trunk closing", |s| s.closures.trunk = ClosureState::Closing),
+        ("frunk", |s| s.closures.frunk = ClosureState::Open),
+    ];
+    async fn watching() -> (Rig, Ulid) {
+        let mut r = rig();
+        let id = r.send("remote-start", "{}", 2);
+        r.settle().await;
+        r.car.set(|s| s.lock = LockState::Unlocked);
+        tokio::time::sleep(Duration::from_millis(100_000)).await;
+        assert_eq!(r.svc.watch_count(), 1);
+        (r, id)
+    }
+    for (name, open) in opens {
+        // Open at the 120 s check: no lock, no entry, the watch is over.
+        let (r, _) = watching().await;
+        r.car.set(open);
+        r.watches_end().await;
+        assert_eq!(r.locks(), 0, "{name}");
+        assert!(r.relocks().is_empty(), "{name}: {:?}", r.relocks());
+        assert!(!r.root.join("relock-remote-start.json").exists(), "{name}");
+
+        // Opened during the 30 s of tries, none of which reached the car: the same.
+        let (r, _) = watching().await;
+        r.car.set(|s| s.lease_fail = true);
+        tokio::time::sleep(Duration::from_millis(30_000)).await;
+        assert_eq!(r.svc.watch_count(), 1, "{name}: still trying");
+        r.car.set(open);
+        r.car.set(|s| s.lease_fail = false);
+        r.watches_end().await;
+        assert_eq!(r.locks(), 0, "{name}");
+        assert!(r.relocks().is_empty(), "{name}: {:?}", r.relocks());
+
+        // Opened after a lock was written: no further try, and the one written
+        // is logged, as after an unlock.
+        let (r, id) = watching().await;
+        r.car.outcomes([SendOutcome::NotExecuted("busy".into())]);
+        *r.car.0.on_send.lock().unwrap() = Some(Box::new(open));
+        r.watches_end().await;
+        assert_eq!(r.locks(), 1, "{name}: no second try");
+        assert_eq!(r.relocks(), vec![(id, ResStatus::Failed, "ble_error".to_string())], "{name}");
+    }
+}
+
+/// I.6: what does not stop the lock after a remote start.
+#[tokio::test(start_paused = true)]
+async fn remote_start_still_locks_when_nothing_reads_open() {
+    type Change = fn(&mut super::sim::CarState);
+    let cases: [(&str, Change); 5] = [
+        ("user present", |s| s.user_present = Some(true)),
+        ("unknown door", |s| s.closures.front_driver_door = ClosureState::Unknown),
+        ("failed read", |s| s.bcs_fail = 100),
+        ("charge port", |s| s.closures.charge_port = ClosureState::Open),
+        // Opened during the 120 s and closed again before their end.
+        ("trunk closed again", |s| s.closures.trunk = ClosureState::Open),
+    ];
+    for (name, change) in cases {
+        let mut r = rig();
+        let id = r.send("remote-start", "{}", 2);
+        r.settle().await;
+        r.car.set(|s| s.lock = LockState::Unlocked);
+        tokio::time::sleep(Duration::from_millis(90_000)).await;
+        r.car.set(change);
+        tokio::time::sleep(Duration::from_millis(12_000)).await;
+        assert_eq!(r.svc.watch_count(), 1, "{name}");
+        r.car.set(|s| s.closures.trunk = ClosureState::Closed);
+        r.watches_end().await;
+        assert_eq!(r.relocks(), vec![(id, ResStatus::Done, "ok".to_string())], "{name}");
+    }
+}
+
 /// I.6: an unlock or a remote start that may have run but did not end `done`
 /// gets its re-lock as after `done`; one that certainly did not run gets none.
 #[tokio::test(start_paused = true)]

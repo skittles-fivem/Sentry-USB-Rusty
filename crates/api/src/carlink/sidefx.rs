@@ -404,6 +404,18 @@ async fn readings(lease: &mut Box<dyn super::port::Lease>, d: &WatchDeps) -> (Op
     (bcs, drive)
 }
 
+/// Whether a door, the trunk or the frunk reads open. One that is unknown, or a
+/// BCS that could not be read, is not open: I.6 "An unreadable BCS does not
+/// stop the lock."
+fn something_open(bcs: Option<Bcs>) -> bool {
+    bcs.is_some_and(|b| {
+        let c = b.closures;
+        [c.front_driver_door, c.front_passenger_door, c.rear_driver_door, c.rear_passenger_door, c.trunk, c.frunk]
+            .iter()
+            .any(|x| x.open() == Some(true))
+    })
+}
+
 /// Whether these readings end a watch that started at wall `start_wall`
 /// (I.6), apart from the car reading locked. The gate file counts only for
 /// a reading made after the watch started (SPEC-Q92): any reading since then
@@ -413,18 +425,13 @@ fn ends(kind: WatchKind, bcs: Option<Bcs>, drive: Option<DriveSnap>, d: &WatchDe
     let file = gate_file_gear(&*d.env, GATE_FILE_MAX_MS, Some(start_wall));
     match kind {
         WatchKind::Unlock => {
-            if let Some(b) = bcs {
-                let c = b.closures;
-                let opened = [c.front_driver_door, c.front_passenger_door, c.rear_driver_door, c.rear_passenger_door, c.trunk, c.frunk]
-                    .iter()
-                    .any(|x| x.open() == Some(true));
-                if opened || b.user_present == Some(true) {
-                    return true;
-                }
-            }
-            left_park(shift) || gear_left_park(file)
+            something_open(bcs)
+                || bcs.is_some_and(|b| b.user_present == Some(true))
+                || left_park(shift)
+                || gear_left_park(file)
         }
-        // I.6, answer Q82: R, N or D ends it; `user_present` does not.
+        // I.6, answer Q82: R, N or D ends it; `user_present` does not. A door,
+        // the trunk or the frunk counts only right before a lock (`lock_now`).
         WatchKind::RemoteStart => left_park(shift) || gear_left_park(file),
     }
 }
@@ -480,7 +487,8 @@ pub(crate) async fn watch(kind: WatchKind, window_ms: u64, d: &WatchDeps) -> Opt
 // SPEC-Q92: every try first reads BCS (and the drive state when awake) on its
 // own lease, under the BLE mutex, and stops with no send on any of the
 // watch's end conditions, so the one send that skips the Park gate never
-// goes out after a door opened, someone got in or the car left P.
+// goes out after a door opened, someone got in or the car left P. After a
+// remote start something open stops it here too; only `user_present` does not (I.6).
 async fn lock_now(kind: WatchKind, d: &WatchDeps, start_wall: u64) -> Option<(ResStatus, &'static str, u64)> {
     let start = d.env.mono_ms();
     let mut written = false;
@@ -505,7 +513,7 @@ async fn lock_now(kind: WatchKind, d: &WatchDeps, start_wall: u64) -> Option<(Re
                         lease.bye().await;
                         return None;
                     }
-                    if reads_locked(kind, bcs) || ends(kind, bcs, drive, d, start_wall) {
+                    if reads_locked(kind, bcs) || ends(kind, bcs, drive, d, start_wall) || something_open(bcs) {
                         lease.bye().await;
                         // Locked: a lock written before has worked (or someone
                         // locked it); locked before any lock was written: no entry.
