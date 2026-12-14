@@ -133,6 +133,44 @@ install_release_bundle() {
     done
 }
 
+# An automatic update's record is finished once no install or restart is under way:
+# its phase is verified, failed or interrupted (Attempt::terminal() in
+# crates/api/src/update_attempt.rs). Any other phase is an update still under
+# way, and a record that cannot be read does not say; both are left alone.
+update_attempt_is_finished() {
+    [ -f "$1" ] && python3 -c '
+import json, sys
+a = json.load(open(sys.argv[1]))
+sys.exit(a["schema"] != 1 or a["phase"] not in ("verified", "failed", "interrupted"))
+' "$1" 2>/dev/null
+}
+
+# Records the installed release. What an earlier install of it left behind goes
+# first, so that its startup steps run and get all their tries, and no power cut
+# leaves the new version with it: the count of starts cut off in those steps,
+# the record of a finished automatic update, and the marker that they have run.
+record_release_version() {
+    local updates="${SENTRYUSB_MUTABLE_DIR:-/mutable}/sentryusb-updates"
+    local marker="$INSTALL_DIR/.migrated-$RELEASE_TAG"
+    local other
+
+    rm -f "$updates/startup-steps.json" "$INSTALL_DIR/.startup-steps.json" "$marker" \
+        || warn "Could not reset the startup steps of $RELEASE_TAG"
+    if update_attempt_is_finished "$updates/attempt.json"; then
+        rm -f "$updates/attempt.json" || warn "Could not remove the last automatic update's record"
+    fi
+    sync -f "$INSTALL_DIR" "$updates" 2>/dev/null || true
+
+    echo "$RELEASE_TAG" > "$INSTALL_DIR/version.new"
+    sync "$INSTALL_DIR/version.new"
+    mv -f "$INSTALL_DIR/version.new" "$INSTALL_DIR/version"
+
+    # The scripts of no other version are in place any more.
+    for other in "$INSTALL_DIR"/.migrated-*; do
+        [ "$other" = "$marker" ] || rm -f "$other" || true
+    done
+}
+
 readonly_reinstall_exit_notice() {
     local exit_status="${1:-0}"
 
@@ -269,7 +307,7 @@ else
         || error_exit "Could not resolve the latest SentryUSB release tag"
 
     install_release_bundle
-    echo "$RELEASE_TAG" > "$INSTALL_DIR/version"
+    record_release_version
     ok "Version: $RELEASE_TAG"
 fi
 

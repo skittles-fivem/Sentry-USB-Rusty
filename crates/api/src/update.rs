@@ -179,8 +179,8 @@ pub(crate) async fn start_install(
             Ok(msg) => {
                 // A successful explicit manual update supersedes a failed
                 // automatic attempt; its outcome queue remains independent.
-                if let Err(e) = crate::update_attempt::clear_after_manual_repair(
-                    &crate::update_attempt::current_path(), &crate::update_attempt::StartCounter::system()) {
+                if let Err(e) = crate::auto_update::superseded_by_manual_install(std::path::Path::new("/opt/sentryusb"),
+                    &crate::update_attempt::current_path(), &crate::update_attempt::StartCounter::system()).await {
                     crate::update_log::status(&hub, serde_json::json!({"status":"error", "error":format!("Installed files but could not clear superseded recovery state: {e}")}));
                     return;
                 }
@@ -893,7 +893,9 @@ async fn install(
     };
 
     if !tag.is_empty() {
-        let _ = std::fs::write(layout.opt.join("version"), &tag);
+        if let Err(e) = record_version(&layout.opt, &tag) {
+            install_warnings.push(format!("The installed version could not be recorded ({e:#}). Install it again."));
+        }
     }
 
     // Refresh and reapply hardware-specific runtime patches after the binary swap.
@@ -1079,6 +1081,16 @@ async fn install(
         }
         Ok(msg)
     }
+}
+
+/// Records `version` as installed, once its programs are in place. A power cut
+/// on the way leaves the version before it with its own marker, or the new one
+/// with none, so that its startup migration brings the scripts.
+fn record_version(opt: &std::path::Path, version: &str) -> anyhow::Result<()> {
+    crate::update_attempt::forget_migration(opt, version)?;
+    crate::update_attempt::write_durably(&opt.join("version"), version.as_bytes())?;
+    crate::update_attempt::forget_other_migrations(opt, version);
+    Ok(())
 }
 
 /// Reads the per-boot identifier used to verify that an update rebooted.
@@ -1907,6 +1919,7 @@ mod install_from_file_tests {
             let origin = pi.upload(&zip).await;
             // An earlier build of the same number was installed and migrated.
             std::fs::write(pi.layout.opt.join(".migrated-2026.49.5d"), "migrated\n").unwrap();
+            std::fs::write(pi.layout.opt.join(".migrated-v2026.49.4"), "migrated\n").unwrap();
 
             let hub = sentryusb_ws::Hub::new();
             let mut updates = hub.subscribe();
@@ -1933,6 +1946,7 @@ mod install_from_file_tests {
             let listing = std::process::Command::new("tar").arg("-tzf").arg(&kept).output().unwrap();
             assert!(String::from_utf8(listing.stdout).unwrap().lines().any(|l| l == "sentryusb-2026.49.5d/run/archiveloop"));
             assert!(!pi.has("opt/sentryusb/.migrated-2026.49.5d"));
+            assert!(!pi.has("opt/sentryusb/.migrated-v2026.49.4"), "nor are the version before's scripts in place any more");
             for leftover in [".sentryusb-update.new", ".update-file-source.new", ".sentryusb-tesla-telemetry-update.new", ".sentryusb-ble-action-update.new"] {
                 assert!(!pi.has(&format!("opt/sentryusb/{leftover}")), "{leftover}");
             }
@@ -1963,6 +1977,32 @@ mod install_from_file_tests {
 
             // Installing leaves the upload to the caller, which discards it on success.
             assert!(pi.staged_zip().exists());
+        }
+    }
+
+    /// "Revert to Stable" to a version installed before, and "Install again"
+    /// of the one in place.
+    #[test]
+    fn a_version_installed_a_second_time_migrates_a_second_time() {
+        for target in ["v2026.49.3", "v2026.49.4"] {
+            let pi = pi(true);
+            let opt = &pi.layout.opt;
+            let markers = || ["v2026.49.3", "v2026.49.4"].map(|v| pi.has(&format!("opt/sentryusb/.migrated-{v}")));
+            for version in ["v2026.49.3", "v2026.49.4"] {
+                std::fs::write(opt.join(format!(".migrated-{version}")), "migrated\n").unwrap();
+            }
+            // Cut off (here: failing) at the version file: the new version's
+            // marker is gone before it, the one before's still there.
+            std::fs::rename(opt.join("version"), opt.join("saved")).unwrap();
+            std::fs::create_dir_all(opt.join("version/blocked")).unwrap();
+            assert!(record_version(opt, target).is_err());
+            assert_eq!(markers(), ["v2026.49.3", "v2026.49.4"].map(|v| v != target));
+            std::fs::remove_dir_all(opt.join("version")).unwrap();
+            std::fs::rename(opt.join("saved"), opt.join("version")).unwrap();
+
+            record_version(opt, target).unwrap();
+            assert_eq!(pi.read("opt/sentryusb/version"), target);
+            assert_eq!(markers(), [false, false]);
         }
     }
 

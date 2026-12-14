@@ -370,7 +370,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
         let _cycle_lock = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
             Path::new("/tmp/archive-cycle.lock"), Duration::from_secs(5))).await??;
         ensure!(valid_cycle(&c), "Archive cancellation accepted before installation");
-        install::commit(&staged, &mut attempt).await?;
+        install::commit(&staged, &mut attempt, &update_attempt::current_path()).await?;
         // No automatic replay after power loss; only the restart is missing
         // now, and the next start must still run the migration. So there is
         // no `?` from here to the restart.
@@ -466,18 +466,52 @@ pub fn startup_plan(version: &str, migrated: bool) -> update_attempt::StartupPla
     update_attempt::startup_plan(&update_attempt::current_path(), &StartCounter::system(), &boot,
         || install::sha256(Path::new("/proc/self/exe")), version, migrated)
 }
+
+/// Removes what earlier automatic installs left in `root`: the copies of the
+/// files they replaced, which nothing needs once the installed version works
+/// or the owner has installed another. The folder of an open record stays.
+fn remove_old_staging(root: &Path, record: &Path) {
+    let open = match update_attempt::load(record) {
+        Ok(record) => record.filter(|a| !a.terminal()).map(|a| a.id),
+        Err(e) => { tracing::warn!("Old update staging is kept, as the update record cannot be read: {e:#}"); return; }
+    };
+    let old = install::old_staging(root, open.as_deref());
+    if old.is_empty() { return; }
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    for id in old {
+        match install::cleanup_uninstalled(root, &id) {
+            Ok(()) => tracing::info!("Removed the update staging of {id}"),
+            Err(e) => tracing::warn!("Could not remove the update staging of {id}: {e:#}"),
+        }
+    }
+}
+
+/// The owner installed a version, which supersedes the automatic attempts.
+pub(crate) async fn superseded_by_manual_install(root: &Path, record: &Path, counter: &StartCounter) -> Result<()> {
+    let (root, record, counter) = (root.to_owned(), record.to_owned(), counter.clone());
+    tokio::task::spawn_blocking(move || {
+        update_attempt::clear_after_manual_repair(&record, &counter)?;
+        remove_old_staging(&root, &record);
+        Ok(())
+    }).await?
+}
+
+/// Records how this start went; see [`update_attempt::record_start`].
+fn settle_start(
+    root: &Path, record: &Path, counter: &StartCounter, version: &str, migration_ok: bool,
+    boot: Option<&str>, running_new: impl FnOnce(&Attempt) -> bool,
+) -> Result<[Option<Attempt>; 2]> {
+    let settled = update_attempt::record_start(record, counter, version, migration_ok, boot, running_new)?;
+    if migration_ok { remove_old_staging(root, record); }
+    Ok(settled)
+}
+
 pub async fn recover_after_startup(migration_ok: bool) {
     let result = (|| -> Result<()> {
         let boot = crate::update::read_boot_id();
-        let [record, given_up] = update_attempt::record_start(&update_attempt::current_path(), &StartCounter::system(),
+        let [record, given_up] = settle_start(Path::new("/opt/sentryusb"), &update_attempt::current_path(), &StartCounter::system(),
             &crate::update::read_current_version(), migration_ok, boot.as_deref(),
             |a| !a.binary_sha256.is_empty() && install::sha256(Path::new("/proc/self/exe")).ok().as_deref() == Some(a.binary_sha256.as_str()))?;
-        if let Some(a) = record.as_ref().filter(|a| a.succeeded()) {
-            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
-            if let Err(e) = install::cleanup_uninstalled(Path::new("/opt/sentryusb"), &a.id) {
-                tracing::warn!("Could not remove finished update staging: {e:#}");
-            }
-        }
         record.iter().chain(&given_up).try_for_each(queue_outcome)
     })();
     if let Err(e) = result { tracing::error!("Auto-update recovery: {e:#}"); }
@@ -588,6 +622,47 @@ mod tests {
         let (code, Json(body)) = after_archive_error(&e);
         assert_eq!(code, StatusCode::CONFLICT);
         assert_eq!(body["error"], "The car is not parked: connected peer=[address]\nbeacon [car], vin=[hidden]");
+    }
+    /// Three installs of a version whose patches fail, then a failed check:
+    /// the record names none of their folders any more.
+    #[tokio::test]
+    async fn staging_of_failed_installs_goes_once_the_version_works_or_the_owner_installs_one() {
+        let d = tempfile::tempdir().unwrap();
+        let (opt, record) = (d.path().join("opt"), d.path().join("updates/attempt.json"));
+        let counter = StartCounter::new(d.path().join("count-1"), d.path().join("count-2"));
+        let folder = |id: &str| opt.join(format!("stage-{id}"));
+        let leave = || for id in ["auto-update-1700000000000-7", "auto-update-1700000000001-8"] {
+            std::fs::create_dir_all(folder(id).join("run")).unwrap();
+            std::fs::write(folder(id).join("run/archiveloop"), "copy").unwrap();
+        };
+        std::fs::create_dir_all(opt.join("stage-mine")).unwrap();
+        let left = || std::fs::read_dir(&opt).unwrap().count() - 1;
+        let mut a = Attempt::new("boot-1", "cycle", "v2.0.0", "");
+        (a.phase, a.stopped) = ("failed".into(), "v2.0.0".into());
+        update_attempt::save(&record, &a).unwrap();
+        leave();
+        let start = |ok: bool| settle_start(&opt, &record, &counter, "v2.0.0", ok, Some("boot-2"), |_| true).unwrap();
+        start(false);
+        assert_eq!(left(), 2, "its steps are not done yet");
+        start(true);
+        assert_eq!(left(), 0);
+        // Left by a version before this one: gone at any start that is fine.
+        leave();
+        start(true);
+        assert_eq!(left(), 0);
+        // An open record keeps its folder, an unreadable one keeps all.
+        leave();
+        a.id = "auto-update-1700000000001-8".into();
+        a.phase = "awaiting_reboot".into();
+        update_attempt::save(&record, &a).unwrap();
+        remove_old_staging(&opt, &record);
+        assert!(left() == 1 && folder(&a.id).join("run/archiveloop").exists());
+        leave();
+        std::fs::write(&record, "damaged").unwrap();
+        remove_old_staging(&opt, &record);
+        assert_eq!(left(), 2);
+        superseded_by_manual_install(&opt, &record, &counter).await.unwrap();
+        assert!(left() == 0 && !record.exists() && opt.join("stage-mine").exists());
     }
     #[test]
     fn pending_install_notice_expires_when_attempt_finishes_or_is_superseded() {

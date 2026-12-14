@@ -807,10 +807,8 @@ pub(crate) fn keep_source(opt: &Path, staged: &Path, version: &str) -> std::io::
     let kept = kept_source(opt, version).ok_or_else(|| std::io::Error::other("invalid version"))?;
     remove_kept_sources(opt);
     std::fs::rename(staged, &kept)?;
-    match std::fs::remove_file(opt.join(format!(".migrated-{version}"))) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(kept),
-    }
+    crate::update_attempt::forget_migration(opt, version)?;
+    Ok(kept)
 }
 
 /// Writes the runtime-patches helper carried by a kept source to `dest`.
