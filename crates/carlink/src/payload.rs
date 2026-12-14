@@ -577,6 +577,57 @@ impl BleState {
     }
 }
 
+/// `ble_why`: why `ble` is `error`, when the Pi knows (optional, top level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleWhy {
+    /// Bluetooth telemetry is switched off on the Pi.
+    TelemetryOff,
+    /// The car has never answered yet.
+    NoAnswerYet,
+    /// The car no longer accepts the Pi's key.
+    RepairRequired,
+    /// Keep-awake or archiving holds the radio.
+    Paused,
+    /// The last exchange failed; the Pi is retrying.
+    Reconnecting,
+}
+
+impl BleWhy {
+    pub const ALL: [BleWhy; 5] =
+        [BleWhy::TelemetryOff, BleWhy::NoAnswerYet, BleWhy::RepairRequired, BleWhy::Paused, BleWhy::Reconnecting];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BleWhy::TelemetryOff => "telemetry_off",
+            BleWhy::NoAnswerYet => "no_answer_yet",
+            BleWhy::RepairRequired => "repair_required",
+            BleWhy::Paused => "paused",
+            BleWhy::Reconnecting => "reconnecting",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|w| w.as_str() == s)
+    }
+}
+
+/// `sched_off`: why `schedules` is missing from `allow` although its switch is
+/// on (optional, top level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedOff {
+    /// The Pi cannot name its time zone.
+    TzUnknown,
+}
+
+impl SchedOff {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SchedOff::TzUnknown => "tz_unknown",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        [SchedOff::TzUnknown].into_iter().find(|w| w.as_str() == s)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bcs {
     pub locked: bool,
@@ -730,6 +781,10 @@ pub struct Status {
     pub log_n: u64,
     /// The auto-relock delay in seconds (30..=300), when the Pi relocks (D.7).
     pub relock_s: Option<u64>,
+    /// Only with `ble` `error`. A word this build does not know reads as `None`.
+    pub ble_why: Option<BleWhy>,
+    /// Only while `allow` has no `schedules`. Unknown words read as `None`.
+    pub sched_off: Option<SchedOff>,
 }
 
 impl Status {
@@ -791,6 +846,12 @@ impl Status {
         }
         if self.relock_s.is_some_and(|r| !(30..=300).contains(&r)) {
             return Err(Range("relock_s"));
+        }
+        if self.ble_why.is_some() && self.ble != BleState::Error {
+            return Err(Rule("ble_why only with ble error"));
+        }
+        if self.sched_off.is_some() && self.allow.iter().any(|g| g == "schedules") {
+            return Err(Rule("sched_off only without schedules in allow"));
         }
         if self.busy.as_ref().is_some_and(|b| b.verb.is_empty()) {
             return Err(Field("busy.verb"));
@@ -899,6 +960,12 @@ impl Status {
         if let Some(r) = self.relock_s {
             o.push_u64("relock_s", r);
         }
+        if let Some(w) = self.ble_why {
+            o.push_str("ble_why", w.as_str());
+        }
+        if let Some(w) = self.sched_off {
+            o.push_str("sched_off", w.as_str());
+        }
         Ok(o)
     }
 
@@ -993,6 +1060,8 @@ impl Status {
             version: f.str("version")?.to_string(),
             log_n: f.u64("log_n")?,
             relock_s: f.opt_u64("relock_s")?,
+            ble_why: f.opt_str("ble_why")?.and_then(BleWhy::parse),
+            sched_off: f.opt_str("sched_off")?.and_then(SchedOff::parse),
         };
         s.validate()?;
         Ok(s)
@@ -2261,7 +2330,45 @@ mod tests {
             version: "x.y.z".into(),
             log_n: 5512,
             relock_s: Some(60),
+            ble_why: None,
+            sched_off: None,
         }
+    }
+
+    #[test]
+    fn status_reasons_are_optional_top_level_words() {
+        let s = status();
+        let plain = String::from_utf8(s.to_bytes().unwrap()).unwrap();
+        assert!(!plain.contains("ble_why") && !plain.contains("sched_off"));
+        for (w, word) in BleWhy::ALL.into_iter().zip(["telemetry_off", "no_answer_yet", "repair_required", "paused", "reconnecting"]) {
+            let e = Status { ble: BleState::Error, ble_why: Some(w), sched_off: Some(SchedOff::TzUnknown), ..s.clone() };
+            let b = e.to_bytes().unwrap();
+            let text = String::from_utf8(b.clone()).unwrap();
+            assert!(text.contains(r#""ble":"error""#));
+            assert!(text.ends_with(&format!(r#","ble_why":"{word}","sched_off":"tz_unknown"}}"#)), "{text}");
+            assert_eq!(Status::from_bytes(&b).unwrap(), e);
+            crate::schema::check_status(&e.to_obj().unwrap()).unwrap();
+            // A later build's word, and `null`, read as nothing said.
+            for other in ["\"later_word\"", "null"] {
+                let t = text.replace(&format!("\"{word}\""), other).replace("\"tz_unknown\"", other);
+                let want = Status { ble_why: None, sched_off: None, ..e.clone() };
+                assert_eq!(Status::from_bytes(t.as_bytes()).unwrap(), want);
+                crate::schema::check_status(&parse_body(t.as_bytes()).unwrap()).unwrap();
+            }
+            // Not a string.
+            for (k, v) in [("ble_why", word), ("sched_off", "tz_unknown")] {
+                let t = text.replace(&format!("\"{k}\":\"{v}\""), &format!("\"{k}\":1"));
+                assert!(Status::from_bytes(t.as_bytes()).is_err());
+                assert_eq!(crate::schema::check_status(&parse_body(t.as_bytes()).unwrap()).unwrap_err().field, k);
+            }
+        }
+        // Each only with the state it explains.
+        let mut bad = Status { ble_why: Some(BleWhy::Paused), ..s.clone() };
+        assert!(bad.to_bytes().is_err());
+        bad.ble_why = None;
+        bad.sched_off = Some(SchedOff::TzUnknown);
+        bad.allow.push("schedules".into());
+        assert!(bad.to_bytes().is_err());
     }
 
     #[test]

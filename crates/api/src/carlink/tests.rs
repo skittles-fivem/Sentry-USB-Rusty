@@ -545,6 +545,88 @@ fn pairing_checks_the_tick_the_fingerprint_the_vin_and_a_replace() {
 }
 
 #[test]
+fn the_status_says_why_bluetooth_or_schedules_are_off() {
+    use sentryusb_carlink::payload::{BleState, BleWhy, SchedOff};
+    let mut pi = Pi::paired();
+    pi.up();
+    let pk = pi.pi_pub();
+    let next = |pi: &mut Pi| {
+        pi.env.advance(2_000);
+        pi.core.status_if_due(&*pi.env).unwrap().map(|o| match o {
+            Out::Status { bytes, .. } => {
+                assert!(bytes.len() <= Topic::Status.size_cap());
+                open_status(&bytes, &pk)
+            }
+            _ => panic!(),
+        })
+    };
+    let set_ble = |pi: &Pi, ble, why| {
+        let mut c = pi.env.car.lock().unwrap();
+        (c.ble, c.ble_why) = (ble, why);
+    };
+    set_ble(&pi, BleState::Error, None);
+    let s = next(&mut pi).unwrap();
+    assert_eq!((s.ble, s.ble_why, s.sched_off), (BleState::Error, None, None));
+    // A changed reason alone makes a status, at most one per 2 s.
+    for why in BleWhy::ALL {
+        set_ble(&pi, BleState::Error, Some(why));
+        let s = next(&mut pi).unwrap();
+        assert_eq!((s.ble, s.ble_why), (BleState::Error, Some(why)));
+        // It flaps: not within 2 s, and back again means nothing to send.
+        set_ble(&pi, BleState::Error, None);
+        assert!(pi.core.status_if_due(&*pi.env).unwrap().is_none(), "too soon");
+        set_ble(&pi, BleState::Error, Some(why));
+        assert!(next(&mut pi).is_none(), "nothing changed");
+    }
+    // Only ever next to `error`.
+    for ble in [BleState::Connected, BleState::NoKey] {
+        set_ble(&pi, ble, Some(BleWhy::Paused));
+        assert_eq!(next(&mut pi).unwrap().ble_why, None);
+    }
+
+    // No zone while the Schedules switch is off: the switch is the reason.
+    let info = Arc::new(Mutex::new(super::sched::SchedInfo::default()));
+    pi.core.set_sched_info(Arc::clone(&info));
+    let tz = |unknown| info.lock().unwrap().tz_unknown = unknown;
+    let groups = |pi: &mut Pi, on| {
+        let g = [("schedules".to_string(), on), ("charging".to_string(), true)].into();
+        pi.core.set_settings(&SettingsUpdate { groups: Some(g), ..Default::default() }, &*pi.env).unwrap();
+    };
+    tz(true);
+    groups(&mut pi, false);
+    let s = next(&mut pi).unwrap();
+    assert_eq!((s.allow, s.sched_off), (vec!["charging".to_string()], None));
+    groups(&mut pi, true);
+    let s = next(&mut pi).unwrap();
+    assert_eq!((s.allow, s.sched_off), (vec!["charging".to_string()], Some(SchedOff::TzUnknown)));
+    tz(false);
+    let s = next(&mut pi).unwrap();
+    assert_eq!((s.allow, s.sched_off), (vec!["charging".to_string(), "schedules".to_string()], None));
+
+    // The longest status still fits its envelope with room to spare.
+    pi.master(true);
+    info.lock().unwrap().warmup = Some(sentryusb_carlink::payload::WarmupLive {
+        state: sentryusb_carlink::payload::WarmupState::Error,
+        test: false,
+        how: None,
+        msg: Some("\u{1F697}".repeat(200)),
+        pack_min_dc: Some(-289),
+        pack_max_dc: Some(-289),
+        in_window: false,
+        plugged_in: Some(false),
+        held: true,
+        since_ms: T0,
+        age_ms: Some(T0),
+    });
+    set_ble(&pi, BleState::Error, Some(BleWhy::RepairRequired));
+    pi.env.advance(2_000);
+    let Some(Out::Status { bytes, .. }) = pi.core.status_if_due(&*pi.env).unwrap() else { panic!() };
+    let s = open_status(&bytes, &pk);
+    assert!(s.warmup.is_some() && s.ble_why.is_some());
+    assert!(bytes.len() + 800 <= Topic::Status.size_cap(), "{}", bytes.len());
+}
+
+#[test]
 fn master_off_logs_a_kill_and_status_follows_the_switches() {
     let mut pi = Pi::paired();
     let first = pi.up();

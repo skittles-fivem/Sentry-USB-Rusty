@@ -13,7 +13,7 @@ use sentryusb_carlink::check::Head;
 use sentryusb_carlink::json::Obj;
 use sentryusb_carlink::json::Value;
 use sentryusb_carlink::park::{self, BcsRead, DriveRead, Gate, GateInput, NeedRead, Read};
-use sentryusb_carlink::payload::{BleState, ResStatus};
+use sentryusb_carlink::payload::{BleState, BleWhy, ResStatus};
 use sentryusb_carlink::registry::{self, Resolved, Wake};
 use sentryusb_tesla_ble::carlink::cmd::{CarCmd, EST_MS_VCSEC};
 use sentryusb_tesla_ble::carlink::lease::{CarReply, ErrKind, NotSent, Op, OpReply, Reply, SendOutcome, UnknownWhy};
@@ -449,10 +449,19 @@ impl Exec<'_> {
             return Some(end(ResStatus::Expired, "expired", None));
         }
         // SPEC-Q85: the BLE health gate the Pi's other controls use.
-        match self.env.car(self.now()).ble {
+        let car = self.env.car(self.now());
+        match car.ble {
             BleState::NoKey => Some(end(ResStatus::Failed, "no_session", Some("the Pi has no paired BLE key"))),
             BleState::Error | BleState::AdapterOff => {
-                Some(end(ResStatus::Failed, "ble_down", Some("Bluetooth on the Pi is not working")))
+                let msg = match car.ble_why {
+                    Some(BleWhy::TelemetryOff) => "Bluetooth telemetry is off on the Pi",
+                    Some(BleWhy::NoAnswerYet) => "the car has not answered the Pi over Bluetooth yet",
+                    Some(BleWhy::RepairRequired) => "the Pi must be paired with the car again",
+                    Some(BleWhy::Paused) => "Bluetooth on the Pi is paused while it keeps the car awake",
+                    Some(BleWhy::Reconnecting) => "the Pi is reconnecting to the car",
+                    None => "Bluetooth on the Pi is not working",
+                };
+                Some(end(ResStatus::Failed, "ble_down", Some(msg)))
             }
             BleState::Connected | BleState::Connecting => None,
         }

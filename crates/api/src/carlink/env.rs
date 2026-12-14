@@ -4,19 +4,21 @@
 
 use std::sync::Mutex;
 
-use sentryusb_carlink::payload::{BleState, Gear, Vehicle};
+use sentryusb_carlink::payload::{BleState, BleWhy, Gear, Vehicle};
 
 /// The status inputs the Pi already knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CarView {
     pub ble: BleState,
+    /// Why `ble` is `Error`, from the same check, when known.
+    pub ble_why: Option<BleWhy>,
     pub rssi: Option<i64>,
     pub vehicle: Vehicle,
 }
 
 impl Default for CarView {
     fn default() -> Self {
-        CarView { ble: BleState::NoKey, rssi: None, vehicle: Vehicle::default() }
+        CarView { ble: BleState::NoKey, ble_why: None, rssi: None, vehicle: Vehicle::default() }
     }
 }
 
@@ -71,21 +73,31 @@ pub(crate) fn short_version(v: &str) -> String {
     if v.is_empty() { "unknown".into() } else { v }
 }
 
+type BleAndWhy = (BleState, Option<BleWhy>);
+
 /// The real Pi.
 pub(crate) struct RealEnv {
     /// The BLE health check reads the telemetry database; once per 15 s is plenty.
-    ble: Mutex<Option<(u64, BleState)>>,
+    ble: Mutex<Option<(u64, BleAndWhy)>>,
 }
 
 const BLE_CACHE_MS: u64 = 15_000;
 const BLE_KEY: &str = "/root/.ble/key_private.pem";
+
+/// `ble` and its reason from one answer of the health gate.
+fn ble_of_gate(gate: crate::ble::WakeGate) -> BleAndWhy {
+    match gate {
+        Ok(()) => (BleState::Connected, None),
+        Err(why) => (BleState::Error, why),
+    }
+}
 
 impl RealEnv {
     pub(crate) fn new() -> Self {
         RealEnv { ble: Mutex::new(None) }
     }
 
-    fn ble_state(&self, now_ms: u64) -> BleState {
+    fn ble_state(&self, now_ms: u64) -> BleAndWhy {
         let mut cache = self.ble.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, s)) = *cache {
             if now_ms >= at && now_ms - at < BLE_CACHE_MS {
@@ -98,11 +110,9 @@ impl RealEnv {
         // "idle"), and still blocks faults, re-pair and radio pauses. The strict
         // green-only gate would refuse every command to a sleeping car.
         let s = if !sentryusb_tesla_ble::keys::key_is_usable(std::path::Path::new(BLE_KEY)) {
-            BleState::NoKey
-        } else if crate::ble::wake_controls_health_is_ok_blocking((now_ms / 1000) as i64) {
-            BleState::Connected
+            (BleState::NoKey, None)
         } else {
-            BleState::Error
+            ble_of_gate(crate::ble::wake_controls_gate_blocking((now_ms / 1000) as i64))
         };
         *cache = Some((now_ms, s));
         s
@@ -137,7 +147,8 @@ impl Env for RealEnv {
             vehicle.gear = Gear::parse(&g);
             vehicle.gear_age_ms = vehicle.gear.map(|_| (age_s as u64).saturating_mul(1000));
         }
-        CarView { ble: self.ble_state(now_ms), rssi: None, vehicle }
+        let (ble, ble_why) = self.ble_state(now_ms);
+        CarView { ble, ble_why, rssi: None, vehicle }
     }
 
     fn version(&self) -> String {
@@ -254,6 +265,15 @@ mod tests {
         assert!(!ntp_synced(5, 16_000_000));
         // The call failed.
         assert!(!ntp_synced(-1, 0));
+    }
+
+    #[test]
+    fn the_gate_gives_the_state_and_its_reason_together() {
+        assert_eq!(ble_of_gate(Ok(())), (BleState::Connected, None));
+        assert_eq!(ble_of_gate(Err(None)), (BleState::Error, None));
+        for w in BleWhy::ALL {
+            assert_eq!(ble_of_gate(Err(Some(w))), (BleState::Error, Some(w)));
+        }
     }
 
     #[test]
