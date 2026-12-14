@@ -116,7 +116,9 @@ pub async fn run_startup_migration() -> bool {
     }
 
     info!("[migrate] Running startup migration for {}...", current_version);
-    let _hold = sentryusb_config::health_hold::take("migration", NETWORK_RETRY_WINDOW + Duration::from_secs(300));
+    // After the retries: the last run of the script (180 s) and the runtime
+    // patches (120 s, and a few to stop them).
+    let _hold = sentryusb_config::health_hold::take("migration", NETWORK_RETRY_WINDOW + Duration::from_secs(420));
     // The script unlocks root itself once its download is in hand. Held so
     // a settings save finishing meanwhile can't make root read-only under
     // it, and so read-only comes back once the migration is done.

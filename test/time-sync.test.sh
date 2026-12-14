@@ -140,13 +140,20 @@ CONNECTIVITY_STATE=FULL hook '' connectivity-change
 
 # ── The runtime patch ────────────────────────────────────────────────────
 python3 - "$root/setup/pi/apply-runtime-patches.sh" "$scratch/patch.sh" <<'PY'
-import sys
+import re, sys
 source = open(sys.argv[1]).read()
+def function(name):
+    match = re.search(r'^' + name + r'\(\) \{.*?^\}\n', source, re.M | re.S)
+    assert match, name + ' is missing'
+    return match[0]
+# Its body holds the script it installs, so it has more than one closing brace.
 start = source.index('\napply_time_sync() {') + 1
+main = source[start:source.index('\n}\n', source.index('local need_script', start)) + 3]
 assert 'run_patch apply_time_sync\n' in source, 'the patch is not in the run list'
-open(sys.argv[2], 'w').write(source[start:source.index('\n}\n', source.index('local need_script', start)) + 3])
+open(sys.argv[2], 'w').write(main + ''.join(map(function, ['with_root_rw', 'write_text_file', '_time_sync_write'])))
 PY
 log() { echo "[patches] $1"; }
+warn() { echo "[patches] $1" >&2; }
 err() { echo "[patches] ERROR $1" >&2; }
 source "$scratch/patch.sh"
 export SENTRYUSB_NM_DIR=$scratch/nm SENTRYUSB_SYSTEMD_DIR=$scratch/systemd

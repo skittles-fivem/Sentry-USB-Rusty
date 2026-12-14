@@ -61,11 +61,15 @@ health_unhold fsck || fail "ending it failed the caller"
 python3 - "$root/setup/pi/apply-runtime-patches.sh" "$scratch/patch.sh" "$root/setup/pi/setup-sentryusb" "$scratch/setup-unit" <<'PY'
 import re, sys
 source = open(sys.argv[1]).read()
-match = re.search(r'^apply_stuck_guard\(\) \{.*?^\}', source, re.M | re.S)
-assert match, 'apply_stuck_guard is missing'
+parts = []
+for name in ['with_root_rw', 'write_text_file', 'apply_stuck_guard', '_stuck_guard_write']:
+    match = re.search(r'^' + name + r'\(\) \{.*?^\}', source, re.M | re.S)
+    assert match, name + ' is missing'
+    parts.append(match[0])
+patch = '\n'.join(parts) + '\n'
 assert '\nrun_patch apply_stuck_guard\n' in source, 'the patch is not in the run list'
-assert 'systemctl start' not in match[0] and 'systemctl restart' not in match[0], 'started in the middle of an update'
-open(sys.argv[2], 'w').write(match[0] + '\n')
+assert 'systemctl start' not in patch and 'systemctl restart' not in patch, 'started in the middle of an update'
+open(sys.argv[2], 'w').write(patch)
 setup = open(sys.argv[3]).read()
 unit = re.search(r"sentryusb-stuck-guard\.service << 'EOF'\n(.*?)^EOF$", setup, re.M | re.S)
 assert unit, 'setup-sentryusb does not install the service'
@@ -93,6 +97,7 @@ STUB
 chmod +x "$bin"/*
 export PATH="$bin:$PATH"
 log() { echo "[patches] $1"; }
+warn() { echo "[patches] $1" >&2; }
 err() { echo "[patches] ERROR $1" >&2; }
 source "$scratch/patch.sh"
 export SENTRYUSB_SYSTEMD_DIR=$scratch/systemd SENTRYUSB_PROGRAM=$scratch/sentryusb
