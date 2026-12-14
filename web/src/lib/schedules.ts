@@ -467,11 +467,20 @@ export function winterTestText(status: Pick<WinterStatus, "test" | "testFrom" | 
   return from + ends
 }
 
+const LAST_ACTIONS: Record<string, string> = {
+  "manual-precondition-start": "Start battery heating",
+  "manual-precondition-stop": "Stop battery heating",
+  "climate-on": "Turn climate on",
+  "climate-off": "Turn climate off",
+  "precondition-max-on": "Turn Max (Defrost) on",
+  "precondition-max-off": "Turn Max (Defrost) off",
+}
+
 /** The last action in words; "released" and "asleep" are explained. */
 export function lastActionText(action: string): string {
   if (action === "released") return "Climate was left on because the car is not in Park"
   if (action === "asleep") return "Heating ended: the car is asleep. Nothing was sent"
-  return action
+  return LAST_ACTIONS[action] ?? action
 }
 
 export const WINTER_DEFAULTS: WinterSettings = {
@@ -660,6 +669,8 @@ export interface BatteryHeatStatus {
   at?: number | null
   nextRun: number | null
   error: string | null
+  /** The last run is over, but the car refused its stop after a start it never answered. */
+  maybeHeating?: boolean
 }
 
 export interface BatteryHeatResponse {

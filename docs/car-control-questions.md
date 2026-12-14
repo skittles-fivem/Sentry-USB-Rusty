@@ -865,6 +865,12 @@ Entries Q65 to Q85 come from piece 3 (the BLE executor and the car verbs, `docs/
   (400 ms after a WAIT) and re-runs the gate.
 - **Proposal:** I.5: state the cap, the "not run" answers and the verbs that are never resent after an unanswered
   send.
+- **Proposed wording for I.5 ("it may have happened"):** "Once a try of the command had no usable answer, 'it may have
+  happened' holds for the whole command. Every final that is not `done` ends its `msg` with it, also an `expired`,
+  `refused` or `cancelled` one; its status and code stay as they are. A later try that was refused, not run or not
+  sent does not take it back." The Pi does this now ("<cause>; a send got no usable reply; it may have happened"; for
+  a `once` verb and for a cancel right after such a send the I.5 texts). The wait for the key card (`key-add`,
+  `key-temporary`) keeps its own words.
 
 ## Q67. `already`: is the command still sent?
 
@@ -1625,3 +1631,44 @@ Entries Q91 to Q98 come from the review of piece 3.
   gate on fresh reads and the plug checks. The answer of the page's save says whether it lifted a hold (`holdLifted`).
 - **Proposal:** S.3: "a save that switches the warm-up on (it was off) ends such a hold", or say the off must come
   after the hold.
+
+## Q123. "May be heating" when the car refuses the off
+
+- **Section:** S.3, E.2, and item 1 of `docs/sentry-mate-review-f03e7a1.md` ("It ends on an accepted off, a release,
+  the car asleep, or a later start of that method answered OK").
+- **Issue:** the review's list has no end for a mark whose every off the car refuses. A refusal does not prove that
+  the car is not heating, so it must not end the mark; but then the Pi would ask for ever.
+- **What the Pi does:** as item 1 says: a refused off leaves the mark, whoever sent it. The Pi asks again every
+  10 min, and a Stop (the page's or `warmup-test-stop`) always sends an off at once, whatever was refused before.
+  Normal starts are not held back by this: after a battery heat run that was stopped, Run now and the next due start
+  begin as usual while the Pi goes on asking. Only a start that the car's own readings refuse (unplugged, out of Park)
+  waits a minute, as always.
+- **The one difference from item 1, the bound at the cap:** once 2 h have passed since the start that had no answer,
+  the first off of the Pi's own that the car refuses ends the mark (with the 30 min rest after the cap). A refused
+  Stop does not. For battery heat the bound is the one its runs already have: 30 min past the schedule's limit (2 h
+  when it has none) the mark ends with nothing sent, because the car's manual preconditioning ends by itself.
+- **Unchanged:** a refused off of heating that is on record. A refused Stop leaves it with its end rules (S.3); a
+  refused off of the Pi's own rules counts as stopped.
+- **Proposal:** add the bound to item 1's rule in the spec text.
+
+## Q124. Three optional additions to the status: `ble_why`, `sched_off`, `vehicle.state`
+
+- **Section:** D.7, D.1 (unknown keys are ignored at the top level and in `vehicle`).
+- **Issue:** `ble` `error` does not say what is wrong, a missing `schedules` in `allow` does not say that only the
+  time zone is missing, and the car's state was only known after a command.
+- **Agreed with Sentry Mate:** all three are optional and additive. A server that does not know them ignores them
+  (D.1), so `v` stays 1 and no vector changes.
+- **`ble_why`** (top level, a string, only with `ble` `error`):
+  - `telemetry_off`: Bluetooth telemetry is switched off on the Pi.
+  - `no_answer_yet`: the Pi has no answer from the car on record yet.
+  - `repair_required`: the car no longer accepts the Pi's key; pair again.
+  - `paused`: keep-awake or archiving holds the radio.
+  - `reconnecting`: the car could not be reached or the link dropped; the Pi is retrying.
+  - Absent: the Pi has no word for the fault.
+- **`sched_off`** (top level, a string, only while `allow` has no `schedules`): `tz_unknown`, the Schedules switch is
+  on but the Pi cannot name its time zone.
+- **`vehicle.state`**: `{"<state key>":{"v":…,"age_ms":…}}`, the E.3 state keys the Pi has a reading of, each with
+  its own true age (no 10 min cut). A key without a reading is left out, never guessed. Left out as a whole when
+  there is none, or when the status would pass its size cap.
+- **Reader:** a word or state key it does not know counts as absent and never fails the status.
+- **Proposal:** add the three to D.7 as optional fields.

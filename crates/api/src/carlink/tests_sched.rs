@@ -674,6 +674,34 @@ async fn warmup_test_stop_cases() {
     assert_eq!(r.svc.fake_warm.st.lock().unwrap().stops, 2);
 }
 
+/// Review: a start with no usable answer, then a Stop the car refuses: the
+/// next Stop still sends the off instead of answering `already`.
+#[tokio::test(start_paused = true)]
+async fn a_refused_stop_does_not_end_a_start_with_no_answer() {
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().how = Some(How::Climate);
+    r.car.outcomes(vec![SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() }; 3]);
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(r.fin(id).status, ResStatus::Failed);
+    assert_eq!(r.svc.fake_warm.st.lock().unwrap().maybe, Some((How::Climate, Some(id))));
+    r.car.0.outcomes.lock().unwrap().clear();
+    let before = r.sends().len();
+
+    r.car.outcomes([SendOutcome::Replied(CarReply::Refused("no".into()))]);
+    let id = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Refused, "car_refused"));
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert!(w.maybe.is_some() && w.stops_refused == 1 && w.stops == 0);
+
+    let id = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    assert_eq!(r.sends()[before..], [CarCmd::Climate { on: false }, CarCmd::Climate { on: false }]);
+    assert!(r.svc.fake_warm.st.lock().unwrap().maybe.is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn master_off_and_unpair_end_an_sm_test() {
     let mut r = rig();
@@ -1456,6 +1484,30 @@ async fn the_start_block_changes_together_with_the_state() {
     let _ = fail();
     svc.reset().unwrap();
     assert_eq!(*calls.lock().unwrap(), [(true, true), (false, true), (true, true), (false, true)]);
+}
+
+/// Review: ending the test waits for the disk, so it comes last in a fatal
+/// failure: the link is off by then, and a reopen cannot come in between (its
+/// link would be switched off, and a new test ended, for good).
+#[tokio::test(start_paused = true)]
+async fn a_fatal_failure_switches_the_link_off_before_it_ends_the_test() {
+    let r = rig();
+    let svc: &'static Service = r.svc;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    *svc.fake_warm.on_end.lock().unwrap() = Some(Box::new(move || {
+        let off = svc.link_cfg.borrow().is_none() && svc.outbox.len() == 0;
+        let blocked = svc.fake_warm.st.lock().unwrap().blocked;
+        s.lock().unwrap().push((off, blocked, svc.core.try_lock().is_err()));
+    }));
+    svc.outbox.push(super::Msg::new(sentryusb_carlink::envelope::Topic::Res, vec![1]));
+    assert!(svc.link_cfg.borrow().is_some());
+    let _ = svc.with_core(|_, _| Err::<(), _>(super::core::CoreError { fatal: true, msg: "test".into() }));
+    assert_eq!(*seen.lock().unwrap(), [(true, true, true)]);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    r.env.advance(61_000);
+    svc.retry_open();
+    assert!(svc.link_cfg.borrow().is_some(), "the reopened link stays on");
 }
 
 /// Item 9: a storage failure of the service (D.3) ends Sentry Mate's test and

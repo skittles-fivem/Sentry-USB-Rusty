@@ -463,6 +463,24 @@ test("a heating battery heat schedule offers Stop and says until when", async ()
   }
 })
 
+test("a stopped battery heat run whose stop the car refused offers Run now and Stop", async () => {
+  const refused = {
+    ...BATTERY,
+    items: [{ ...BATTERY.items[0], status: { state: "error", reason: "stopped", detail: "The car refused to stop battery heating: no", at: 1_800_000_000, maybeHeating: true, nextRun: null, error: null } }],
+  }
+  const page = await mount(call => call.path.startsWith("/api/battery-heat") ? Response.json({ ...refused, ok: true }) : undefined)
+  try {
+    await batteryLoaded(page)
+    assert.match(page.container.textContent ?? "", /so it may be heating/)
+    for (const [label, path] of [["Run Work now", "run"], ["Stop Work", "stop"]]) {
+      await act(async () => page.container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click())
+      assert.ok(page.calls.some(c => c.method === "POST" && c.path === `/api/battery-heat/1700000000/${path}`))
+    }
+  } finally {
+    await page.cleanup()
+  }
+})
+
 test("the add modal's third type adds a battery heat schedule with per-day times and optional limits", async () => {
   const page = await mount(() => undefined)
   try {

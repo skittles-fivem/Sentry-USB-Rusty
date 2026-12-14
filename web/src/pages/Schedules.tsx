@@ -1063,6 +1063,9 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
                   <div className={cn("t-xs mt-0.5", status.state === "error" ? "text-red-300" : status.state === "heating" ? "text-orange-300" : "text-slate-400")}>
                     {batteryHeatStatusText(status)}{next}
                   </div>
+                  {status.maybeHeating && (
+                    <div className="t-xs mt-0.5 text-orange-300">The car did not answer a start and refused the stop, so it may be heating. The Pi asks it to stop again every 10 minutes</div>
+                  )}
                   {needsFixing && (
                     <div className="t-xs mt-0.5 text-amber-300">Needs fixing: edit and save it. Until then it doesn't run and isn't shared with Sentry Mate.</div>
                   )}
@@ -1071,11 +1074,12 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
                   )}
                   <OriginBadge sync={sync} id={syncId("battery-heat", s.id)} />
                 </div>
-                {running ? (
+                {(running || status.maybeHeating) && (
                   <button type="button" className={secondaryButton} disabled={busy} onClick={() => onStop(s)} aria-label={`Stop ${title}`}>
                     Stop
                   </button>
-                ) : (
+                )}
+                {!running && (
                   <button type="button" className={secondaryButton} disabled={busy} onClick={() => onRun(s)} aria-label={`Run ${title} now`}>
                     Run now
                   </button>

@@ -1524,7 +1524,15 @@ answers asleep; GVD reads are made only when the last BCS said awake.
   `tonneau_open` only for a Cybertruck (VIN position 4 is `C`). Ages are true ones from `Env::mono_ms`, with no
   10 minute cut. Unpair and another VIN on the BLE key empty the cache, and no `state` goes out while that VIN is not
   the paired car's. A status over the 6 KB cap is sealed again without `state` (logged once); the largest one, with
-  every key, is 5959 bytes.
+  every key, is 5959 bytes. Agreed with Sentry Mate (Q124).
+- **`ble_why`, `sched_off`** (optional, top level, for D.7; Q124): one word each, left out when there is nothing to
+  say. `ble_why` goes out only with `ble` `error`: `telemetry_off` (Bluetooth telemetry is switched off on the Pi),
+  `no_answer_yet` (no answer from the car on record), `repair_required` (the car no longer accepts the Pi's key),
+  `paused` (keep-awake or archiving holds the radio), `reconnecting` (the car could not be reached or the link
+  dropped; the Pi is retrying). It comes from the same answer of the health gate as `ble`, and is left out for a fault
+  that none of the words names. `sched_off` is `tz_unknown` while the Schedules switch is on but the Pi cannot name its
+  time zone, so only while `allow` has no `schedules`. `Status` refuses to be written otherwise; a word the reader
+  does not know is read as absent.
 - **Settings page:** "Lock again after unlock if no door opens within [60] s" (30..=300), and the Sentry hold line
   with its Release button.
 
@@ -2538,7 +2546,7 @@ The routes and their JSON shapes stay. Each change additionally goes through the
 | Field | From |
 |---|---|
 | `state` | the warm-up `State`, mapped hyphen → underscore to `payload::WarmupState` (11 states, Q13), with these wire rules: `heating` whenever a warm-up or test heating is ours (so a test while the warm-up is off is `heating`, and `off` means warm-up off **and** no test); a heating start refused by the gate (`not_in_park` or `gear_unknown`) shows `not_in_park` for that occurrence until a later start passes or the occurrence ends; a broker that is not usable (`MqttState::Error`, or no URL) is `not_configured` on the wire (S.3 "never part of wu"), while the Pi page keeps its own `error` + `mqttDetail`; `error` only for a failed or refused heating command within `ERROR_SHOWN_SECS` |
-| `msg` | only with `error`: fixed text plus the car's own words, e.g. "The car refused manual battery preconditioning: <car reason>" or "The car did not answer". It never contains helper output, the broker URL, host, user or a path; it is sanitised and cut like D.6 `msg` (≤ 200) |
+| `msg` | only with `error`: fixed text plus the car's own words, e.g. "The car refused to start battery heating: <car reason>", "The car did not answer when asked to start battery heating; it may have happened" or "Could not start battery heating" (never a helper verb). It never contains helper output, the broker URL, host, user or a path; it is sanitised and cut like D.6 `msg` (≤ 200) |
 | `test` | a tracked test run (P4.10) is going |
 | `how` | the method of the heating that is ours, only while `state` is `heating` |
 | `pack_min_dc` / `pack_max_dc` | `dc_from_c(Readings.min_c / max_c)` while `can_live`, else `null` (the warm-up only uses live readings) |
@@ -3123,9 +3131,29 @@ differ, this one is right. Nothing on the wire changed.
   have run" (no usable answer once the frame may have been written). Right before the frame goes out the start saves
   "may be heating" with its method (`winter_precondition::Maybe`, `battery_heat::Run::maybe_since`), so a power cut
   in that moment leaves it too. It is taken back when the start certainly did not run. It ends with an off the car
-  answered, a release, the car asleep, or a later accepted start of that method (heating on record from the first
+  accepted, a release, the car asleep, or a later accepted start of that method (heating on record from the first
   try, for the 2 h cap). `decide_maybe`: the automation's own retry may resolve it; in every other case the runner
   sends the off. It never shows as heating; the Pi page gets `maybeHeating`.
+- **A refused off does not end the mark (item 1).** A refusal does not prove that the car is not heating. The runner
+  asks again after `REFUSED_RETRY_SECS` (10 min), a time kept on the mark (`Maybe::off_after`, `Run::off_after`; not
+  saved, so a restart may ask at once), so it holds back no normal start. When the runner's start is held by its own
+  fresh reads (unplugged, out of Park) and the off that follows is refused, the next start waits `RETRY_SECS` as after
+  any held start, and no other off follows one before `off_after`: the readings decided on may be up to 15 min old,
+  and without this the two would repeat without a pause [`a_refused_off_after_a_held_start_does_not_loop`]. A Stop of the owner (the page's,
+  `warmup-test-stop`, for battery heat also an edit or a delete) ignores that time and always sends its off.
+  **Bound:** the first off of the runner that the car refuses once 2 h have passed since the start ends the mark,
+  with the cap's cooldown when the cap was its reason; a refused Stop of the owner never does. For battery heat it ends
+  with nothing sent 30 min past the run's limit (`STALE_GRACE_SECS`), as any run of it does. This bound is the one
+  difference from the review's item 1 (Q123). A refused off of confirmed heating is unchanged: the runner counts it
+  as stopped, a refused Stop of the owner leaves it on record with its end rules.
+  **Battery heat, a run that is over:** a run that was stopped, edited, or can no longer start ends when the car
+  refuses its off, as any run does, and leaves the mark on the schedule instead (`battery_heat::Left`, saved as
+  `maybeUntil`, which an older build ignores). So Run now and a due start begin at once, with their own full limit. The
+  off is sent again only when the schedule has no step of its own; a later start answered OK, an accepted off or the
+  car asleep ends the mark. The page gets `maybeHeating` with the ended run's status and shows Stop beside Run now. A
+  deleted schedule is kept, hidden, until the mark ends [`a_refused_off_of_a_stopped_run_blocks_no_other_run`].
+  [`a_refused_off_keeps_a_start_with_no_answer_until_the_cap`, `the_page_stop_ends_a_start_with_no_answer`,
+  `a_refused_stop_does_not_end_a_start_with_no_answer`, `a_run_never_ends_without_an_off_after_a_start_with_no_answer`]
 - **Commands in flight (items 2, 6, 7, 8).** `Runtime::in_flight` lists starts and offs (`InFlight`: number, owner,
   held, ended, what it was decided on). A Stop waits for starts from before it; a "Start heating" waits for offs from
   before it and for the runner's own, then plans again; so they never wait for each other. `start_wanted` has the
@@ -3143,6 +3171,10 @@ differ, this one is right. Nothing on the wire changed.
   counts as Sentry Mate's, ended by cancel all, master off, unpair and the stop flag.
 - **Storage failure (item 9).** D.3's state ends Sentry Mate's test and blocks every heating start (`block_starts`);
   stops go out. A paired Pi whose state does not open at start is in it too; an unpaired one is not. A failed write
-  of a page operation does not stop the service, so it blocks nothing.
+  of a page operation does not stop the service, so it blocks nothing. The whole change happens under the core's
+  lock, in this order: the failed state, the start block, the running command's stop, the link off, the outbox
+  empty, and last the end of the test (it waits for the disk). `retry_open` also switches the link back on under that
+  lock. So a reopen that was already waiting never has its link switched off, or a new test ended, by the failure
+  before it [`a_fatal_failure_switches_the_link_off_before_it_ends_the_test`].
 - **Re-send to a sleeping car (item 10).** `StartKind::Resend` sends nothing, wakes nothing and ends the heating.
 - **Cable (item 11).** `CP_chargeCablePresent` counts as a fallback only when it says "present".
