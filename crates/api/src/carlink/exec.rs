@@ -179,6 +179,11 @@ struct Exec<'a> {
     /// `warmup-test-stop`'s gate found the car asleep and nothing was sent
     /// (Q105, Q110: every recorded heating ends).
     stop_found_asleep: bool,
+    /// `warmup-test-start`'s own start once it is planned: its number and
+    /// method ("may be heating" is saved right before its first send).
+    heat_start: Option<(u64, sentryusb_carlink::payload::How)>,
+    /// The warm-up refused that start right before its frame: nothing went out.
+    start_not_wanted: bool,
     last_bcs: Option<Timed<Bcs>>,
     before: Obj,
     /// The `wake` verb's `after`: its last poll.
@@ -195,27 +200,37 @@ pub(crate) async fn run(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &A
     x.finish(e).await
 }
 
-/// v1.3.2 (S.3 `warmup-test-stop`), run before the job waits for the BLE: the
-/// Stop's hold, then the wait for a heating start being sent to return. That
-/// start may need the BLE itself, so the Stop waits for it without holding
-/// the BLE. `Some`: the final (`cancelled` or `expired`, nothing read or
-/// sent); `None`: go on (take the BLE, then [`run`], which checks again).
-pub(crate) async fn stop_waits_for_start(job: &Job, port: &dyn CarPort, env: &dyn Env, cancel: &Arc<Cancel>, fx: &dyn SideFx) -> Option<CarResult> {
+/// Run `warmup-test-start` or `warmup-test-stop` (the caller does not hold the
+/// BLE: `ble` is its lock). Everything that can take long is waited for without
+/// the BLE, because what is waited for may need it: a start waits for an off on
+/// its way (or that off would end the new test), a stop for a start that began
+/// before it (v1.3.2), then both for the shared manual turn, like the runners,
+/// which take the turn before the BLE. With the BLE it looks again; when
+/// something began in between it gives both back and waits again. All of it is
+/// bounded by the deadline (`expired`) and the cancel.
+pub(crate) async fn run_warmup(
+    job: &Job,
+    port: &dyn CarPort,
+    env: &dyn Env,
+    cancel: &Arc<Cancel>,
+    fx: &dyn SideFx,
+    ble: &tokio::sync::Mutex<()>,
+) -> CarResult {
     let mut x = Exec::new(job, port, env, cancel, fx);
-    let (Some(false), Some(warm)) = (x.warm_verb(), fx.warm()) else { return None };
-    warm.hold_automatic();
-    if !warm.start_being_sent() {
-        return None;
-    }
-    if let Some(e) = x.wait_for_start(warm).await {
-        x.before = warm_key(warm);
-        x.after_fixed = Some(warm_key(warm));
-        return Some(x.finish(e).await);
-    }
-    // A start that began after the hold was looked at counted as heating on
-    // record while it was out: take the hold again (no harm if it is on).
-    warm.hold_automatic();
-    None
+    let (Some(start), Some(warm)) = (x.warm_verb(), fx.warm()) else {
+        return x.finish(end(ResStatus::Failed, "internal", Some("the warm-up is not running"))).await;
+    };
+    // I.5 v1.3 (Q110): `warmup-test-*` carry `warmup_state` in `before` and
+    // `after` on every final that follows `accepted`, nothing sent included.
+    x.before = warm_key(warm);
+    x.after_fixed = Some(warm_key(warm));
+    // S.3 v1.3 (Q111): the hold of a Stop is saved first of all, whatever the
+    // final (only with warm-up heating on record, a start being sent included).
+    let sending = if start { warm.start_in_flight(job.head.id) } else { warm.stop_in_flight() };
+    let e = x.warmup_go(start, warm, sending.seq(), ble).await;
+    let r = x.finish(e).await;
+    drop(sending);
+    r
 }
 
 impl<'a> Exec<'a> {
@@ -234,6 +249,8 @@ impl<'a> Exec<'a> {
             ran: false,
             hold_called: false,
             stop_found_asleep: false,
+            heat_start: None,
+            start_not_wanted: false,
             last_bcs: None,
             before: Obj::new(),
             after_fixed: None,
@@ -265,6 +282,26 @@ impl<'a> Exec<'a> {
             after: only_keys(&after, keys),
             may_have_run: x.ran,
             sched: x.sched.take(),
+        }
+    }
+}
+
+/// Wait for `what` without holding the BLE. A cancel ends the wait
+/// `cancelled`, the D.3 deadline `expired`; either way nothing is sent.
+/// Looks in short steps so both are seen.
+async fn bounded<T>(job: &Job, env: &dyn Env, cancel: &Cancel, what: impl std::future::Future<Output = T>) -> Result<T, End> {
+    const STEP_MS: u64 = 250;
+    tokio::pin!(what);
+    loop {
+        if cancel.is_set() {
+            return Err(end(ResStatus::Cancelled, "cancelled", None));
+        }
+        let left = job.deadline_ms.saturating_sub(env.now_ms());
+        if left == 0 {
+            return Err(end(ResStatus::Expired, "expired", None));
+        }
+        if let Ok(v) = tokio::time::timeout(std::time::Duration::from_millis(left.min(STEP_MS)), what.as_mut()).await {
+            return Ok(v);
         }
     }
 }
@@ -458,22 +495,45 @@ impl Exec<'_> {
         }
     }
 
-    /// v1.3.2 (S.3 `warmup-test-stop`): wait until no heating start is being
-    /// sent. A cancel ends the wait `cancelled`, the D.3 deadline `expired`;
-    /// either way nothing is sent. Waits in short steps so both are seen.
-    async fn wait_for_start(&mut self, warm: &dyn WarmupCtl) -> Option<End> {
-        const STEP_MS: u64 = 250;
-        while warm.start_being_sent() {
-            if self.cancel.is_set() {
-                return Some(end(ResStatus::Cancelled, "cancelled", None));
+    /// [`run_warmup`] after the hold: the waits, then the verb with the turn
+    /// and the BLE. The lease is closed before the BLE is given back.
+    async fn warmup_go(&mut self, start: bool, warm: &dyn WarmupCtl, seq: u64, ble: &tokio::sync::Mutex<()>) -> End {
+        const FOREVER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+        let (job, env, cancel) = (self.job, self.env, self.cancel);
+        loop {
+            if warm.must_wait(seq)
+                && let Err(e) = bounded(job, env, cancel, warm.wait_clear(seq, FOREVER)).await
+            {
+                return e;
             }
-            let left = self.job.deadline_ms.saturating_sub(self.now());
-            if left == 0 {
-                return Some(end(ResStatus::Expired, "expired", None));
+            // A Stop with no warm-up heating on record is answered from the
+            // record, before the cancel, deadline and Bluetooth checks: it
+            // needs no Bluetooth (S.3, E.2 "Answers before the wake").
+            if !start && !warm.warmup_heating_on_record() {
+                return end(ResStatus::Done, "already", None);
             }
-            warm.wait_start_returned(std::time::Duration::from_millis(left.min(STEP_MS))).await;
+            if let Some(e) = self.pre_checks() {
+                return e;
+            }
+            // P4.10: the shared-manual rule. The plan (join, shared stop) and
+            // the send happen under the same turn the battery-heat runner and
+            // the Pi page take, in their order: the turn, then the BLE.
+            let _turn = match bounded(job, env, cancel, warm.turn(FOREVER)).await {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            let _ble = match bounded(job, env, cancel, ble.lock()).await {
+                Ok(g) => g,
+                Err(e) => return e,
+            };
+            let e = if warm.must_wait(seq) { None } else { self.warmup_test(start, warm, seq).await };
+            if let Some(l) = self.lease.take() {
+                l.bye().await;
+            }
+            if let Some(e) = e {
+                return e;
+            }
         }
-        None
     }
 
     /// `Some(start)` for `warmup-test-start` / `warmup-test-stop`.
@@ -486,38 +546,6 @@ impl Exec<'_> {
     }
 
     async fn go(&mut self) -> End {
-        // I.5 v1.3 (Q110): `warmup-test-*` carry `warmup_state` in `before`
-        // and `after` on every final that follows `accepted`, nothing sent
-        // included. A Stop with no warm-up heating on record is answered from
-        // the record first, before the cancel, deadline and Bluetooth checks:
-        // it needs no Bluetooth (S.3, E.2 "Answers before the wake").
-        if let (Some(start), Some(warm)) = (self.warm_verb(), self.fx.warm()) {
-            self.before = warm_key(warm);
-            self.after_fixed = Some(warm_key(warm));
-            // S.3 v1.3 (Q111): the hold of a Stop is saved first of all,
-            // whatever the final (only with warm-up heating on record).
-            if !start {
-                warm.hold_automatic();
-                // v1.3.2: a start being sent counts as heating on record: the
-                // Stop waits for it to return (bounded by the deadline and
-                // the cancel), so "nothing on record" is never answered
-                // because of a start whose answer is not here yet. The main
-                // wait was before the BLE ([`stop_waits_for_start`]); this one
-                // only sees a start that began since, which cannot get the
-                // BLE now and ends `busy` within 5 s, sending nothing.
-                if warm.start_being_sent() {
-                    if let Some(e) = self.wait_for_start(warm).await {
-                        return e;
-                    }
-                    // The start began after the hold was looked at: take it
-                    // again now that the start counted (no harm if it is on).
-                    warm.hold_automatic();
-                }
-            }
-            if !start && !warm.warmup_heating_on_record() {
-                return end(ResStatus::Done, "already", None);
-            }
-        }
         if let Some(e) = self.pre_checks() {
             return e;
         }
@@ -872,6 +900,14 @@ impl Exec<'_> {
                 if let Err(m) = self.fx.before_first_send(self.job) {
                     return end(ResStatus::Failed, "internal", Some(&m));
                 }
+                // A heating start: "may be heating" is saved before the frame
+                // goes out, unless a cancel or an off switch came meanwhile.
+                if let (Some((seq, how)), Some(warm)) = (self.heat_start, self.fx.warm())
+                    && !warm.before_start(seq, how)
+                {
+                    self.start_not_wanted = true;
+                    return end(ResStatus::Cancelled, "cancelled", None);
+                }
             }
             let gate_finished = match (pass, gate_drive) {
                 (Gate::Pass, Read::Ok(d)) => b.finished_ms.min(d.finished_ms),
@@ -884,8 +920,13 @@ impl Exec<'_> {
                 Ok(OpReply { r: Reply::Err { kind: ErrKind::Invalid, msg }, .. }) => {
                     return end(ResStatus::Failed, "internal", Some(&msg));
                 }
-                Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => SendOutcome::NotSent(NotSent::Connect(msg)),
-                Ok(_) => return end(ResStatus::Failed, "internal", Some("unexpected answer to send")),
+                // Only `Invalid` (above) is made before anything is written; no
+                // other kind belongs to a send, so it may have been written.
+                Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => SendOutcome::Unknown { why: UnknownWhy::Transport, msg },
+                Ok(_) => {
+                    self.ran = true;
+                    return end(ResStatus::Failed, "internal", Some("unexpected answer to send"));
+                }
                 // The helper broke while the send was out: it may have been written.
                 Err(PortError::OpTimeout) => SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() },
                 Err(e) => SendOutcome::Unknown { why: UnknownWhy::Transport, msg: e.to_string() },
@@ -1015,9 +1056,6 @@ const NOT_READ_BACK: &str = "Sent; not read back yet";
 const PLUG_IN_FIRST: &str = "Plug in the car first";
 const SHARED_HEAT: &str = "Heating continues for a battery-heat schedule";
 const SLEEP_UNKNOWN: &str = "could not tell whether the car is asleep";
-/// The longest a warm-up test verb waits for the shared manual turn.
-const TURN_WAIT_MS: u64 = 1_000;
-const TURN_BUSY: &str = "A battery-heat schedule is sending a heating command; try again";
 
 fn refusal_end(r: &SmRefusal) -> (End, Option<ResSched>) {
     match r {
@@ -1072,8 +1110,8 @@ impl Exec<'_> {
     /// warm-up test verbs (P4.10). Pi-only edits never come here (queue).
     async fn s_verb(&mut self) -> End {
         let verb = self.job.resolved.row.verb;
-        if matches!(verb, "warmup-test-start" | "warmup-test-stop") {
-            return self.warmup_test(verb == "warmup-test-start").await;
+        if self.warm_verb().is_some() {
+            return end(ResStatus::Failed, "internal", Some("the warm-up is not running"));
         }
         let Some(store) = self.fx.sched() else {
             return end(ResStatus::Failed, "internal", Some("the schedule store is not running"));
@@ -1231,21 +1269,23 @@ impl Exec<'_> {
     ///
     /// With nothing on record a start takes the normal order: BCS (a failed
     /// read is `gear_unknown`), the wake, the plug check, the gate, the send.
-    async fn warmup_test(&mut self, start: bool) -> End {
-        let Some(warm) = self.fx.warm() else {
-            return end(ResStatus::Failed, "internal", Some("the warm-up is not running"));
-        };
+    ///
+    /// `None`: an off began meanwhile; the caller waits for it, then runs this
+    /// again (nothing was sent).
+    async fn warmup_test(&mut self, start: bool, warm: &dyn WarmupCtl, seq: u64) -> Option<End> {
+        // The reads of an earlier round are too old for this one.
+        self.last_bcs = None;
         match self.op(Op::Hello).await {
             Ok(OpReply { t1, r: Reply::Hello { vcsec, infotainment, .. }, .. }) => {
                 self.fx.observed(&Observed::Hello { vcsec, infotainment, at_mono: t1 });
             }
-            Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return end(ResStatus::Failed, "ble_down", Some(&msg)),
-            Ok(_) => return end(ResStatus::Failed, "internal", Some("unexpected answer to hello")),
-            Err(e) => return end(ResStatus::Failed, "ble_down", Some(&e.to_string())),
+            Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return Some(end(ResStatus::Failed, "ble_down", Some(&msg))),
+            Ok(_) => return Some(end(ResStatus::Failed, "internal", Some("unexpected answer to hello"))),
+            Err(e) => return Some(end(ResStatus::Failed, "ble_down", Some(&e.to_string()))),
         }
         let on_record = if start { warm.heating_on_record() } else { warm.warmup_heating_on_record() };
         let Some(b) = self.read_bcs().await else {
-            return end(ResStatus::Refused, "gear_unknown", Some(SLEEP_UNKNOWN));
+            return Some(end(ResStatus::Refused, "gear_unknown", Some(SLEEP_UNKNOWN)));
         };
         match b.v.sleep {
             Sleep::Asleep => {
@@ -1255,50 +1295,29 @@ impl Exec<'_> {
                 }
                 if !start {
                     // `none_already_if_asleep`: never woken, nothing sent.
-                    return end(ResStatus::Done, "already", None);
+                    return Some(end(ResStatus::Done, "already", None));
                 }
                 let est = sentryusb_tesla_ble::carlink::cmd::EST_MS_INFOTAINMENT;
                 if let Some(e) = self.auto_wake(est).await {
-                    return e;
+                    return Some(e);
                 }
             }
             // The Pi never answers "already" for heating it cannot check.
             Sleep::Unknown if start && on_record => {
-                return end(ResStatus::Refused, "gear_unknown", Some(SLEEP_UNKNOWN));
+                return Some(end(ResStatus::Refused, "gear_unknown", Some(SLEEP_UNKNOWN)));
             }
             Sleep::Unknown | Sleep::Awake => {}
         }
-        // P4.10: the shared-manual rule. The plan (join, shared stop) and the
-        // send happen under the same turn the battery-heat runner and the
-        // Pi page take. They take the turn first and then the BLE this job
-        // already holds, so this side only tries for a moment: a runner's
-        // safety stop waiting for the BLE is never held up by this job.
-        let remaining = self.job.deadline_ms.saturating_sub(self.now()).min(TURN_WAIT_MS);
-        let Some(_turn) = warm.turn(std::time::Duration::from_millis(remaining)).await else {
-            return end(ResStatus::Refused, "busy", Some(TURN_BUSY));
-        };
-        if start { self.test_start(warm).await } else { self.test_stop(warm).await }
+        if start { self.test_start(warm, seq).await } else { Some(self.test_stop(warm).await) }
     }
 
-    async fn test_start(&mut self, warm: &dyn WarmupCtl) -> End {
-        // v1.3.2: being sent from before the start is decided until its
-        // outcome is recorded (a Pi page Stop meanwhile takes the hold and
-        // waits for it); a path that sends nothing drops it on return. Taken
-        // before the plan, so a Stop never sees "nothing on record" between
-        // the decision and the send (the plug pre-read below is a BLE read).
-        let sending = warm.start_in_flight();
+    async fn test_start(&mut self, warm: &dyn WarmupCtl, seq: u64) -> Option<End> {
         // The answers from the record come before the plug check (I.5 order).
-        let how = match warm.plan_test_start(self.job.head.id) {
-            // Q117: held automatic heating became this job's test; Q119: a
-            // held-back test became this job's test started now (nothing sent).
-            TestPlan::AlreadyAuto | TestPlan::AlreadyTest | TestPlan::AdoptedHeld | TestPlan::RestartedHeld => {
-                return end(ResStatus::Done, "already", None);
-            }
-            TestPlan::Join => {
-                warm.test_started(self.job.head.id, sentryusb_carlink::payload::How::Manual, true, Some(sending.seq()));
-                return end(ResStatus::Done, "already", None);
-            }
-            TestPlan::Start(h) => h,
+        // The cancel flag is looked at under the lock that decides, so a kill
+        // during the reads above never makes a test of what is on record.
+        let how = match self.plan_start(warm, seq) {
+            Ok(h) => h,
+            Err(e) => return e,
         };
         // The plug pre-read: refused only when positively unplugged.
         let disconnected = matches!(
@@ -1306,13 +1325,45 @@ impl Exec<'_> {
             Ok(Timed { v: Snap::Charge(c), .. }) if c.charging_state.map(|s| s.as_car_name()) == Some("Disconnected")
         );
         if disconnected || warm.positively_unplugged() {
-            return end(ResStatus::Refused, "precondition", Some(PLUG_IN_FIRST));
+            return Some(end(ResStatus::Refused, "precondition", Some(PLUG_IN_FIRST)));
         }
+        self.heat_start = Some((seq, how));
         let e = self.send_loop(&super::heat::command(how, true)).await;
-        if e.status == ResStatus::Done {
-            warm.test_started(self.job.head.id, how, false, Some(sending.seq()));
+        if self.start_not_wanted {
+            // Nothing went out: a cancel, a block, or other heating went on
+            // record since the plan. The plan made again says which (its own
+            // "already"); one that would only start again ends here.
+            (self.start_not_wanted, self.hold_called) = (false, false);
+            return self.plan_start(warm, seq).map_or_else(|again| again, |_| Some(e));
         }
-        e
+        if e.status == ResStatus::Done {
+            warm.test_started(self.job.head.id, how, false, Some(seq));
+        } else if !self.ran {
+            // Over all its tries nothing ran. Otherwise (a try with no usable
+            // answer, whatever a later one said) "may be heating" stays, and
+            // the warm-up sends the off.
+            warm.start_not_run(seq);
+        }
+        Some(e)
+    }
+
+    /// The method to start, or what answers without a start (`Err(None)`: an
+    /// off is on its way, see [`Self::warmup_test`]).
+    fn plan_start(&self, warm: &dyn WarmupCtl, seq: u64) -> Result<sentryusb_carlink::payload::How, Option<End>> {
+        match warm.plan_test_start(self.job.head.id, seq, &|| self.cancel.is_set()) {
+            TestPlan::Wait => Err(None),
+            TestPlan::Cancelled => Err(Some(end(ResStatus::Cancelled, "cancelled", None))),
+            // Q117: held automatic heating became this job's test; Q119: a
+            // held-back test became this job's test started now (nothing sent).
+            TestPlan::AlreadyAuto | TestPlan::AlreadyTest | TestPlan::AdoptedHeld | TestPlan::RestartedHeld => {
+                Err(Some(end(ResStatus::Done, "already", None)))
+            }
+            TestPlan::Join => {
+                warm.test_started(self.job.head.id, sentryusb_carlink::payload::How::Manual, true, Some(seq));
+                Err(Some(end(ResStatus::Done, "already", None)))
+            }
+            TestPlan::Start(h) => Ok(h),
+        }
     }
 
     async fn test_stop(&mut self, warm: &dyn WarmupCtl) -> End {
@@ -1331,6 +1382,8 @@ impl Exec<'_> {
             warm.asleep_ends_heating();
         } else if e.status == ResStatus::Done {
             warm.stopped(how);
+        } else if e.code == "car_refused" {
+            warm.stop_refused(how);
         }
         e
     }

@@ -1185,6 +1185,8 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
   const [clearPass, setClearPass] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
+  // The last save ended the hold of a "Stop heating" (Q122).
+  const [holdLifted, setHoldLifted] = useState(false)
   const [saving, setSaving] = useState(false)
 
   const saved = server?.settings ?? null
@@ -1258,6 +1260,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
     else if (clearPass) body.mqttPass = ""
     setSaving(true)
     setSaveError(null)
+    setHoldLifted(false)
     try {
       const res = await fetch("/api/winter-precondition", {
         method: "PUT",
@@ -1269,6 +1272,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
       setPass("")
       setClearPass(false)
       adopt(reply as unknown as WinterResponse, true)
+      setHoldLifted((reply as unknown as WinterResponse).holdLifted === true)
       onChanged()
     } catch {
       setSaveError("Couldn't reach the Pi. Try again.")
@@ -1277,7 +1281,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
     }
   }
 
-  const set = (patch: Partial<WinterSettings>) => { setDraft(d => ({ ...d, ...patch })); setSaveError(null) }
+  const set = (patch: Partial<WinterSettings>) => { setDraft(d => ({ ...d, ...patch })); setSaveError(null); setHoldLifted(false) }
   const unit = tempF ? "°F" : "°C"
   const status = server?.status
 
@@ -1421,6 +1425,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
           </details>
 
           {saveError && <p className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">{saveError}</p>}
+          {holdLifted && <p className="text-sm text-emerald-300" role="status">Saved. Heating may start now.</p>}
 
           <div className="flex justify-end gap-2">
             <button type="button" className={secondaryButton} onClick={revert} disabled={!dirty || saving}>Cancel</button>
@@ -1436,6 +1441,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
                 {winterStateText(status, tempF)}
                 {winterTestText(status) && <span className="text-orange-300"> · {winterTestText(status)}</span>}
                 {winterHeldText(status) && <span className="text-slate-400" data-testid="winter-held"> · {winterHeldText(status)}</span>}
+                {status.maybeHeating && <span className="text-orange-300"> · The car did not answer a start, so it may be heating. The Pi tries again or stops it</span>}
                 {status.state === "not-in-park" && <span className="text-slate-500"> · heating starts only once the car is in Park</span>}
               </dd>
               <dt className="text-slate-500">Mode</dt>

@@ -1615,9 +1615,13 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Section:** S.3 "A hold taken while the Pi's clock is not synced" (Q120's answer).
 - **Issue:** a hold can be taken while the warm-up switch is off (a Stop of a test run on an unsynced clock). Then
   the owner only switches it on: is that "off and then on"? Read strictly, the off must come after the hold.
-- **What the Pi does (provisional, `// SPEC-Q122`):** any save that switches the warm-up on while it was off counts,
+- **Answered by Sentry Mate** (`docs/sentry-mate-review-f03e7a1.md`, before the spec text): accepted as built. Any
+  save that switches the warm-up on while it was off ends an unsynced hold and drops an unsynced `once_done`,
+  whenever it was switched off; a plain save that keeps it on does not. The page says "Heating may start now" when
+  a save lifts a hold.
+- **What the Pi does:** any save that switches the warm-up on while it was off counts,
   whenever the off happened. Automatic starts only run with the switch on, so switching it on is the owner asking
   for automatic heating; a plain save that keeps it on still never ends the hold. Every start stays behind the Park
-  gate on fresh reads and the plug checks.
+  gate on fresh reads and the plug checks. The answer of the page's save says whether it lifted a hold (`holdLifted`).
 - **Proposal:** S.3: "a save that switches the warm-up on (it was off) ends such a hold", or say the off must come
   after the hold.

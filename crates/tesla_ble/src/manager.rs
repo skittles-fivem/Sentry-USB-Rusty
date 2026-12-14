@@ -277,6 +277,16 @@ fn fault_text(fault: u32) -> String {
     format!("fault {fault}: {name}")
 }
 
+/// The session task ended while it had a guarded send: the frame may have been
+/// written, so it is never reported as "not sent" (I.5: in doubt, it may have
+/// run).
+fn reply_dropped() -> SendOutcome {
+    SendOutcome::Unknown {
+        why: crate::carlink::lease::UnknownWhy::Transport,
+        msg: "BLE session task dropped the reply".into(),
+    }
+}
+
 /// Map one guarded send's result to its [`SendOutcome`] (P3.3). Pure, so every
 /// class is tested without a car. The session side effects (applying a
 /// SessionInfo refresh, pinning the car's key) happen before this is called.
@@ -752,7 +762,7 @@ impl PersistentSession {
         {
             return SendOutcome::NotSent(NotSent::Connect("BLE session task has stopped".into()));
         }
-        rx.await.unwrap_or_else(|_| SendOutcome::NotSent(NotSent::Connect("BLE session task dropped the reply".into())))
+        rx.await.unwrap_or_else(|_| reply_dropped())
     }
 
     /// Car control: write a key add's unsigned key-card request once (E.3
@@ -764,7 +774,7 @@ impl PersistentSession {
         if self.cmd_tx.send(Command::TapOnce { frame, guard, reply: tx }).await.is_err() {
             return SendOutcome::NotSent(NotSent::Connect("BLE session task has stopped".into()));
         }
-        rx.await.unwrap_or_else(|_| SendOutcome::NotSent(NotSent::Connect("BLE session task dropped the reply".into())))
+        rx.await.unwrap_or_else(|_| reply_dropped())
     }
 
     /// Which domain sessions (VCSEC, infotainment) are established now. No BLE

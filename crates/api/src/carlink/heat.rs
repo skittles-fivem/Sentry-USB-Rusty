@@ -13,10 +13,19 @@
 //!   GVD.Drive positively shows Park. A failed or UNKNOWN BCS read is not
 //!   asleep.
 //!
+//! - a start says whether it is a first start or the 20-min re-send of heating
+//!   on record ([`StartKind`]), and asks its owner right before each write
+//!   whether it is still wanted ([`StartReq::before_send`]); the owner saves
+//!   "may be heating" there, so a start whose answer never comes is never
+//!   taken for "nothing is heating".
+//! - while a storage failure has stopped the car-control service (D.3) no start
+//!   is sent at all ([`block_starts`]); stops still are.
+//!
 //! The BLE lease is the executor's: every user holds the service's BLE mutex
 //! (P3.6), so a heating send never overlaps a Sentry Mate command.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -24,7 +33,7 @@ use sentryusb_carlink::park::{self, BcsRead, DriveRead, Gate, GateInput, HeatSto
 use sentryusb_carlink::payload::How;
 use sentryusb_carlink::registry::{Lookup, Resolved, lookup};
 use sentryusb_tesla_ble::carlink::cmd::CarCmd;
-use sentryusb_tesla_ble::carlink::lease::{CarReply, NotSent, Op, OpReply, Reply, SendOutcome};
+use sentryusb_tesla_ble::carlink::lease::{CarReply, ErrKind, NotSent, Op, OpReply, Reply, SendOutcome};
 use sentryusb_tesla_ble::carlink::read::{ReadWhat, Sleep, Snap};
 
 use super::env::{Env, RealEnv};
@@ -56,10 +65,44 @@ pub(crate) enum HeatKey {
     Test(u64),
 }
 
+/// Which start this is, for a car found asleep (E.2, Q105, Q110).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartKind {
+    /// A new start: it wakes a sleeping car when the limiter allows it.
+    First,
+    /// The 20-min re-send of heating on record: a sleeping car is not heating,
+    /// so that heating has ended; nothing is sent and the car is not woken.
+    Resend,
+}
+
+/// One start to send.
+pub(crate) struct StartReq<'a> {
+    pub how: How,
+    pub key: HeatKey,
+    pub kind: StartKind,
+    /// Asked right before each write, after the gate passed: whether the start
+    /// is still wanted (no Stop since it was decided, the run it repeats still
+    /// on record). It also saves "may be heating" before the frame goes out,
+    /// so a power cut in that moment leaves the mark. False: nothing is sent.
+    pub before_send: &'a (dyn Fn() -> bool + Send + Sync),
+    /// The start's own BCS reading said ASLEEP, before any wake: every heating
+    /// on record (and "may be heating") has ended.
+    pub asleep: &'a (dyn Fn() + Send + Sync),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StartOutcome {
     /// The start was sent: the car's answer (with the car's words on a refusal).
     Sent(Outcome, Option<String>),
+    /// No longer wanted when its turn came ([`StartReq::before_send`]): nothing
+    /// sent, not an error.
+    NotWanted,
+    /// A re-send found the car asleep: nothing sent, no wake, and every heating
+    /// on record has ended.
+    Asleep,
+    /// A storage failure stopped the car-control service (D.3): no heating
+    /// start of any kind.
+    Blocked,
     /// The gate refused: R/N/D on a fresh read.
     NotInPark,
     /// The gate refused: the gear could not be known (E.2 step 3).
@@ -81,6 +124,8 @@ pub(crate) enum StopOutcome {
     Released,
     /// The car is asleep: a sleeping car is not heating (Q105).
     NothingToStop,
+    /// The run it was decided for is no longer the one on record: nothing sent.
+    NotWanted,
 }
 
 /// The heating verb's registry row, for the gate (E.2: these rows are gated).
@@ -173,15 +218,40 @@ pub(crate) fn non_waking_gear(shift: Option<Shift>, at_mono: u64) {
     lock(&global().limiter).note_gear(shift, at_mono);
 }
 
+// ---------------------------------------------------------------- the D.3 block
+
+/// D.3: a storage failure stopped the car-control service, so no heating start
+/// of any kind is sent until its state opens again.
+static STARTS_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Block every heating start (the automation, its re-sends, battery heat, both
+/// tests), or allow them again. Stops are never blocked.
+#[cfg_attr(test, allow(dead_code))] // ProdWarm; the service tests use FakeWarm
+pub(crate) fn block_starts(blocked: bool) {
+    if STARTS_BLOCKED.swap(blocked, Ordering::SeqCst) != blocked {
+        if blocked {
+            tracing::warn!("[heat] no heating is started until the car-control storage works again");
+        } else {
+            tracing::info!("[heat] heating may start again: the car-control storage works");
+        }
+    }
+}
+
+/// Whether heating starts are blocked ([`block_starts`]).
+pub(crate) fn starts_blocked() -> bool {
+    STARTS_BLOCKED.load(Ordering::SeqCst)
+}
+
 // ---------------------------------------------------------------- the context
 
 /// What a start or stop runs on: the way to the car, the clocks, the BLE
-/// mutex and the limiter.
+/// mutex, the limiter and the D.3 block.
 pub(crate) struct Ctx<'a> {
     pub port: &'a dyn CarPort,
     pub env: &'a dyn Env,
     pub ble: &'a tokio::sync::Mutex<()>,
     pub limiter: &'a Mutex<Limiter>,
+    pub blocked: &'a AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -226,19 +296,65 @@ pub(crate) fn mono_ms() -> u64 {
 
 /// After a heating command the car accepted: a fresh telemetry reading (and
 /// gate file), as the climate controls do.
+#[cfg(not(test))]
 async fn after_send() {
     crate::ble::invalidate_latest_sample();
     let _ = sentryusb_shell::run("systemctl", &["kill", "-s", "SIGUSR1", "sentryusb-telemetry"]).await;
 }
 
-/// Start heating with `how` for `key` (production context). After a start
-/// the car accepted, the warm-up page is told (a manual start shows the
-/// car's preconditioning status from the telemetry read `after_send` asks
-/// for: no extra read here).
-pub(crate) async fn start(how: How, key: HeatKey) -> StartOutcome {
+#[cfg(test)]
+async fn after_send() {}
+
+/// The car a test of the runners drives instead of the BLE helper (its own
+/// thread's only).
+#[cfg(test)]
+pub(crate) struct TestCar {
+    pub car: super::sim::SimCar,
+    pub env: Arc<super::env::FakeEnv>,
+    pub ble: Arc<tokio::sync::Mutex<()>>,
+    pub limiter: Mutex<Limiter>,
+    pub blocked: AtomicBool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CAR: std::cell::Cell<Option<&'static TestCar>> = const { std::cell::Cell::new(None) };
+}
+
+/// Give this test's thread a simulated car for [`start`] and [`stop`].
+#[cfg(test)]
+pub(crate) fn set_test_car(car: super::sim::SimCar, env: Arc<super::env::FakeEnv>) -> &'static TestCar {
+    let t: &'static TestCar = Box::leak(Box::new(TestCar {
+        car,
+        env,
+        ble: Arc::new(tokio::sync::Mutex::new(())),
+        limiter: Mutex::new(Limiter::default()),
+        blocked: AtomicBool::new(false),
+    }));
+    TEST_CAR.with(|c| c.set(Some(t)));
+    t
+}
+
+/// The production context (a test's own car, when it set one).
+fn prod_ctx(ble: &tokio::sync::Mutex<()>) -> Ctx<'_> {
+    #[cfg(test)]
+    if let Some(t) = TEST_CAR.with(std::cell::Cell::get) {
+        return Ctx { port: &t.car, env: &*t.env, ble: &t.ble, limiter: &t.limiter, blocked: &t.blocked };
+    }
     let g = global();
+    Ctx { port: &g.port, env: &g.env, ble, limiter: &g.limiter, blocked: &STARTS_BLOCKED }
+}
+
+/// Start heating with `how` for `key` (production context); see [`StartReq`]
+/// for `kind` and `before_send`. After a start the car accepted, the warm-up
+/// page is told (a manual start shows the car's preconditioning status from the
+/// telemetry read `after_send` asks for: no extra read here).
+pub(crate) async fn start(how: How, key: HeatKey, kind: StartKind, before_send: &(dyn Fn() -> bool + Send + Sync)) -> StartOutcome {
     let ble = ble();
-    let r = start_with(&Ctx { port: &g.port, env: &g.env, ble: &ble, limiter: &g.limiter }, how, key).await;
+    let req = StartReq { how, key, kind, before_send, asleep: &|| {
+        asleep_ends_all_heating();
+    } };
+    let r = start_with(&prod_ctx(&ble), &req).await;
     if matches!(r, StartOutcome::Sent(Outcome::Ok, _)) {
         crate::winter_precondition::note_heat_start(how == How::Manual);
         after_send().await;
@@ -254,11 +370,12 @@ pub(crate) enum HeatOwner {
     BatteryHeat,
 }
 
-/// Stop heating the Pi started with `how` (production context).
-pub(crate) async fn stop(how: How, owner: HeatOwner) -> StopOutcome {
-    let g = global();
+/// Stop heating the Pi started with `how` (production context). `wanted` is
+/// asked right before each write: the run the stop was decided for is still the
+/// one on record.
+pub(crate) async fn stop(how: How, owner: HeatOwner, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
     let ble = ble();
-    let r = stop_with(&Ctx { port: &g.port, env: &g.env, ble: &ble, limiter: &g.limiter }, how).await;
+    let r = stop_with(&prod_ctx(&ble), how, wanted).await;
     match r {
         StopOutcome::Sent(Outcome::Ok, _) => after_send().await,
         // E.2 v1.3 (Q105, Q110): an ASLEEP reading ends every heating on
@@ -275,9 +392,9 @@ pub(crate) async fn stop(how: How, owner: HeatOwner) -> StopOutcome {
 }
 
 /// E.2 v1.3 (Q105, Q110): a BCS reading said ASLEEP, so every heating on
-/// record (the warm-up's, a test run, battery-heat runs) has ended, with
-/// nothing sent and no wake. Returns whether any was on record.
-#[cfg_attr(test, allow(dead_code))] // ProdWarm; the service tests use FakeWarm
+/// record (the warm-up's, a test run, battery-heat runs) and every start with
+/// no usable answer ("may be heating") has ended, with nothing sent and no
+/// wake. Returns whether any was on record.
 pub(crate) fn asleep_ends_all_heating() -> bool {
     let w = crate::winter_precondition::heating_ended_asleep();
     let b = crate::battery_heat::heating_ended_asleep();
@@ -369,24 +486,35 @@ impl Session<'_> {
         }
     }
 
-    /// One guarded send. `Err(None)`: the guard stopped it (fresh reads owed).
-    async fn send(&mut self, cmd: &CarCmd, not_after: u64, verb: &str) -> Result<(Outcome, Option<String>), Option<String>> {
+    /// One guarded send. `Err(())`: the guard stopped it (fresh reads owed).
+    ///
+    /// "Certainly not run" is kept apart from "may have run": `Failed` only
+    /// when nothing was written or the car said it did not run it; anything
+    /// else without an answer is `Unknown`. A `Reply::Err` to a send is made
+    /// before anything is written when its kind is `Invalid` (the command was
+    /// not built, `lease::serve_op`); no other kind belongs to a send, so it is
+    /// `Unknown`, as is an op that failed or timed out (the helper may have
+    /// written the frame before it ended).
+    async fn send(&mut self, cmd: &CarCmd, not_after: u64, verb: &str) -> Result<(Outcome, Option<String>), ()> {
         let o = match self.lease.op(Op::Send { cmd: cmd.clone(), not_after }).await {
             Ok(OpReply { r: Reply::Send(o), .. }) => o,
-            Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return Ok((Outcome::Failed, Some(format!("{verb} failed: {msg}")))),
-            Ok(_) => return Ok((Outcome::Failed, Some(format!("{verb} failed: unexpected answer")))),
-            Err(e) => return Ok((Outcome::Failed, Some(format!("{verb} failed: {e}")))),
+            Ok(OpReply { r: Reply::Err { kind: ErrKind::Invalid, msg }, .. }) => {
+                return Ok((Outcome::Failed, Some(format!("{verb} failed: {msg}"))));
+            }
+            Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return Ok((Outcome::Unknown, Some(format!("{verb} failed: {msg}")))),
+            Ok(_) => return Ok((Outcome::Unknown, Some(format!("{verb} failed: unexpected answer")))),
+            Err(e) => return Ok((Outcome::Unknown, Some(format!("{verb} failed: {e}")))),
         };
         Ok(match o {
             SendOutcome::Replied(CarReply::Ok | CarReply::Already(_)) => (Outcome::Ok, None),
             SendOutcome::Replied(CarReply::Refused(m)) => (Outcome::Refused, Some(format!("The car refused {verb}: {m}"))),
-            SendOutcome::NotSent(NotSent::Guard) => return Err(None),
+            SendOutcome::NotSent(NotSent::Guard) => return Err(()),
             SendOutcome::NotSent(NotSent::Cancelled) => (Outcome::Failed, Some(format!("{verb} failed: cancelled"))),
             SendOutcome::NotSent(NotSent::Connect(m) | NotSent::Handshake(m)) | SendOutcome::NotExecuted(m) => {
                 (Outcome::Failed, Some(format!("{verb} failed: {m}")))
             }
-            SendOutcome::Unknown { msg, .. } => (Outcome::Failed, Some(format!("{verb} failed: no answer ({msg})"))),
-            SendOutcome::WaitingForTap => (Outcome::Failed, Some(format!("{verb} failed: unexpected answer"))),
+            SendOutcome::Unknown { msg, .. } => (Outcome::Unknown, Some(format!("{verb} failed: no answer ({msg})"))),
+            SendOutcome::WaitingForTap => (Outcome::Unknown, Some(format!("{verb} failed: unexpected answer"))),
         })
     }
 
@@ -404,24 +532,35 @@ async fn open<'a>(ctx: &Ctx<'a>, verb: &str) -> Result<Session<'a>, String> {
 
 // ---------------------------------------------------------------- start
 
-pub(crate) async fn start_with(ctx: &Ctx<'_>, how: How, key: HeatKey) -> StartOutcome {
-    let verb = verb_name(how, true);
+pub(crate) async fn start_with(ctx: &Ctx<'_>, req: &StartReq<'_>) -> StartOutcome {
+    let verb = verb_name(req.how, true);
+    // D.3: no contact with the car at all for a start that may not go out.
+    if ctx.blocked.load(Ordering::SeqCst) {
+        return StartOutcome::Blocked;
+    }
     let Ok(_slot) = tokio::time::timeout(START_SLOT_WAIT, ctx.ble.lock()).await else { return StartOutcome::Busy };
     let mut s = match open(ctx, verb).await {
         Ok(s) => s,
         Err(m) => return StartOutcome::Sent(Outcome::Failed, Some(m)),
     };
-    let r = start_on(ctx, &mut s, how, key, verb).await;
+    let r = start_on(ctx, &mut s, req, verb).await;
     s.bye().await;
     r
 }
 
-async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, key: HeatKey, verb: &str) -> StartOutcome {
+async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, req: &StartReq<'_>, verb: &str) -> StartOutcome {
+    let (how, key) = (req.how, req.key);
     let row = resolved(how);
     let cmd = command(how, true);
     let mut bcs = s.bcs().await;
     match bcs {
         Read::Ok(b) if b.asleep => {
+            // E.2 (Q105, Q110): a sleeping car is not heating, whatever the
+            // record says. A re-send has nothing left to repeat.
+            (req.asleep)();
+            if req.kind == StartKind::Resend {
+                return StartOutcome::Asleep;
+            }
             let now = ctx.env.mono_ms();
             if !lock(ctx.limiter).may_wake(key, now) {
                 return StartOutcome::NoWake;
@@ -454,7 +593,14 @@ async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, key: HeatKey, ve
         }
         let inp = GateInput { accepted_ms: decided, send_ms: ctx.env.mono_ms() + SEND_ALLOWANCE_MS, bcs, drive };
         match park::gate(&row, &inp) {
-            Gate::Need(NeedRead::Bcs) => bcs = s.bcs().await,
+            Gate::Need(NeedRead::Bcs) => {
+                bcs = s.bcs().await;
+                // The car fell asleep since the first read.
+                if req.kind == StartKind::Resend && matches!(bcs, Read::Ok(b) if b.asleep) {
+                    (req.asleep)();
+                    return StartOutcome::Asleep;
+                }
+            }
             Gate::Need(NeedRead::Drive) => drive = s.drive().await,
             Gate::Refuse(r) => {
                 lock(ctx.limiter).gate_failed(key, ctx.env.mono_ms());
@@ -474,6 +620,14 @@ async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, key: HeatKey, ve
                     (Read::Ok(b), _) => b.finished_ms,
                     _ => ctx.env.mono_ms(),
                 };
+                // Right before the write: the owner's last word, its "may be
+                // heating" saved, and the D.3 block once more.
+                if ctx.blocked.load(Ordering::SeqCst) {
+                    return StartOutcome::Blocked;
+                }
+                if !(req.before_send)() {
+                    return StartOutcome::NotWanted;
+                }
                 sends += 1;
                 match s.send(&cmd, finished + park::FRESH_MS, verb).await {
                     Ok((o, m)) => return StartOutcome::Sent(o, m),
@@ -491,7 +645,7 @@ async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, key: HeatKey, ve
 
 // ---------------------------------------------------------------- stop
 
-pub(crate) async fn stop_with(ctx: &Ctx<'_>, how: How) -> StopOutcome {
+pub(crate) async fn stop_with(ctx: &Ctx<'_>, how: How, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
     let verb = verb_name(how, false);
     let Ok(_slot) = tokio::time::timeout(STOP_SLOT_WAIT, ctx.ble.lock()).await else {
         return StopOutcome::Sent(Outcome::Failed, Some(format!("{verb} failed: Bluetooth is busy")));
@@ -500,12 +654,12 @@ pub(crate) async fn stop_with(ctx: &Ctx<'_>, how: How) -> StopOutcome {
         Ok(s) => s,
         Err(m) => return StopOutcome::Sent(Outcome::Failed, Some(m)),
     };
-    let r = stop_on(ctx, &mut s, how, verb).await;
+    let r = stop_on(ctx, &mut s, how, verb, wanted).await;
     s.bye().await;
     r
 }
 
-async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, verb: &str) -> StopOutcome {
+async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, verb: &str, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
     let cmd = command(how, false);
     for _ in 0..SENDS {
         let bcs = s.bcs().await;
@@ -530,6 +684,9 @@ async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, verb: &str) -> St
             HeatStop::Nothing => return StopOutcome::NothingToStop,
             HeatStop::Release => return StopOutcome::Released,
             HeatStop::Send => {}
+        }
+        if !wanted() {
+            return StopOutcome::NotWanted;
         }
         let not_after = ctx.env.mono_ms() + park::FRESH_MS + SEND_ALLOWANCE_MS;
         match s.send(&cmd, not_after, verb).await {
@@ -560,24 +717,35 @@ mod tests {
         car: SimCar,
         ble: tokio::sync::Mutex<()>,
         limiter: Mutex<Limiter>,
+        blocked: AtomicBool,
     }
 
     fn t() -> T {
         let env = Arc::new(FakeEnv::new(T0));
         env.follow_tokio();
         let car = SimCar::new(env.clone());
-        T { env, car, ble: tokio::sync::Mutex::new(()), limiter: Mutex::new(Limiter::default()) }
+        T { env, car, ble: tokio::sync::Mutex::new(()), limiter: Mutex::new(Limiter::default()), blocked: AtomicBool::new(false) }
     }
 
     impl T {
         fn ctx(&self) -> Ctx<'_> {
-            Ctx { port: &self.car, env: &*self.env, ble: &self.ble, limiter: &self.limiter }
+            Ctx { port: &self.car, env: &*self.env, ble: &self.ble, limiter: &self.limiter, blocked: &self.blocked }
         }
         async fn start(&self, how: How, key: HeatKey) -> StartOutcome {
-            start_with(&self.ctx(), how, key).await
+            self.start_kind(how, key, StartKind::First, &|| true, &|| {}).await
+        }
+        async fn start_kind(
+            &self,
+            how: How,
+            key: HeatKey,
+            kind: StartKind,
+            before_send: &(dyn Fn() -> bool + Send + Sync),
+            asleep: &(dyn Fn() + Send + Sync),
+        ) -> StartOutcome {
+            start_with(&self.ctx(), &StartReq { how, key, kind, before_send, asleep }).await
         }
         async fn stop(&self, how: How) -> StopOutcome {
-            stop_with(&self.ctx(), how).await
+            stop_with(&self.ctx(), how, &|| true).await
         }
         fn sent(&self) -> Vec<CarCmd> {
             self.car.sends().into_iter().filter_map(|e| e.cmd).collect()
@@ -757,7 +925,7 @@ mod tests {
     async fn a_start_reads_nothing_after_the_send() {
         for how in [How::Manual, How::Climate, How::Max] {
             let t = super::tests::t();
-            assert_eq!(start_with(&t.ctx(), how, W).await, StartOutcome::Sent(Outcome::Ok, None));
+            assert_eq!(t.start(how, W).await, StartOutcome::Sent(Outcome::Ok, None));
             let ops: Vec<_> = t.car.events().iter().map(|e| e.op).collect();
             let send = ops.iter().position(|o| *o == "send").unwrap();
             assert!(!ops[send + 1..].contains(&"read"), "{how:?}: {ops:?}");
@@ -810,5 +978,106 @@ mod tests {
             }
             assert_eq!(t.wakes(), 0);
         }
+    }
+
+    /// Item 1: "certainly not run" is kept apart from "may have run", for
+    /// every way a send can come back.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_start_is_unknown_and_an_unwritten_one_is_failed() {
+        use sentryusb_tesla_ble::carlink::lease::UnknownWhy;
+        let unknown = |why| SendOutcome::Unknown { why, msg: "x".into() };
+        for (o, want) in [
+            (SendOutcome::NotSent(NotSent::Connect("out of range".into())), Outcome::Failed),
+            (SendOutcome::NotSent(NotSent::Handshake("no session".into())), Outcome::Failed),
+            (SendOutcome::NotSent(NotSent::Cancelled), Outcome::Failed),
+            (SendOutcome::NotExecuted("busy".into()), Outcome::Failed),
+            (SendOutcome::Replied(CarReply::Refused("no".into())), Outcome::Refused),
+            (unknown(UnknownWhy::Timeout), Outcome::Unknown),
+            (unknown(UnknownWhy::Transport), Outcome::Unknown),
+            (unknown(UnknownWhy::Unreadable), Outcome::Unknown),
+            (SendOutcome::WaitingForTap, Outcome::Unknown),
+            (SendOutcome::Replied(CarReply::Already("already_set".into())), Outcome::Ok),
+        ] {
+            let t = t();
+            t.car.outcomes([o.clone(), o.clone()]);
+            assert!(matches!(t.start(How::Manual, W).await, StartOutcome::Sent(got, _) if got == want), "{o:?}");
+            assert!(matches!(t.stop(How::Manual).await, StopOutcome::Sent(got, _) if got == want), "{o:?}");
+        }
+        // The op itself broke while the send was out: it may have been written.
+        for o in [None, Some(Reply::Err { kind: ErrKind::Other, msg: "?".into() }), Some(Reply::Bye)] {
+            let t = t();
+            t.car.break_next_send(o.clone());
+            assert!(matches!(t.start(How::Climate, W).await, StartOutcome::Sent(Outcome::Unknown, _)), "{o:?}");
+        }
+        let t = t();
+        t.car.break_next_send(Some(Reply::Err { kind: ErrKind::Invalid, msg: "?".into() }));
+        assert!(matches!(t.start(How::Climate, W).await, StartOutcome::Sent(Outcome::Failed, _)), "never built, never written");
+    }
+
+    /// The hook runs after the gate passed and before the write; its "no"
+    /// sends nothing. A start that does not get that far never calls it.
+    #[tokio::test(start_paused = true)]
+    async fn the_hook_has_the_last_word_before_the_write() {
+        let t = t();
+        let seen = AtomicBool::new(false);
+        let r = t
+            .start_kind(How::Climate, W, StartKind::First, &|| {
+                assert!(t.sent().is_empty(), "before the frame goes out");
+                assert!(t.car.ops().contains(&"drive"), "after the gate's reads");
+                seen.store(true, Ordering::SeqCst);
+                false
+            }, &|| {})
+            .await;
+        assert_eq!(r, StartOutcome::NotWanted);
+        assert!(seen.load(Ordering::SeqCst) && t.sent().is_empty());
+        t.car.set(|s| s.shift = Some(ShiftFull::D));
+        let r = t.start_kind(How::Climate, W, StartKind::First, &|| unreachable!("the gate refused"), &|| {}).await;
+        assert_eq!(r, StartOutcome::NotInPark);
+        // The same for a stop that is no longer wanted.
+        t.car.set(|s| s.shift = Some(ShiftFull::P));
+        assert_eq!(stop_with(&t.ctx(), How::Climate, &|| false).await, StopOutcome::NotWanted);
+        assert!(t.sent().is_empty());
+    }
+
+    /// Item 10: a re-send that finds the car asleep sends nothing, does not
+    /// wake it and ends the heating on record; a first start wakes it (and
+    /// ends what was on record first).
+    #[tokio::test(start_paused = true)]
+    async fn a_resend_never_wakes_a_sleeping_car() {
+        for how in [How::Manual, How::Climate, How::Max] {
+            let t = t();
+            t.car.set(|s| s.sleep = Sleep::Asleep);
+            let ended = AtomicBool::new(false);
+            let end = || ended.store(true, Ordering::SeqCst);
+            let r = t.start_kind(how, W, StartKind::Resend, &|| unreachable!("nothing is sent"), &end).await;
+            assert_eq!((r, t.wakes(), t.sent().len()), (StartOutcome::Asleep, 0, 0), "{how:?}");
+            assert!(ended.swap(false, Ordering::SeqCst));
+            let r = t.start_kind(how, W, StartKind::First, &|| true, &end).await;
+            assert_eq!((r, t.wakes(), t.sent().len()), (StartOutcome::Sent(Outcome::Ok, None), 1, 1), "{how:?}");
+            assert!(ended.load(Ordering::SeqCst));
+        }
+    }
+
+    /// Item 9: while the storage failure lasts no start of any kind touches the
+    /// car; a stop still goes out.
+    #[tokio::test(start_paused = true)]
+    async fn blocked_starts_send_nothing_and_stops_still_go_out() {
+        let t = t();
+        t.blocked.store(true, Ordering::SeqCst);
+        for kind in [StartKind::First, StartKind::Resend] {
+            assert_eq!(t.start_kind(How::Manual, W, kind, &|| true, &|| {}).await, StartOutcome::Blocked);
+        }
+        assert!(t.car.events().is_empty());
+        assert_eq!(t.stop(How::Manual).await, StopOutcome::Sent(Outcome::Ok, None));
+        // The block that comes while the gate reads stops the write too.
+        let t = super::tests::t();
+        t.car.set(|s| s.drive_fail = 0);
+        let block = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            t.blocked.store(true, Ordering::SeqCst);
+        };
+        let (r, ()) = tokio::join!(t.start(How::Manual, W), block);
+        assert_eq!(r, StartOutcome::Blocked);
+        assert!(t.sent().is_empty());
     }
 }

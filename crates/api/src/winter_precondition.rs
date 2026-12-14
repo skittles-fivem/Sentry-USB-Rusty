@@ -103,6 +103,9 @@ pub(crate) enum Method {
 }
 
 impl Method {
+    /// Every method, in the order of [`Control::maybe`].
+    const ALL: [Method; 3] = [Method::Manual, Method::Climate, Method::Max];
+
     fn as_str(self) -> &'static str {
         match self {
             Method::Manual => "manual",
@@ -837,8 +840,12 @@ impl Readings {
     /// cable was connected and the car charging (Sentry Mate saw the same,
     /// docs/parity/ui-parity.md), so it is only the fallback while the
     /// state has no reading (SNA or not yet received).
+    /// For the same reason the fallback only counts when it says "present":
+    /// "not present" alone is no reading, so the gate file (or nothing)
+    /// decides, and heating is never stopped for it on a car that is plugged
+    /// in.
     fn cable(&self) -> Option<bool> {
-        self.cable_connected.or(self.cable_present)
+        self.cable_connected.or(self.cable_present.filter(|present| *present))
     }
 
     /// Take one MQTT message. Returns true when it is worth deciding again.
@@ -1124,6 +1131,25 @@ pub(crate) struct Heating {
     last_sent: u64,
 }
 
+/// "May be heating": a start with this method was written and the car's answer
+/// never came, so the heating is neither on record nor ruled out. Saved right
+/// before the frame goes out ([`start_wanted`]), so a power cut in that moment
+/// leaves it too. Never shown as heating. It ends with an off the car answered
+/// (a refusal included), a release, the car asleep, or a later start with the
+/// same method the car accepted (that is heating on record). The automation's
+/// own retry may resolve it; in every other case the runner sends the off
+/// ([`decide_maybe`]), so nothing heats without an end rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Maybe {
+    /// When the heating may have begun: its 2 h cap counts from here.
+    since: u64,
+    /// The last start with no usable answer (not saved: a restart counts as
+    /// now). How long "no data" may go on before the off is sent.
+    tried: u64,
+    /// The start was a test run's, and whose.
+    test: Option<TestFrom>,
+}
+
 /// What the controller remembers between passes (monotonic seconds).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Control {
@@ -1161,12 +1187,47 @@ pub(crate) struct Control {
     /// Q116: `once_done` was saved while the clock was not synced: the same
     /// treatment (warm once blocked until the sync, then moved or dropped).
     once_unsynced: bool,
+    /// "May be heating", per method ([`Method::ALL`]'s order).
+    maybe: [Option<Maybe>; 3],
+}
+
+impl Control {
+    fn maybe(&self, m: Method) -> Option<Maybe> {
+        self.maybe[m as usize]
+    }
+
+    fn maybe_mut(&mut self, m: Method) -> &mut Option<Maybe> {
+        &mut self.maybe[m as usize]
+    }
+
+    /// The methods that may be heating, with their marks.
+    fn maybes(&self) -> impl Iterator<Item = (Method, Maybe)> + '_ {
+        Method::ALL.into_iter().filter_map(|m| self.maybe(m).map(|k| (m, k)))
+    }
+
+    /// Heating on record, or a start with no usable answer: something a Stop
+    /// has to end.
+    fn on_record(&self) -> bool {
+        self.heating.is_some() || self.maybes().next().is_some()
+    }
+
+    /// When a run that begins now counts from: soon after an interrupted run
+    /// it is the same run, so interruptions can't dodge the cap.
+    fn run_since(&self, now: u64) -> u64 {
+        match self.last_run {
+            Some((since, ended)) if now.saturating_sub(ended) < COOLDOWN_SECS => since,
+            _ => now,
+        }
+    }
 }
 
 /// A tracked test run (P4.10), on the monotonic clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TestRun {
     since: u64,
+    /// Who started it. Saved with the run: after a restart a cancel, master
+    /// off or unpair still ends Sentry Mate's test.
+    from: TestFrom,
     /// Ended from outside (master off, unpair, a cancel, the stop flag): the
     /// next pass stops it.
     ending: bool,
@@ -1187,8 +1248,13 @@ const TEST_SECS: u64 = 30 * 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Ok,
-    /// No answer or a BLE error: worth another try soon.
+    /// Certainly not run (not written, or the car said so): worth another try
+    /// soon.
     Failed,
+    /// It may have run: the frame was written, or may have been, and no usable
+    /// answer came. A start leaves "may be heating" ([`Maybe`]); a stop counts
+    /// as failed (the heating stays on record and the stop is sent again).
+    Unknown,
     /// The car answered no. Retrying soon would only wake it again.
     Refused,
 }
@@ -1214,6 +1280,9 @@ pub(crate) enum StopWhy {
     TestEnd,
     /// "Stop heating" (the page's Stop or `warmup-test-stop`).
     Requested,
+    /// A start with no usable answer that the automation will not repeat now:
+    /// it may be heating, so the Pi sends the off itself ([`decide_maybe`]).
+    NoAnswer,
     /// A BCS reading said ASLEEP: a sleeping car is not heating, so the
     /// heating on record has ended with nothing sent (E.2 v1.3, Q105, Q110).
     Asleep,
@@ -1275,6 +1344,8 @@ pub(crate) struct Inputs {
     plug: Plug,
     /// A current reading says R, N or D.
     out_of_park: bool,
+    /// D.3: no heating start is sent now (a car-control storage failure).
+    starts_blocked: bool,
     now: u64,
 }
 
@@ -1292,14 +1363,69 @@ pub(crate) fn decide(i: &Inputs, c: &Control) -> (State, Option<Action>) {
         (Some(Action::Start(m)), Some((r, until))) => m == r && i.now < until,
         _ => false,
     };
-    // S.3 v1.3 (Q111): while a Stop holds, no automatic start and no re-send
-    // (a test that was on record when the Stop was taken included; a test
-    // started after it is not held back, Q115). It never changes the state:
-    // heating on record stays `heating` with its end rules.
+    // S.3 v1.3 (Q111): while a Stop holds, no automatic start and no re-send.
+    // A test goes by its own `held_back` alone (it was on record when the Stop
+    // was taken), inside the window and after it ended: only Q119 lifts that.
+    // A test started after the Stop is not held back (Q115). It never changes
+    // the state: heating on record stays `heating` with its end rules.
     let stop_hold = matches!(action, Some(Action::Start(_)))
-        && stop_holds(c, i.occurrence.filter(|_| i.in_window))
-        && c.test.is_none_or(|t| t.held_back);
-    (state, if held || refused || stop_hold { None } else { action })
+        && match c.test {
+            Some(t) => t.held_back,
+            None => stop_holds(c, i.occurrence.filter(|_| i.in_window)),
+        };
+    // What the rules would send once a short retry hold is over.
+    let wanted = if refused || stop_hold { None } else { action };
+    let now_action = wanted.filter(|_| !held);
+    decide_maybe(i, c, state, wanted, now_action).unwrap_or((state, now_action))
+}
+
+/// How long "may be heating" waits for a reading ("no data") before the off is
+/// sent: the automation's retry usually comes sooner.
+const MAYBE_NO_DATA_SECS: u64 = 5 * 60;
+
+/// The rules of a start with no usable answer ([`Maybe`]). `wanted`: what the
+/// automation would do once a short retry hold is over; `now_action`: what it
+/// does in this pass. While it starts the same method again (now, or after
+/// that hold), that start resolves it; in every other case the off is sent,
+/// with the normal pacing of a stop. `None`: nothing to add.
+fn decide_maybe(i: &Inputs, c: &Control, state: State, wanted: Option<Action>, now_action: Option<Action>) -> Option<(State, Option<Action>)> {
+    // Heating on record goes first: its own command, and for its method its
+    // own end rules (whatever ends it ends the mark too).
+    if c.heating.is_some() && now_action.is_some() {
+        return None;
+    }
+    for (method, k) in c.maybes() {
+        if c.heating.is_some_and(|h| h.method == method) {
+            continue;
+        }
+        let why = if i.out_of_park {
+            StopWhy::NotInPark
+        } else if i.plug == Plug::Unplugged {
+            StopWhy::Unplugged
+        } else if i.now.saturating_sub(k.since) >= MAX_HEAT_SECS {
+            StopWhy::Cap
+        } else if k.test.is_some() {
+            StopWhy::TestEnd
+        } else {
+            let retried = wanted == Some(Action::Start(method)) && !i.starts_blocked;
+            let no_data = state == State::NoData && !i.starts_blocked && i.method == method && i.now.saturating_sub(k.tried) < MAYBE_NO_DATA_SECS;
+            if c.heating.is_none() && (retried || no_data) {
+                continue;
+            }
+            StopWhy::NoAnswer
+        };
+        let hold = if why.is_safety() { c.safety_hold_until } else { c.hold_until };
+        let stop = hold.is_none_or(|t| i.now >= t).then_some(Action::Stop { method, why });
+        // Never shown as heating (unless another method's heating is on record).
+        let state = match why {
+            _ if c.heating.is_some() => state,
+            StopWhy::Cap => State::Cooldown,
+            _ if state == State::Heating => State::Waiting,
+            _ => state,
+        };
+        return Some((state, stop));
+    }
+    None
 }
 
 /// The hold of a Stop (Q111) is on for the window occurrence `occurrence`.
@@ -1310,22 +1436,19 @@ fn stop_holds(c: &Control, occurrence: Option<i32>) -> bool {
     c.stopped_unsynced || (occurrence.is_some() && c.stopped_occurrence == occurrence)
 }
 
-/// Take the hold of a Stop (Q111): only with the warm-up's heating on record,
-/// and inside the window (outside it there is no occurrence to hold). Q116:
+/// Take the hold of a Stop (Q111): only with the warm-up's heating on record
+/// (a start with no usable answer counts), and inside the window (outside it there is no occurrence to hold). Q116:
 /// while the clock is not synced the window cannot be trusted, so the hold is
 /// taken with heating on record wherever the clock puts it, marked unsynced.
 /// A sync ends or moves that one ([`resync`]), and so does switching the
 /// warm-up off and then on (Q120, answered in v1.3.2: [`lift_unsynced`]); a
 /// plain save does not.
-fn take_hold(c: &mut Control, occurrence: Option<i32>, clock_synced: bool) -> bool {
-    take_hold_starting(c, occurrence, clock_synced, false)
-}
-
-/// [`take_hold`], where `starting` says a start is being sent now (v1.3.2,
-/// S.3 `warmup-test-stop`): such a start counts as heating on record, an
-/// automatic one too, so the hold is taken even before it is recorded.
+///
+/// `starting` says a start is being sent now (v1.3.2, S.3 `warmup-test-stop`):
+/// such a start counts as heating on record, an automatic one too, so the hold
+/// is taken even before it is recorded.
 fn take_hold_starting(c: &mut Control, occurrence: Option<i32>, clock_synced: bool, starting: bool) -> bool {
-    if (c.heating.is_none() && !starting) || (clock_synced && occurrence.is_none()) {
+    if (!c.on_record() && !starting) || (clock_synced && occurrence.is_none()) {
         return false;
     }
     c.stopped_occurrence = occurrence;
@@ -1381,8 +1504,8 @@ fn lift_unsynced(c: &mut Control) -> bool {
 
 /// Q120: a save that switches the warm-up on (it was off: the second half of
 /// "off and then on"). A plain save, still on (or still off), is not one: it
-/// could undo a Stop by accident. Whether the off must come after the hold
-/// was taken is open: any off-to-on save counts (`// SPEC-Q122`).
+/// could undo a Stop by accident. Any off-to-on save counts, also when the
+/// warm-up was already off as the hold was taken (Q122, accepted as built).
 fn switched_on(was_on: bool, now_on: bool) -> bool {
     !was_on && now_on
 }
@@ -1390,19 +1513,22 @@ fn switched_on(was_on: bool, now_on: bool) -> bool {
 /// Q120: the warm-up was switched on (the Pi page's save or `warmup-set`):
 /// what was saved on an unsynced clock ends ([`lift_unsynced`]), saved at
 /// once. The car's own time never counts as synced (D.4 is the one rule), so
-/// nothing here reads a clock.
-pub(crate) fn warmup_switched_on() {
+/// nothing here reads a clock. Returns whether a hold ended, so heating may
+/// start now (Q122: the page says so).
+pub(crate) fn warmup_switched_on() -> bool {
     let now = mono_now();
-    let saved = {
+    let (saved, held) = {
         let mut rt = lock(runtime());
+        let held = rt.control.stopped_unsynced;
         if !lift_unsynced(&mut rt.control) {
-            return;
+            return false;
         }
-        to_save(&rt.control, now)
+        (to_save(&rt.control, now), held)
     };
     tracing::info!("[winter-precondition] the warm-up was switched on: a hold or warm-once day saved before the clock was set is cleared");
     write_saved(saved);
     wake_tick();
+    held
 }
 
 /// Q116: after a command was recorded, a `once_done` it set while the clock
@@ -1420,7 +1546,7 @@ fn note_once_clock(c: &mut Control, once_before: Option<i32>, clock_synced: bool
 /// run's: nothing is sent now, its 30-min end starts now, and its re-sends
 /// are allowed (each through the normal fresh gate and plug checks). The hold
 /// stays for automatic heating. Returns whether it did.
-fn adopt_held_heating(c: &mut Control, occurrence: Option<i32>, now: u64) -> bool {
+fn adopt_held_heating(c: &mut Control, occurrence: Option<i32>, now: u64, from: TestFrom) -> bool {
     if c.heating.is_none() || c.test.is_some() || !stop_holds(c, occurrence) {
         return false;
     }
@@ -1431,7 +1557,7 @@ fn adopt_held_heating(c: &mut Control, occurrence: Option<i32>, now: u64) -> boo
     if let Some(h) = c.heating.as_mut() {
         h.last_sent = now;
     }
-    c.test = Some(TestRun { since: now, ending: false, held_back: false });
+    c.test = Some(TestRun { since: now, from, ending: false, held_back: false });
     true
 }
 
@@ -1444,11 +1570,11 @@ fn adopt_held_heating(c: &mut Control, occurrence: Option<i32>, now: u64) -> boo
 /// heating's real start. Not for a test already ending because of a `cancel`
 /// or an off switch (`ending`). Returns whether it did; the caller makes the
 /// test the new command's.
-fn restart_held_test(c: &mut Control, now: u64) -> bool {
+fn restart_held_test(c: &mut Control, now: u64, from: TestFrom) -> bool {
     match (c.heating.as_mut(), c.test.as_mut()) {
         (Some(h), Some(t)) if t.held_back && !t.ending => {
             h.last_sent = now;
-            *t = TestRun { since: now, ending: false, held_back: false };
+            *t = TestRun { since: now, from, ending: false, held_back: false };
             true
         }
         _ => false,
@@ -1601,7 +1727,9 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
 /// holds only further safety stops, for the same minute). A start the car
 /// refused isn't sent again with that method for REFUSED_RETRY_SECS. A stop
 /// the car refused (it already ended heating, or can't) counts as done: the
-/// heating is no longer ours, and asking again would only wake the car.
+/// heating is no longer ours, and asking again would only wake the car. A start
+/// with no usable answer is a failure here; its "may be heating" was set before
+/// it went out ([`start_wanted`]) and stays.
 pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, now: u64) {
     if let Action::MarkDone(occurrence) = action {
         c.once_done = Some(occurrence);
@@ -1609,7 +1737,7 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
     }
     match (outcome, action) {
         (Outcome::Ok, _) | (Outcome::Refused, Action::Stop { .. } | Action::MarkDone(_)) => {}
-        (Outcome::Failed, _) => {
+        (Outcome::Failed | Outcome::Unknown, _) => {
             if action.is_safety_stop() {
                 c.safety_hold_until = Some(now + RETRY_SECS);
             } else {
@@ -1627,28 +1755,41 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
     c.safety_hold_until = None;
     match action {
         Action::Start(method) => {
+            // "May be heating" is now heating on record, counted from when it
+            // may have begun.
+            let maybe = c.maybe_mut(method).take();
+            // Heating on record with another method was not stopped by this
+            // start (two starts crossed): it stays as "may be heating", so the
+            // runner sends its off too. A test run on record was that one's.
+            if let Some(old) = c.heating.filter(|h| h.method != method) {
+                let since = c.maybe(old.method).map_or(old.since, |k| k.since.min(old.since));
+                let test = c.test.take().map(|t| t.from);
+                *c.maybe_mut(old.method) = Some(Maybe { since, tried: now, test });
+            }
             c.heating = Some(match c.heating {
                 Some(h) if h.method == method => Heating { last_sent: now, ..h },
                 _ => {
-                    // Soon after an interrupted run, this is the same run.
-                    let since = match c.last_run {
-                        Some((since, ended)) if now.saturating_sub(ended) < COOLDOWN_SECS => since,
-                        _ => now,
-                    };
+                    let since = c.run_since(now).min(maybe.map_or(now, |k| k.since));
                     Heating { method, since, last_sent: now }
                 }
             });
             c.last_run = None;
             c.start_refused = None;
         }
-        Action::Stop { why: StopWhy::Cap, .. } => {
-            c.cooldown_until = Some(now + COOLDOWN_SECS);
-            c.last_run = None;
-            c.heating = None;
-        }
-        Action::Stop { .. } => {
-            c.last_run = c.heating.map(|h| (h.since, now)).or(c.last_run);
-            c.heating = None;
+        Action::Stop { method, why } => {
+            // The off ends what that method is: the heating on record, or a
+            // start with no usable answer. Another method's heating goes on.
+            let maybe = c.maybe_mut(method).take();
+            let ours = c.heating.filter(|h| h.method == method);
+            if ours.is_some() {
+                c.heating = None;
+            }
+            if why == StopWhy::Cap {
+                c.cooldown_until = Some(now + COOLDOWN_SECS);
+                c.last_run = None;
+            } else if c.heating.is_none() {
+                c.last_run = ours.map(|h| h.since).or(maybe.map(|k| k.since)).map(|since| (since, now)).or(c.last_run);
+            }
         }
         Action::MarkDone(_) => {}
     }
@@ -1713,98 +1854,234 @@ struct Runtime {
     gate_refused: Option<i32>,
     /// The last failed command was the car's refusal (not a missing answer).
     last_refused: bool,
-    /// Who started the test run on record (not saved: after a restart an SM
-    /// test can no longer be ended by its id, only by its own rules).
-    test_from: Option<TestFrom>,
-    /// v1.3.2 (S.3 `warmup-test-stop`): heating starts being sent now (sent,
-    /// or waiting for the BLE, and not yet recorded): the warm-up's automatic
-    /// starts and re-sends, the page's Test now and `warmup-test-start`. Such
-    /// a start counts as heating on record: a Stop takes the hold and waits
-    /// for it to return ([`StartInFlight`], [`wait_start_returned`]). Each
-    /// is its number and whether a Stop's hold was taken while it was out:
-    /// the test that start then records was on record when the hold was
-    /// taken (Q115), so it is held back. A start that began after the hold
-    /// is not marked, and its test gets its re-sends.
-    in_flight: Vec<(u64, bool)>,
-    /// The number of the next start being sent.
-    next_start: u64,
+    /// Every heating start and off on its way to the car ([`InFlight`]). A
+    /// start (the warm-up's automatic ones and re-sends, the page's Test now,
+    /// `warmup-test-start`) counts as heating on record for a Stop (v1.3.2,
+    /// S.3 `warmup-test-stop`), which takes the hold and waits for it; an off
+    /// makes a later "Start heating" wait, so the off never ends the new test.
+    in_flight: Vec<InFlight>,
+    /// The number of the next one.
+    next_seq: u64,
+    /// How many Stops, cancels of a test, master offs and the like were taken:
+    /// an automatic start or re-send decided before one is not sent after it.
+    stops: u64,
 }
 
-/// A heating start being sent (v1.3.2): from when the start is decided
-/// (under the lock that decides it, or before the plan is asked for) until
-/// its outcome is recorded. Dropped when the start has returned and been
-/// recorded, or on a path that sends nothing; never drop it with the runtime
-/// lock held. Holds the start's number ([`test_started`]).
-#[must_use]
-pub(crate) struct StartInFlight(u64);
+/// One heating start or off on its way: from the lock that decided it (or the
+/// click) until its outcome is recorded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InFlight {
+    seq: u64,
+    /// An off, not a start.
+    off: bool,
+    /// Whose test run this start is; None: the warm-up's own command.
+    owner: Option<TestFrom>,
+    /// A Stop's hold was taken while this start was out: the test it records
+    /// was on record when the hold was taken (Q115), so it is held back. A
+    /// start that began after the Stop is not marked.
+    held: bool,
+    /// A cancel, master off, unpair or the stop flag came while this test
+    /// start was out: the test it records ends at once.
+    ended: bool,
+    /// The runner's own command: what was on record when it was decided.
+    decided: Option<Decided>,
+    /// This start saved "may be heating" for a method: the mark before it, put
+    /// back when the start certainly did not run.
+    marked: Option<(Method, Option<Maybe>)>,
+}
 
-impl StartInFlight {
-    /// The start's number, for [`test_started`].
+/// What was on record when the runner decided a command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Decided {
+    stops: u64,
+    heating: Option<(Method, u64)>,
+    test: Option<(u64, TestFrom)>,
+    maybe: [Option<Maybe>; 3],
+}
+
+impl Decided {
+    fn now(rt: &Runtime) -> Self {
+        Decided {
+            stops: rt.stops,
+            heating: rt.control.heating.map(|h| (h.method, h.since)),
+            test: rt.control.test.map(|t| (t.since, t.from)),
+            maybe: rt.control.maybe,
+        }
+    }
+}
+
+/// A heating start or off being sent ([`InFlight`]). Dropped when it has
+/// returned and been recorded, or on a path that sends nothing; never drop it
+/// with the runtime lock held. Holds its number.
+#[must_use]
+pub(crate) struct Sending(u64);
+
+impl Sending {
     pub(crate) fn seq(&self) -> u64 {
         self.0
     }
 }
 
-/// Mark a heating start as being sent ([`StartInFlight`]).
-pub(crate) fn start_in_flight() -> StartInFlight {
-    StartInFlight(begin_start(&mut lock(runtime())))
-}
-
-impl Drop for StartInFlight {
+impl Drop for Sending {
     fn drop(&mut self) {
-        end_start(&mut lock(runtime()), self.0);
-        start_returned().notify_waiters();
+        let ended = end_sending(&mut lock(runtime()), self.0);
+        returned().notify_waiters();
+        // A test start with no answer left its mark, and an off kept automatic
+        // starts back: the runner looks again. After its own commands it does
+        // that itself.
+        if ended.is_some_and(|e| e.decided.is_none()) {
+            wake_tick();
+        }
     }
 }
 
-/// Count a start as being sent on a locked runtime: its number.
-fn begin_start(rt: &mut Runtime) -> u64 {
-    let seq = rt.next_start;
-    rt.next_start += 1;
-    rt.in_flight.push((seq, false));
+/// Mark `from`'s test start as being sent (v1.3.2).
+pub(crate) fn start_in_flight(from: TestFrom) -> Sending {
+    Sending(begin_start(&mut lock(runtime()), Some(from)))
+}
+
+/// "Stop heating" was taken (the page's click, or `warmup-test-stop` right
+/// after `accepted`): its off counts as on its way from here, and the hold is
+/// taken ([`hold_automatic`]). Also says whether a hold was taken.
+pub(crate) fn stop_in_flight() -> (Sending, bool) {
+    let off = Sending(begin_off(&mut lock(runtime()), false));
+    let held = hold_automatic(off.seq());
+    (off, held)
+}
+
+/// Count a start as being sent on a locked runtime: its number. `owner`: whose
+/// test run; None: the runner's own start.
+fn begin_start(rt: &mut Runtime, owner: Option<TestFrom>) -> u64 {
+    let decided = owner.is_none().then(|| Decided::now(rt));
+    begin_sending(rt, false, owner, decided)
+}
+
+/// Count an off as being sent on a locked runtime: its number.
+fn begin_off(rt: &mut Runtime, runner: bool) -> u64 {
+    let decided = runner.then(|| Decided::now(rt));
+    begin_sending(rt, true, None, decided)
+}
+
+fn begin_sending(rt: &mut Runtime, off: bool, owner: Option<TestFrom>, decided: Option<Decided>) -> u64 {
+    let seq = rt.next_seq;
+    rt.next_seq += 1;
+    rt.in_flight.push(InFlight { seq, off, owner, held: false, ended: false, decided, marked: None });
     seq
 }
 
-fn end_start(rt: &mut Runtime, seq: u64) {
-    rt.in_flight.retain(|&(s, _)| s != seq);
+fn end_sending(rt: &mut Runtime, seq: u64) -> Option<InFlight> {
+    let i = rt.in_flight.iter().position(|e| e.seq == seq)?;
+    Some(rt.in_flight.remove(i))
 }
 
-/// Whether a Stop's hold was taken while start `seq` was being sent.
-fn held_while_sent(rt: &Runtime, seq: u64) -> bool {
-    rt.in_flight.iter().any(|&(s, held)| s == seq && held)
+fn sending(rt: &Runtime, seq: u64) -> Option<InFlight> {
+    rt.in_flight.iter().find(|e| e.seq == seq).copied()
 }
 
-fn start_returned() -> &'static Notify {
+/// Whether `seq` has to wait for something on its way: an off for every start
+/// that began before it; a test start for every off that was taken before it,
+/// and for the runner's own offs, which never wait for a start. So a start and
+/// an off never wait for each other.
+fn in_the_way(rt: &Runtime, seq: u64) -> bool {
+    let off = sending(rt, seq).is_some_and(|e| e.off);
+    rt.in_flight.iter().any(|e| match (off, e.off) {
+        (true, false) => e.seq < seq,
+        (false, true) => e.seq < seq || e.decided.is_some(),
+        _ => false,
+    })
+}
+
+fn returned() -> &'static Notify {
     static N: OnceLock<Notify> = OnceLock::new();
     N.get_or_init(Notify::new)
 }
 
-/// Whether a heating start is being sent now.
-pub(crate) fn start_being_sent() -> bool {
-    !lock(runtime()).in_flight.is_empty()
+/// Whether the start or off `seq` has to wait now ([`in_the_way`]).
+pub(crate) fn must_wait(seq: u64) -> bool {
+    in_the_way(&lock(runtime()), seq)
 }
 
-/// Wait at most `limit` until no heating start is being sent (v1.3.2: a Stop
-/// waits for the start to return, then sends the off). True when none is.
-pub(crate) async fn wait_start_returned(limit: Duration) -> bool {
-    wait_none_sent(start_returned(), start_being_sent, limit).await
+/// Wait at most `limit` until `seq` need not wait any more. True when so.
+pub(crate) async fn wait_clear(seq: u64, limit: Duration) -> bool {
+    wait_until_clear(returned(), || must_wait(seq), limit).await
 }
 
-/// [`wait_start_returned`] on any count: `returned` is notified whenever a
-/// start returns, `being_sent` says whether one still is.
-async fn wait_none_sent(returned: &Notify, being_sent: impl Fn() -> bool, limit: Duration) -> bool {
+/// [`wait_clear`] on anything: `returned` is notified whenever a command
+/// returns, `must_wait` says whether one is still in the way.
+async fn wait_until_clear(returned: &Notify, must_wait: impl Fn() -> bool, limit: Duration) -> bool {
     let until = tokio::time::Instant::now() + limit;
     loop {
         let notified = returned.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !being_sent() {
+        if !must_wait() {
             return true;
         }
         if tokio::time::timeout_at(until, notified).await.is_err() {
-            return !being_sent();
+            return !must_wait();
         }
     }
+}
+
+/// Whether what `seq` was decided for still holds: for the runner's commands
+/// the same run is on record, and for its starts no Stop came since; for a test
+/// start, no cancel or off switch came since, and nothing was heating when it
+/// was planned ([`TestPlan::Start`]), so nothing may be now: an automatic start
+/// or another test recorded meanwhile would lose its record to this one.
+fn still_wanted(rt: &Runtime, seq: u64) -> bool {
+    let Some(e) = sending(rt, seq) else { return false };
+    let Some(d) = e.decided else { return !e.ended && rt.control.heating.is_none() };
+    let now = Decided::now(rt);
+    if e.off {
+        (d.heating, d.test, d.maybe) == (now.heating, now.test, now.maybe)
+    } else {
+        (d.stops, d.heating, d.test) == (now.stops, now.heating, now.test) && rt.control.test.is_none_or(|t| !t.ending && !t.held_back)
+    }
+}
+
+/// The last word before a start's frame goes out (`carlink::heat`'s hook, the
+/// executor's "before the first send"): whether it is still wanted, and if so
+/// "may be heating" is saved first ([`Maybe`]). Asked again before another
+/// write of the same start, with no further effect.
+pub(crate) fn start_wanted(seq: u64, method: Method) -> bool {
+    let (wanted, saved) = start_wanted_in(&mut lock(runtime()), seq, method, mono_now());
+    if let Some(saved) = saved {
+        write_saved(saved);
+    }
+    wanted
+}
+
+fn start_wanted_in(rt: &mut Runtime, seq: u64, method: Method, now: u64) -> (bool, Option<ToSave>) {
+    if !still_wanted(rt, seq) {
+        return (false, None);
+    }
+    let before = rt.control.maybe(method);
+    let same_run = rt.control.heating.filter(|h| h.method == method).map(|h| h.since);
+    let since = same_run.or(before.map(|k| k.since)).unwrap_or_else(|| rt.control.run_since(now));
+    let on_record = rt.control.test.map(|t| t.from);
+    let Some(e) = rt.in_flight.iter_mut().find(|e| e.seq == seq) else { return (false, None) };
+    if e.marked.is_some() {
+        return (true, None);
+    }
+    e.marked = Some((method, before));
+    let test = e.owner.or(on_record);
+    *rt.control.maybe_mut(method) = Some(Maybe { since, tried: now, test });
+    (true, Some(to_save(&rt.control, now)))
+}
+
+/// The start `seq` certainly did not run (not sent, refused, not executed): its
+/// "may be heating" is taken back, unless an earlier start left one.
+pub(crate) fn start_not_run(seq: u64) {
+    let saved = start_not_run_in(&mut lock(runtime()), seq, mono_now());
+    if let Some(saved) = saved {
+        write_saved(saved);
+    }
+}
+
+fn start_not_run_in(rt: &mut Runtime, seq: u64, now: u64) -> Option<ToSave> {
+    let (method, before) = rt.in_flight.iter_mut().find(|e| e.seq == seq)?.marked.take()?;
+    *rt.control.maybe_mut(method) = before;
+    Some(to_save(&rt.control, now))
 }
 
 /// Who started a test run.
@@ -1812,7 +2089,39 @@ async fn wait_none_sent(returned: &Notify, being_sent: impl Fn() -> bool, limit:
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) enum TestFrom {
     PiPage,
+    /// Sentry Mate's, with the id of its command.
     Sm(sentryusb_carlink::encoding::Ulid),
+    /// A test an older version saved without its owner: taken for Sentry
+    /// Mate's, so `cancel all`, master off, unpair and the stop flag end it.
+    SmUnknown,
+}
+
+impl TestFrom {
+    /// Whether a kill of `ids` (None: every one) ends this test.
+    fn ended_by(self, ids: Option<&[sentryusb_carlink::encoding::Ulid]>) -> bool {
+        match self {
+            TestFrom::PiPage => false,
+            TestFrom::Sm(id) => ids.is_none_or(|ids| ids.contains(&id)),
+            TestFrom::SmUnknown => ids.is_none(),
+        }
+    }
+
+    /// The saved form: the owner, and the id of Sentry Mate's command.
+    fn saved(self) -> (String, Option<String>) {
+        match self {
+            TestFrom::PiPage => ("pi".into(), None),
+            TestFrom::Sm(id) => ("sentry-mate".into(), Some(id.as_str().to_string())),
+            TestFrom::SmUnknown => ("sentry-mate".into(), None),
+        }
+    }
+
+    fn restore(from: Option<&str>, id: Option<&str>) -> Self {
+        match (from, id.and_then(|id| sentryusb_carlink::encoding::Ulid::parse(id).ok())) {
+            (Some("pi"), _) => TestFrom::PiPage,
+            (_, Some(id)) => TestFrom::Sm(id),
+            (_, None) => TestFrom::SmUnknown,
+        }
+    }
 }
 
 struct Shared {
@@ -1894,10 +2203,34 @@ struct SavedControl {
     /// Q116: `once_done` was saved while the clock was not synced.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     once_unsynced: bool,
+    /// Who started the test run on record ("pi", "sentry-mate") and the id of
+    /// Sentry Mate's command. A file from an older version has neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_id: Option<String>,
+    /// Starts with no usable answer ([`Maybe`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    maybe: Vec<SavedMaybe>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedMaybe {
+    method: String,
+    since: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    test: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_id: Option<String>,
 }
 
 fn save_control(c: &Control, now_mono: u64, now_unix: i64) -> SavedControl {
     let unix = |t: u64| now_unix - (now_mono as i64 - t as i64);
+    let test = c.test.filter(|_| c.heating.is_some());
+    let (test_from, test_id) = test.map(|t| t.from.saved()).unzip();
     SavedControl {
         heating_method: c.heating.map(|h| h.method.as_str().to_string()),
         heating_since: c.heating.map(|h| unix(h.since)),
@@ -1906,12 +2239,21 @@ fn save_control(c: &Control, now_mono: u64, now_unix: i64) -> SavedControl {
         last_run_since: c.last_run.map(|(s, _)| unix(s)),
         last_run_ended: c.last_run.map(|(_, e)| unix(e)),
         once_done: c.once_done,
-        test_since: c.test.filter(|_| c.heating.is_some()).map(|t| unix(t.since)),
+        test_since: test.map(|t| unix(t.since)),
         stopped_occurrence: c.stopped_occurrence,
-        test_held_back: c.heating.is_some() && c.test.is_some_and(|t| t.held_back),
-        test_ending: c.heating.is_some() && c.test.is_some_and(|t| t.ending),
+        test_held_back: test.is_some_and(|t| t.held_back),
+        test_ending: test.is_some_and(|t| t.ending),
         stopped_unsynced: c.stopped_unsynced,
         once_unsynced: c.once_unsynced,
+        test_from,
+        test_id: test_id.flatten(),
+        maybe: c
+            .maybes()
+            .map(|(m, k)| {
+                let (test_from, test_id) = k.test.map(TestFrom::saved).unzip();
+                SavedMaybe { method: m.as_str().to_string(), since: unix(k.since), test: k.test.is_some(), test_from, test_id: test_id.flatten() }
+            })
+            .collect(),
     }
 }
 
@@ -1937,7 +2279,19 @@ fn restore_control(s: &SavedControl, now_mono: u64, now_unix: i64) -> Control {
     let test = s
         .test_since
         .filter(|_| heating.is_some())
-        .map(|t| TestRun { since: past(t), ending: s.test_ending, held_back: s.test_held_back });
+        .map(|t| TestRun {
+            since: past(t),
+            from: TestFrom::restore(s.test_from.as_deref(), s.test_id.as_deref()),
+            ending: s.test_ending,
+            held_back: s.test_held_back,
+        });
+    let mut maybe = [None; 3];
+    for k in &s.maybe {
+        if let Some(m) = Method::parse(&k.method) {
+            let test = k.test.then(|| TestFrom::restore(k.test_from.as_deref(), k.test_id.as_deref()));
+            maybe[m as usize] = Some(Maybe { since: past(k.since), tried: now_mono, test });
+        }
+    }
     Control {
         heating,
         cooldown_until,
@@ -1947,6 +2301,7 @@ fn restore_control(s: &SavedControl, now_mono: u64, now_unix: i64) -> Control {
         stopped_occurrence: s.stopped_occurrence,
         stopped_unsynced: s.stopped_unsynced,
         once_unsynced: s.once_unsynced,
+        maybe,
         ..Control::default()
     }
 }
@@ -2117,6 +2472,8 @@ pub(crate) enum NotSentWhy {
     Busy,
     /// The start's own GVD.Charge read said unplugged.
     Unplugged,
+    /// A car-control storage failure (D.3): no heating start of any kind.
+    Blocked,
 }
 
 impl NotSentWhy {
@@ -2127,6 +2484,7 @@ impl NotSentWhy {
             NotSentWhy::NoWake => "the car is asleep and was woken for this lately",
             NotSentWhy::Busy => "Bluetooth is busy",
             NotSentWhy::Unplugged => "the car is not plugged in",
+            NotSentWhy::Blocked => "car control stopped because the Pi could not save its state",
         }
     }
 }
@@ -2137,39 +2495,56 @@ pub(crate) enum Sent {
     Done(Result<String, (Outcome, String)>),
     /// A Climate or Max stop: nothing sent (not positively in Park).
     Released,
-    /// A stop that found the car asleep: nothing sent, nothing to stop
-    /// (E.2 v1.3, Q105).
+    /// A stop (or a re-send) that found the car asleep: nothing sent, nothing
+    /// to stop or to repeat (E.2 v1.3, Q105).
     Asleep,
+    /// No longer wanted when its turn came (a Stop came, or another run is on
+    /// record): nothing sent, not an error.
+    NotWanted,
     /// A start that was not sent.
     Held(NotSentWhy),
 }
 
-/// Send one start or stop through the heating gate (P4.11): a start passes
-/// the E.2 gate on fresh reads (unknown gear never starts), a stop follows
-/// `park::heat_stop` and never wakes the car.
-pub(crate) async fn send_action(action: Action, occurrence: Option<i32>) -> Sent {
-    use crate::carlink::heat::{self, HeatKey, StartOutcome, StopOutcome};
-    let to = |o: Outcome, m: Option<String>, verb: &str| match o {
+fn answered(o: Outcome, m: Option<String>, verb: &str) -> Sent {
+    Sent::Done(match o {
         Outcome::Ok => Ok(String::new()),
         o => Err((o, m.unwrap_or_else(|| format!("{verb} failed")))),
-    };
-    match action {
-        Action::Start(m) => match heat::start(m.how(), HeatKey::Window(occurrence.unwrap_or(0))).await {
-            StartOutcome::Sent(o, msg) => Sent::Done(to(o, msg, m.start_verb())),
-            StartOutcome::NotInPark => Sent::Held(NotSentWhy::NotInPark),
-            StartOutcome::GearUnknown => Sent::Held(NotSentWhy::GearUnknown),
-            StartOutcome::NoWake => Sent::Held(NotSentWhy::NoWake),
-            StartOutcome::Busy => Sent::Held(NotSentWhy::Busy),
-            StartOutcome::Unplugged => Sent::Held(NotSentWhy::Unplugged),
-        },
-        Action::Stop { method, .. } => match heat::stop(method.how(), heat::HeatOwner::Warmup).await {
-            StopOutcome::Sent(o, msg) => Sent::Done(to(o, msg, method.stop_verb())),
-            StopOutcome::Released => Sent::Released,
-            // E.2 v1.3 (Q105): a sleeping car is not heating; the stop
-            // counts as done with nothing sent.
-            StopOutcome::NothingToStop => Sent::Asleep,
-        },
-        Action::MarkDone(_) => Sent::Done(Ok(String::new())),
+    })
+}
+
+/// Send one start through the heating gate (P4.11): it passes the E.2 gate on
+/// fresh reads (unknown gear never starts). `before_send`: `heat::StartReq`.
+async fn send_start(
+    m: Method,
+    key: crate::carlink::heat::HeatKey,
+    kind: crate::carlink::heat::StartKind,
+    before_send: &(dyn Fn() -> bool + Send + Sync),
+) -> Sent {
+    use crate::carlink::heat::{self, StartOutcome};
+    match heat::start(m.how(), key, kind, before_send).await {
+        StartOutcome::Sent(o, msg) => answered(o, msg, m.start_verb()),
+        StartOutcome::NotWanted => Sent::NotWanted,
+        StartOutcome::Asleep => Sent::Asleep,
+        StartOutcome::Blocked => Sent::Held(NotSentWhy::Blocked),
+        StartOutcome::NotInPark => Sent::Held(NotSentWhy::NotInPark),
+        StartOutcome::GearUnknown => Sent::Held(NotSentWhy::GearUnknown),
+        StartOutcome::NoWake => Sent::Held(NotSentWhy::NoWake),
+        StartOutcome::Busy => Sent::Held(NotSentWhy::Busy),
+        StartOutcome::Unplugged => Sent::Held(NotSentWhy::Unplugged),
+    }
+}
+
+/// Send one off: it follows `park::heat_stop` and never wakes the car.
+/// `wanted` is asked right before each write.
+async fn send_stop(m: Method, wanted: &(dyn Fn() -> bool + Send + Sync)) -> Sent {
+    use crate::carlink::heat::{self, StopOutcome};
+    match heat::stop(m.how(), heat::HeatOwner::Warmup, wanted).await {
+        StopOutcome::Sent(o, msg) => answered(o, msg, m.stop_verb()),
+        StopOutcome::Released => Sent::Released,
+        // E.2 v1.3 (Q105): a sleeping car is not heating; the stop
+        // counts as done with nothing sent.
+        StopOutcome::NothingToStop => Sent::Asleep,
+        StopOutcome::NotWanted => Sent::NotWanted,
     }
 }
 
@@ -2193,6 +2568,11 @@ pub(crate) enum TestPlan {
     Join,
     /// Send the start with this method (the E.2 gate first).
     Start(Method),
+    /// An off is on its way: wait for it ([`wait_clear`]), then plan again.
+    Wait,
+    /// The command was cancelled (or an off switch came) meanwhile: nothing
+    /// changed, nothing is sent.
+    Cancelled,
 }
 
 /// What "Stop heating" does (S.3 `warmup-test-stop`, the page's Stop).
@@ -2225,14 +2605,16 @@ fn wake_tick() {
 /// `from`'s test run here, under the same lock that decided it, with nothing
 /// sent ([`TestPlan::AdoptedHeld`], answered "already"). Q119 (v1.3.2): a
 /// held-back test on record becomes `from`'s test started now
-/// ([`TestPlan::RestartedHeld`], answered "already").
-pub(crate) fn plan_test_start(method: Option<Method>, from: TestFrom) -> TestPlan {
+/// ([`TestPlan::RestartedHeld`], answered "already"). `seq`: the start being
+/// sent ([`start_in_flight`]); `cancelled` is asked under the same lock, so a
+/// cancel during the reads before it never makes a test.
+pub(crate) fn plan_test_start(method: Option<Method>, from: TestFrom, seq: u64, cancelled: &dyn Fn() -> bool) -> TestPlan {
     let settings = current_settings();
     let method = method.unwrap_or(settings.method);
     let occurrence = settings.occurrence(local_now());
     let now = mono_now();
     let mut rt = lock(runtime());
-    let (plan, saved) = plan_test_start_in(&mut rt, method, from, occurrence, now, crate::battery_heat::battery_heat_holds_manual);
+    let (plan, saved) = plan_test_start_in(&mut rt, method, from, occurrence, now, seq, cancelled, crate::battery_heat::battery_heat_holds_manual);
     drop(rt);
     if let Some(saved) = saved {
         write_saved(saved);
@@ -2246,24 +2628,31 @@ pub(crate) fn plan_test_start(method: Option<Method>, from: TestFrom) -> TestPla
 /// [`plan_test_start`] on a locked runtime: the plan, and the snapshot to
 /// save when the automatic heating was adopted (Q117). `join_holds`: whether
 /// a battery-heat run holds manual battery preconditioning.
+#[allow(clippy::too_many_arguments)]
 fn plan_test_start_in(
     rt: &mut Runtime,
     method: Method,
     from: TestFrom,
     occurrence: Option<i32>,
     now: u64,
+    seq: u64,
+    cancelled: &dyn Fn() -> bool,
     join_holds: impl FnOnce() -> bool,
 ) -> (TestPlan, Option<ToSave>) {
-    if adopt_held_heating(&mut rt.control, occurrence, now) {
-        rt.test_from = Some(from);
+    if cancelled() || sending(rt, seq).is_some_and(|e| e.ended) {
+        return (TestPlan::Cancelled, None);
+    }
+    if in_the_way(rt, seq) {
+        return (TestPlan::Wait, None);
+    }
+    if adopt_held_heating(&mut rt.control, occurrence, now, from) {
         rt.last_action = Some("test-adopted".to_string());
         rt.last_action_at = Some(unix_now());
         return (TestPlan::AdoptedHeld, Some(to_save(&rt.control, now)));
     }
     // Q119: a held-back test (on record when the hold was taken, so no
     // re-send, Q115) becomes a test started now, for `from`, saved at once.
-    if restart_held_test(&mut rt.control, now) {
-        rt.test_from = Some(from);
+    if restart_held_test(&mut rt.control, now, from) {
         rt.last_action = Some("test-restarted".to_string());
         rt.last_action_at = Some(unix_now());
         return (TestPlan::RestartedHeld, Some(to_save(&rt.control, now)));
@@ -2281,7 +2670,7 @@ fn plan_test_start_in(
 
 /// A test run started (its start was sent, or it joined a battery-heat run):
 /// the heating is on record as the test's, ended by the test's own rules.
-/// `by`: the number of the start being sent ([`StartInFlight::seq`]).
+/// `by`: the number of the start being sent ([`Sending::seq`]).
 pub(crate) fn test_started(from: TestFrom, method: Method, joined: bool, by: Option<u64>) {
     let now = mono_now();
     let saved = test_started_in(&mut lock(runtime()), from, method, joined, now, by);
@@ -2293,14 +2682,20 @@ pub(crate) fn test_started(from: TestFrom, method: Method, joined: bool, by: Opt
 fn test_started_in(rt: &mut Runtime, from: TestFrom, method: Method, joined: bool, now: u64, by: Option<u64>) -> ToSave {
     let was_heating = rt.control.heating.is_some();
     after_action(&mut rt.control, Action::Start(method), Outcome::Ok, now);
-    if rt.control.test.is_none() {
+    let sent = by.and_then(|seq| sending(rt, seq));
+    // A cancel, master off, unpair or the stop flag came while this start was
+    // out: the test is ending from the start, so the next pass stops it.
+    let ending = sent.is_some_and(|e| e.ended);
+    match rt.control.test.as_mut() {
         // v1.3.2: a Stop taken while this start was being sent counts it
         // as on record when the hold was taken: no re-send (Q115). A start
         // that began after the hold is not held back.
-        let held_back = by.is_some_and(|seq| held_while_sent(rt, seq));
-        rt.control.test = Some(TestRun { since: now, ending: false, held_back });
+        None => rt.control.test = Some(TestRun { since: now, from, ending, held_back: ending || sent.is_some_and(|e| e.held) }),
+        Some(t) => {
+            t.from = from;
+            t.ending |= ending;
+        }
     }
-    rt.test_from = Some(from);
     if !was_heating {
         rt.heating_since_unix = Some(unix_now());
     }
@@ -2313,22 +2708,26 @@ fn test_started_in(rt: &mut Runtime, from: TestFrom, method: Method, joined: boo
     to_save(&rt.control, now)
 }
 
-/// The stop plan now.
+/// The stop plan now. A start with no usable answer is stopped like heating on
+/// record; what is on record goes first, the runner ends the rest.
 pub(crate) fn plan_test_stop() -> StopPlan {
-    let rt = lock(runtime());
-    match rt.control.heating {
+    plan_test_stop_in(&lock(runtime()), crate::battery_heat::battery_heat_holds_manual())
+}
+
+fn plan_test_stop_in(rt: &Runtime, battery_heat_holds: bool) -> StopPlan {
+    match rt.control.heating.map(|h| h.method).or(rt.control.maybes().next().map(|(m, _)| m)) {
         None => StopPlan::NotHeating,
-        Some(h) if h.method == Method::Manual && crate::battery_heat::battery_heat_holds_manual() => StopPlan::Shared(h.method),
-        Some(h) => StopPlan::Stop(h.method),
+        Some(Method::Manual) if battery_heat_holds => StopPlan::Shared(Method::Manual),
+        Some(m) => StopPlan::Stop(m),
     }
 }
 
-/// Whether the warm-up has heating on record (automatic or a test run). A
-/// start being sent counts (v1.3.2, S.3 `warmup-test-stop`).
+/// Whether the warm-up has heating on record (automatic or a test run), or a
+/// start with no usable answer. A start still being sent is not in it: a Stop
+/// waits for that one first ([`must_wait`]).
 #[cfg_attr(test, allow(dead_code))] // ProdWarm; the service tests use FakeWarm
 pub(crate) fn warmup_heating_on_record() -> bool {
-    let rt = lock(runtime());
-    rt.control.heating.is_some() || !rt.in_flight.is_empty()
+    lock(runtime()).control.on_record()
 }
 
 /// A BCS reading said ASLEEP (E.2 v1.3, Q105, Q110): a sleeping car is not
@@ -2339,12 +2738,13 @@ pub(crate) fn heating_ended_asleep() -> bool {
     let now = mono_now();
     let saved = {
         let mut rt = lock(runtime());
-        let Some(h) = rt.control.heating else { return false };
-        record(&mut rt.control, Action::Stop { method: h.method, why: StopWhy::Asleep }, Outcome::Ok, now, None);
+        if !rt.control.on_record() {
+            return false;
+        }
+        ended_asleep(&mut rt.control, now);
         if rt.state == Some(State::Heating) {
             rt.state = Some(State::Waiting);
         }
-        rt.test_from = None;
         rt.heating_since_unix = None;
         rt.last_action = Some("asleep".to_string());
         rt.last_action_at = Some(unix_now());
@@ -2356,20 +2756,36 @@ pub(crate) fn heating_ended_asleep() -> bool {
     true
 }
 
+/// The car is asleep: the heating on record and every "may be heating" ended.
+fn ended_asleep(c: &mut Control, now: u64) {
+    ended_asleep_but(c, None, now);
+}
+
+/// [`ended_asleep`] for every method but `own`, whose own stop is recorded by
+/// the caller.
+fn ended_asleep_but(c: &mut Control, own: Option<Method>, now: u64) {
+    let methods: Vec<Method> = c.heating.map(|h| h.method).into_iter().chain(c.maybes().map(|(m, _)| m)).collect();
+    for method in methods.into_iter().filter(|m| Some(*m) != own) {
+        record(c, Action::Stop { method, why: StopWhy::Asleep }, Outcome::Ok, now, None);
+    }
+}
+
 /// S.3 v1.3 (Q111): "Stop heating" was taken (the page's click, or
 /// `warmup-test-stop` right after `accepted`), before anything is checked,
 /// read or sent: automatic heating is held back until the window's next
 /// occurrence, whatever the Stop's final. Only with the warm-up's heating on
-/// record (a start being sent counts, v1.3.2) and inside the window. Saved (fsync) at once; if that fails it is
-/// still kept in memory. Returns whether a hold was taken.
-pub(crate) fn hold_automatic() -> bool {
+/// record (a start being sent counts, v1.3.2) and inside the window. `seq`:
+/// the Stop's off ([`stop_in_flight`]); a start that began after it is not
+/// held. Saved (fsync) at once; if that fails it is still kept in memory.
+/// Returns whether a hold was taken.
+fn hold_automatic(seq: u64) -> bool {
     // "Synced" is read before the time (as in `tick`).
     let synced = clock_synced();
     let occurrence = current_settings().occurrence(local_now());
     let now = mono_now();
     let saved = {
         let mut rt = lock(runtime());
-        if !hold_in(&mut rt, occurrence, synced) {
+        if !hold_in(&mut rt, seq, occurrence, synced) {
             return false;
         }
         to_save(&rt.control, now)
@@ -2380,16 +2796,27 @@ pub(crate) fn hold_automatic() -> bool {
 
 /// [`hold_automatic`] on a locked runtime. v1.3.2: a start being sent counts
 /// as heating on record; the test it records is then held back.
-fn hold_in(rt: &mut Runtime, occurrence: Option<i32>, synced: bool) -> bool {
-    let starting = !rt.in_flight.is_empty();
+fn hold_in(rt: &mut Runtime, seq: u64, occurrence: Option<i32>, synced: bool) -> bool {
+    // Whatever becomes of the hold, an automatic start or re-send decided
+    // before this Stop is not sent after it.
+    rt.stops += 1;
+    let starting = rt.in_flight.iter().any(|e| !e.off && e.seq < seq);
     if !take_hold_starting(&mut rt.control, occurrence, synced, starting) {
         return false;
     }
-    // Only the starts out now: one that begins later is after the hold.
-    for (_, held) in &mut rt.in_flight {
-        *held = true;
+    for e in &mut rt.in_flight {
+        e.held |= !e.off && e.seq < seq;
     }
     true
+}
+
+/// The car refused the off of a Stop. For a start with no usable answer that
+/// is an answer too: the car is not heating with that method. Heating on record
+/// stays, as for any refused Stop (its own rules end it).
+pub(crate) fn stop_refused(method: Method) {
+    if lock(runtime()).control.heating.is_none() {
+        stopped_by_request(method);
+    }
 }
 
 /// "Stop heating" ended the warm-up's heating (the off was sent, released, or
@@ -2399,14 +2826,14 @@ pub(crate) fn stopped_by_request(method: Method) {
     let now = mono_now();
     let saved = {
         let mut rt = lock(runtime());
-        if rt.control.heating.is_none() {
+        if !rt.control.on_record() {
             return;
         }
+        rt.stops += 1;
         record(&mut rt.control, Action::Stop { method, why: StopWhy::Requested }, Outcome::Ok, now, None);
         if rt.state == Some(State::Heating) {
             rt.state = Some(State::Waiting);
         }
-        rt.test_from = None;
         rt.heating_since_unix = None;
         rt.last_action = Some(method.stop_verb().to_string());
         rt.last_action_at = Some(unix_now());
@@ -2419,7 +2846,10 @@ pub(crate) fn stopped_by_request(method: Method) {
 
 /// Master off, unpair, a `cancel` naming its id (or `all`), the D.3 stop
 /// flag: a test Sentry Mate started ends (S.3); the next pass stops its
-/// heating once under the E.2 stop rule. `ids` None: any SM test.
+/// heating once under the E.2 stop rule. `ids` None: any SM test. A test start
+/// still on its way ends too: the test it records is ending from the start (if
+/// it has not gone out yet, it does not). So does a test start with no usable
+/// answer, which the runner stops anyway.
 #[cfg_attr(test, allow(dead_code))] // ProdWarm / ProdSources; the tests use fakes
 pub(crate) fn end_sm_tests(ids: Option<&[sentryusb_carlink::encoding::Ulid]>) {
     // S.3 v1.3 (Q111): ending the test this way also holds the automation
@@ -2429,22 +2859,42 @@ pub(crate) fn end_sm_tests(ids: Option<&[sentryusb_carlink::encoding::Ulid]>) {
     let now = mono_now();
     let saved = {
         let mut rt = lock(runtime());
-        let Runtime { test_from, control, .. } = &mut *rt;
-        let ended = match (test_from, control.test.as_mut()) {
-            (Some(TestFrom::Sm(id)), Some(t)) if ids.is_none_or(|ids| ids.contains(id)) => {
-                t.ending = true;
-                true
-            }
-            _ => false,
-        };
-        if !ended {
+        if !end_sm_tests_in(&mut rt, ids, occurrence, synced) {
             return;
         }
-        take_hold(control, occurrence, synced);
-        to_save(control, now)
+        to_save(&rt.control, now)
     };
     write_saved(saved);
     wake_tick();
+}
+
+/// [`end_sm_tests`] on a locked runtime. Returns whether any was ended.
+fn end_sm_tests_in(rt: &mut Runtime, ids: Option<&[sentryusb_carlink::encoding::Ulid]>, occurrence: Option<i32>, synced: bool) -> bool {
+    let Runtime { control, in_flight, stops, .. } = rt;
+    let named = |from: TestFrom| from.ended_by(ids);
+    let mut recorded = false;
+    if let Some(t) = control.test.as_mut().filter(|t| named(t.from)) {
+        t.ending = true;
+        recorded = true;
+    }
+    let mut starting = false;
+    for e in in_flight.iter_mut().filter(|e| !e.off && e.owner.is_some_and(named)) {
+        e.ended = true;
+        e.held = true;
+        starting = true;
+    }
+    let unanswered = control.maybes().any(|(_, k)| k.test.is_some_and(named));
+    if !(recorded || starting || unanswered) {
+        return false;
+    }
+    *stops += 1;
+    // Someone else's test on record (the page's) keeps its re-sends.
+    let others = control.test.filter(|_| !recorded).map(|t| t.held_back);
+    take_hold_starting(control, occurrence, synced, starting);
+    if let (Some(held_back), Some(t)) = (others, control.test.as_mut()) {
+        t.held_back = held_back;
+    }
+    true
 }
 
 /// The SM test run on record (its command id), for `cancel`.
@@ -2454,10 +2904,12 @@ pub(crate) fn sm_test_id() -> Option<sentryusb_carlink::encoding::Ulid> {
 }
 
 fn sm_test_id_in(rt: &Runtime) -> Option<sentryusb_carlink::encoding::Ulid> {
-    match (rt.test_from, rt.control.test) {
-        (Some(TestFrom::Sm(id)), Some(_)) if rt.control.heating.is_some() => Some(id),
-        _ => None,
-    }
+    let on_record = rt.control.test.filter(|_| rt.control.heating.is_some()).map(|t| t.from);
+    let unanswered = rt.control.maybes().filter_map(|(_, k)| k.test);
+    on_record.into_iter().chain(unanswered).find_map(|from| match from {
+        TestFrom::Sm(id) => Some(id),
+        TestFrom::PiPage | TestFrom::SmUnknown => None,
+    })
 }
 
 /// A current reading positively says the car is unplugged.
@@ -2485,7 +2937,7 @@ async fn tick(shared: &Shared) {
     // meanwhile takes the hold and waits for it, and never sees "nothing on
     // record" between the decision and the send. Declared before the turn
     // and the later runtime locks, so it is dropped after them.
-    let (state, action, resynced, _sending) = {
+    let (state, action, resynced, resend, flight) = {
         let mut rt = lock(runtime());
         // Q116: the first synced pass moves (or ends) a hold or a warm-once
         // "done" saved on an unsynced clock, before anything is decided.
@@ -2506,9 +2958,14 @@ async fn tick(shared: &Shared) {
             can_live,
             plug: car.plug,
             out_of_park: car.out_of_park(),
+            starts_blocked: crate::carlink::heat::starts_blocked(),
             now,
         };
-        let (state, action) = decide(&inputs, &rt.control);
+        let (state, action) = decide(&inputs, &returned_control(&rt));
+        // An off the owner asked for is on its way: no start now (the off's
+        // return wakes the next pass).
+        let off_out = rt.in_flight.iter().any(|e| e.off);
+        let action = action.filter(|a| !(off_out && matches!(a, Action::Start(_))));
         // S.5 v1.3 (Q107): `plugged_in` is null unless the reading is current
         // enough for the warm-up to act on (a last-known plug is null).
         rt.plugged_in = match car.plug {
@@ -2518,7 +2975,7 @@ async fn tick(shared: &Shared) {
         };
         rt.plugged_in_source = car.plug_source.filter(|_| rt.plugged_in.is_some());
         rt.gear = car.gear;
-        rt.state = Some(state);
+        rt.state = Some(if state == State::Heating && action.is_none() && rt.control.heating.is_none() { State::Waiting } else { state });
         if let Some(g) = gate.as_deref() {
             refresh_manual_precon_status(&mut rt, g);
         }
@@ -2530,8 +2987,12 @@ async fn tick(shared: &Shared) {
         if matches!(car.gear, Some((Gear::Park, _))) {
             crate::carlink::heat::non_waking_gear(Some(sentryusb_carlink::park::Shift::P), crate::carlink::heat::mono_ms());
         }
-        let sending = matches!(action, Some(Action::Start(_))).then(|| StartInFlight(begin_start(&mut rt)));
-        (state, action, resynced, sending)
+        let flight = match action {
+            Some(Action::Start(_)) => Some(Sending(begin_start(&mut rt, None))),
+            Some(Action::Stop { .. }) => Some(Sending(begin_off(&mut rt, true))),
+            Some(Action::MarkDone(_)) | None => None,
+        };
+        (state, action, resynced, rt.control.heating.is_some(), flight)
     };
     if let Some(saved) = resynced {
         tracing::info!("[winter-precondition] the clock is synced: a hold or warm-once day saved before it now follows the real time");
@@ -2551,6 +3012,7 @@ async fn tick(shared: &Shared) {
         write_saved(saved);
         return;
     }
+    let Some(seq) = flight.as_ref().map(Sending::seq) else { return };
 
     // Battery heat holds manual battery preconditioning too: a start would
     // be a second one, and an ordinary stop would end its heating. Count
@@ -2563,6 +3025,12 @@ async fn tick(shared: &Shared) {
         Some(_) => Some(crate::battery_heat::manual_turn().await),
         None => None,
     };
+    // The turn can have taken a while: the run this was decided for must still
+    // be the one on record. A safety stop always goes.
+    if !action.is_safety_stop() && !still_wanted(&lock(runtime()), seq) {
+        not_wanted(shared, action);
+        return;
+    }
     if let Some(cmd) = manual_command(action) {
         if !crate::battery_heat::manual_command_needed(cmd, crate::battery_heat::battery_heat_holds_manual()) {
             tracing::info!("[winter-precondition] {} not sent: a battery heat schedule holds manual battery preconditioning", action.verb());
@@ -2596,26 +3064,65 @@ async fn tick(shared: &Shared) {
     } else {
         tracing::info!("[winter-precondition] {} ({})", action.verb(), state.as_str());
     }
-    let mut result = send_action(action, occurrence).await;
+    let mut result = match action {
+        Action::Start(m) => {
+            use crate::carlink::heat::{HeatKey, StartKind};
+            let kind = if resend { StartKind::Resend } else { StartKind::First };
+            send_start(m, HeatKey::Window(occurrence.unwrap_or(0)), kind, &|| start_wanted(seq, m)).await
+        }
+        Action::Stop { method, why } => send_stop(method, &|| why.is_safety() || still_wanted(&lock(runtime()), seq)).await,
+        Action::MarkDone(_) => return,
+    };
+    // Neither accepted nor without a usable answer: the start certainly did
+    // not run, so its "may be heating" goes again.
+    if matches!(action, Action::Start(_)) && !matches!(result, Sent::Done(Ok(_) | Err((Outcome::Unknown, _)))) {
+        start_not_run(seq);
+    }
     // A re-send of a running heating that its own fresh reads refused (out
     // of Park, or no cable): the heating is still ours, so the safety stop
     // goes out now under the E.2 stop rule, instead of waiting for a slower
     // reading to say so.
     let mut action = action;
     let mut state = state;
-    let heating = lock(runtime()).control.heating;
-    if let Some((stop, stop_state)) = refused_resend_stop(action, &result, heating) {
+    let mut _off = None;
+    let refused = {
+        let mut rt = lock(runtime());
+        let stop = refused_resend_stop(action, &result, &rt.control);
+        if stop.is_some() {
+            _off = Some(Sending(begin_off(&mut rt, true)));
+        }
+        stop
+    };
+    if let Some((stop @ Action::Stop { method, .. }, stop_state)) = refused {
         tracing::warn!("[winter-precondition] {} refused by its own reads while heating: sending {}", action.verb(), stop.verb());
         action = stop;
         state = stop_state;
-        result = send_action(action, occurrence).await;
+        result = send_stop(method, &|| true).await;
     }
     let now = mono_now();
     let mut rt = lock(runtime());
     let result = match result {
         Sent::Done(r) => r,
+        Sent::NotWanted => {
+            drop(rt);
+            not_wanted(shared, action);
+            return;
+        }
+        // A re-send: the reading has already ended every heating on record.
+        Sent::Asleep if matches!(action, Action::Start(_)) => {
+            tracing::info!("[winter-precondition] {} not sent again: the car is asleep, so the heating has ended", action.verb());
+            return;
+        }
         Sent::Asleep => {
             tracing::info!("[winter-precondition] {} not sent: the car is asleep, so it is not heating", action.verb());
+            // Nothing else is heating either (E.2): an off for a start with no
+            // answer can go out while another method's heating is on record.
+            if let Action::Stop { method, .. } = action {
+                ended_asleep_but(&mut rt.control, Some(method), now);
+            }
+            if state == State::Heating {
+                state = State::Waiting;
+            }
             Ok("asleep".to_string())
         }
         Sent::Released => {
@@ -2637,7 +3144,7 @@ async fn tick(shared: &Shared) {
             return;
         }
     };
-    if matches!(action, Action::Stop { why: StopWhy::NotInPark | StopWhy::Unplugged, .. }) && rt.control.heating.is_some() {
+    if matches!(action, Action::Stop { why: StopWhy::NotInPark | StopWhy::Unplugged, .. }) && rt.control.on_record() {
         // The stop that followed a refused re-send: no new start for a while
         // (the next pass would only be refused again).
         rt.control.hold_until = Some(now + RETRY_SECS);
@@ -2700,16 +3207,44 @@ async fn tick(shared: &Shared) {
     }
 }
 
-/// A start re-sent while heating that its own fresh reads refused because
-/// the car is positively out of Park or unplugged: the safety stop for the
-/// heating on record (E.2 stop rule), and the state to show.
-fn refused_resend_stop(action: Action, sent: &Sent, heating: Option<Heating>) -> Option<(Action, State)> {
-    let (Action::Start(_), Sent::Held(why), Some(h)) = (action, sent, heating) else { return None };
+/// What the rules decide on: the record without the "may be heating" of starts
+/// still on their way, which have not failed yet.
+fn returned_control(rt: &Runtime) -> Control {
+    let mut control = rt.control;
+    for (method, _) in rt.in_flight.iter().filter_map(|e| e.marked) {
+        *control.maybe_mut(method) = None;
+    }
+    control
+}
+
+/// A start re-sent while heating (or while an earlier start had no usable
+/// answer) that its own fresh reads refused because the car is positively out
+/// of Park or unplugged: the safety stop for that method (E.2 stop rule), and
+/// the state to show.
+fn refused_resend_stop(action: Action, sent: &Sent, c: &Control) -> Option<(Action, State)> {
+    let (Action::Start(m), Sent::Held(why)) = (action, sent) else { return None };
+    let method = c.heating.map(|h| h.method).or(c.maybe(m).map(|_| m))?;
     match why {
-        NotSentWhy::NotInPark => Some((Action::Stop { method: h.method, why: StopWhy::NotInPark }, State::NotInPark)),
-        NotSentWhy::Unplugged => Some((Action::Stop { method: h.method, why: StopWhy::Unplugged }, State::Unplugged)),
-        // Unknown gear, no wake, busy: nothing positive to act on.
-        NotSentWhy::GearUnknown | NotSentWhy::NoWake | NotSentWhy::Busy => None,
+        NotSentWhy::NotInPark => Some((Action::Stop { method, why: StopWhy::NotInPark }, State::NotInPark)),
+        NotSentWhy::Unplugged => Some((Action::Stop { method, why: StopWhy::Unplugged }, State::Unplugged)),
+        // Unknown gear, no wake, busy, blocked: nothing positive to act on.
+        NotSentWhy::GearUnknown | NotSentWhy::NoWake | NotSentWhy::Busy | NotSentWhy::Blocked => None,
+    }
+}
+
+/// A command whose reason is gone ([`still_wanted`]): nothing was sent and
+/// nothing is wrong. The rules look again at once for a stop (the run on record
+/// now may need its own).
+fn not_wanted(shared: &Shared, action: Action) {
+    tracing::info!("[winter-precondition] {} not sent: no longer wanted", action.verb());
+    {
+        let mut rt = lock(runtime());
+        if rt.state == Some(State::Heating) && rt.control.heating.is_none() {
+            rt.state = Some(State::Waiting);
+        }
+    }
+    if matches!(action, Action::Stop { .. }) {
+        shared.wake.notify_one();
     }
 }
 
@@ -2888,7 +3423,12 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
     } else if !settings.configured() {
         State::NotConfigured
     } else {
-        let base = base_state(rt, in_window, done_for_today);
+        // Only heating on record is shown as heating: a start on its way, or
+        // one with no usable answer, is not.
+        let base = match base_state(rt, in_window, done_for_today) {
+            State::Heating if rt.control.heating.is_none() => State::Waiting,
+            s => s,
+        };
         let failed_recently = rt.failed_at.is_some_and(|t| now.saturating_sub(t) < ERROR_SHOWN_SECS);
         if base != State::Heating && (failed_recently || rt.mqtt == MqttState::Error) { State::Error } else { base }
     };
@@ -2919,11 +3459,10 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
         "heatingSince": rt.heating_since_unix,
         // P4.10: the tracked test run ("pi": the page's Test now, "sentry-mate").
         "test": rt.control.test.is_some() && rt.control.heating.is_some(),
-        "testFrom": match rt.test_from.filter(|_| rt.control.test.is_some()) {
-            Some(TestFrom::PiPage) => Some("pi"),
-            Some(TestFrom::Sm(_)) => Some("sentry-mate"),
-            None => None,
-        },
+        "testFrom": rt.control.test.map(|t| t.from.saved().0),
+        // A start had no usable answer: the car may be heating with it. The
+        // Pi tries again or sends the off itself.
+        "maybeHeating": returned_control(rt).maybes().next().map(|(m, _)| m.as_str()),
         // Q111: "Stopped until the next window".
         "held": stop_holds(&rt.control, occurrence),
         // Q116: a hold taken on an unsynced clock lasts until it syncs.
@@ -2963,37 +3502,20 @@ pub async fn get() -> (StatusCode, Json<serde_json::Value>) {
 const PLUG_IN_FIRST: &str = "Plug in the car first";
 
 /// The page's Stop waits at most this long for a start that is being sent
-/// (v1.3.2), then answers without sending anything.
-const PAGE_START_WAIT: Duration = Duration::from_secs(45);
+/// (v1.3.2), and its Test now for an off (and the shared manual turn); then
+/// they answer without sending anything.
+const PAGE_WAIT: Duration = Duration::from_secs(45);
 const START_STILL_SENDING: &str =
     "A start is still being sent to the car. Automatic heating is held back. Press Stop heating again in a moment.";
 /// [`START_STILL_SENDING`] when no hold was taken (outside the window on a
 /// synced clock there is no occurrence to hold).
 const START_STILL_SENDING_NO_HOLD: &str = "A start is still being sent to the car. Press Stop heating again in a moment.";
+const STOP_STILL_SENDING: &str = "A stop is still being sent to the car. Nothing was started. Try again in a moment.";
+const HEAT_BUSY: &str = "Another heating command is still being sent to the car. Nothing was started. Try again in a moment.";
+const START_NO_ANSWER: &str = "The car did not answer, so it may be heating. The Pi now sends a stop to be safe.";
+const NO_LONGER_WANTED: &str = "Not sent: the heating changed meanwhile";
 
-/// The page's Stop before its checks (S.3 v1.3, Q111, v1.3.2): take the hold
-/// (`hold`), and while a start is being sent (`being_sent`) wait for it to
-/// return (`wait`, at most [`PAGE_START_WAIT`]), then take the hold again (a
-/// start that began after the first look counted as heating on record while
-/// it was out; no harm if the hold is on). `Err`: the start is still out, so
-/// nothing may be sent; the text says whether automatic heating is held back.
-async fn page_stop_waits<F: std::future::Future<Output = bool>>(
-    hold: impl Fn() -> bool,
-    being_sent: impl Fn() -> bool,
-    wait: impl FnOnce() -> F,
-) -> Result<(), &'static str> {
-    let mut held = hold();
-    if !being_sent() {
-        return Ok(());
-    }
-    let returned = wait().await;
-    held |= hold();
-    match (returned, held) {
-        (true, _) => Ok(()),
-        (false, true) => Err(START_STILL_SENDING),
-        (false, false) => Err(START_STILL_SENDING_NO_HOLD),
-    }
-}
+type Answer = (StatusCode, Json<serde_json::Value>);
 
 /// POST /api/winter-precondition/test: the tracked test run (P4.10), the
 /// same run as Sentry Mate's `warmup-test-start`/`-stop`. Body:
@@ -3005,97 +3527,166 @@ async fn page_stop_waits<F: std::future::Future<Output = bool>>(
 pub async fn test(
     axum::extract::State(state): axum::extract::State<crate::router::AppState>,
     Json(body): Json<serde_json::Value>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let (start, method) = match parse_test(&body) {
+) -> Answer {
+    page_command(&body, async move { crate::schedules::ble_ready(&state).await }).await
+}
+
+/// [`test`] for its body. `ready`: the Bluetooth check.
+async fn page_command(body: &serde_json::Value, ready: impl std::future::Future<Output = Result<(), Answer>> + Send + 'static) -> Answer {
+    let (start, method) = match parse_test(body) {
         Ok(v) => v,
         Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &e),
     };
-    // S.3 v1.3 (Q111): the hold of a Stop is taken at the click, before the
-    // Bluetooth check and before anything is read or sent; it stays whatever
-    // happens next.
-    if !start {
-        // v1.3.2: a start being sent (automatic or a test) is heating on
-        // record: wait for it to return, then go on with the normal stop.
-        if let Err(msg) = page_stop_waits(hold_automatic, start_being_sent, || wait_start_returned(PAGE_START_WAIT)).await {
-            return crate::json_error(StatusCode::CONFLICT, msg);
-        }
+    detached(async move { if start { page_start(method, ready).await } else { page_stop(method, ready).await } }).await
+}
+
+/// Run a page command to its end whatever the client does. The server drops a
+/// handler when its connection closes (a closed page, a lost Wi-Fi), and then
+/// a Stop's off would never go out, or a start would lose its record after its
+/// frame was written; a spawned task goes on.
+async fn detached(work: impl std::future::Future<Output = Answer> + Send + 'static) -> Answer {
+    match tokio::spawn(work).await {
+        Ok(answer) => answer,
+        Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("heating task failed: {e}")),
     }
-    if let Err(e) = crate::schedules::ble_ready(&state).await {
+}
+
+fn page_ok(verb: &str, msg: &str, already: bool) -> Answer {
+    (StatusCode::OK, Json(json!({ "ok": true, "verb": verb, "already": already, "message": msg })))
+}
+
+/// The page's Test now. `ready`: the Bluetooth check.
+async fn page_start(method: Option<Method>, ready: impl std::future::Future<Output = Result<(), Answer>>) -> Answer {
+    if let Err(e) = ready.await {
         return e;
     }
-    let ok = |verb: &str, msg: &str, already: bool| {
-        (StatusCode::OK, Json(serde_json::json!({ "ok": true, "verb": verb, "already": already, "message": msg })))
-    };
-    if start {
-        // S.3 / I.9: a test start is refused when a current reading positively
-        // says unplugged (the start's own GVD.Charge read checks again).
-        if positively_unplugged() {
-            return crate::json_error(StatusCode::CONFLICT, PLUG_IN_FIRST);
+    // S.3 / I.9: a test start is refused when a current reading positively
+    // says unplugged (the start's own GVD.Charge read checks again).
+    if positively_unplugged() {
+        return crate::json_error(StatusCode::CONFLICT, PLUG_IN_FIRST);
+    }
+    // v1.3.2: being sent from before the start is decided until its
+    // outcome is recorded (a Stop meanwhile takes the hold and waits for
+    // it); every path that sends nothing drops it on return.
+    let sending = start_in_flight(TestFrom::PiPage);
+    let seq = sending.seq();
+    let until = tokio::time::Instant::now() + PAGE_WAIT;
+    let left = || until.saturating_duration_since(tokio::time::Instant::now());
+    // The shared manual turn: taken once the plan needs it, then the plan is
+    // made again under it (battery heat may have begun or ended meanwhile).
+    let mut turn = None;
+    let (m, sent) = loop {
+        // An off on its way goes first, or it would end the test it finds. The
+        // turn is never held while waiting (that off may need it): with the
+        // turn the plan looks, and `Wait` gives it back.
+        if turn.is_none() && !wait_clear(seq, left()).await {
+            return crate::json_error(StatusCode::CONFLICT, STOP_STILL_SENDING);
         }
-        // v1.3.2: being sent from before the start is decided until its
-        // outcome is recorded (a Stop meanwhile takes the hold and waits for
-        // it); every path that sends nothing drops it on return.
-        let sending = start_in_flight();
-        let by = Some(sending.seq());
-        let plan = match tokio::task::spawn_blocking(move || plan_test_start(method, TestFrom::PiPage)).await {
+        let plan = match tokio::task::spawn_blocking(move || plan_test_start(method, TestFrom::PiPage, seq, &|| false)).await {
             Ok(p) => p,
             Err(e) => return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("config task failed: {e}")),
         };
-        let m = match plan {
-            TestPlan::AlreadyAuto => return ok("test", "The warm-up is already heating; it stays automatic", true),
+        match plan {
+            TestPlan::AlreadyAuto => return page_ok("test", "The warm-up is already heating; it stays automatic", true),
             TestPlan::AdoptedHeld => {
-                return ok("test", "Heating was already on, so nothing was sent. It now runs as a test and stops by itself within 30 minutes", true);
+                return page_ok("test", "Heating was already on, so nothing was sent. It now runs as a test and stops by itself within 30 minutes", true);
             }
             TestPlan::RestartedHeld => {
-                return ok("test", "A test was already on, so nothing was sent. It starts over now and stops by itself within 30 minutes", true);
+                return page_ok("test", "A test was already on, so nothing was sent. It starts over now and stops by itself within 30 minutes", true);
             }
-            TestPlan::AlreadyTest => return ok("test", "A test is already running", true),
+            TestPlan::AlreadyTest => return page_ok("test", "A test is already running", true),
+            TestPlan::Wait => turn = None,
+            TestPlan::Cancelled => return crate::json_error(StatusCode::CONFLICT, NO_LONGER_WANTED),
+            TestPlan::Join | TestPlan::Start(Method::Manual) if turn.is_none() => {
+                turn = crate::battery_heat::try_manual_turn(left()).await;
+                if turn.is_none() {
+                    return crate::json_error(StatusCode::CONFLICT, HEAT_BUSY);
+                }
+            }
             TestPlan::Join => {
-                test_started(TestFrom::PiPage, Method::Manual, true, by);
-                return ok("test", "A battery heat schedule is already heating; the test joined it", true);
+                test_started(TestFrom::PiPage, Method::Manual, true, Some(seq));
+                return page_ok("test", "A battery heat schedule is already heating; the test joined it", true);
             }
-            TestPlan::Start(m) => m,
-        };
-        let verb = m.start_verb();
-        let _turn = if m == Method::Manual { Some(crate::battery_heat::manual_turn().await) } else { None };
-        // P4.11: the start passes the E.2 gate on fresh reads.
-        let sent = match crate::carlink::heat::start(m.how(), crate::carlink::heat::HeatKey::Test(0)).await {
-            crate::carlink::heat::StartOutcome::Sent(Outcome::Ok, _) => Sent::Done(Ok(String::new())),
-            crate::carlink::heat::StartOutcome::Sent(o, msg) => Sent::Done(Err((o, msg.unwrap_or_else(|| format!("{verb} failed"))))),
-            crate::carlink::heat::StartOutcome::NotInPark => Sent::Held(NotSentWhy::NotInPark),
-            crate::carlink::heat::StartOutcome::GearUnknown => Sent::Held(NotSentWhy::GearUnknown),
-            crate::carlink::heat::StartOutcome::NoWake => Sent::Held(NotSentWhy::NoWake),
-            crate::carlink::heat::StartOutcome::Busy => Sent::Held(NotSentWhy::Busy),
-            crate::carlink::heat::StartOutcome::Unplugged => return crate::json_error(StatusCode::CONFLICT, PLUG_IN_FIRST),
-        };
-        if matches!(sent, Sent::Done(Ok(_))) {
-            test_started(TestFrom::PiPage, m, false, by);
+            TestPlan::Start(m) => {
+                // P4.11: the start passes the E.2 gate on fresh reads.
+                use crate::carlink::heat::{HeatKey, StartKind};
+                let sent = send_start(m, HeatKey::Test(0), StartKind::First, &|| start_wanted(seq, m)).await;
+                if !matches!(sent, Sent::NotWanted) || left().is_zero() {
+                    break (m, sent);
+                }
+                // Nothing went out: a cancel, or other heating went on record
+                // since the plan. The plan made again says which.
+                start_not_run(seq);
+            }
         }
-        return test_reply(verb, sent);
+    };
+    let answer = match sent {
+        Sent::Done(Ok(_)) => {
+            test_started(TestFrom::PiPage, m, false, Some(seq));
+            test_reply(m.start_verb(), sent)
+        }
+        // It may be heating: the mark stays, and the runner sends the off once
+        // this start is off the list.
+        Sent::Done(Err((Outcome::Unknown, _))) => crate::json_error(StatusCode::BAD_GATEWAY, START_NO_ANSWER),
+        _ => {
+            start_not_run(seq);
+            match sent {
+                Sent::Held(NotSentWhy::Unplugged) => crate::json_error(StatusCode::CONFLICT, PLUG_IN_FIRST),
+                sent => test_reply(m.start_verb(), sent),
+            }
+        }
+    };
+    drop(turn);
+    drop(sending);
+    answer
+}
+
+/// The page's Stop. `ready`: the Bluetooth check.
+async fn page_stop(method: Option<Method>, ready: impl std::future::Future<Output = Result<(), Answer>>) -> Answer {
+    // S.3 v1.3 (Q111): the hold of a Stop is taken at the click, before the
+    // Bluetooth check and before anything is read or sent; it stays whatever
+    // happens next. From here on the off counts as on its way, so a later
+    // "Start heating" waits for it.
+    let (off, held) = stop_in_flight();
+    // v1.3.2: a start being sent (automatic or a test) is heating on
+    // record: wait for it to return, then go on with the normal stop.
+    if !wait_clear(off.seq(), PAGE_WAIT).await {
+        return crate::json_error(StatusCode::CONFLICT, if held { START_STILL_SENDING } else { START_STILL_SENDING_NO_HOLD });
     }
-    let plan = match tokio::task::spawn_blocking(plan_test_stop).await {
-        Ok(p) => p,
-        Err(e) => return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("task failed: {e}")),
-    };
-    let m = match (plan, method) {
-        (StopPlan::Shared(m), _) => {
-            stopped_by_request(m);
-            return ok(m.stop_verb(), "Heating continues for a battery heat schedule", false);
+    if let Err(e) = ready.await {
+        return e;
+    }
+    let mut turn = None;
+    let m = loop {
+        match (plan_test_stop(), method) {
+            // The shared-manual rule is looked at under the turn (the runners
+            // take it too), then the plan is made again.
+            (StopPlan::Shared(_) | StopPlan::Stop(Method::Manual), _) if turn.is_none() => {
+                turn = Some(crate::battery_heat::manual_turn().await);
+            }
+            (StopPlan::Shared(m), _) => {
+                stopped_by_request(m);
+                return page_ok(m.stop_verb(), "Heating continues for a battery heat schedule", false);
+            }
+            (StopPlan::Stop(m), _) => break m,
+            // Not the warm-up's heating: a stop by hand with the method picked
+            // (as the page always could); nothing on record changes.
+            (StopPlan::NotHeating, Some(m)) => {
+                drop(turn);
+                return test_reply(m.stop_verb(), send_stop(m, &|| true).await);
+            }
+            (StopPlan::NotHeating, None) => return page_ok("test", "The warm-up is not heating", true),
         }
-        (StopPlan::Stop(m), _) => m,
-        // Not the warm-up's heating: a stop by hand with the method picked
-        // (as the page always could); nothing on record changes.
-        (StopPlan::NotHeating, Some(m)) => {
-            let sent = send_action(Action::Stop { method: m, why: StopWhy::Requested }, None).await;
-            return test_reply(m.stop_verb(), sent);
-        }
-        (StopPlan::NotHeating, None) => return ok("test", "The warm-up is not heating", true),
     };
-    let _turn = if m == Method::Manual { Some(crate::battery_heat::manual_turn().await) } else { None };
     // P4.11: the stop follows `park::heat_stop` (never wakes the car).
-    let sent = send_action(Action::Stop { method: m, why: StopWhy::Requested }, None).await;
-    if matches!(sent, Sent::Done(Ok(_)) | Sent::Released | Sent::Asleep) {
-        stopped_by_request(m);
+    let sent = send_stop(m, &|| true).await;
+    match sent {
+        Sent::Done(Ok(_)) | Sent::Released => stopped_by_request(m),
+        Sent::Done(Err((Outcome::Refused, _))) => stop_refused(m),
+        Sent::Asleep => {
+            heating_ended_asleep();
+        }
+        _ => {}
     }
     test_reply(m.stop_verb(), sent)
 }
@@ -3115,6 +3706,7 @@ fn test_reply(verb: &str, sent: Sent) -> (StatusCode, Json<serde_json::Value>) {
             "ok": true, "verb": verb, "released": true,
             "message": "Not sent: the car is not in Park, so climate is left on (stop it in the car)",
         }))),
+        Sent::NotWanted => crate::json_error(StatusCode::CONFLICT, NO_LONGER_WANTED),
         Sent::Held(why) => crate::json_error(StatusCode::CONFLICT, &format!("{verb} not sent: {}", why.as_str())),
     }
 }
@@ -3186,13 +3778,21 @@ fn page_save_settings(before: Settings, update: SettingsUpdate) -> Result<(Setti
     Ok((s, on))
 }
 
+/// What a save answers: the page's data, and `holdLifted` when the save ended a
+/// hold (Q122), so the page can say "Heating may start now".
+fn saved_body(settings: &Settings, lifted: bool) -> serde_json::Value {
+    let mut body = full_body(settings);
+    body["holdLifted"] = json!(lifted);
+    body
+}
+
 pub async fn put(Json(body): Json<serde_json::Value>) -> (StatusCode, Json<serde_json::Value>) {
     let update = match parse_update(body) {
         Ok(u) => u,
         Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &e),
     };
-    let result = tokio::task::spawn_blocking(move || -> Result<Settings, (StatusCode, String)> {
-        let write = || -> Result<Settings, (StatusCode, String)> {
+    let result = tokio::task::spawn_blocking(move || -> Result<(Settings, bool), (StatusCode, String)> {
+        let write = || -> Result<(Settings, bool), (StatusCode, String)> {
             let path = sentryusb_config::find_config_path();
             let (mut active, _) = sentryusb_config::parse_file(path)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
@@ -3205,10 +3805,8 @@ pub async fn put(Json(body): Json<serde_json::Value>) -> (StatusCode, Json<serde
             reconfigure(settings.clone());
             // Q120: switching it off and then on ends what was saved on an
             // unsynced clock; a plain save (still on) does not.
-            if on {
-                warmup_switched_on();
-            }
-            Ok(settings)
+            let lifted = on && warmup_switched_on();
+            Ok((settings, lifted))
         };
         // Recorded at once as one `pi` version of the `wu` item (only when a
         // `wu` field changed: the broker settings are not part of it).
@@ -3219,10 +3817,33 @@ pub async fn put(Json(body): Json<serde_json::Value>) -> (StatusCode, Json<serde
     })
     .await;
     match result {
-        Ok(Ok(settings)) => (StatusCode::OK, Json(full_body(&settings))),
+        Ok(Ok((settings, lifted))) => (StatusCode::OK, Json(saved_body(&settings, lifted))),
         Ok(Err((status, e))) => crate::json_error(status, &e),
         Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("config task failed: {e}")),
     }
+}
+
+/// The process-wide warm-up and battery-heat state for one test at a time,
+/// empty, with a cold, plugged-in, parked car in the readings. Hold the guard
+/// for the whole test.
+#[cfg(test)]
+pub(crate) async fn test_runtime() -> tokio::sync::MutexGuard<'static, ()> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let g = ONE.lock().await;
+    let now = mono_now();
+    let mut r = Readings::default();
+    let mut say = |topic: &str, v: serde_json::Value, at: u64| {
+        r.on_message("sentrymate", &format!("sentrymate/{topic}"), v.to_string().as_bytes(), at);
+    };
+    say("status", json!({"source": "mcu", "totalFrames": 100}), now - 10);
+    say("status", json!({"source": "mcu", "totalFrames": 200}), now);
+    say("json/BMSminPackTemperature", json!({"value": -5.0}), now);
+    say("json/CP_chargeCablePresent", json!({"value": 1}), now);
+    say("json/CP_chargeCableState", json!({"value": 2}), now);
+    say("json/DI_gear", json!({"value": 1}), now);
+    *lock(runtime()) = Runtime { readings: r, ..Runtime::default() };
+    crate::battery_heat::set_winter_holds_manual(false);
+    g
 }
 
 #[cfg(test)]
@@ -3547,9 +4168,33 @@ mod tests {
             can_live: true,
             plug: Plug::Yes,
             out_of_park: false,
+            starts_blocked: false,
             now,
         }
     }
+
+    /// The hold of a Stop with no start being sent.
+    fn take_hold(c: &mut Control, occurrence: Option<i32>, clock_synced: bool) -> bool {
+        take_hold_starting(c, occurrence, clock_synced, false)
+    }
+
+    /// A Stop on a runtime of the test's own: its off begins, takes the hold,
+    /// and is over.
+    fn stop_on(rt: &mut Runtime, occurrence: Option<i32>, synced: bool) -> bool {
+        let off = begin_off(rt, false);
+        let held = hold_in(rt, off, occurrence, synced);
+        end_sending(rt, off);
+        held
+    }
+
+    fn held_while_sent(rt: &Runtime, seq: u64) -> bool {
+        sending(rt, seq).is_some_and(|e| e.held)
+    }
+
+    const PAGE: Option<TestFrom> = Some(TestFrom::PiPage);
+    const NO_CANCEL: &dyn Fn() -> bool = &|| false;
+    /// No start of this number is on its way (plans that send nothing).
+    const NO_SEQ: u64 = u64::MAX;
 
     fn heating(method: Method, since: u64, last_sent: u64) -> Control {
         Control { heating: Some(Heating { method, since, last_sent }), ..Control::default() }
@@ -3573,7 +4218,7 @@ mod tests {
     #[test]
     fn a_test_ends_at_high_dc_or_target_dc_after_30_min_on_unplug_on_leaving_p_and_from_outside() {
         let t0 = 10_000;
-        let test = |ending| Control { test: Some(TestRun { since: t0, ending, held_back: false }), ..heating(Method::Climate, t0, t0) };
+        let test = |ending| Control { test: Some(TestRun { since: t0, from: TestFrom::PiPage, ending, held_back: false }), ..heating(Method::Climate, t0, t0) };
         let end = stop(Method::Climate, StopWhy::TestEnd);
         // Outside the window and switched off: the test keeps heating.
         let off = Inputs { enabled: false, in_window: false, occurrence: None, ..inputs(t0 + 60) };
@@ -3607,7 +4252,7 @@ mod tests {
         let t0 = 5_000;
         let mut c = Control {
             heating: Some(Heating { method: Method::Manual, since: t0, last_sent: t0 }),
-            test: Some(TestRun { since: t0, ending: false, held_back: false }),
+            test: Some(TestRun { since: t0, from: TestFrom::PiPage, ending: false, held_back: false }),
             ..Control::default()
         };
         record(&mut c, Action::Stop { method: Method::Manual, why: StopWhy::Asleep }, Outcome::Ok, t0 + 60, Some(OCC));
@@ -3650,11 +4295,11 @@ mod tests {
     #[test]
     fn the_hold_stops_resends_of_a_held_test_but_not_of_a_later_one() {
         let i = Inputs { min_c: Some(-5.0), ..inputs(1000 + RESEND_SECS) };
-        let mut c = Control { test: Some(TestRun { since: 1000, ending: false, held_back: false }), ..heating(Method::Climate, 1000, 1000) };
+        let mut c = Control { test: Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: false }), ..heating(Method::Climate, 1000, 1000) };
         assert_eq!(decide(&i, &c), (State::Heating, START), "a test re-sends normally");
         assert!(take_hold(&mut c, Some(OCC), true));
         assert_eq!(decide(&i, &c), (State::Heating, None));
-        c.test = Some(TestRun { since: 1000, ending: false, held_back: false });
+        c.test = Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: false });
         assert_eq!(decide(&i, &c), (State::Heating, START), "an explicit start after the hold");
     }
 
@@ -3723,7 +4368,7 @@ mod tests {
         assert!(take_hold(&mut c, Some(OCC), true));
         after_action(&mut c, Action::Stop { method: Method::Climate, why: StopWhy::Requested }, Outcome::Ok, 1100);
         after_action(&mut c, Action::Start(Method::Climate), Outcome::Ok, 1200);
-        c.test = Some(TestRun { since: 1200, ending: false, held_back: false });
+        c.test = Some(TestRun { since: 1200, from: TestFrom::PiPage, ending: false, held_back: false });
         let due = Inputs { min_c: Some(-5.0), ..inputs(1200 + RESEND_SECS) };
         assert_eq!(decide(&due, &c), (State::Heating, START), "the later test re-sends");
         // Each re-send still needs a current "plugged in", and never goes on
@@ -3739,7 +4384,7 @@ mod tests {
         assert_eq!(decide(&due_r, &r), (State::Heating, START));
         // A test that was on record when the hold was taken: no re-send,
         // before or after a restart.
-        let mut early = Control { test: Some(TestRun { since: 1000, ending: false, held_back: false }), ..heating(Method::Climate, 1000, 1000) };
+        let mut early = Control { test: Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: false }), ..heating(Method::Climate, 1000, 1000) };
         assert!(take_hold(&mut early, Some(OCC), true));
         let due = Inputs { min_c: Some(-5.0), ..inputs(1000 + RESEND_SECS) };
         assert_eq!(decide(&due, &early), (State::Heating, None));
@@ -3776,7 +4421,7 @@ mod tests {
         // A test started after it re-sends as usual.
         let mut t = r;
         after_action(&mut t, Action::Start(Method::Climate), Outcome::Ok, 1_000_000);
-        t.test = Some(TestRun { since: 1_000_000, ending: false, held_back: false });
+        t.test = Some(TestRun { since: 1_000_000, from: TestFrom::PiPage, ending: false, held_back: false });
         assert_eq!(decide(&Inputs { now: 1_000_000 + RESEND_SECS, ..cold }, &t), (State::Heating, START));
         // An old file without the flag restores as a synced hold.
         let old: SavedControl = serde_json::from_str(r#"{"stoppedOccurrence":740000}"#).unwrap();
@@ -3867,22 +4512,22 @@ mod tests {
     fn q117_start_heating_under_a_hold_makes_the_automatic_heating_the_tests() {
         // Not held, or no automatic heating: nothing adopted.
         let mut auto = heating(Method::Climate, 1000, 1000);
-        assert!(!adopt_held_heating(&mut auto, Some(OCC), 1500));
-        assert!(!adopt_held_heating(&mut Control::default(), Some(OCC), 1500));
+        assert!(!adopt_held_heating(&mut auto, Some(OCC), 1500, TestFrom::PiPage));
+        assert!(!adopt_held_heating(&mut Control::default(), Some(OCC), 1500, TestFrom::PiPage));
         // A failed off: automatic heating on record, held, no re-sends.
         let mut c = heating(Method::Climate, 1000, 1000);
         assert!(take_hold(&mut c, Some(OCC), true));
         let due = Inputs { min_c: Some(-5.0), ..inputs(3000) };
         assert_eq!(decide(&due, &c), (State::Heating, None));
         // The hold of another occurrence is not "under a hold" now.
-        assert!(!adopt_held_heating(&mut c.clone(), Some(OCC + 1), 3000));
-        assert!(adopt_held_heating(&mut c, Some(OCC), 3000));
-        assert_eq!(c.test, Some(TestRun { since: 3000, ending: false, held_back: false }));
+        assert!(!adopt_held_heating(&mut c.clone(), Some(OCC + 1), 3000, TestFrom::PiPage));
+        assert!(adopt_held_heating(&mut c, Some(OCC), 3000, TestFrom::PiPage));
+        assert_eq!(c.test, Some(TestRun { since: 3000, from: TestFrom::PiPage, ending: false, held_back: false }));
         // Nothing is sent; the adoption counts for the re-send timer
         // (Q118, answered in v1.3.2) and the run keeps its start (the 2 h cap).
         assert_eq!(c.heating, Some(Heating { method: Method::Climate, since: 1000, last_sent: 3000 }));
         assert_eq!(c.stopped_occurrence, Some(OCC), "the hold stays");
-        assert!(!adopt_held_heating(&mut c, Some(OCC), 3100), "a test already runs");
+        assert!(!adopt_held_heating(&mut c, Some(OCC), 3100, TestFrom::PiPage), "a test already runs");
         // No re-send right after "nothing was sent"; 20 min later re-sends
         // are allowed, each with a current plug reading.
         assert_eq!(decide(&due, &c), (State::Heating, None));
@@ -3900,7 +4545,7 @@ mod tests {
         assert_eq!(decide(&Inputs { now: 3000 + TEST_SECS, ..due }, &c).1, end);
         // It survives a restart as a test that is not held back.
         let r = restart_at(&c, 3500);
-        assert_eq!(r.test, Some(TestRun { since: 1_000_000 - 560, ending: false, held_back: false }));
+        assert_eq!(r.test, Some(TestRun { since: 1_000_000 - 560, from: TestFrom::PiPage, ending: false, held_back: false }));
         // When the test ends, automatic heating is still held this occurrence.
         after_action(&mut c, test_end, Outcome::Ok, 3000 + TEST_SECS);
         assert_eq!((c.heating, c.test), (None, None));
@@ -3909,7 +4554,7 @@ mod tests {
         // Under a hold taken on an unsynced clock too.
         let mut u = heating(Method::Manual, 1000, 1000);
         assert!(take_hold(&mut u, Some(OCC - 9), false));
-        assert!(adopt_held_heating(&mut u, Some(OCC), 3000));
+        assert!(adopt_held_heating(&mut u, Some(OCC), 3000, TestFrom::PiPage));
     }
 
     /// The 2 h cap bounds the heating run even after Q117 made it a test:
@@ -3921,7 +4566,7 @@ mod tests {
         let adopted = t0 + 110 * 60;
         let mut c = heating(Method::Climate, t0, t0);
         assert!(take_hold(&mut c, Some(OCC), true));
-        assert!(adopt_held_heating(&mut c, Some(OCC), adopted));
+        assert!(adopt_held_heating(&mut c, Some(OCC), adopted, TestFrom::PiPage));
         let (h, t) = (c.heating.unwrap(), c.test.unwrap());
         assert_eq!(test_ends_at(h, t), t0 + MAX_HEAT_SECS, "the cap comes first");
         let cold = |now| Inputs { min_c: Some(-5.0), ..inputs(now) };
@@ -3936,7 +4581,7 @@ mod tests {
         // A test started fresh still ends at its 30 min, long before the cap.
         let mut f = Control::default();
         after_action(&mut f, Action::Start(Method::Climate), Outcome::Ok, 50_000);
-        f.test = Some(TestRun { since: 50_000, ending: false, held_back: false });
+        f.test = Some(TestRun { since: 50_000, from: TestFrom::PiPage, ending: false, held_back: false });
         assert_eq!(test_ends_at(f.heating.unwrap(), f.test.unwrap()), 50_000 + TEST_SECS);
         let end = Action::Stop { method: Method::Climate, why: StopWhy::TestEnd };
         assert_eq!(decide(&cold(50_000 + TEST_SECS), &f).1, Some(end));
@@ -3952,11 +4597,11 @@ mod tests {
         let never = || -> bool { panic!("not asked while heating is on record") };
         // Automatic heating, no hold: already, stays automatic.
         let mut rt = Runtime { control: heating(Method::Climate, 1000, 1000), ..Runtime::default() };
-        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::Sm(id), Some(OCC), 3000, never);
+        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::Sm(id), Some(OCC), 3000, NO_SEQ, NO_CANCEL, never);
         assert_eq!((plan, saved.is_none(), rt.control.test, sm_test_id_in(&rt)), (TestPlan::AlreadyAuto, true, None, None));
         // Under a hold: adopted.
         assert!(take_hold(&mut rt.control, Some(OCC), true));
-        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::Sm(id), Some(OCC), 3000, never);
+        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::Sm(id), Some(OCC), 3000, NO_SEQ, NO_CANCEL, never);
         assert_eq!(plan, TestPlan::AdoptedHeld);
         assert_eq!(sm_test_id_in(&rt), Some(id));
         assert_eq!(rt.last_action.as_deref(), Some("test-adopted"));
@@ -3966,13 +4611,13 @@ mod tests {
         let r = restore_control(&saved, 1_000_000, unix_now());
         assert!(r.test.is_some_and(|t| !t.held_back) && stop_holds(&r, Some(OCC)));
         // A second Start: the test runs, already.
-        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::PiPage, Some(OCC), 3100, never);
+        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::PiPage, Some(OCC), 3100, NO_SEQ, NO_CANCEL, never);
         assert_eq!((plan, saved.is_none(), sm_test_id_in(&rt)), (TestPlan::AlreadyTest, true, Some(id)));
         // Nothing on record: a start, or a join of a battery-heat run.
         let mut idle = Runtime::default();
-        assert_eq!(plan_test_start_in(&mut idle, Method::Climate, TestFrom::PiPage, Some(OCC), 3000, || true).0, TestPlan::Start(Method::Climate));
-        assert_eq!(plan_test_start_in(&mut idle, Method::Manual, TestFrom::PiPage, Some(OCC), 3000, || true).0, TestPlan::Join);
-        assert_eq!(plan_test_start_in(&mut idle, Method::Manual, TestFrom::PiPage, Some(OCC), 3000, || false).0, TestPlan::Start(Method::Manual));
+        assert_eq!(plan_test_start_in(&mut idle, Method::Climate, TestFrom::PiPage, Some(OCC), 3000, NO_SEQ, NO_CANCEL, || true).0, TestPlan::Start(Method::Climate));
+        assert_eq!(plan_test_start_in(&mut idle, Method::Manual, TestFrom::PiPage, Some(OCC), 3000, NO_SEQ, NO_CANCEL, || true).0, TestPlan::Join);
+        assert_eq!(plan_test_start_in(&mut idle, Method::Manual, TestFrom::PiPage, Some(OCC), 3000, NO_SEQ, NO_CANCEL, || false).0, TestPlan::Start(Method::Manual));
     }
 
     /// Q119 (answered in v1.3.2): "Start heating" while a held-back test is
@@ -3983,16 +4628,16 @@ mod tests {
     fn q119_start_heating_starts_a_held_back_test_over() {
         let cold = |now| Inputs { min_c: Some(-5.0), ..inputs(now) };
         let mut c = heating(Method::Climate, 1000, 1000);
-        c.test = Some(TestRun { since: 1000, ending: false, held_back: false });
+        c.test = Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: false });
         // A Stop whose off failed: the test on record is held back.
         assert!(take_hold(&mut c, Some(OCC), true));
         assert!(c.test.unwrap().held_back);
         assert_eq!(decide(&cold(1000 + RESEND_SECS), &c), (State::Heating, None), "no re-send while held back");
-        assert!(restart_held_test(&mut c, 2000));
-        assert_eq!(c.test, Some(TestRun { since: 2000, ending: false, held_back: false }));
+        assert!(restart_held_test(&mut c, 2000, TestFrom::PiPage));
+        assert_eq!(c.test, Some(TestRun { since: 2000, from: TestFrom::PiPage, ending: false, held_back: false }));
         assert_eq!(c.heating, Some(Heating { method: Method::Climate, since: 1000, last_sent: 2000 }), "nothing sent; the cap keeps the real start");
         assert_eq!(c.stopped_occurrence, Some(OCC), "the hold stays for automatic heating");
-        assert!(!restart_held_test(&mut c, 2100), "no longer held back");
+        assert!(!restart_held_test(&mut c, 2100, TestFrom::PiPage), "no longer held back");
         // Q118's timer: no re-send right away, the first 20 min later, each
         // with a current plug reading; the safety stops as always.
         assert_eq!(decide(&cold(2000 + RESEND_SECS - 1), &c), (State::Heating, None));
@@ -4007,29 +4652,29 @@ mod tests {
         // Started over late in the run: the 2 h cap comes first.
         let t0 = 10_000;
         let mut late = heating(Method::Max, t0, t0);
-        late.test = Some(TestRun { since: t0, ending: false, held_back: true });
-        assert!(restart_held_test(&mut late, t0 + 100 * 60));
+        late.test = Some(TestRun { since: t0, from: TestFrom::PiPage, ending: false, held_back: true });
+        assert!(restart_held_test(&mut late, t0 + 100 * 60, TestFrom::PiPage));
         assert_eq!(test_ends_at(late.heating.unwrap(), late.test.unwrap()), t0 + MAX_HEAT_SECS);
         let cap = Action::Stop { method: Method::Max, why: StopWhy::Cap };
         assert_eq!(decide(&Inputs { min_c: Some(-5.0), ..inputs(t0 + MAX_HEAT_SECS) }, &late), (State::Cooldown, Some(cap)));
         // Not for a test already ending (a cancel or an off switch), nor for
         // one that is not held back, nor without heating on record.
         let mut ending = heating(Method::Climate, 1000, 1000);
-        ending.test = Some(TestRun { since: 1000, ending: true, held_back: true });
+        ending.test = Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: true, held_back: true });
         let before = ending;
-        assert!(!restart_held_test(&mut ending, 2000));
+        assert!(!restart_held_test(&mut ending, 2000, TestFrom::PiPage));
         assert_eq!(ending, before);
         // Still not after a restart: `ending` is saved with the test.
         let back = restore_control(&save_control(&ending, 2000, 1_700_000_000), 1_000_000, 1_700_000_000);
         assert_eq!(back.test.map(|t| (t.ending, t.held_back)), Some((true, true)));
         let mut back = back;
-        assert!(!restart_held_test(&mut back, 1_000_100), "a cancelled test is not started over after a restart");
+        assert!(!restart_held_test(&mut back, 1_000_100, TestFrom::PiPage), "a cancelled test is not started over after a restart");
         assert!(decide(&cold(1_000_100), &back).1.is_some_and(|a| matches!(a, Action::Stop { .. })), "and it still stops");
         let mut free = heating(Method::Climate, 1000, 1000);
-        free.test = Some(TestRun { since: 1000, ending: false, held_back: false });
-        assert!(!restart_held_test(&mut free, 2000));
-        let mut none = Control { test: Some(TestRun { since: 1000, ending: false, held_back: true }), ..Control::default() };
-        assert!(!restart_held_test(&mut none, 2000));
+        free.test = Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: false });
+        assert!(!restart_held_test(&mut free, 2000, TestFrom::PiPage));
+        let mut none = Control { test: Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: true }), ..Control::default() };
+        assert!(!restart_held_test(&mut none, 2000, TestFrom::PiPage));
     }
 
     /// Q119 through the runtime: the plan starts the held-back test over
@@ -4042,10 +4687,10 @@ mod tests {
         let new = sentryusb_carlink::encoding::Ulid::parse("01JF3Q8V7Y5K2M9N4P6R8T0W3Y").unwrap();
         let never = || -> bool { panic!("not asked while heating is on record") };
         let mut rt = Runtime { control: heating(Method::Climate, 1000, 1000), ..Runtime::default() };
-        rt.control.test = Some(TestRun { since: 1000, ending: false, held_back: false });
-        rt.test_from = Some(TestFrom::Sm(old));
+        rt.control.test = Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: false });
+        rt.control.test.as_mut().unwrap().from = TestFrom::Sm(old);
         assert!(take_hold(&mut rt.control, Some(OCC), true));
-        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::Sm(new), Some(OCC), 3000, never);
+        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::Sm(new), Some(OCC), 3000, NO_SEQ, NO_CANCEL, never);
         assert_eq!(plan, TestPlan::RestartedHeld);
         assert_eq!(sm_test_id_in(&rt), Some(new), "it belongs to the new command");
         assert_eq!(rt.last_action.as_deref(), Some("test-restarted"));
@@ -4054,19 +4699,19 @@ mod tests {
         let r = restore_control(&saved, 1_000_000, unix_now());
         assert!(r.test.is_some_and(|t| !t.held_back) && stop_holds(&r, Some(OCC)));
         // A second Start: the test runs, already, nothing changes.
-        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::PiPage, Some(OCC), 3100, never);
+        let (plan, saved) = plan_test_start_in(&mut rt, Method::Climate, TestFrom::PiPage, Some(OCC), 3100, NO_SEQ, NO_CANCEL, never);
         assert_eq!((plan, saved.is_none(), sm_test_id_in(&rt)), (TestPlan::AlreadyTest, true, Some(new)));
         // The page's Test now does it too.
         let mut page = Runtime { control: heating(Method::Manual, 1000, 1000), ..Runtime::default() };
-        page.control.test = Some(TestRun { since: 1000, ending: false, held_back: true });
-        assert_eq!(plan_test_start_in(&mut page, Method::Manual, TestFrom::PiPage, Some(OCC), 3000, never).0, TestPlan::RestartedHeld);
-        assert_eq!(page.test_from, Some(TestFrom::PiPage));
+        page.control.test = Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: true });
+        assert_eq!(plan_test_start_in(&mut page, Method::Manual, TestFrom::PiPage, Some(OCC), 3000, NO_SEQ, NO_CANCEL, never).0, TestPlan::RestartedHeld);
+        assert_eq!(page.control.test.map(|t| t.from), Some(TestFrom::PiPage));
         // A test ending because of a cancel or an off switch: already, as is.
         let mut ending = Runtime { control: heating(Method::Climate, 1000, 1000), ..Runtime::default() };
-        ending.control.test = Some(TestRun { since: 1000, ending: true, held_back: true });
-        ending.test_from = Some(TestFrom::Sm(old));
-        let (plan, saved) = plan_test_start_in(&mut ending, Method::Climate, TestFrom::Sm(new), Some(OCC), 3000, never);
-        assert_eq!((plan, saved.is_none(), ending.test_from), (TestPlan::AlreadyTest, true, Some(TestFrom::Sm(old))));
+        ending.control.test = Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: true, held_back: true });
+        ending.control.test.as_mut().unwrap().from = TestFrom::Sm(old);
+        let (plan, saved) = plan_test_start_in(&mut ending, Method::Climate, TestFrom::Sm(new), Some(OCC), 3000, NO_SEQ, NO_CANCEL, never);
+        assert_eq!((plan, saved.is_none(), ending.control.test.map(|t| t.from)), (TestPlan::AlreadyTest, true, Some(TestFrom::Sm(old))));
         assert!(ending.control.test.unwrap().ending);
     }
 
@@ -4119,35 +4764,35 @@ mod tests {
     fn a_stop_while_a_start_is_being_sent_takes_the_hold() {
         // Nothing on record, nothing being sent: no hold.
         let mut idle = Runtime::default();
-        assert!(!hold_in(&mut idle, Some(OCC), true));
+        assert!(!stop_on(&mut idle, Some(OCC), true));
         assert_eq!(idle.control.stopped_occurrence, None);
         // A start being sent: the hold, and that start is marked held.
         let mut rt = Runtime::default();
-        let seq = begin_start(&mut rt);
-        assert!(hold_in(&mut rt, Some(OCC), true));
+        let seq = begin_start(&mut rt, PAGE);
+        assert!(stop_on(&mut rt, Some(OCC), true));
         assert_eq!((rt.control.stopped_occurrence, held_while_sent(&rt, seq)), (Some(OCC), true));
         // The automatic start that returns is held from then on.
         after_action(&mut rt.control, Action::Start(Method::Climate), Outcome::Ok, 1000);
         let due = Inputs { min_c: Some(-5.0), ..inputs(1000 + RESEND_SECS) };
         assert_eq!(decide(&due, &rt.control), (State::Heating, None));
-        end_start(&mut rt, seq);
+        end_sending(&mut rt, seq);
         assert!(rt.in_flight.is_empty() && !held_while_sent(&rt, seq), "gone once it returned");
         // Outside the window on a synced clock there is no occurrence to hold.
         let mut out = Runtime::default();
-        let seq = begin_start(&mut out);
-        assert!(!hold_in(&mut out, None, true));
+        let seq = begin_start(&mut out, PAGE);
+        assert!(!stop_on(&mut out, None, true));
         assert!(!held_while_sent(&out, seq));
         // On an unsynced clock it is taken wherever the clock puts it.
-        assert!(hold_in(&mut out, None, false));
+        assert!(stop_on(&mut out, None, false));
         assert!(out.control.stopped_unsynced && held_while_sent(&out, seq));
         // Two starts: each keeps its own mark until it returns.
         let mut two = Runtime::default();
-        let a = begin_start(&mut two);
-        let b = begin_start(&mut two);
-        assert!(hold_in(&mut two, Some(OCC), true));
-        end_start(&mut two, a);
+        let a = begin_start(&mut two, PAGE);
+        let b = begin_start(&mut two, PAGE);
+        assert!(stop_on(&mut two, Some(OCC), true));
+        end_sending(&mut two, a);
         assert!(held_while_sent(&two, b) && !two.in_flight.is_empty());
-        end_start(&mut two, b);
+        end_sending(&mut two, b);
         assert!(two.in_flight.is_empty());
     }
 
@@ -4157,17 +4802,17 @@ mod tests {
     #[test]
     fn only_a_start_out_when_the_hold_was_taken_is_held_back() {
         let mut rt = Runtime::default();
-        let before = begin_start(&mut rt);
-        assert!(hold_in(&mut rt, Some(OCC), true));
-        let after = begin_start(&mut rt);
+        let before = begin_start(&mut rt, PAGE);
+        assert!(stop_on(&mut rt, Some(OCC), true));
+        let after = begin_start(&mut rt, PAGE);
         assert!(held_while_sent(&rt, before) && !held_while_sent(&rt, after));
         // The later start records its test first: not held back.
         test_started_in(&mut rt, TestFrom::PiPage, Method::Climate, false, 1000, Some(after));
         assert!(!rt.control.test.unwrap().held_back, "started after the hold: it re-sends");
         // The same test, recorded by a start out when the hold was taken.
         let mut rt2 = Runtime::default();
-        let seq = begin_start(&mut rt2);
-        assert!(hold_in(&mut rt2, Some(OCC), true));
+        let seq = begin_start(&mut rt2, PAGE);
+        assert!(stop_on(&mut rt2, Some(OCC), true));
         test_started_in(&mut rt2, TestFrom::PiPage, Method::Climate, false, 1000, Some(seq));
         assert!(rt2.control.test.unwrap().held_back, "on record when the hold was taken (Q115)");
         // No start number (nothing was in flight): not held back.
@@ -4184,77 +4829,33 @@ mod tests {
         use std::sync::Arc;
         let rt = Arc::new(Mutex::new(Runtime::default()));
         let returned = Arc::new(Notify::new());
+        let waits = Arc::new(Mutex::new(NO_SEQ));
         let sent = {
-            let rt = Arc::clone(&rt);
-            move || !lock(&rt).in_flight.is_empty()
+            let (rt, waits) = (Arc::clone(&rt), Arc::clone(&waits));
+            move || in_the_way(&lock(&rt), *lock(&waits))
         };
-        assert!(wait_none_sent(&returned, &sent, Duration::from_secs(1)).await, "nothing being sent");
-        let seq = begin_start(&mut lock(&rt));
+        let off = begin_off(&mut lock(&rt), false);
+        *lock(&waits) = off;
+        assert!(wait_until_clear(&returned, &sent, Duration::from_secs(1)).await, "nothing being sent");
+        end_sending(&mut lock(&rt), off);
+        let seq = begin_start(&mut lock(&rt), PAGE);
+        let off = begin_off(&mut lock(&rt), false);
+        *lock(&waits) = off;
         assert!(sent());
-        assert!(!wait_none_sent(&returned, &sent, Duration::from_secs(5)).await, "still being sent at the limit");
+        assert!(!wait_until_clear(&returned, &sent, Duration::from_secs(5)).await, "still being sent at the limit");
         let back = {
             let (rt, returned) = (Arc::clone(&rt), Arc::clone(&returned));
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                end_start(&mut lock(&rt), seq);
+                end_sending(&mut lock(&rt), seq);
                 returned.notify_waiters();
             })
         };
         let t = tokio::time::Instant::now();
-        assert!(wait_none_sent(&returned, &sent, PAGE_START_WAIT).await);
+        assert!(wait_until_clear(&returned, &sent, PAGE_WAIT).await);
         assert_eq!(t.elapsed().as_secs(), 3, "as soon as it returned");
         back.await.unwrap();
         assert!(!sent());
-    }
-
-    /// v1.3.2, the page's Stop: it waits up to 45 s for a start being sent,
-    /// then goes on (with the hold taken); a start still out after that
-    /// answers 409 with nothing sent, saying "held back" only when it is.
-    #[tokio::test(start_paused = true)]
-    async fn the_page_stop_waits_45_s_for_a_start_then_answers_409() {
-        use std::sync::Arc;
-        let rt = Arc::new(Mutex::new(Runtime::default()));
-        let returned = Arc::new(Notify::new());
-        let sent = {
-            let rt = Arc::clone(&rt);
-            move || !lock(&rt).in_flight.is_empty()
-        };
-        let hold_at = |occ: Option<i32>| {
-            let rt = Arc::clone(&rt);
-            move || hold_in(&mut lock(&rt), occ, true)
-        };
-        // Nothing being sent: no wait, and no hold with nothing on record.
-        assert_eq!(page_stop_waits(hold_at(Some(OCC)), &sent, || async { unreachable!() }).await, Ok(()));
-        assert_eq!(lock(&rt).control.stopped_occurrence, None);
-        // A start that returns after 3 s: the Stop goes on then, held.
-        let seq = begin_start(&mut lock(&rt));
-        let back = {
-            let (rt, returned) = (Arc::clone(&rt), Arc::clone(&returned));
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                after_action(&mut lock(&rt).control, Action::Start(Method::Climate), Outcome::Ok, 1000);
-                end_start(&mut lock(&rt), seq);
-                returned.notify_waiters();
-            })
-        };
-        let t = tokio::time::Instant::now();
-        assert_eq!(page_stop_waits(hold_at(Some(OCC)), &sent, || wait_none_sent(&returned, &sent, PAGE_START_WAIT)).await, Ok(()));
-        assert_eq!(t.elapsed().as_secs(), 3);
-        back.await.unwrap();
-        assert_eq!(lock(&rt).control.stopped_occurrence, Some(OCC));
-        // A start still out after 45 s: 409, held back inside the window...
-        *lock(&rt) = Runtime::default();
-        let seq = begin_start(&mut lock(&rt));
-        let t = tokio::time::Instant::now();
-        let r = page_stop_waits(hold_at(Some(OCC)), &sent, || wait_none_sent(&returned, &sent, PAGE_START_WAIT)).await;
-        assert_eq!((r, t.elapsed().as_secs()), (Err(START_STILL_SENDING), 45));
-        assert!(held_while_sent(&lock(&rt), seq));
-        // ...and not said to be held back outside it (synced clock: no hold).
-        *lock(&rt) = Runtime::default();
-        begin_start(&mut lock(&rt));
-        let r = page_stop_waits(hold_at(None), &sent, || wait_none_sent(&returned, &sent, PAGE_START_WAIT)).await;
-        assert_eq!(r, Err(START_STILL_SENDING_NO_HOLD));
-        assert_eq!(lock(&rt).control.stopped_occurrence, None);
     }
 
     /// Q116 in the pass: the move happens only on a synced reading, and the
@@ -4555,10 +5156,11 @@ mod tests {
             safety_hold_until: Some(1800),
             start_refused: Some((Method::Manual, 1900)),
             once_done: Some(OCC),
-            test: Some(TestRun { since: 1500, ending: true, held_back: false }),
+            test: Some(TestRun { since: 1500, from: TestFrom::PiPage, ending: true, held_back: false }),
             stopped_occurrence: Some(OCC - 1),
             stopped_unsynced: false,
             once_unsynced: false,
+            maybe: [None; 3],
         };
         let saved = save_control(&c, 2000, 1_700_000_000);
         assert_eq!(saved.heating_since, Some(1_700_000_000 - 1000));
@@ -4580,9 +5182,9 @@ mod tests {
         // still leaves it alone). Q111: a test started after the hold
         // (held_back false) still re-sends after a restart; a held-back test
         // stays held back.
-        assert_eq!(r.test, Some(TestRun { since: 1500 + shift, ending: true, held_back: false }));
+        assert_eq!(r.test, Some(TestRun { since: 1500 + shift, from: TestFrom::PiPage, ending: true, held_back: false }));
         assert_eq!(r.stopped_occurrence, Some(OCC - 1));
-        let held = Control { test: Some(TestRun { since: 1500, ending: false, held_back: true }), ..c };
+        let held = Control { test: Some(TestRun { since: 1500, from: TestFrom::PiPage, ending: false, held_back: true }), ..c };
         let back: SavedControl = serde_json::from_str(&serde_json::to_string(&save_control(&held, 2000, 1_700_000_000)).unwrap()).unwrap();
         assert!(back.test_held_back && !back.test_ending);
         assert_eq!(restore_control(&back, 1_000_000, 1_700_000_600).test.map(|t| (t.held_back, t.ending)), Some((true, false)));
@@ -5068,12 +5670,18 @@ mod tests {
 
     #[test]
     fn sentry_mate_unplugged_or_out_of_park_wins_over_the_gate_file() {
+        // `CP_chargeCablePresent` alone saying "not present" is no reading
+        // (it has been wrong on a car that was charging): the gate file
+        // decides, and without one the plug is unknown, so nothing is stopped.
         let mut r = live_readings();
         // The gate file still says plugged in and Park (it lags).
         assert_eq!(car_state(&r, true, Some(GATE_PLUGGED), 1010).plug, Plug::Yes);
         sm(&mut r, "CP_chargeCablePresent", json!({"value": 0, "label": "CABLE_NOT_PRESENT"}), 1011);
         let car = car_state(&r, true, Some(GATE_PLUGGED), 1011);
-        assert_eq!((car.plug, car.plug_source), (Plug::Unplugged, Some(Source::SentryMate)));
+        assert_eq!((car.plug, car.plug_source), (Plug::Yes, Some(Source::Bluetooth)));
+        assert_eq!(car_state(&r, true, None, 1011).plug, Plug::Unknown);
+        let c = heating(Method::Climate, 900, 900);
+        assert_eq!(decide(&Inputs { plug: Plug::Unknown, ..inputs(1011) }, &c), (State::Heating, None));
         // The cable state saying not connected is enough.
         let mut r = live_readings();
         sm(&mut r, "CP_chargeCablePresent", json!({"value": 1}), 1011);
@@ -5086,9 +5694,14 @@ mod tests {
         sm(&mut r, "CP_chargeCableState", json!({"value": 2, "label": "CHARGE_CABLE_CONNECTED"}), 1011);
         let car = car_state(&r, true, None, 1011);
         assert_eq!((car.plug, car.plug_source), (Plug::Yes, Some(Source::SentryMate)));
-        // With the cable state unknown (SNA), the cable-present signal is the fallback.
+        // With the cable state unknown (SNA), the cable-present signal is the
+        // fallback, but only when it says "present".
         sm(&mut r, "CP_chargeCableState", json!({"value": 0, "label": "CHARGE_CABLE_UNKNOWN_SNA"}), 1012);
-        assert_eq!(car_state(&r, true, Some(GATE_PLUGGED), 1012).plug, Plug::Unplugged);
+        assert_eq!(car_state(&r, true, Some(GATE_PLUGGED), 1012).plug, Plug::Yes);
+        assert_eq!(car_state(&r, true, None, 1012).plug, Plug::Unknown);
+        sm(&mut r, "CP_chargeCablePresent", json!({"value": 1}), 1013);
+        let car = car_state(&r, true, None, 1013);
+        assert_eq!((car.plug, car.plug_source), (Plug::Yes, Some(Source::SentryMate)));
         // Out of Park.
         let mut r = live_readings();
         sm(&mut r, "DI_gear", json!({"value": 2}), 1011);
@@ -5201,7 +5814,7 @@ mod tests {
         assert_eq!((body["held"].clone(), body["doneForToday"].clone()), (json!(false), json!(false)));
         // The test's end: 30 min, or the run's 2 h cap when that comes first.
         rt.control.heating = Some(Heating { method: Method::Climate, since: 0, last_sent: 6000 });
-        rt.control.test = Some(TestRun { since: 6000, ending: false, held_back: false });
+        rt.control.test = Some(TestRun { since: 6000, from: TestFrom::PiPage, ending: false, held_back: false });
         assert_eq!(status_body(&settings, &rt, 6000, at(2, 6, 0))["testEndsInSecs"], MAX_HEAT_SECS - 6000);
         rt.control.heating = Some(Heating { method: Method::Climate, since: 6000, last_sent: 6000 });
         assert_eq!(status_body(&settings, &rt, 6000, at(2, 6, 0))["testEndsInSecs"], TEST_SECS);
@@ -5344,7 +5957,7 @@ mod tests {
     /// a busy BLE does not.
     #[test]
     fn a_resend_refused_out_of_park_or_unplugged_sends_the_safety_stop() {
-        let h = Some(Heating { method: Method::Climate, since: 10, last_sent: 10 });
+        let h = &heating(Method::Climate, 10, 10);
         let start = Action::Start(Method::Climate);
         assert_eq!(
             refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), h),
@@ -5355,11 +5968,15 @@ mod tests {
             Some((Action::Stop { method: Method::Climate, why: StopWhy::Unplugged }, State::Unplugged))
         );
         assert!(Action::Stop { method: Method::Climate, why: StopWhy::NotInPark }.is_safety_stop());
-        for why in [NotSentWhy::GearUnknown, NotSentWhy::NoWake, NotSentWhy::Busy] {
+        for why in [NotSentWhy::GearUnknown, NotSentWhy::NoWake, NotSentWhy::Busy, NotSentWhy::Blocked] {
             assert_eq!(refused_resend_stop(start, &Sent::Held(why), h), None);
         }
         // Not heating (a first start), or not a start: nothing to stop.
-        assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), None), None);
+        assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::NotInPark), &Control::default()), None);
+        // "May be heating" with that method counts (item 1).
+        let mut k = Control::default();
+        *k.maybe_mut(Method::Climate) = Some(Maybe { since: 10, tried: 10, test: None });
+        assert_eq!(refused_resend_stop(start, &Sent::Held(NotSentWhy::Unplugged), &k).unwrap().1, State::Unplugged);
         let stop = Action::Stop { method: Method::Climate, why: StopWhy::Window };
         assert_eq!(refused_resend_stop(stop, &Sent::Held(NotSentWhy::NotInPark), h), None);
     }
@@ -5371,5 +5988,684 @@ mod tests {
         let i = Inputs { min_c: Some(10.0), ..inputs(1000) };
         assert_eq!(decide(&i, &c), (State::Waiting, None));
         assert_eq!(decide(&Inputs { min_c: Some(0.0), ..i }, &c), (State::Heating, START));
+    }
+
+    // ---- a start with no usable answer (review item 1), and the races
+
+    const SM_ID: &str = "01JF3Q8V7Y5K2M9N4P6R8T0W2X";
+    const SM_ID2: &str = "01JF3Q8V7Y5K2M9N4P6R8T0W3Y";
+
+    fn ulid(s: &str) -> sentryusb_carlink::encoding::Ulid {
+        sentryusb_carlink::encoding::Ulid::parse(s).unwrap()
+    }
+
+    fn may_heat(method: Method, since: u64, test: Option<TestFrom>) -> Control {
+        let mut c = Control::default();
+        *c.maybe_mut(method) = Some(Maybe { since, tried: since, test });
+        c
+    }
+
+    /// The automation's own retry resolves it; in every other case the runner
+    /// sends the off, and it is never shown as heating.
+    #[test]
+    fn a_start_with_no_answer_is_retried_or_stopped() {
+        let c = may_heat(Method::Climate, 1000, None);
+        let cold = |now| Inputs { min_c: Some(-5.0), ..inputs(now) };
+        let off = |why| stop(Method::Climate, why);
+        // The same start is due: now, or after the short hold of a failure.
+        assert_eq!(decide(&cold(1100), &c), (State::Heating, START));
+        let held = Control { hold_until: Some(1060), ..c };
+        assert_eq!(decide(&cold(1030), &held).1, None);
+        assert_eq!(decide(&cold(1060), &held).1, START);
+        // Everything else sends the off.
+        for (what, i, want) in [
+            ("outside the window", Inputs { in_window: false, occurrence: None, ..cold(1100) }, StopWhy::NoAnswer),
+            ("switched off", Inputs { enabled: false, ..cold(1100) }, StopWhy::NoAnswer),
+            ("not set up", Inputs { configured: false, ..cold(1100) }, StopWhy::NoAnswer),
+            ("another method", Inputs { method: Method::Max, ..cold(1100) }, StopWhy::NoAnswer),
+            ("warm enough", Inputs { min_c: Some(30.0), ..cold(1100) }, StopWhy::NoAnswer),
+            ("unplugged", Inputs { plug: Plug::Unplugged, ..cold(1100) }, StopWhy::Unplugged),
+            ("out of Park", Inputs { out_of_park: true, ..cold(1100) }, StopWhy::NotInPark),
+            ("storage failure", Inputs { starts_blocked: true, ..cold(1100) }, StopWhy::NoAnswer),
+            ("2 h", cold(1000 + MAX_HEAT_SECS), StopWhy::Cap),
+            ("no data for long", Inputs { can_live: false, ..cold(1000 + MAYBE_NO_DATA_SECS) }, StopWhy::NoAnswer),
+        ] {
+            let (state, action) = decide(&i, &c);
+            assert_eq!(action, off(want), "{what}");
+            assert_ne!(state, State::Heating, "{what}");
+        }
+        assert_eq!(decide(&Inputs { can_live: false, ..cold(1100) }, &c), (State::NoData, None), "a short gap waits");
+        // A Stop's hold, a refusal, a cooldown, a done morning, a test's start.
+        for (what, c, i) in [
+            ("held", Control { stopped_occurrence: Some(OCC), ..c }, cold(1100)),
+            ("held, no data", Control { stopped_occurrence: Some(OCC), ..c }, Inputs { can_live: false, ..cold(1100) }),
+            ("refused later", Control { start_refused: Some((Method::Climate, 9000)), ..c }, cold(1100)),
+            ("cooldown", Control { cooldown_until: Some(9000), ..c }, cold(1100)),
+            ("done", Control { once_done: Some(OCC), ..c }, Inputs { mode: Mode::Once, ..cold(1100) }),
+        ] {
+            assert_eq!(decide(&i, &c).1, off(StopWhy::NoAnswer), "{what}");
+        }
+        let test = may_heat(Method::Climate, 1000, PAGE);
+        assert_eq!(decide(&cold(1100), &test).1, off(StopWhy::TestEnd));
+        // A failed off is tried again a minute later; an accepted or refused
+        // one ends it.
+        for (o, left) in [(Outcome::Failed, true), (Outcome::Unknown, true), (Outcome::Refused, false), (Outcome::Ok, false)] {
+            let mut t = test;
+            after_action(&mut t, off(StopWhy::TestEnd).unwrap(), o, 1100);
+            assert_eq!(t.on_record(), left, "{o:?}");
+            if left {
+                assert_eq!(decide(&cold(1159), &t).1, None, "{o:?}");
+                assert_eq!(decide(&cold(1160), &t).1, off(StopWhy::TestEnd), "{o:?}");
+            }
+        }
+        // Heating on record with another method is stopped on its own.
+        let mut two = may_heat(Method::Max, 1000, None);
+        two.heating = heating(Method::Climate, 1000, 1000).heating;
+        assert_eq!(decide(&cold(1100), &two), (State::Heating, stop(Method::Max, StopWhy::NoAnswer)));
+        after_action(&mut two, stop(Method::Max, StopWhy::NoAnswer).unwrap(), Outcome::Ok, 1100);
+        assert_eq!(two, heating(Method::Climate, 1000, 1000));
+    }
+
+    /// Later failures do not end it; an accepted start of the method does, and
+    /// keeps its start time for the 2 h cap. Asleep ends it.
+    #[test]
+    fn what_ends_a_start_with_no_answer() {
+        let start = Action::Start(Method::Climate);
+        for o in [Outcome::Failed, Outcome::Refused, Outcome::Unknown] {
+            let mut c = may_heat(Method::Climate, 1000, None);
+            after_action(&mut c, start, o, 1100);
+            assert!(c.maybe(Method::Climate).is_some() && c.heating.is_none(), "{o:?}");
+        }
+        let mut c = may_heat(Method::Climate, 1000, None);
+        after_action(&mut c, start, Outcome::Ok, 1600);
+        assert_eq!(c, heating(Method::Climate, 1000, 1600));
+        let mut c = may_heat(Method::Climate, 1000, PAGE);
+        ended_asleep(&mut c, 1100);
+        assert!(!c.on_record());
+        // A Stop finds it, with the shared-method rule.
+        let mut rt = Runtime { control: may_heat(Method::Manual, 1000, None), ..Runtime::default() };
+        assert_eq!(plan_test_stop_in(&rt, false), StopPlan::Stop(Method::Manual));
+        assert_eq!(plan_test_stop_in(&rt, true), StopPlan::Shared(Method::Manual));
+        assert!(stop_on(&mut rt, Some(OCC), true), "and takes the hold");
+    }
+
+    /// Item 5 and the marks: the owner and the command id are saved, and an
+    /// older file's test is Sentry Mate's with an unknown id.
+    #[test]
+    fn the_owner_of_a_test_and_a_start_with_no_answer_survive_a_restart() {
+        for from in [TestFrom::PiPage, TestFrom::Sm(ulid(SM_ID)), TestFrom::SmUnknown] {
+            let mut c = heating(Method::Climate, 2000, 2000);
+            c.test = Some(TestRun { since: 2000, from, ending: false, held_back: false });
+            *c.maybe_mut(Method::Max) = Some(Maybe { since: 1900, tried: 1900, test: Some(from) });
+            *c.maybe_mut(Method::Manual) = Some(Maybe { since: 1800, tried: 1900, test: None });
+            let r = restart_at(&c, 2000);
+            assert_eq!(r.test.unwrap().from, from);
+            let k = r.maybe(Method::Max).unwrap();
+            assert_eq!((k.since, k.test), (1900 + RESTART_SHIFT, Some(from)));
+            assert_eq!(r.maybe(Method::Manual).map(|k| (k.since, k.test)), Some((1800 + RESTART_SHIFT, None)));
+        }
+        // A file written by the version before: no owner.
+        let old = r#"{"heatingMethod":"climate","heatingSince":1700000000,"heatingLastSent":1700000000,"testSince":1700000000}"#;
+        let r = restore_control(&serde_json::from_str(old).unwrap(), 1_000_000, 1_700_000_060);
+        assert_eq!(r.test.unwrap().from, TestFrom::SmUnknown);
+        let mut rt = Runtime { control: r, ..Runtime::default() };
+        assert!(!end_sm_tests_in(&mut rt, Some(&[ulid(SM_ID)]), Some(OCC), true), "a cancel names an id");
+        assert!(end_sm_tests_in(&mut rt, None, Some(OCC), true), "cancel all, master off, unpair, the stop flag");
+        assert!(rt.control.test.unwrap().ending);
+        // The page's test is never ended by them, a restored one neither.
+        let mut c = heating(Method::Climate, 2000, 2000);
+        c.test = Some(TestRun { since: 2000, from: TestFrom::PiPage, ending: false, held_back: false });
+        let mut rt = Runtime { control: restart_at(&c, 2000), ..Runtime::default() };
+        assert!(!end_sm_tests_in(&mut rt, None, Some(OCC), true));
+        assert!(!rt.control.test.unwrap().ending);
+    }
+
+    /// Item 2: a cancel (or an off switch) while the test's start is out: the
+    /// test it records is ending and held back, so the next pass stops it. One
+    /// that has not gone out yet does not go out.
+    #[test]
+    fn a_cancel_while_the_test_start_is_out_ends_the_test_it_records() {
+        for ids in [None, Some(vec![ulid(SM_ID)])] {
+            let mut rt = Runtime::default();
+            let seq = begin_start(&mut rt, Some(TestFrom::Sm(ulid(SM_ID))));
+            assert!(start_wanted_in(&mut rt, seq, Method::Climate, 1000).0);
+            assert!(end_sm_tests_in(&mut rt, ids.as_deref(), Some(OCC), true));
+            test_started_in(&mut rt, TestFrom::Sm(ulid(SM_ID)), Method::Climate, false, 1003, Some(seq));
+            let t = rt.control.test.unwrap();
+            assert!(t.ending && t.held_back);
+            assert_eq!(rt.control.stopped_occurrence, Some(OCC), "and the automation does not start at once");
+            assert_eq!(decide(&Inputs { min_c: Some(-5.0), ..inputs(1004) }, &rt.control).1, stop(Method::Climate, StopWhy::TestEnd));
+            // Before the frame: nothing goes out.
+            let mut rt = Runtime::default();
+            let seq = begin_start(&mut rt, Some(TestFrom::Sm(ulid(SM_ID))));
+            assert!(end_sm_tests_in(&mut rt, ids.as_deref(), Some(OCC), true));
+            assert!(!start_wanted_in(&mut rt, seq, Method::Climate, 1000).0);
+            assert!(!rt.control.on_record());
+        }
+        // Another command's id, or the page's own start: not ended.
+        let mut rt = Runtime::default();
+        let other = begin_start(&mut rt, Some(TestFrom::Sm(ulid(SM_ID2))));
+        let page = begin_start(&mut rt, PAGE);
+        assert!(!end_sm_tests_in(&mut rt, Some(&[ulid(SM_ID)]), Some(OCC), true));
+        assert!(end_sm_tests_in(&mut rt, None, Some(OCC), true));
+        assert!(sending(&rt, other).unwrap().ended && !sending(&rt, page).unwrap().ended);
+        // A start with no answer still names the test a cancel can end.
+        let rt = Runtime { control: may_heat(Method::Climate, 1000, Some(TestFrom::Sm(ulid(SM_ID)))), ..Runtime::default() };
+        assert_eq!(sm_test_id_in(&rt), Some(ulid(SM_ID)));
+    }
+
+    /// Item 2: the cancel flag is asked under the lock that decides, before
+    /// anything becomes the new command's test.
+    #[test]
+    fn a_cancelled_start_takes_nothing_over() {
+        let sm = TestFrom::Sm(ulid(SM_ID));
+        let mut held = heating(Method::Climate, 1000, 1000);
+        assert!(take_hold(&mut held, Some(OCC), true));
+        let mut held_test = held;
+        held_test.test = Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: true });
+        for control in [held, held_test, Control::default()] {
+            let mut rt = Runtime { control, ..Runtime::default() };
+            let seq = begin_start(&mut rt, Some(sm));
+            let (plan, saved) = plan_test_start_in(&mut rt, Method::Manual, sm, Some(OCC), 3000, seq, &|| true, || true);
+            assert_eq!((plan, saved.is_none(), rt.control), (TestPlan::Cancelled, true, control));
+            // The same when an off switch marked the start itself.
+            rt.in_flight[0].ended = true;
+            let (plan, _) = plan_test_start_in(&mut rt, Method::Manual, sm, Some(OCC), 3000, seq, NO_CANCEL, || true);
+            assert_eq!((plan, rt.control), (TestPlan::Cancelled, control));
+        }
+    }
+
+    /// Item 4: a held-back test gets no re-send, inside the window and outside.
+    #[test]
+    fn a_held_back_test_is_not_sent_again_outside_the_window_either() {
+        let mut c = heating(Method::Climate, 1000, 1000);
+        // Its 30 min are not over at the first re-send.
+        c.test = Some(TestRun { since: 1300, from: TestFrom::PiPage, ending: false, held_back: true });
+        let now = 1000 + RESEND_SECS;
+        for (in_window, occurrence) in [(true, Some(OCC)), (false, None), (true, Some(OCC + 1))] {
+            let i = Inputs { in_window, occurrence, min_c: Some(-5.0), ..inputs(now) };
+            assert_eq!(decide(&i, &c), (State::Heating, None), "{occurrence:?}");
+            let mut free = c;
+            free.test.as_mut().unwrap().held_back = false;
+            assert_eq!(decide(&i, &free).1, START, "{occurrence:?}");
+        }
+    }
+
+    /// Item 6: an automatic start or re-send is not sent after a Stop, a cancel
+    /// of its test or another run took its place; a stop only for its own run.
+    #[test]
+    fn the_runner_sends_nothing_decided_before_a_change() {
+        let run = heating(Method::Climate, 1000, 1000);
+        let on = |control| Runtime { control, ..Runtime::default() };
+        // Nothing changed.
+        for c in [Control::default(), run] {
+            let mut rt = on(c);
+            let seq = begin_start(&mut rt, None);
+            assert!(start_wanted_in(&mut rt, seq, Method::Climate, 2200).0);
+            assert!(start_wanted_in(&mut rt, seq, Method::Climate, 2201).0, "a second write of the same start");
+        }
+        // A Stop, in the window or out of it (where no hold is taken).
+        for (c, occ) in [(Control::default(), Some(OCC)), (run, Some(OCC)), (Control::default(), None), (run, None)] {
+            let mut rt = on(c);
+            let seq = begin_start(&mut rt, None);
+            let _ = stop_on(&mut rt, occ, true);
+            assert!(!start_wanted_in(&mut rt, seq, Method::Climate, 2200).0);
+            assert!(rt.control.maybe(Method::Climate).is_none());
+        }
+        // The run ended, or is another one (start, method, test).
+        let mut test = run;
+        test.test = Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: false, held_back: false });
+        let mut other = test;
+        other.test.as_mut().unwrap().from = TestFrom::Sm(ulid(SM_ID));
+        for (decided, now) in [
+            (run, Control::default()),
+            (run, heating(Method::Climate, 1500, 1500)),
+            (run, heating(Method::Max, 1000, 1000)),
+            (test, other),
+            (test, run),
+        ] {
+            for off in [false, true] {
+                let mut rt = on(decided);
+                let seq = if off { begin_off(&mut rt, true) } else { begin_start(&mut rt, None) };
+                rt.control = now;
+                assert!(!still_wanted(&rt, seq), "{decided:?} {now:?}");
+            }
+        }
+        let mut rt = on(run);
+        let off = begin_off(&mut rt, true);
+        assert!(still_wanted(&rt, off));
+    }
+
+    /// Items 7 and 8: a start waits for offs taken before it and for the
+    /// runner's; an off for starts before it; never both ways.
+    #[test]
+    fn a_start_and_an_off_never_wait_for_each_other() {
+        let mut rt = Runtime::default();
+        let start = begin_start(&mut rt, PAGE);
+        let stop = begin_off(&mut rt, false);
+        let late = begin_start(&mut rt, PAGE);
+        let plan = |rt: &mut Runtime| plan_test_start_in(rt, Method::Climate, TestFrom::PiPage, None, 1, late, NO_CANCEL, || false).0;
+        assert!(!in_the_way(&rt, start) && in_the_way(&rt, stop) && in_the_way(&rt, late));
+        assert_eq!(plan(&mut rt), TestPlan::Wait);
+        end_sending(&mut rt, start);
+        assert!(!in_the_way(&rt, stop), "only starts from before it");
+        end_sending(&mut rt, stop);
+        assert!(!in_the_way(&rt, late));
+        // The runner's off waits for nothing, so any test start waits for it.
+        let runner = begin_off(&mut rt, true);
+        assert_eq!(plan(&mut rt), TestPlan::Wait);
+        end_sending(&mut rt, runner);
+        assert_eq!(plan(&mut rt), TestPlan::Start(Method::Climate));
+    }
+
+    // ---- through the runner and the page, with a simulated car
+
+    use crate::carlink::heat::{command, set_test_car, TestCar};
+    use crate::carlink::sim::SimCar;
+    use sentryusb_carlink::payload::How;
+    use sentryusb_tesla_ble::carlink::lease::{CarReply, NotSent, SendOutcome, UnknownWhy};
+    use sentryusb_tesla_ble::carlink::read::Sleep;
+
+    fn sim_car() -> &'static TestCar {
+        let env = std::sync::Arc::new(crate::carlink::env::FakeEnv::new(1_790_000_000_000));
+        env.follow_tokio();
+        set_test_car(SimCar::new(env.clone()), env)
+    }
+
+    /// The automation on, with a window around now.
+    fn automation() -> Shared {
+        let minute = local_now().minute;
+        let settings = Settings {
+            enabled: true,
+            method: Method::Climate,
+            mqtt_url: "mqtts://broker.lan".into(),
+            window_start: (minute + 1440 - 120) % 1440,
+            window_end: (minute + 120) % 1440,
+            window_days: 127,
+            ..Settings::default()
+        };
+        let mqtt = watch::channel(settings.mqtt_config()).0;
+        Shared { settings: Mutex::new(settings), wake: Notify::new(), mqtt }
+    }
+
+    fn sent_cmds(t: &TestCar) -> Vec<sentryusb_tesla_ble::carlink::cmd::CarCmd> {
+        t.car.sends().into_iter().filter_map(|e| e.cmd).collect()
+    }
+
+    fn control() -> Control {
+        lock(runtime()).control
+    }
+
+    /// What can come back for a frame, and whether the car may be heating
+    /// after it.
+    fn failures() -> [(&'static str, SendOutcome, bool); 5] {
+        [
+            ("not written", SendOutcome::NotSent(NotSent::Connect("out of range".into())), false),
+            ("not executed", SendOutcome::NotExecuted("busy".into()), false),
+            ("refused", SendOutcome::Replied(CarReply::Refused("no".into())), false),
+            ("written, no answer", SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() }, true),
+            ("waiting for the key card", SendOutcome::WaitingForTap, true),
+        ]
+    }
+
+    /// Whether the mark was on record each time a frame went out.
+    fn mark_seen_at_send(t: &TestCar) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = std::sync::Arc::clone(&seen);
+        *t.car.0.on_send.lock().unwrap() = Some(Box::new(move |_| {
+            s.store(control().maybe(Method::Climate).is_some(), std::sync::atomic::Ordering::SeqCst);
+        }));
+        seen
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_start_with_no_answer_is_stopped_once_it_is_not_wanted() {
+        for (what, o, may) in failures() {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            let seen = mark_seen_at_send(t);
+            t.car.outcomes(vec![o; 4]);
+            tick(&sh).await;
+            let c = control();
+            assert_eq!((c.heating, c.maybe(Method::Climate).is_some(), warmup_heating_on_record()), (None, may, may), "{what}");
+            assert!(!may || seen.load(std::sync::atomic::Ordering::SeqCst), "{what}: marked before the frame");
+            let body = status_body(&lock(&sh.settings), &lock(runtime()), mono_now(), local_now());
+            assert_eq!((body["heating"].clone(), body["maybeHeating"].clone()), (json!(false), if may { json!("climate") } else { json!(null) }), "{what}");
+            assert_ne!(body["state"], "heating", "{what}");
+            assert_ne!(live_warm().state, State::Heating, "{what}");
+            // Switched off: the off goes out only when the car may be heating.
+            t.car.0.outcomes.lock().unwrap().clear();
+            let before = sent_cmds(t).len();
+            lock(&sh.settings).enabled = false;
+            lock(runtime()).control.hold_until = None;
+            tick(&sh).await;
+            let want = if may { vec![command(How::Climate, false)] } else { vec![] };
+            assert_eq!(sent_cmds(t)[before..], want, "{what}");
+            assert!(!control().on_record(), "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_re_send_with_no_answer_keeps_the_run_and_its_start_time() {
+        for (what, o, may) in failures() {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            let since = mono_now() - RESEND_SECS;
+            lock(runtime()).control = heating(Method::Climate, since, since);
+            t.car.outcomes(vec![o; 4]);
+            tick(&sh).await;
+            let c = control();
+            assert_eq!(c.heating, heating(Method::Climate, since, since).heating, "{what}: still on record");
+            assert_eq!(c.maybe(Method::Climate).map(|k| k.since), may.then_some(since), "{what}");
+            // One off ends both.
+            t.car.0.outcomes.lock().unwrap().clear();
+            let before = sent_cmds(t).len();
+            lock(&sh.settings).enabled = false;
+            lock(runtime()).control.hold_until = None;
+            tick(&sh).await;
+            assert_eq!(sent_cmds(t)[before..], [command(How::Climate, false)], "{what}");
+            assert!(!control().on_record(), "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_test_with_no_answer_is_stopped_by_the_runner() {
+        for (what, o, may) in failures() {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            let seen = mark_seen_at_send(t);
+            t.car.outcomes(vec![o; 4]);
+            let (code, body) = page_start(Some(Method::Climate), async { Ok(()) }).await;
+            assert!(!code.is_success(), "{what}");
+            let c = control();
+            assert_eq!((c.heating, c.test, c.maybe(Method::Climate).map(|k| k.test)), (None, None, may.then_some(PAGE)), "{what}");
+            if may {
+                assert!(body.0.to_string().contains(START_NO_ANSWER), "{what}: {}", body.0);
+                assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "{what}");
+            }
+            // The automation is on and due, but a test's start is never retried.
+            t.car.0.outcomes.lock().unwrap().clear();
+            let before = sent_cmds(t).len();
+            tick(&sh).await;
+            assert_eq!(sent_cmds(t)[before..], [command(How::Climate, !may)], "{what}");
+        }
+    }
+
+    /// A page Stop ends a start with no answer itself.
+    #[tokio::test(start_paused = true)]
+    async fn the_page_stop_ends_a_start_with_no_answer() {
+        for refused in [false, true] {
+            let _g = test_runtime().await;
+            let t = sim_car();
+            lock(runtime()).control = may_heat(Method::Climate, mono_now(), None);
+            if refused {
+                t.car.outcomes([SendOutcome::Replied(CarReply::Refused("no".into()))]);
+            }
+            let _ = page_stop(None, async { Ok(()) }).await;
+            assert_eq!(sent_cmds(t), [command(How::Climate, false)]);
+            assert!(!control().on_record());
+        }
+    }
+
+    /// Item 10 in the runner: a re-send that finds the car asleep ends the
+    /// heating on record, sends nothing and does not wake the car.
+    #[tokio::test(start_paused = true)]
+    async fn a_re_send_to_a_sleeping_car_ends_the_heating() {
+        let _g = test_runtime().await;
+        let (t, sh) = (sim_car(), automation());
+        let since = mono_now() - RESEND_SECS;
+        lock(runtime()).control = heating(Method::Climate, since, since);
+        t.car.set(|s| s.sleep = Sleep::Asleep);
+        tick(&sh).await;
+        assert!(sent_cmds(t).is_empty() && !t.car.ops().contains(&"wake"));
+        assert!(!control().on_record());
+        assert!(lock(runtime()).last_error.is_none());
+    }
+
+    /// Item 6 in the runner: a Stop taken while the gate reads: the automatic
+    /// start (or re-send) does not go out, and no error is shown.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_gate_reads_keeps_the_automatic_start_back() {
+        for running in [false, true] {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            let since = mono_now() - RESEND_SECS;
+            if running {
+                lock(runtime()).control = heating(Method::Climate, since, since);
+            }
+            *t.car.0.read_ms.lock().unwrap() = 1000;
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                stop_in_flight().0
+            };
+            let ((), off) = tokio::join!(tick(&sh), stop);
+            assert!(sent_cmds(t).is_empty(), "running {running}");
+            {
+                let rt = lock(runtime());
+                assert_eq!((rt.last_error.clone(), rt.failed_at, rt.control.maybes().count()), (None, None, 0));
+            }
+            drop(off);
+        }
+    }
+
+    /// Items 7 and 8 on the page: "Test now" waits for an off on its way, then
+    /// plans again; one that does not return in time is a 409 in plain words.
+    #[tokio::test(start_paused = true)]
+    async fn the_page_start_waits_for_an_off_on_its_way() {
+        let _g = test_runtime().await;
+        let t = sim_car();
+        lock(runtime()).control = heating(Method::Climate, mono_now(), mono_now());
+        let off = Sending(begin_off(&mut lock(runtime()), true));
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(t.car.events().is_empty(), "nothing read or sent meanwhile");
+            stopped_by_request(Method::Climate);
+            drop(off);
+        };
+        let at = tokio::time::Instant::now();
+        let ((code, _), ()) = tokio::join!(page_start(Some(Method::Climate), async { Ok(()) }), ends);
+        assert_eq!(code, StatusCode::OK);
+        assert!(at.elapsed() >= Duration::from_secs(3) && at.elapsed() < Duration::from_secs(8));
+        assert_eq!(sent_cmds(t), [command(How::Climate, true)], "a new start, not \"already\"");
+        assert!(control().test.is_some());
+
+        let _off = Sending(begin_off(&mut lock(runtime()), true));
+        let at = tokio::time::Instant::now();
+        let (code, body) = page_start(Some(Method::Climate), async { Ok(()) }).await;
+        assert_eq!((code, at.elapsed().as_secs()), (StatusCode::CONFLICT, PAGE_WAIT.as_secs()));
+        assert!(body.0.to_string().contains(STOP_STILL_SENDING));
+        assert_eq!(sent_cmds(t).len(), 1);
+    }
+
+    /// v1.3.2, the page's Stop: it waits up to 45 s for a start being sent,
+    /// then goes on; a start still out after that answers 409, nothing sent.
+    #[tokio::test(start_paused = true)]
+    async fn the_page_stop_waits_45_s_for_a_start_then_answers_409() {
+        let _g = test_runtime().await;
+        let t = sim_car();
+        let start = Sending(begin_start(&mut lock(runtime()), PAGE));
+        let seq = start.seq();
+        let returns = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            test_started(TestFrom::PiPage, Method::Climate, false, Some(seq));
+            drop(start);
+        };
+        let at = tokio::time::Instant::now();
+        let ((code, _), ()) = tokio::join!(page_stop(None, async { Ok(()) }), returns);
+        assert_eq!(code, StatusCode::OK);
+        assert!(at.elapsed() >= Duration::from_secs(3) && at.elapsed() < Duration::from_secs(8));
+        assert_eq!(sent_cmds(t), [command(How::Climate, false)]);
+        assert!(!control().on_record());
+
+        let _start = Sending(begin_start(&mut lock(runtime()), PAGE));
+        let at = tokio::time::Instant::now();
+        let (code, body) = page_stop(None, async { unreachable!("not asked before the start returned") }).await;
+        assert_eq!((code, at.elapsed().as_secs()), (StatusCode::CONFLICT, 45));
+        // "Held back" is only said when a hold was taken.
+        let held = control().stopped_occurrence.is_some() || control().stopped_unsynced;
+        assert!(body.0.to_string().contains(if held { START_STILL_SENDING } else { START_STILL_SENDING_NO_HOLD }));
+        assert_eq!(sent_cmds(t).len(), 1);
+    }
+
+    /// Review: an automatic start is out (nothing on record yet) when "Test
+    /// now" is pressed with another method. The automatic heating goes on
+    /// record first, so the test's frame never goes out and the page is told.
+    #[tokio::test(start_paused = true)]
+    async fn a_test_start_never_takes_the_place_of_heating_recorded_meanwhile() {
+        let _g = test_runtime().await;
+        let (t, sh) = (sim_car(), automation());
+        *t.car.0.read_ms.lock().unwrap() = 1000;
+        let page = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(control().heating.is_none() && t.ble.try_lock().is_err(), "the automatic start is out");
+            page_start(Some(Method::Max), async { Ok(()) }).await
+        };
+        let ((), (code, body)) = tokio::join!(tick(&sh), page);
+        assert_eq!((code, body.0["already"].clone()), (StatusCode::OK, json!(true)));
+        assert_eq!(sent_cmds(t), [command(How::Climate, true)]);
+        let c = control();
+        assert_eq!((c.heating.map(|h| h.method), c.test, c.maybes().count()), (Some(Method::Climate), None, 0));
+    }
+
+    /// Review: should two starts cross all the same, the heating that lost its
+    /// place on record stays as "may be heating", and the runner sends its off.
+    #[tokio::test(start_paused = true)]
+    async fn heating_replaced_on_record_is_still_stopped() {
+        for test in [None, Some(TestRun { since: 1000, from: TestFrom::PiPage, ending: true, held_back: true })] {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            let now = mono_now();
+            let mut c = heating(Method::Climate, now - 5, now - 5);
+            c.test = test;
+            lock(runtime()).control = c;
+            test_started(TestFrom::PiPage, Method::Max, false, None);
+            let c = control();
+            assert_eq!(c.heating.map(|h| h.method), Some(Method::Max));
+            assert_eq!(c.maybe(Method::Climate).map(|k| (k.since, k.test)), Some((now - 5, test.map(|t| t.from))));
+            assert!(c.test.is_some_and(|t| !t.ending && !t.held_back), "the new test is its own run");
+            tick(&sh).await;
+            assert_eq!(sent_cmds(t), [command(How::Climate, false)]);
+            assert_eq!((control().heating.map(|h| h.method), control().maybes().count()), (Some(Method::Max), 0));
+        }
+    }
+
+    /// Review: the page never waits for the runner's off while it holds the
+    /// manual turn, which that off needs.
+    #[tokio::test(start_paused = true)]
+    async fn the_page_start_gives_the_turn_to_an_off_that_began_meanwhile() {
+        let _g = test_runtime().await;
+        let (t, sh) = (sim_car(), automation());
+        lock(&sh.settings).enabled = false;
+        // Battery heat holds the turn; the page queues for it, then the runner
+        // decides the off for a start with no answer.
+        let turn = crate::battery_heat::manual_turn().await;
+        let runner = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            lock(runtime()).control = may_heat(Method::Manual, mono_now(), None);
+            tick(&sh).await;
+            assert_eq!(sent_cmds(t), [command(How::Manual, false)]);
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(turn);
+        };
+        let at = tokio::time::Instant::now();
+        let ((code, _), (), ()) = tokio::join!(page_start(Some(Method::Manual), async { Ok(()) }), runner, release);
+        assert_eq!(code, StatusCode::OK);
+        assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+        assert_eq!(sent_cmds(t), [command(How::Manual, false), command(How::Manual, true)], "then planned again");
+        assert!(control().test.is_some());
+    }
+
+    /// Review: an off for a start with no answer that finds the car asleep ends
+    /// the other heating on record too (E.2).
+    #[tokio::test(start_paused = true)]
+    async fn an_off_that_finds_the_car_asleep_ends_every_heating() {
+        let _g = test_runtime().await;
+        let (t, sh) = (sim_car(), automation());
+        let now = mono_now();
+        {
+            let mut rt = lock(runtime());
+            rt.control = may_heat(Method::Max, now, PAGE);
+            rt.control.heating = heating(Method::Climate, now, now).heating;
+            rt.control.test = Some(TestRun { since: now, from: TestFrom::PiPage, ending: false, held_back: false });
+            rt.heating_since_unix = Some(unix_now());
+        }
+        t.car.set(|s| s.sleep = Sleep::Asleep);
+        tick(&sh).await;
+        assert!(sent_cmds(t).is_empty() && !t.car.ops().contains(&"wake"));
+        assert!(!control().on_record() && control().test.is_none());
+        let rt = lock(runtime());
+        assert_eq!((rt.state, rt.heating_since_unix), (Some(State::Waiting), None));
+    }
+
+    /// Item 3 on the page's own command: its connection closes while the Stop
+    /// waits for a start; the off still goes out once the start returned.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_page_does_not_drop_its_stop() {
+        let _g = test_runtime().await;
+        let t = sim_car();
+        let start = Sending(begin_start(&mut lock(runtime()), PAGE));
+        let seq = start.seq();
+        let body = json!({ "action": "stop" });
+        let page = page_command(&body, async { Ok(()) });
+        assert!(tokio::time::timeout(Duration::from_secs(1), page).await.is_err(), "it waits for the start");
+        test_started(TestFrom::PiPage, Method::Climate, false, Some(seq));
+        drop(start);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(sent_cmds(t), [command(How::Climate, false)]);
+        assert!(!control().on_record());
+    }
+
+    /// Item 3: the server drops a handler when its connection closes; the page
+    /// command goes on to its end.
+    #[tokio::test]
+    async fn a_page_command_outlives_its_connection() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        let (began, plain, kept) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let work = |done: &Arc<AtomicBool>| {
+            let (began, done) = (Arc::clone(&began), Arc::clone(done));
+            move || {
+                let (began, done) = (Arc::clone(&began), Arc::clone(&done));
+                async move {
+                    began.notify_one();
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    done.store(true, Ordering::SeqCst);
+                    page_ok("test", "", false)
+                }
+            }
+        };
+        let (a, b) = (work(&plain), work(&kept));
+        let app = axum::Router::new()
+            .route("/plain", axum::routing::post(a))
+            .route("/kept", axum::routing::post(move || detached(b())));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(l, app).await });
+        for path in ["/plain", "/kept"] {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.write_all(format!("POST {path} HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            began.notified().await;
+            drop(c);
+        }
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!plain.load(Ordering::SeqCst), "a plain handler is dropped with its connection");
+        assert!(kept.load(Ordering::SeqCst), "the page command is not");
+        server.abort();
+    }
+
+    /// Q122: a save tells the page when it ended a hold.
+    #[tokio::test]
+    async fn a_save_that_ends_a_hold_says_so() {
+        let _g = test_runtime().await;
+        assert!(!warmup_switched_on(), "nothing was held");
+        lock(runtime()).control = Control { stopped_unsynced: true, ..Control::default() };
+        let lifted = warmup_switched_on();
+        assert!(lifted);
+        let s = Settings::default();
+        assert_eq!(saved_body(&s, lifted)["holdLifted"], true);
+        assert_eq!(saved_body(&s, false)["holdLifted"], false);
     }
 }

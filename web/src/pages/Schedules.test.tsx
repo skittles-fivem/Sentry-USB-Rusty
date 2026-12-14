@@ -283,6 +283,40 @@ test("a hold taken on an unsynced clock says it lasts until the clock syncs (Q11
   }
 })
 
+test("a save that ends a hold says heating may start now, another one does not (Q122)", async () => {
+  for (const holdLifted of [true, false]) {
+    const page = await mount(call => call.method === "PUT" && call.path.includes("/api/winter-precondition")
+      ? Response.json({ ...WINTER, settings: { ...WINTER.settings, enabled: !WINTER.settings.enabled }, holdLifted })
+      : undefined)
+    try {
+      await winterLoaded(page)
+      const card = [...page.container.querySelectorAll("section")].find(s => (s.textContent ?? "").includes("Winter battery warm-up"))!
+      const toggle = card.querySelector<HTMLElement>('[role="switch"], input[type="checkbox"]')!
+      await act(async () => toggle.click())
+      const save = [...card.querySelectorAll("button")].find(b => b.textContent === "Save")!
+      assert.equal(save.disabled, false)
+      await act(async () => save.click())
+      for (let i = 0; i < 50 && !save.disabled; i++) await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+      assert.equal(/Heating may start now/.test(page.container.textContent ?? ""), holdLifted)
+    } finally {
+      await page.cleanup()
+    }
+  }
+})
+
+test("a start with no answer is shown as maybe heating, not as heating", async () => {
+  const maybe = { ...WINTER, status: { ...WINTER.status, maybeHeating: "climate" } }
+  const page = await mount(call => call.path.includes("/api/winter-precondition") ? Response.json(maybe) : undefined)
+  try {
+    await winterLoaded(page)
+    const text = page.container.textContent ?? ""
+    assert.match(text, /The car did not answer a start, so it may be heating/)
+    assert.doesNotMatch(text, /Heating with/)
+  } finally {
+    await page.cleanup()
+  }
+})
+
 test("warm once status says when it is done for today", async () => {
   const once = {
     settings: { ...WINTER.settings, mode: "once", targetF: 60 },

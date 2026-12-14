@@ -163,6 +163,9 @@ pub(crate) struct Inner {
     /// Run on the car state after each written action send.
     #[allow(clippy::type_complexity)]
     pub on_send: Mutex<Option<Box<dyn Fn(&mut CarState) + Send>>>,
+    /// The next action send is written, then its op breaks: no reply at all
+    /// (`None`, the helper's pipe ended), or this one.
+    pub break_send: Mutex<Option<Option<Reply>>>,
     pub events: Mutex<Vec<Ev>>,
     pub leases: Mutex<u32>,
     pub own: Vec<u8>,
@@ -196,6 +199,7 @@ impl SimCar {
             send_ms: Mutex::new(300),
             outcomes: Mutex::new(VecDeque::new()),
             on_send: Mutex::new(None),
+            break_send: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             leases: Mutex::new(0),
             own: pub65(7),
@@ -209,6 +213,10 @@ impl SimCar {
     }
     pub(crate) fn outcomes(&self, o: impl IntoIterator<Item = SendOutcome>) {
         self.0.outcomes.lock().unwrap().extend(o);
+    }
+    /// Break the op of the next action send ([`Inner::break_send`]).
+    pub(crate) fn break_next_send(&self, reply: Option<Reply>) {
+        *self.0.break_send.lock().unwrap() = Some(reply);
     }
     pub(crate) fn events(&self) -> Vec<Ev> {
         self.0.events.lock().unwrap().clone()
@@ -442,7 +450,15 @@ impl SimLease {
 
 impl Lease for SimLease {
     fn op(&mut self, op: Op) -> BoxFut<'_, Result<OpReply, PortError>> {
-        Box::pin(async move { Ok(self.run(op).await) })
+        Box::pin(async move {
+            let breaks = if matches!(op, Op::Send { .. }) { self.car.0.break_send.lock().unwrap().take() } else { None };
+            let r = self.run(op).await;
+            match breaks {
+                None => Ok(r),
+                Some(Some(reply)) => Ok(OpReply { r: reply, ..r }),
+                Some(None) => Err(PortError::Io("the helper ended".into())),
+            }
+        })
     }
     fn bye(mut self: Box<Self>) -> BoxFut<'static, ()> {
         Box::pin(async move {

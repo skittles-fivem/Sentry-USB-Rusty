@@ -846,16 +846,18 @@ impl Core {
             .filter_map(|v| v.as_str().and_then(|s| encoding::Ulid::parse(s).ok()))
             .collect();
         let stopped: Vec<encoding::Ulid> = self.stoppable().into_iter().filter(|id| all || named.contains(id)).collect();
-        if stopped.is_empty() {
-            return Ok(());
-        }
         let scope = if all { StopScope::All } else { StopScope::Ids(stopped.clone()) };
         self.stop_flags(&scope);
-        out.extend(self.append(env.now_ms(), kill(KillWhat::Cancel, stopped))?);
-        // S.3: a cancel naming an SM test run (or `all`) ends it.
+        // S.3: a cancel naming an SM test run (or `all`) ends it, also when
+        // nothing else is there to stop (a test saved by an older version has
+        // no id to name), and before the log entry, whose write may fail.
         if let Some(w) = self.warm.as_ref() {
             w.end_sm_tests(if all { None } else { Some(&named) });
         }
+        if stopped.is_empty() {
+            return Ok(());
+        }
+        out.extend(self.append(env.now_ms(), kill(KillWhat::Cancel, stopped))?);
         out.push(Out::Stop(scope.clone()));
         self.drop_queued(&scope, env, out)?;
         Ok(())
@@ -1499,6 +1501,11 @@ impl Core {
         for w in &self.watches {
             w.stop.set();
         }
+        // An SM test run ends (S.3), whatever fails below.
+        let ids = self.stoppable();
+        if let Some(w) = self.warm.as_ref() {
+            w.end_sm_tests(None);
+        }
         // Nothing may be published for the old pairing, whatever fails below.
         self.link = None;
         self.conn = None;
@@ -1509,13 +1516,8 @@ impl Core {
         fsutil::fsync_dir(&self.root)?;
         self.link = None;
         self.conn = None;
-        let ids = self.stoppable();
-        // The queue is dropped with nothing published (the id cache is wiped);
-        // an SM test run ends (S.3).
+        // The queue is dropped with nothing published (the id cache is wiped).
         self.sched_queue.clear();
-        if let Some(w) = self.warm.as_ref() {
-            w.end_sm_tests(None);
-        }
         if !ids.is_empty() {
             self.append(env.now_ms(), kill(KillWhat::Unpaired, ids))?;
         }
@@ -1673,11 +1675,12 @@ impl Core {
             // relock watch ends with no send, its entry right after the kill.
             self.stop_flags(&StopScope::All);
             let ids = self.stoppable();
-            out.extend(self.append(env.now_ms(), kill(KillWhat::MasterOff, ids))?);
-            out.extend(self.drop_watches(RelockDropped::MasterOff, env)?);
+            // An SM test run ends (S.3), whatever fails below.
             if let Some(w) = self.warm.as_ref() {
                 w.end_sm_tests(None);
             }
+            out.extend(self.append(env.now_ms(), kill(KillWhat::MasterOff, ids))?);
+            out.extend(self.drop_watches(RelockDropped::MasterOff, env)?);
             self.drop_queued(&StopScope::All, env, &mut out).map_err(UiError::from)?;
             out.push(Out::Stop(StopScope::All));
             out.push(Out::DropWatches);
