@@ -576,15 +576,27 @@ async fn warmup_test_start_is_park_gated_and_refused_when_positively_unplugged()
 /// final says why in plain words.
 #[tokio::test(start_paused = true)]
 async fn a_test_start_whose_mark_cannot_be_saved_is_not_sent() {
-    let mut r = rig();
-    r.svc.fake_warm.st.lock().unwrap().disk_full = true;
-    let id = r.send("warmup-test-start", "{}", 0);
-    r.settle().await;
-    let f = r.fin(id);
-    assert_eq!((f.status, f.code.as_str()), (ResStatus::Failed, "internal"));
-    assert_eq!(f.msg.as_deref(), Some("the Pi could not save its state (storage full or read-only)"));
-    assert!(r.car.sends().is_empty());
-    assert!(r.svc.fake_warm.st.lock().unwrap().maybe.is_none());
+    // Known before the car is contacted (asleep or not, it is left alone), or
+    // only right before the frame.
+    for (asleep, fills_up) in [(false, false), (true, false), (false, true)] {
+        let mut r = rig();
+        if asleep {
+            r.car.set(|s| s.sleep = Sleep::Asleep);
+        }
+        {
+            let mut st = r.svc.fake_warm.st.lock().unwrap();
+            (st.disk_full, st.disk_fills_up) = (!fills_up, fills_up);
+        }
+        let before = r.car.events().len();
+        let id = r.send("warmup-test-start", "{}", 0);
+        r.settle().await;
+        let f = r.fin(id);
+        assert_eq!((f.status, f.code.as_str()), (ResStatus::Failed, "internal"));
+        assert_eq!(f.msg.as_deref(), Some("the Pi could not save its state (storage full or read-only)"));
+        assert!(r.car.sends().is_empty());
+        assert_eq!(r.car.events().len() > before, fills_up, "{:?}", r.car.ops());
+        assert!(r.svc.fake_warm.st.lock().unwrap().maybe.is_none());
+    }
 }
 
 /// A `warmup-test-start` the car accepted makes no read after the send (the

@@ -1337,6 +1337,14 @@ impl Exec<'_> {
     async fn warmup_test(&mut self, start: bool, warm: &dyn WarmupCtl, seq: u64) -> Option<End> {
         // The reads of an earlier round are too old for this one.
         self.last_bcs = None;
+        // No contact with the car for a start that can't be saved. With heating
+        // on record the answer may need no start: looked at below.
+        let unsaved = || (start && !warm.can_save()).then(|| end(ResStatus::Failed, "internal", Some(NOT_SAVED)));
+        if !warm.heating_on_record()
+            && let Some(e) = unsaved()
+        {
+            return Some(e);
+        }
         match self.op(Op::Hello).await {
             Ok(OpReply { t1, r: Reply::Hello { vcsec, infotainment, .. }, .. }) => {
                 self.fx.observed(&Observed::Hello { vcsec, infotainment, at_mono: t1 });
@@ -1358,6 +1366,9 @@ impl Exec<'_> {
                 if !start {
                     // `none_already_if_asleep`: never woken, nothing sent.
                     return Some(end(ResStatus::Done, "already", None));
+                }
+                if let Some(e) = unsaved() {
+                    return Some(e);
                 }
                 let est = sentryusb_tesla_ble::carlink::cmd::EST_MS_INFOTAINMENT;
                 if let Some(e) = self.auto_wake(est).await {
@@ -1381,6 +1392,9 @@ impl Exec<'_> {
             Ok(h) => h,
             Err(e) => return e,
         };
+        if !warm.can_save() {
+            return Some(end(ResStatus::Failed, "internal", Some(NOT_SAVED)));
+        }
         // The plug pre-read: refused only when positively unplugged.
         let disconnected = matches!(
             self.read(ReadWhat::Charge).await,
