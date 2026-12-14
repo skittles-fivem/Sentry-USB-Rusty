@@ -2010,6 +2010,7 @@ fn a_state_that_cannot_open_is_retried_and_can_be_reset_locally() {
         svc.pair(pair_req(&sm_key())).unwrap();
     }
     let head = std::fs::read(root.join("log/cmd.log")).unwrap();
+    std::fs::write(root.join("limits.json"), b"{broken").unwrap();
     std::fs::write(root.join("pairing.json"), b"{broken").unwrap();
     let svc = Service::for_tests(&root, env.clone());
     assert_eq!(svc.view().state, "failed");
@@ -2021,6 +2022,7 @@ fn a_state_that_cannot_open_is_retried_and_can_be_reset_locally() {
     assert!(svc.link_config().is_none());
     // The local reset: unpaired, everything off, the log kept and extended.
     let v = svc.reset().unwrap();
+    assert!(!root.join("limits.json").exists());
     assert_eq!(v.state, "ok");
     assert!(v.paired.is_none() && !v.control_on && v.groups.iter().all(|g| !g.on));
     assert!(svc.link_config().is_none());

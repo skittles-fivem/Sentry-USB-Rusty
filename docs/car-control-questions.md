@@ -1741,10 +1741,13 @@ Entries Q91 to Q98 come from the review of piece 3.
     without one only the car's own rules do.
 - **Saved settings:** up to test.61 the Pi saved 0 to 3 openings per hour, and 3 was the default. 3 is read as "No
   limit". 0, 1 and 2 were set by hand and stay. Everything else in the file stays.
-- **Back to test.61 or older:** with no limit set, or only 0 to 2 openings, the older version reads the file and has its
-  own fixed caps again (3 openings an hour, or the 0 to 2). With any other limit set it refuses the file: car control
-  stays off until the newer version is back, which reads everything as it was. "Reset Sentry Mate control" on the older
-  version also ends it, but that unpairs. It never allows more openings than were allowed here.
+- **Back to test.61 or older:** the older version can always read the saved settings, so battery heating and everything
+  else there goes on. With no limit set, or only 0 to 2 openings, it has its own fixed caps again (3 openings an hour,
+  or the 0 to 2). With any other limit set it shows control as off, because it does not know that limit (that limit and
+  the real switch are in a file of their own, `limits.json`, which it does not read). The owner can turn control on
+  there; then its own fixed caps hold, with at most the openings allowed here, but not the limits it does not know.
+  When the newer version is back, the limits hold again, and control is on again as before if nothing was changed on
+  the older version's page. If something was changed or paired there, the switch stays as it was left there.
 - **For Sentry Mate:** G.3 is its own and still limits what the owner can do from there (8 a minute, 3 risky in 10
   minutes and 6 an hour, `wake`, `honk`/`flash`, S edits, test starts). Its reason "so the Pi's 10 / min are never
   reached" is gone. A set limit can now be lower than G.3, so `rate_limited` from the Pi is a normal answer: "The limit

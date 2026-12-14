@@ -112,6 +112,7 @@ test.60 said to leave battery heating schedules off; test.61 lifts that.
 ## Car control: no limits unless the owner sets one
 After test.61 (owner's decision, 2026-12-14): the Pi's fixed caps on commands are
 gone. Settings > Sentry Mate control has a part "Limits" with three optional ones.
+Going back to test.61 with a limit it does not know: control is off there, heating goes on.
 Rules, flood check and downgrade: Q126 in `docs/car-control-questions.md`. Sentry
 Mate has to write it into I.4 and has its own limits (G.3).
 

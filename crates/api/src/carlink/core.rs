@@ -54,6 +54,7 @@ const RESET_FILES: &[&str] = &[
     sentryusb_carlink::state::STATE,
     sentryusb_carlink::state::PAIRING,
     sentryusb_carlink::state::SETTINGS,
+    sentryusb_carlink::state::LIMITS,
     sentryusb_carlink::state::CARCODES,
     sentryusb_carlink::state::UNPAIR_MARK,
     LINK_FILE,

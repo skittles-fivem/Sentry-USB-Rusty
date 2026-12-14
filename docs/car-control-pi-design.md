@@ -436,7 +436,7 @@ pre-write hook (`None`); a missing `/mutable` makes `StateDir::new` fail and the
 
 | Path (under the root) | Owner | Content |
 |---|---|---|
-| `state.json`, `pairing.json`, `settings.json`, `carcodes.json`, `results/`, `unpair.pending` | piece 1 `Store` | |
+| `state.json`, `pairing.json`, `settings.json`, `limits.json`, `carcodes.json`, `results/`, `unpair.pending` | piece 1 `Store` | |
 | `pi.key` | piece 1 `PiKey` | 32-byte seed, 0600 |
 | `link.json` | piece 2 | `{"v":1,"url","user","pass","pin"}` (pin = 64 lowercase hex SPKI SHA-256 or absent), 0600, written with `fsutil::write_atomic` |
 | `conn.json` | piece 2 | `{"v":1,"last_conn":"<16 chars>"}`: the `conn` of the latest connection whose first status the broker acknowledged, read as `prev_conn` (D.7, I.7, SPEC-Q57) |
@@ -730,7 +730,7 @@ where marked.
   The link goes off first and back on with `Core::link_config()` afterwards, also when a write failed; the
   `unacked/` marks are forgotten (finals signed by the old key are never re-sent).
 - **Reset** (SPEC-Q64): only while the state cannot be opened (otherwise 409, use Unpair); `confirm:true`. Link
-  off, then `core::reset_state` removes `state.json`, `pairing.json`, `settings.json`, `carcodes.json`, the unpair
+  off, then `core::reset_state` removes `state.json`, `pairing.json`, `settings.json`, `limits.json`, `carcodes.json`, the unpair
   marker, `link.json`, `conn.json`, `results/*` and `unacked/*`; `pi.key` and `log/` stay, each renamed aside
   (`*.broken-<ms>`) only if it cannot be read. The state is opened again (unpaired, all off) and the reset is logged
   as `pair {what:"unpaired"}`. The service also tries to open a failed state again by itself every 60 s.
@@ -3304,8 +3304,11 @@ The rules, the flood check and what a downgrade does are in Q126 of `docs/car-co
 - `caps::Limits` (in `Settings`) holds the three limits. `Resolved::never_limited` names the five verbs no limit refuses.
 - `Caps` keeps the newest 1000 stamps of opening verbs and 100 of each other bucket. 100 is the largest limit, so a
   dropped stamp never loosens one. Counters of the removed caps in an older `state.json` are read and dropped.
-- `settings.json` keeps `opening_per_h` (0..=3, 3 for "No limit"). A new key `limits` is there only for what the old
-  form can't say: a risky or per-minute limit, or 3 and more openings. An older version refuses that key.
+- `settings.json` keeps the form of test.61 (`opening_per_h` 0..=3, 3 for "No limit"), as an older version that cannot
+  open the state also blocks every heating start. A risky or per-minute limit, or 3 and more openings, goes into
+  `limits.json` with the real master switch; `settings.json` then says `master_on:false`. The switch in `limits.json`
+  counts only with the very `settings.json` (its key order is one test.61 never writes) and SM key, so a crash between the two writes, or a
+  change by an older version, can only leave control off. "Reset Sentry Mate control" removes both files.
 - `Store::record_accept` writes nothing for a system verb without an `idem` while no per-minute limit is set. `IDEM_HARD`
   bounds the `idem` map. `CmdLog::oldest_n` reads one line.
 - API: the view has `limits: {opening_per_h, risky_per_h, all_per_min}`, a number or `null`. `PUT /api/carlink/settings`
@@ -3315,4 +3318,5 @@ The rules, the flood check and what a downgrade does are in Q126 of `docs/car-co
 
 Tests: `nothing_is_limited_by_default`, `limits_opening_risky_and_all`, `zero_openings_stays_blocked`,
 `a_stop_is_never_rate_limited`, `settings_of_older_versions_are_read`, `limits_round_trip_and_an_older_version_fails_safe`,
+`what_an_older_version_changed_is_not_undone`, `a_crash_between_the_two_files_is_safe`, `limits_file_over_pairing_and_rotation`,
 `a_flood_keeps_the_counters_small`, `a_flood_cannot_grow_the_state_without_bound`, `limits_are_off_until_set_and_checked`.
