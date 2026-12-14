@@ -2059,6 +2059,11 @@ impl Decided {
             maybe: rt.control.maybe,
         }
     }
+
+    /// What is on record for `m`: the heating and the mark, by when they began.
+    fn began(&self, m: Method) -> (Option<u64>, Option<u64>) {
+        (self.heating.filter(|h| h.0 == m).map(|h| h.1), self.maybe[m as usize].map(|k| k.since))
+    }
 }
 
 /// A heating start or off being sent ([`InFlight`]). Dropped when it has
@@ -2188,6 +2193,13 @@ fn still_wanted(rt: &Runtime, seq: u64) -> bool {
     } else {
         (d.stops, d.heating, d.test) == (now.stops, now.heating, now.test) && rt.control.test.is_none_or(|t| !t.ending && !t.held_back)
     }
+}
+
+/// Whether the heating (or the mark) of `m` that the runner's off `seq` was
+/// decided for is still the one on record. It is not when the owner's own Stop
+/// ended it while this off waited for the Bluetooth or read the car.
+fn still_on_record(rt: &Runtime, seq: u64, m: Method) -> bool {
+    sending(rt, seq).and_then(|e| e.decided).is_some_and(|d| d.began(m) == Decided::now(rt).began(m))
 }
 
 /// The last word before a start's frame goes out (`carlink::heat`'s hook, the
@@ -3399,12 +3411,12 @@ async fn tick(shared: &Shared) {
     // reading to say so.
     let mut action = action;
     let mut state = state;
-    let mut _off = None;
+    let mut off = None;
     let refused = {
         let mut rt = lock(runtime());
         let stop = refused_resend_stop(action, &result, &rt.control, mono_now());
         if stop.is_some() {
-            _off = Some(Sending(begin_off(&mut rt, true)));
+            off = Some(Sending(begin_off(&mut rt, true)));
         }
         stop
     };
@@ -3418,6 +3430,16 @@ async fn tick(shared: &Shared) {
     }
     let now = mono_now();
     let mut rt = lock(runtime());
+    // An off that did not go well says nothing about heating that ended
+    // meanwhile: no error, no rest.
+    if let Action::Stop { method, .. } = action
+        && matches!(result, Sent::Retry(_) | Sent::GaveUp(_) | Sent::Done(Err(_)))
+        && !still_on_record(&rt, off.as_ref().map_or(seq, Sending::seq), method)
+    {
+        drop(rt);
+        not_wanted(shared, action);
+        return;
+    }
     let mut gave_up = None;
     let result = match result {
         Sent::Done(r) => r,
@@ -3575,11 +3597,11 @@ fn refused_resend_stop(action: Action, sent: &Sent, c: &Control, now: u64) -> Op
     }
 }
 
-/// A command whose reason is gone ([`still_wanted`]): nothing was sent and
-/// nothing is wrong. The rules look again at once for a stop (the run on record
+/// A command whose reason is gone ([`still_wanted`], [`still_on_record`]):
+/// nothing is wrong and nothing is recorded. The rules look again at once for a stop (the run on record
 /// now may need its own).
 fn not_wanted(shared: &Shared, action: Action) {
-    tracing::info!("[winter-precondition] {} not sent: no longer wanted", action.verb());
+    tracing::info!("[winter-precondition] {}: no longer wanted", action.verb());
     {
         let mut rt = lock(runtime());
         if rt.state == Some(State::Heating) && rt.control.heating.is_none() {
@@ -7416,6 +7438,52 @@ mod tests {
             assert!(!control().on_record() && control().cooldown_until.is_some());
             assert!(lock(runtime()).last_error.as_deref().is_some_and(|e| e.ends_with("Check the car.")));
             assert_eq!(sent_cmds(t).len(), 1);
+        }
+    }
+
+    /// The runner's off at the cap is out when the owner's own Stop, which the
+    /// car accepted, is recorded: whatever then becomes of the runner's off, the
+    /// page shows no error and the warm-up takes no rest. Nor does it end newer
+    /// heating that went on record meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn the_runners_off_records_nothing_once_the_heating_ended() {
+        let failed = failures().into_iter().map(|(what, o, _)| (what, Some(o)));
+        for (what, outcome) in [("gave up", None), ("retry", None)].into_iter().chain(failed) {
+            for (on_record, newer) in [(true, false), (false, false), (true, true)] {
+                let _g = test_runtime().await;
+                let (t, sh) = (sim_car(), automation());
+                let now = mono_now();
+                lock(runtime()).control = ending_test(on_record, now - MAX_HEAT_SECS);
+                if what == "gave up" {
+                    lock(runtime()).control.unread[Method::Climate as usize] = Some((now - GIVE_UP_AFTER_SECS, now - RETRY_SECS));
+                }
+                let stopped = move || {
+                    stopped_by_request(Method::Climate);
+                    if newer {
+                        lock(runtime()).control.heating = heating(Method::Climate, now, now).heating;
+                    }
+                };
+                *t.car.0.read_ms.lock().unwrap() = 1000;
+                if let Some(o) = outcome.clone() {
+                    t.car.outcomes(vec![o; 4]);
+                    *t.car.0.send_ms.lock().unwrap() = 500;
+                } else {
+                    t.car.set(|s| s.drive_fail = 100);
+                }
+                // While the runner reads the gear, or while its off is out.
+                let at = if outcome.is_some() { 2200 } else { 500 };
+                let stop = async {
+                    tokio::time::sleep(Duration::from_millis(at)).await;
+                    stopped();
+                };
+                tokio::join!(tick(&sh), stop);
+                let what = format!("{what}, on record {on_record}, newer {newer}");
+                assert_eq!(t.car.ops().contains(&"send"), outcome.is_some(), "{what}");
+                let rt = lock(runtime());
+                assert_eq!(rt.control.heating.map(|h| h.since), newer.then_some(now), "{what}");
+                assert_eq!((rt.last_error.as_deref(), rt.failed_at, rt.control.cooldown_until), (None, None, None), "{what}");
+                assert_eq!(rt.last_action.as_deref(), Some("climate-off"), "{what}");
+            }
         }
     }
 

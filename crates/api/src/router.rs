@@ -319,6 +319,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/battery-heat/{id}", delete(crate::battery_heat::delete_schedule))
         .route("/api/battery-heat/{id}/run", post(crate::battery_heat::run))
         .route("/api/battery-heat/{id}/stop", post(crate::battery_heat::stop))
+        .route("/api/battery-heat/{id}/seen", post(crate::battery_heat::seen))
         .route("/api/charging/tags", get(crate::charging::list_charge_tags))
         .route(
             "/api/charging/home-sessions",

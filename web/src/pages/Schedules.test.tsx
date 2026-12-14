@@ -488,6 +488,26 @@ test("a heating battery heat schedule offers Stop and says until when", async ()
   }
 })
 
+test("a deleted schedule whose heating may still be on is said until the owner puts it away", async () => {
+  let seen = false
+  const failed = { ...BATTERY, items: [], stopFailed: [{ id: 1700000000, name: "Work", at: 1_800_000_000 }] }
+  const page = await mount(call => {
+    if (!call.path.startsWith("/api/battery-heat")) return undefined
+    seen ||= call.path.endsWith("/seen")
+    return Response.json({ ...failed, stopFailed: seen ? [] : failed.stopFailed, ok: true })
+  })
+  try {
+    await batteryLoaded(page)
+    const said = /“Work” was deleted, but the Pi could not confirm that its heating stopped \(.+\)\. Check the car\./
+    assert.match(page.container.textContent ?? "", said)
+    await act(async () => page.container.querySelector<HTMLButtonElement>('[aria-label="Dismiss the message about Work"]')!.click())
+    assert.ok(page.calls.some(c => c.method === "POST" && c.path === "/api/battery-heat/1700000000/seen"))
+    assert.doesNotMatch(page.container.textContent ?? "", said)
+  } finally {
+    await page.cleanup()
+  }
+})
+
 test("a stopped battery heat run whose stop the car refused offers Run now and Stop", async () => {
   const refused = {
     ...BATTERY,

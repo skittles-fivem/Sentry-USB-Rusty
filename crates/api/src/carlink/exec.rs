@@ -997,7 +997,11 @@ impl Exec<'_> {
                     self.attempts += 1;
                     self.sent = true;
                     // I.6 Undo: never cleared once an earlier try may have run.
-                    self.ran |= matches!(&r, CarReply::Ok) || matches!(&r, CarReply::Already(m) if already_fits(cmd, m));
+                    let took = matches!(&r, CarReply::Ok) || matches!(&r, CarReply::Already(m) if already_fits(cmd, m));
+                    self.ran |= took;
+                    if took && matches!(cmd, CarCmd::BatteryPrecondition { on: false }) {
+                        crate::battery_heat::off_accepted();
+                    }
                     return match r {
                         CarReply::Ok => end(ResStatus::Done, "ok", None),
                         // SPEC-Q67, SPEC-Q95: an "already" reason counts only for the verb it

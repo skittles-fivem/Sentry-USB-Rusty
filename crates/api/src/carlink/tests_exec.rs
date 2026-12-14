@@ -29,6 +29,17 @@ use super::{HostRef, Service, link::Host as _};
 
 // ------------------------------------------------------------------ the executor alone
 
+/// Sentry Mate's "battery heating off" also settles what battery heat still
+/// says about a deleted schedule.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_battery_heating_off_settles_a_deleted_schedule() {
+    let _g = crate::winter_precondition::test_runtime().await;
+    crate::battery_heat::test_deleted_message(true);
+    let t = t();
+    t.run("battery-precondition", r#"{"on":false}"#).await;
+    assert!(!crate::battery_heat::test_deleted_message(false));
+}
+
 struct T {
     env: Arc<FakeEnv>,
     car: SimCar,
