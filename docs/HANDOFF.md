@@ -103,10 +103,15 @@ list off. Now:
   Cloudflare, Google and NIST by name, and two fixed addresses for when names
   cannot be looked up. `setup/pi/nm-timesync.sh` writes it to
   `/run/systemd/timesyncd.conf.d/90-sentryusb-dhcp.conf`, which starts with an
-  empty `NTP=` so its order holds. Files on the disk are only read.
+  empty `NTP=` so its order holds. Files on the disk are only read. That line
+  also hides a file edited later, so the server looks once a minute (and when the
+  page opens) whether they changed, makes the list again (`sentryusb-check`) and
+  restarts timesyncd, also while synced.
 - While unsynced all are asked at once (`sentryusb ask-time-servers`, 2.5 s at
-  most), those that answer go first, then timesyncd is restarted once.
-  Without the program or an answer the list stays in its plain order.
+  most), those that answer go first, then timesyncd is restarted once. A server
+  whose time is more than 5 s from what most others say goes last (one against
+  one: the earlier time is the wrong one). Without the program or an answer the
+  order stays as it was; a new list is in its plain order.
 - While online and unsynced the server does that again after 15, 30 and 60 s,
   then every 3 minutes (`Retry` in `crates/api/src/time_sync.rs`).
 - archiveloop's `set_time` lets timesyncd do it first (about 10 s) and steps the

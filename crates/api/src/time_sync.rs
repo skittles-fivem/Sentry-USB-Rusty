@@ -9,7 +9,9 @@
 //! as `50-local.conf`) stays first. The last one read is
 //! `90-sentryusb-dhcp.conf` under /run, written by setup/pi/nm-timesync.sh: it
 //! holds the whole list (those servers, the main gateway, what the router
-//! offers, internet servers), with the ones that answered in front.
+//! offers, internet servers), with the ones that answered in front. It also
+//! clears what the files before it named, so it is made again when one of those
+//! changes (see [`follow_own_files`]).
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -51,9 +53,16 @@ const RETRY_AFTER: [Duration; 4] =
     [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(180)];
 /// How long asking all servers at once may take.
 const ASK_ALL_FOR: Duration = Duration::from_millis(2500);
-/// Once one has answered, the others get this long.
+/// Once two agree on the time, the others get this long.
 const ASK_OTHERS_FOR: Duration = Duration::from_millis(700);
 const ASK_AT_MOST: usize = 24;
+/// Servers whose clocks differ by more than this (seconds) cannot both be
+/// right. A lost packet can make one look 2.5 s off.
+const SAME_TIME: f64 = 5.0;
+/// The Pi's clock may be behind after a start, but not by years.
+const TOO_FAR_AHEAD: f64 = 5.0 * 365.0 * 86_400.0;
+/// From 1900, where the time of an answer starts, to 1970.
+const NTP_1970: u64 = 2_208_988_800;
 /// One check of the servers serves every page open meanwhile.
 const CHECK_FOR: Duration = Duration::from_secs(30);
 /// A working timesyncd asks again after 34 minutes at most, so a last sync
@@ -117,18 +126,8 @@ fn noted<'a>(text: &'a str, what: &str) -> Vec<&'a str> {
 /// `run`). An empty `NTP=` clears the ones before it. Our runtime file does
 /// that and lists them all again, so there each keeps where it came from.
 fn configured(etc: &Path, run: &Path) -> Vec<Configured> {
-    let mut files = BTreeMap::new();
-    for dir in [run, etc] {
-        for entry in std::fs::read_dir(dir.join("timesyncd.conf.d")).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".conf") {
-                files.insert(name, entry.path());
-            }
-        }
-    }
     let mut servers: Vec<Configured> = Vec::new();
-    let main = (String::new(), etc.join("timesyncd.conf"));
-    for (name, file) in std::iter::once(main).chain(files) {
+    for (name, file) in config_files(etc, run) {
         let Ok(text) = std::fs::read_to_string(&file) else { continue };
         let before = if name == ROUTER_FILE { servers.clone() } else { Vec::new() };
         let (gateway, offered) = (noted(&text, "gateway"), noted(&text, "router"));
@@ -158,6 +157,36 @@ fn configured(etc: &Path, run: &Path) -> Vec<Configured> {
         }
     }
     servers
+}
+
+/// timesyncd's files by name, in the order it reads them.
+fn config_files(etc: &Path, run: &Path) -> Vec<(String, PathBuf)> {
+    let mut files = BTreeMap::new();
+    for dir in [run, etc] {
+        for entry in std::fs::read_dir(dir.join("timesyncd.conf.d")).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".conf") {
+                files.insert(name, entry.path());
+            }
+        }
+    }
+    std::iter::once((String::new(), etc.join("timesyncd.conf"))).chain(files).collect()
+}
+
+type OwnFiles = Vec<(PathBuf, String)>;
+
+/// What the files say that someone or the Time server setting wrote.
+fn own_files(etc: &Path, run: &Path) -> OwnFiles {
+    config_files(etc, run)
+        .into_iter()
+        .filter(|(name, _)| name != ROUTER_FILE)
+        .filter_map(|(_, file)| std::fs::read_to_string(&file).ok().map(|text| (file, text)))
+        .collect()
+}
+
+/// timesyncd has `loaded`: is that another list, or in another order?
+fn list_differs(servers: &[Configured], loaded: &[String]) -> bool {
+    !servers.iter().map(|s| &s.server).eq(loaded)
 }
 
 fn setting_path(etc: &Path) -> PathBuf {
@@ -295,17 +324,29 @@ fn read_ntp_answer(packet: &[u8], nonce: u64) -> Option<Answer> {
     Some(if usable { Answer::Answered } else { Answer::NotSet })
 }
 
+/// The time in an answer, in seconds since 1900.
+fn ntp_time(packet: &[u8]) -> f64 {
+    let word = |at: usize| u32::from_be_bytes([packet[at], packet[at + 1], packet[at + 2], packet[at + 3]]);
+    let sent = word(40);
+    // From 2036 the seconds start over at 0.
+    let era = if sent < 1 << 31 { (1u64 << 32) as f64 } else { 0.0 };
+    era + f64::from(sent) + f64::from(word(44)) / (1u64 << 32) as f64
+}
+
+/// An answer, and what the server's clock said at `start`.
+type Heard = (Answer, Option<f64>);
+
 /// Asks one address twice, a second apart, for at most two and a half seconds.
-async fn ask(addr: SocketAddr) -> Answer {
+async fn ask(addr: SocketAddr, start: Instant) -> Heard {
     let local: SocketAddr = if addr.is_ipv4() { ([0u8; 4], 0).into() } else { ([0u16; 8], 0).into() };
-    let Ok(socket) = UdpSocket::bind(local).await else { return Answer::Silent };
+    let Ok(socket) = UdpSocket::bind(local).await else { return (Answer::Silent, None) };
     if socket.connect(addr).await.is_err() {
-        return Answer::Silent;
+        return (Answer::Silent, None);
     }
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
     for wait_ms in [1000, 1500] {
         if socket.send(&ntp_request(nonce)).await.is_err() {
-            return Answer::Silent;
+            return (Answer::Silent, None);
         }
         let heard = tokio::time::timeout(Duration::from_millis(wait_ms), async {
             let mut buf = [0u8; 256];
@@ -313,10 +354,11 @@ async fn ask(addr: SocketAddr) -> Answer {
                 match socket.recv(&mut buf).await {
                     Ok(n) => {
                         if let Some(answer) = read_ntp_answer(&buf[..n], nonce) {
-                            return answer;
+                            // Not the Pi's own clock: that may be set just now.
+                            return (answer, Some(ntp_time(&buf) - start.elapsed().as_secs_f64()));
                         }
                     }
-                    Err(_) => return Answer::Silent, // refused: no time server there
+                    Err(_) => return (Answer::Silent, None), // refused: no time server there
                 }
             }
         })
@@ -325,22 +367,27 @@ async fn ask(addr: SocketAddr) -> Answer {
             return heard;
         }
     }
-    Answer::Silent
+    (Answer::Silent, None)
 }
 
 async fn ask_server(server: &str, port: u16) -> Answer {
+    ask_for_time(server, port, Instant::now()).await.0
+}
+
+async fn ask_for_time(server: &str, port: u16, start: Instant) -> Heard {
     let found = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((server, port))).await;
     let mut addrs: Vec<SocketAddr> = match found {
         Ok(Ok(addrs)) => addrs.collect(),
         _ => Vec::new(),
     };
     if addrs.is_empty() {
-        return Answer::NameLookup;
+        return (Answer::NameLookup, None);
     }
     addrs.sort_by_key(|addr| addr.is_ipv6());
     addrs.truncate(2);
-    let heard = futures_util::future::join_all(addrs.into_iter().map(ask)).await;
-    overall(&heard).unwrap_or(Answer::Silent)
+    let heard = futures_util::future::join_all(addrs.into_iter().map(|addr| ask(addr, start))).await;
+    let best = overall(&heard.iter().map(|h| h.0).collect::<Vec<_>>()).unwrap_or(Answer::Silent);
+    heard.into_iter().find(|h| h.0 == best).unwrap_or((best, None))
 }
 
 /// One answer is enough. A failed name lookup is only the reason when no
@@ -354,25 +401,59 @@ async fn ask_servers(servers: &[String]) -> Option<Answer> {
     overall(&answers)
 }
 
-/// Asks all of `servers` at once and tells which ones have the time, in the
-/// order given. timesyncd asks one at a time and waits ten seconds for each
-/// silent one; this takes 2.5 s at most, and less once one has answered. For
+/// The time most of `clocks` agree on. With as many for one as for another it
+/// is the later one: a clock that is not set is behind, such as at the day the
+/// router's software was made. But one years after `own`, the Pi's clock, is
+/// nonsense. Says how many agree too; None when there is no clock.
+fn agreed_time(clocks: &[f64], own: f64) -> Option<(usize, f64)> {
+    let likely = |at: f64| at < own + TOO_FAR_AHEAD;
+    clocks
+        .iter()
+        .map(|at| (clocks.iter().filter(|other| (*other - at).abs() <= SAME_TIME).count(), *at))
+        .max_by(|a, b| a.0.cmp(&b.0).then(likely(a.1).cmp(&likely(b.1))).then(a.1.total_cmp(&b.1)))
+}
+
+/// What asking all servers at once found, both in the order given.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Round {
+    /// They have the time.
+    pub answered: Vec<String>,
+    /// They answered too, but their time is not that of the others.
+    pub wrong: Vec<String>,
+}
+
+/// Asks all of `servers` at once and tells which ones have the time.
+/// timesyncd asks one at a time and waits ten seconds for each silent one; this
+/// takes 2.5 s at most, and less once two agree. One alone may be a router
+/// whose own clock is wrong, so the others get all the time then. For
 /// `sentryusb ask-time-servers`, which setup/pi/nm-timesync.sh calls.
-pub async fn answering(servers: &[String], port: u16) -> Vec<String> {
+pub async fn ask_all(servers: &[String], port: u16) -> Round {
     use futures_util::StreamExt;
 
     let servers = &servers[..servers.len().min(ASK_AT_MOST)];
+    let start = Instant::now();
+    let own = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) + NTP_1970 as f64;
     let mut asked: futures_util::stream::FuturesUnordered<_> =
-        servers.iter().enumerate().map(|(n, server)| async move { (n, ask_server(server, port).await) }).collect();
-    let mut answered = vec![false; servers.len()];
+        servers.iter().enumerate().map(|(n, server)| async move { (n, ask_for_time(server, port, start).await) }).collect();
+    let mut clocks = vec![None; servers.len()];
     let mut until = tokio::time::Instant::now() + ASK_ALL_FOR;
-    while let Ok(Some((n, answer))) = tokio::time::timeout_at(until, asked.next()).await {
+    let agreed = |clocks: &[Option<f64>]| agreed_time(&clocks.iter().flatten().copied().collect::<Vec<_>>(), own);
+    while let Ok(Some((n, (answer, clock)))) = tokio::time::timeout_at(until, asked.next()).await {
         if answer == Answer::Answered {
-            answered[n] = true;
-            until = until.min(tokio::time::Instant::now() + ASK_OTHERS_FOR);
+            clocks[n] = clock;
+            if agreed(&clocks).is_some_and(|(servers, _)| servers >= 2) {
+                until = until.min(tokio::time::Instant::now() + ASK_OTHERS_FOR);
+            }
         }
     }
-    servers.iter().zip(answered).filter(|(_, answered)| *answered).map(|(server, _)| server.clone()).collect()
+    let mut round = Round::default();
+    let Some((_, time)) = agreed(&clocks) else { return round };
+    for (server, clock) in servers.iter().zip(clocks) {
+        let Some(clock) = clock else { continue };
+        let list = if (clock - time).abs() <= SAME_TIME { &mut round.answered } else { &mut round.wrong };
+        list.push(server.clone());
+    }
+    round
 }
 
 // ── The running state ───────────────────────────────────────────────────
@@ -408,6 +489,8 @@ struct Check {
 }
 
 static CHECK: tokio::sync::Mutex<Option<Check>> = tokio::sync::Mutex::const_new(None);
+/// The files [`follow_own_files`] saw last.
+static OWN_FILES: tokio::sync::Mutex<Option<OwnFiles>> = tokio::sync::Mutex::const_new(None);
 /// One save at a time.
 static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -472,11 +555,12 @@ impl Retry {
 /// needs a moment from one that stays unsynced. While it is not, asks all time
 /// servers again with growing waits, and restarts a timesyncd that does not
 /// know the servers set by now. While the clock is synced this reads one kernel
-/// value a minute and sends nothing.
+/// value and timesyncd's files once a minute and sends nothing.
 pub fn spawn() {
     tokio::spawn(async {
         let (mut reload, mut retry) = (Reload::default(), Retry::default());
         loop {
+            follow_own_files().await;
             let synced = kernel_clock_synced();
             let online = !synced && crate::update::internet_reachable().await;
             let now = Instant::now();
@@ -511,6 +595,45 @@ async fn reload_if_due(reload: &mut Reload) {
     // Asked again: it may have synced meanwhile.
     if reload.due(Instant::now(), kernel_clock_synced(), &servers, &timesyncd.loaded) {
         tracing::info!("time server: {TIMESYNCD} has an older list of servers, restarting it");
+        restart_timesyncd().await;
+    }
+}
+
+/// Our runtime file is read last and holds the servers of the other files as
+/// they were when it was made. When someone changes one of those, the list is
+/// made again and timesyncd starts over with it, also while the clock is synced
+/// (it stays so, like after a save on the page). Otherwise a changed file would
+/// do nothing until the next connection. Does nothing while a save or another
+/// look is under way.
+async fn follow_own_files() {
+    let Ok(mut seen) = OWN_FILES.try_lock() else { return };
+    let run = Path::new("/run/systemd");
+    let files = own_files(etc(), run);
+    if seen.as_ref() == Some(&files) || !Path::new(DISPATCHER).exists()
+        || !run.join("timesyncd.conf.d").join(ROUTER_FILE).exists()
+    {
+        return;
+    }
+    match active_service().await {
+        // Just restarting, perhaps.
+        None => return,
+        Some(TIMESYNCD) => {}
+        Some(_) => {
+            *seen = Some(files);
+            return;
+        }
+    }
+    let Ok(_saving) = SAVING.try_lock() else { return };
+    let Ok(said) = sentryusb_shell::run_with_timeout(DISPATCHER_FOR, DISPATCHER, &["none", "sentryusb-check"]).await else {
+        return;
+    };
+    let first_look = seen.replace(files).is_none();
+    if first_look && !said.contains("changed") {
+        return;
+    }
+    let Some(timesyncd) = ask_timesyncd().await else { return };
+    if list_differs(&configured(etc(), run), &timesyncd.loaded) {
+        tracing::info!("time server: a file with time servers changed, restarting {TIMESYNCD}");
         restart_timesyncd().await;
     }
 }
@@ -673,6 +796,7 @@ fn etc() -> &'static Path {
 }
 
 async fn status() -> Status {
+    follow_own_files().await;
     let synced = kernel_clock_synced();
     let service = active_service().await;
     let servers = configured(etc(), Path::new("/run/systemd"));
@@ -888,7 +1012,9 @@ mod tests {
     fn file_names_match_the_network_script() {
         let script = include_str!("../../../setup/pi/nm-timesync.sh");
         assert!(script.contains(&format!("$runtime/{ROUTER_FILE}")));
-        assert!(script.contains("sentryusb-rebuild)") && script.contains("sentryusb-retry)"));
+        for call in ["sentryusb-rebuild)", "sentryusb-retry)", "sentryusb-check)", "then echo changed; fi"] {
+            assert!(script.contains(call), "{call}");
+        }
         assert!(script.contains("echo \"restarted $unit\""));
         assert!(script.contains("# gateway=$router\n# router=$("));
         assert!("50-local.conf" < SETTING_FILE && SETTING_FILE < ROUTER_FILE);
@@ -994,7 +1120,8 @@ mod tests {
         let mut reload = Reload::default();
         assert!(!reload.due(at(0), false, &configured(&etc, &run), &[]), "nothing set");
 
-        put(&run.join("timesyncd.conf.d").join(ROUTER_FILE), "[Time]\nNTP=192.0.2.1\nNTP=pool.example\n");
+        let ours = run.join("timesyncd.conf.d").join(ROUTER_FILE);
+        put(&ours, "# own=\n# gateway=\n# router=192.0.2.1\n[Time]\nNTP=\nNTP=192.0.2.1 pool.example\n");
         let servers = configured(&etc, &run);
         assert!(!reload.due(at(60), true, &servers, &[]), "never while synced");
         assert!(reload.due(at(120), false, &servers, &[]));
@@ -1003,9 +1130,41 @@ mod tests {
         // It did not take: not every minute, but again later.
         assert!(!reload.due(at(240), false, &servers, &[]));
         assert!(reload.due(at(720), false, &servers, &[]));
-        // Someone's new file does not wait for that.
+        // Someone's new file does not wait for that, once it is in the list.
         put(&etc.join("timesyncd.conf.d/50-local.conf"), "[Time]\nNTP=192.0.2.5\n");
+        put(&ours, "# own=192.0.2.5\n# gateway=\n# router=192.0.2.1\n[Time]\nNTP=\nNTP=192.0.2.5 192.0.2.1 pool.example\n");
         assert!(reload.due(at(780), false, &configured(&etc, &run), &loaded));
+    }
+
+    /// Our runtime file hides a changed file, so a change has to be noticed,
+    /// and timesyncd has to start over when it has another list.
+    #[test]
+    fn a_changed_file_is_noticed_and_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (etc, run) = (dir.path().join("etc"), dir.path().join("run"));
+        let own = etc.join("timesyncd.conf.d/50-local.conf");
+        let ours = run.join("timesyncd.conf.d").join(ROUTER_FILE);
+        put(&etc.join("timesyncd.conf"), "[Time]\n#NTP=\n");
+        put(&own, "[Time]\nNTP=192.0.2.1\n");
+        put(&ours, "# own=192.0.2.1\n[Time]\nNTP=\nNTP=192.0.2.1 pool.example\n");
+        let before = own_files(&etc, &run);
+        assert_eq!(before.len(), 2);
+        let loaded = ["192.0.2.1".to_owned(), "pool.example".to_owned()];
+        assert!(!list_differs(&configured(&etc, &run), &loaded));
+
+        // Our own file changes with the network; that is none of it.
+        put(&ours, "# own=192.0.2.1\n[Time]\nNTP=\nNTP=pool.example 192.0.2.1\n");
+        assert_eq!(own_files(&etc, &run), before);
+        assert!(list_differs(&configured(&etc, &run), &loaded), "another order");
+
+        put(&own, "[Time]\nNTP=192.0.2.5\n");
+        assert_ne!(own_files(&etc, &run), before, "edited");
+        put(&ours, "# own=192.0.2.5\n[Time]\nNTP=\nNTP=192.0.2.5 pool.example\n");
+        assert!(list_differs(&configured(&etc, &run), &loaded));
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(own_files(&etc, &run).len(), 1, "removed");
+        put(&run.join("timesyncd.conf.d/55-x.conf"), "[Time]\nNTP=192.0.2.6\n");
+        assert_eq!(own_files(&etc, &run).len(), 2, "added");
     }
 
     #[test]
@@ -1125,7 +1284,7 @@ mod tests {
             assert_eq!(more(delay, dispersion, sent), Some(Answer::Answered));
         }
         // No time, 1970 and a server that is unsure by more than 5 s.
-        for (delay, dispersion, sent) in [(0, 0, 0), (0, 0, 2_208_988_800), (0, 6 * second, NTP_2025), (u32::MAX, 0, NTP_2025)] {
+        for (delay, dispersion, sent) in [(0, 0, 0), (0, 0, NTP_1970 as u32), (0, 6 * second, NTP_2025), (u32::MAX, 0, NTP_2025)] {
             assert_eq!(more(delay, dispersion, sent), Some(Answer::NotSet));
         }
         assert_eq!(read_ntp_answer(&[0x24; 47], 7), None);
@@ -1158,8 +1317,33 @@ mod tests {
         assert_eq!(ask_server("no-such-host.invalid", 123).await, Answer::NameLookup);
     }
 
+    #[test]
+    fn the_time_most_servers_agree_on_counts() {
+        let own = 50.0;
+        assert_eq!(agreed_time(&[], own), None);
+        assert_eq!(agreed_time(&[100.0], own), Some((1, 100.0)));
+        assert_eq!(agreed_time(&[900.0, 100.0, 102.0], own), Some((2, 102.0)), "the most, not the latest");
+        assert_eq!(agreed_time(&[100.0, 900.0], own), Some((1, 900.0)), "one against one: an unset clock is behind");
+        let years = own + 2.0 * TOO_FAR_AHEAD;
+        assert_eq!(agreed_time(&[years, 100.0], own), Some((1, 100.0)), "nor is it years ahead");
+        assert_eq!(agreed_time(&[years, years + 1.0, 100.0], own), Some((2, years + 1.0)), "unless the Pi is wrong");
+        // Also over the day in 2036 when the seconds start over.
+        let at = |sent: u32| {
+            let mut packet = [0u8; 48];
+            packet[40..44].copy_from_slice(&sent.to_be_bytes());
+            packet[44] = 0x80;
+            ntp_time(&packet)
+        };
+        assert_eq!(at(NTP_2025), f64::from(NTP_2025) + 0.5);
+        assert_eq!(at(1) - at(u32::MAX), 2.0);
+    }
+
     /// A time server on `ip` that answers after `delay_ms`, or never.
     async fn serve(ip: &str, port: u16, delay_ms: Option<u64>, leap: u8) -> u16 {
+        serve_time(ip, port, delay_ms, leap, NTP_2025 + 40_000_000).await
+    }
+
+    async fn serve_time(ip: &str, port: u16, delay_ms: Option<u64>, leap: u8, time: u32) -> u16 {
         let socket = UdpSocket::bind((ip, port)).await.unwrap();
         let port = socket.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -1170,7 +1354,7 @@ mod tests {
                 let mut answer = [0u8; 48];
                 (answer[0], answer[1]) = (leap << 6 | 0x24, 2);
                 answer[24..32].copy_from_slice(&buf[40..48]);
-                answer[40..44].copy_from_slice(&NTP_2025.to_be_bytes());
+                answer[40..44].copy_from_slice(&time.to_be_bytes());
                 let _ = socket.send_to(&answer, from).await;
             }
         });
@@ -1189,12 +1373,32 @@ mod tests {
 
         let start = Instant::now();
         let all = list(&["127.0.0.1", "no-such-host.invalid", "127.0.0.2", "127.0.0.3", "127.0.0.4"]);
-        assert_eq!(answering(&all, port).await, list(&["127.0.0.2", "127.0.0.4"]), "in the order of the list");
+        assert_eq!(ask_all(&all, port).await.answered, list(&["127.0.0.2", "127.0.0.4"]), "in the order of the list");
         assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
 
         let start = Instant::now();
-        assert!(answering(&list(&["127.0.0.1"; 10]), port).await.is_empty());
+        assert_eq!(ask_all(&list(&["127.0.0.1"; 10]), port).await, Round::default());
         assert!(start.elapsed() < Duration::from_millis(3000), "{:?}", start.elapsed());
-        assert!(answering(&[], port).await.is_empty());
+        assert_eq!(ask_all(&[], port).await, Round::default());
+    }
+
+    /// The gateway is asked without anyone having chosen it, and its clock may
+    /// stand at the day its software was made.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_gateway_with_another_time_is_not_put_first() {
+        let port = serve_time("127.0.1.1", 0, Some(0), 0, NTP_2025 + 15_000_000).await;
+        // Later than the others get once there is a good answer.
+        serve("127.0.1.2", port, Some(900), 0).await;
+        let list = |ips: &[&str]| ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>();
+        let wrong = list(&["127.0.1.1"]);
+        assert_eq!(ask_all(&list(&["127.0.1.1", "127.0.1.2"]), port).await,
+            Round { answered: list(&["127.0.1.2"]), wrong: wrong.clone() });
+        serve("127.0.1.3", port, Some(0), 0).await;
+        serve("127.0.1.4", port, Some(100), 0).await;
+        assert_eq!(ask_all(&list(&["127.0.1.1", "127.0.1.3", "127.0.1.4"]), port).await,
+            Round { answered: list(&["127.0.1.3", "127.0.1.4"]), wrong: wrong.clone() });
+        // The only one there is: nothing speaks against it.
+        assert_eq!(ask_all(&wrong, port).await.answered, wrong);
     }
 }

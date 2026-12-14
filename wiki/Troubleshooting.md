@@ -121,7 +121,7 @@ The Pi has a list of time servers: those you set yourself, then your router, the
 
 If the page says the time server's own clock is not set, set the time on that device or enter another one.
 
-A time server you set yourself in a file under `/etc/systemd/timesyncd.conf.d/` stays first in the list.
+A time server you set yourself in a file under `/etc/systemd/timesyncd.conf.d/` stays first in the list. A change there is used within a minute.
 
 If the Pi keeps its clock with another service (`ntpsec`, `ntp` or `chrony`), the setting is off: set the time server in the file the page names, or allow UDP 123 in the router.
 

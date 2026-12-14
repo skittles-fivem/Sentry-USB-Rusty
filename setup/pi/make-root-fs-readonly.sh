@@ -314,14 +314,17 @@ DISPATCHER
 #    are only read.
 # 2. timesyncd asks one server at a time and waits 10 s for a silent one. So
 #    while the clock is not synced all are asked at once first (Sentry USB's
-#    program, 2.5 s at most), and those that answer go to the front. Without
-#    the program or an answer the plain order stays.
+#    program, 2.5 s at most), and those that answer go to the front; one whose
+#    time is not that of the others goes to the end. Without the program or an
+#    answer the order stays as it is, or is the plain one for a new list.
 # 3. Restarts the time service when a connection comes up and the clock is
 #    not synced yet, so it tries at once. A synced one is never restarted.
 # Runs after 50-write-resolv-conf, so names can be looked up.
 # Sentry USB's own calls: "sentryusb-rebuild" makes the list for what is
 # connected now and restarts nothing; "sentryusb-retry" does 2 and 3 again
-# while timesyncd has not synced the clock, and is quiet when that is no use.
+# while timesyncd has not synced the clock, and is quiet when that is no use;
+# "sentryusb-check" makes the list again, and says "changed", only when the
+# servers set on the Pi are not the ones it was made with.
 umask 022
 iface="${1:-}"
 action="${2:-}"
@@ -330,9 +333,11 @@ conf=${SENTRYUSB_TIMESYNCD_CONF:-/etc/systemd/timesyncd.conf}
 runtime=${SENTRYUSB_TIMESYNCD_RUNTIME:-/run/systemd/timesyncd.conf.d}
 program=${SENTRYUSB_PROGRAM:-/opt/sentryusb/sentryusb}
 # Read after the other files, so its empty NTP= line clears what they named
-# and the list below holds. They are all in it.
+# and the list below holds. They are all in it, and the server looks whether
+# they changed (sentryusb-check).
 dropin=$runtime/90-sentryusb-dhcp.conf
 answered=""
+wrong=""
 
 # Several events, the server and archiveloop may call this at once.
 one_at_a_time() {
@@ -407,51 +412,60 @@ own_servers() {
     END { for (i = 0; i < count; i++) print list[i] }' "${files[@]}" /dev/null
 }
 
-# Asks all servers given at once; sets "answered" to those with the time.
+# Asks all servers given at once; sets "answered" to those with the time, and
+# "wrong" to those whose time is not that of the others.
 ask() {
   local said
   systemctl -q is-active systemd-timesyncd.service 2>/dev/null || return 0
   [ -x "$program" ] || return 0
   said=$(timeout -k 1 4 "$program" ask-time-servers -- "$@" 2>/dev/null)
   answered=$(sed -n 's/^answered //p' <<< "$said")
+  wrong=$(sed -n 's/^wrong //p' <<< "$said")
 }
 
-words() { sed 's/^NTP=//' <<< "$1" | tr -s ' ' '\n' | sort; }
+words() { tr -s ' ' '\n' <<< "$1" | sort; }
 
-# Write the runtime file when it is not right. Succeeds only when it changed.
-# Asks the servers with "ask", or when the clock is not synced.
+# The servers set on the Pi that the runtime file was made with.
+own_before() { sed -n 's/^# own=//p' "$dropin" 2>/dev/null; }
+
+# Write the runtime file when it is not right. Succeeds only when its list
+# changed. Asks the servers with "ask", or when the clock is not synced.
 rebuild() {
-  local router offered fallback have want servers asked=""
+  local own router offered fallback have want servers
+  own=$(own_servers | paste -sd ' ' -)
   router=$(gateway)
   offered=$(cat "$state"/dhcp-* 2>/dev/null | tr -s ' ' '\n')
   fallback=$(timeout 5 timedatectl show-timesync -p FallbackNTPServers --value 2>/dev/null)
   [ -n "$fallback" ] || fallback="0.debian.pool.ntp.org 1.debian.pool.ntp.org 2.debian.pool.ntp.org 3.debian.pool.ntp.org"
   # The addresses are Cloudflare's and NIST's, for when no name works yet.
   mapfile -t servers < <({
-    own_servers
+    tr -s ' ' '\n' <<< "$own"
     echo "$router"
     echo "$offered"
     tr -s ' ' '\n' <<< "$fallback"
     printf '%s\n' time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28
   } | awk 'NF && !seen[$0]++')
-  if [ "${1:-}" = ask ] || unsynced; then
-    asked=yes
-    ask "${servers[@]}"
+  if [ "${1:-}" = ask ] || unsynced; then ask "${servers[@]}"; fi
+  have=$(sed -n 's/^NTP=\(.\)/\1/p' "$dropin" 2>/dev/null)
+  if [ -n "$answered" ]; then
     mapfile -t servers < <(
       { grep -Fx -f <(printf '%s\n' "${servers[@]}") <<< "$answered"
+        printf '%s\n' "${servers[@]}" | grep -vFx -f <(echo "${wrong:- }")
         printf '%s\n' "${servers[@]}"; } | awk 'NF && !seen[$0]++')
+  elif [ "$own" = "$(own_before)" ] && [ "$(words "$have")" = "$(words "${servers[*]}")" ]; then
+    # Nobody was asked or answered: the order from when they did is better.
+    read -ra servers <<< "$have"
   fi
   want="# Managed by Sentry USB: all time servers in the order they are tried, those that answered first.
+# own=$own
 # gateway=$router
 # router=$(paste -sd ' ' - <<< "$offered")
 [Time]
 NTP=
 NTP=${servers[*]}"
-  have=$(cat "$dropin" 2>/dev/null)
-  [ "$have" != "$want" ] || return 1
-  # Nobody was asked: the order from when they were is the better one.
-  [ -n "$asked" ] || [ "$(words "$have")" != "$(words "$want")" ] || return 1
-  mkdir -p "$runtime" && printf '%s\n' "$want" > "$dropin.new" && mv -f "$dropin.new" "$dropin"
+  [ "$(cat "$dropin" 2>/dev/null)" != "$want" ] || return 1
+  mkdir -p "$runtime" && printf '%s\n' "$want" > "$dropin.new" && mv -f "$dropin.new" "$dropin" || return 1
+  [ "$have" != "${servers[*]}" ]
 }
 
 # Restart the time service in use, only when the clock is surely not synced.
@@ -506,6 +520,11 @@ case "$action" in
     one_at_a_time
     unsynced || exit 0
     if rebuild ask || [ -n "$answered" ]; then nudge; fi
+    ;;
+  sentryusb-check)
+    [ -e "$dropin" ] || exit 0
+    one_at_a_time
+    if [ "$(own_servers | paste -sd ' ' -)" != "$(own_before)" ] && rebuild ask; then echo changed; fi
     ;;
 esac
 exit 0

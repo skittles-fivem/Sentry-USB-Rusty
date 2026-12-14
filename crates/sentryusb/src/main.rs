@@ -65,7 +65,8 @@ enum Command {
     /// card, hung services). Runs as sentryusb-stuck-guard.service.
     StuckGuard,
     /// Ask time servers all at once, for 2.5 s at most, and print those that
-    /// have the time as "answered SERVER", in the order given. Called by
+    /// have the time as "answered SERVER", in the order given, then those that
+    /// have another time than the others as "wrong SERVER". Called by
     /// setup/pi/nm-timesync.sh.
     AskTimeServers {
         #[arg(required = true)]
@@ -698,8 +699,11 @@ async fn run_subcommand(cmd: Command) -> i32 {
         Command::StatusLedRestore => { sentryusb_status_led::restore(); 0 }
         Command::StuckGuard => stuck_guard::run(),
         Command::AskTimeServers { servers } => {
-            for server in sentryusb_api::time_sync::answering(&servers, 123).await {
-                println!("answered {server}");
+            let round = sentryusb_api::time_sync::ask_all(&servers, 123).await;
+            for (what, servers) in [("answered", round.answered), ("wrong", round.wrong)] {
+                for server in servers {
+                    println!("{what} {server}");
+                }
             }
             0
         }

@@ -44,7 +44,8 @@ cat > "$bin/ip" <<STUB
 [ "\$*" = "-4 route show default" ] || exit 1
 cat "$scratch/routes"
 STUB
-# Sentry USB's program: answers for the servers named in the file "answers",
+# Sentry USB's program: answers for the servers named in the file "answers"
+# (those in "wrong" have another time than the others),
 # and syncs the clock like another caller would when "sync-meanwhile" is there.
 cat > "$bin/program" <<STUB
 #!/bin/sh
@@ -53,6 +54,7 @@ shift 2
 echo "asked \$*" >> "$calls"
 echo "INFO some log line"
 for server; do grep -qxF -- "\$server" "$scratch/answers" && echo "answered \$server"; done
+for server; do grep -qxF -- "\$server" "$scratch/wrong" && echo "wrong \$server"; done
 [ ! -e "$scratch/sync-meanwhile" ] || echo yes > "$scratch/synced"
 [ ! -e "$scratch/hang" ] || exec sleep 60
 exit 0
@@ -69,7 +71,7 @@ export SENTRYUSB_TIMESYNCD_RUNTIME=$scratch/run
 mkdir -p "$scratch/etc/timesyncd.conf.d"
 printf '[Time]\n#NTP=\n#FallbackNTP=pool-a.example\n' > "$SENTRYUSB_TIMESYNCD_CONF"
 export SENTRYUSB_PROGRAM=$bin/program
-: > "$scratch/routes"; : > "$scratch/answers"
+: > "$scratch/routes"; : > "$scratch/answers"; : > "$scratch/wrong"
 dropin=$scratch/run/90-sentryusb-dhcp.conf
 internet="pool-a.example pool-b.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28"
 # The runtime file holds exactly these servers, after the line that clears
@@ -177,12 +179,26 @@ hook none sentryusb-retry
 hook wlan0 up
 if grep -q asked "$calls"; then fail "asked for another time service"; fi
 echo systemd-timesyncd > "$scratch/active"
-# Nobody answers: the plain order, and a retry does not restart for nothing.
-: > "$scratch/answers"
+# The gateway has another time than the others: it goes to the very end.
+echo no > "$scratch/synced"
+printf '%s\n' 129.6.15.28 pool-b.example > "$scratch/answers"; echo 192.0.2.1 > "$scratch/wrong"
+hook none sentryusb-retry
+sorted="pool-b.example 129.6.15.28 pool-a.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 192.0.2.1"
+holds "$sorted" "a gateway with a wrong clock is last"
+# A round without any answer keeps the good order and restarts nothing.
+: > "$scratch/answers"; : > "$scratch/wrong"
+hook none sentryusb-retry
+holds "$sorted" "a lost round threw the order away"
+[ "$(restarts)" = 0 ] || fail "restarted although nobody answers"
+# A connection that comes up then nudges, with that order.
+hook wlan0 up
+holds "$sorted" "up without an answer"
+[ "$(restarts)" = 1 ] || fail "up nudges"
+# Nobody answers and there is no list yet: the plain order.
+rm "$dropin"
 hook none sentryusb-retry
 holds "192.0.2.1 $internet" "plain order"
-hook none sentryusb-retry
-[ "$(restarts)" = 0 ] || fail "restarted although nobody answers"
+[ "$(restarts)" = 1 ] || fail "a new list is loaded"
 # The program hangs, is an old one or is missing: the plain order too, soon.
 touch "$scratch/hang"; before=$SECONDS
 hook wlan0 up
@@ -196,9 +212,33 @@ for SENTRYUSB_PROGRAM in "$scratch/missing" "$bin/mount"; do
   [ "$(restarts)" = 1 ] || fail "nudged without the program"
 done
 SENTRYUSB_PROGRAM=$bin/program
-rm "$scratch/etc/timesyncd.conf.d/50-local.conf"; : > "$scratch/routes"
-# It is read after 50-local.conf, so a file added later is tried first too.
+# The runtime file is read last, so it hides a file edited later. The server
+# looks for that: the list is made again, also while the clock is synced.
 [[ "$(basename "$dropin")" > 60-sentryusb-time-server.conf ]]
+echo yes > "$scratch/synced"
+[ -z "$(hook none sentryusb-check)" ] && [ ! -s "$calls" ] || fail "nothing was edited"
+printf '[Time]\nNTP=192.0.2.5\n' > "$scratch/etc/timesyncd.conf.d/50-local.conf"
+echo pool-b.example > "$scratch/answers"
+[ "$(hook none sentryusb-check)" = changed ] || fail "an edited file"
+holds "pool-b.example 192.0.2.5 192.0.2.1 pool-a.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28" "the edited server is in, those that answer first"
+[ "$(restarts)" = 0 ] || fail "the server restarts it, not the check"
+[ -z "$(hook none sentryusb-check)" ] || fail "only once"
+: > "$scratch/answers"
+printf '[Time]\nNTP=192.0.2.6 192.0.2.5\n' > "$scratch/etc/timesyncd.conf.d/50-local.conf"
+hook none sentryusb-check > /dev/null
+holds "192.0.2.6 192.0.2.5 192.0.2.1 $internet" "nobody answers: the edited order"
+printf '[Time]\nNTP=192.0.2.5 192.0.2.6\n' > "$scratch/etc/timesyncd.conf.d/50-local.conf"
+[ "$(hook none sentryusb-check)" = changed ] || fail "only the order was edited"
+holds "192.0.2.5 192.0.2.6 192.0.2.1 $internet" "the new order"
+rm "$scratch/etc/timesyncd.conf.d/50-local.conf"
+hook none sentryusb-check > /dev/null
+holds "192.0.2.1 $internet" "a removed file"
+# Without our file the others count as they are.
+mv "$dropin" "$scratch/kept"
+[ -z "$(hook none sentryusb-check)" ] && [ ! -e "$dropin" ] || fail "check without our file"
+mv "$scratch/kept" "$dropin"
+echo no > "$scratch/synced"
+: > "$scratch/routes"
 
 # 6. Sentry USB's own call reads what is connected now, and restarts nothing.
 printf 'GENERAL.DEVICE:wlan0\nDHCP4.OPTION[1]:requested_ntp_servers = 1\nDHCP4.OPTION[2]:ntp_servers = 192.0.2.44\n\nGENERAL.DEVICE:lo\n' > "$scratch/nmcli"
