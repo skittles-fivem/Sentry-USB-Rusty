@@ -7,11 +7,12 @@ and the facts gathered from the owner's Pi.
 
 | Ref | Commit | What it is |
 |---|---|---|
-| `claude/inspiring-thompson-g3pghe` (main dev branch) | this commit | Everything (= test.60). Car control is merged in and stays in every build from now on (owner's request). |
+| `claude/inspiring-thompson-g3pghe` (main dev branch) | this commit | Everything (= test.61 and a CI fix). Car control is merged in and stays in every build from now on (owner's request). |
 | `main` | same | Same as the main dev branch. |
 | `claude/car-control-pi` | same | Same as `main`. Sentry Mate reviews car control here. |
 | Release `v3.28.10-test.59` | `80b1f41` | Before test.60. On the owner's Pi 4. |
-| Release `v3.28.10-test.60` | this commit or the next | Boot-speed pass 2, stability, car control review and car state. |
+| Release `v3.28.10-test.60` | `bcaef67` | Boot-speed pass 2, stability, car control review and car state. |
+| Release `v3.28.10-test.61` | `7931aba` | All fixes of Sentry Mate's five review rounds, contract v1.3.4. Not run on a real Pi yet. |
 
 Official upstream: `https://github.com/Sentry-Six/Sentry-USB-Rusty.git` main (read
 only, `git fetch <url> main`). Nothing new upstream as of this date.
@@ -63,7 +64,7 @@ After the update and its restart:
 - The Bluetooth bundle download is not cleaned of addresses; the diagnostics
   report is.
 
-## After test.60 (not released yet)
+## Done for test.61
 
 Fixes for Sentry Mate's review of `bcaef67`: 15 of its 16 points, mainly
 battery heat never ending without an off (2 h + 30 min bound, full disk, clock
@@ -87,8 +88,7 @@ Review of `1d84071a`, findings 3 to 5: battery heat's "check the car" now outliv
 
 Review of `de6e5bc0`, all points: running install-pi.sh again gives a given-up version its startup steps back, a manual install always runs them (the old "done" marker goes), the staging folders of failed automatic installs are removed, and the Schedules page says when the Pi is still trying to stop the heating of a deleted schedule (`stopping` in `GET /api/battery-heat`).
 
-Release notes of test.60 tell people to leave battery heating schedules off until
-the next version.
+test.60 said to leave battery heating schedules off; test.61 lifts that.
 
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network
