@@ -1156,8 +1156,9 @@ impl Service {
         // change's own, never that of a newer change the page has not seen.
         let (outs, v) = self.ui(|c, e| {
             c.check_settings_rev(&req)?;
+            let was = c.settings_rev();
             let outs = c.set_settings(&req, e)?;
-            Ok((outs, c.view(e)))
+            Ok((outs, View { settings_rev_was: Some(was), ..c.view(e) }))
         })?;
         self.changed(outs);
         Ok(self.with_connection(v))
@@ -1281,6 +1282,7 @@ fn failed_view(error: &str, env: &dyn Env, root: &Path) -> View {
         busy: None,
         relock_watches: 0,
         settings_rev: None,
+        settings_rev_was: None,
     }
 }
 

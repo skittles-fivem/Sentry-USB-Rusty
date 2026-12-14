@@ -73,6 +73,10 @@ pub(crate) struct View {
     /// The revision of `control_on`, `groups`, `limits` and `relock_s`, sent
     /// back with a change of them. None while the service is stopped.
     pub settings_rev: Option<String>,
+    /// Only in the answer to a settings change: the revision it was made on
+    /// top of. The page can then tell its own changes from another page's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_rev_was: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

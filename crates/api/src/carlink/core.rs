@@ -1433,6 +1433,7 @@ impl Core {
             busy: self.running.as_ref().map(|r| BusyView { id: r.id.as_str().to_string(), verb: r.verb.clone() }),
             relock_watches: self.watches.len() as u32,
             settings_rev: Some(self.settings_rev()),
+            settings_rev_was: None,
         }
     }
 

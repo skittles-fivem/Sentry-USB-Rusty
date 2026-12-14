@@ -75,6 +75,8 @@ export interface View {
   relock_watches: number
   /** The revision of the switches, limits and relock seconds; a change of them names the one it was made on. Null: an older Pi. */
   settings_rev: string | null
+  /** Only in the answer to such a change: the revision it was made on top of. */
+  settings_rev_was: string | null
   /** The car command running now. */
   busy: { id: string; verb: string } | null
 }
@@ -265,6 +267,7 @@ export function parseView(value: unknown): View {
     busy,
     relock_watches: v.relock_watches === undefined ? 0 : num(v.relock_watches),
     settings_rev: strOrNull(v.settings_rev),
+    settings_rev_was: strOrNull(v.settings_rev_was),
   }
 }
 

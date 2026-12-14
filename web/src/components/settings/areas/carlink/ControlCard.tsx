@@ -40,7 +40,7 @@ export function ControlCard({ view, onChange }: { view: View; onChange: Change }
     const show = (text: string | null) => pressEnd().then(() => setText(text))
     void show(null)
     const groups = Object.values(body.groups ?? {})
-    const kind = body.master_on === false ? "off" : body.master_on || groups.includes(true) ? "on" : "settings"
+    const kind = body.master_on === false ? "off" : body.master_on || groups.includes(true) ? "on" : undefined
     // The Pi takes an "off" whatever the page last saw, and an older Pi knows no revision.
     const onlyOff = kind === "off" || groups.includes(false)
     try {

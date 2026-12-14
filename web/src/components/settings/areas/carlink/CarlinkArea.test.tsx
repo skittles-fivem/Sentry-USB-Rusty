@@ -790,9 +790,11 @@ function slowPi(first: Record<string, unknown>) {
     return new Promise((resolve) => held.push(() => {
       if (pi.refuse) return resolve({ status: 400, body: { error: "The Pi said no", code: "bad_request" } })
       if (isStale(url, body)) return resolve({ status: 409, body: { error: STALE, code: "stale" } })
+      const was = pi.view.settings_rev
       pi.view = apply(url, body)
-      if (url.endsWith("/settings")) move()
-      resolve({ body: pi.view })
+      if (!url.endsWith("/settings")) return resolve({ body: pi.view })
+      move()
+      resolve({ body: { ...pi.view, settings_rev_was: was } })
     }))
   }
   const answer = async (dom: Dom, onTheirWay = 1, which = 0) => {
@@ -1164,6 +1166,94 @@ test("an on that waits never takes the revision of an off the owner pressed on a
     })
   } finally {
     globalThis.setInterval = realSetInterval
+  }
+})
+
+test("an off from before another page's off does not let the on behind it through", async () => {
+  const first = pairedView({ control_on: true })
+  // Master off, then on.
+  const master = slowPi(first)
+  await render(master.routes, async (dom) => {
+    await dom.click(dom.input(MASTER))
+    await dom.click(dom.input(MASTER))
+    master.other({ control_on: false })
+    await master.answer(dom)
+    await master.answer(dom)
+    assert.equal(master.pi.view.control_on, false, "the newest press anywhere was off")
+    assert.equal(dom.input(MASTER).checked, false)
+    assert.match(dom.text(), /The settings changed in the meantime/)
+    // Pressed on what the page shows now, it counts.
+    await dom.click(dom.input(MASTER))
+    await master.answer(dom)
+    assert.equal(master.pi.view.control_on, true)
+  })
+  // A group off, then master on.
+  const group = slowPi(pairedView({ groups: (first.groups as { name: string }[]).map((g) => ({ ...g, on: g.name === "access" })) }))
+  await render(group.routes, async (dom) => {
+    await dom.click(dom.input("Access"))
+    await dom.click(dom.input(MASTER))
+    group.other({ control_on: false })
+    await group.answer(dom)
+    await group.answer(dom)
+    assert.equal(group.pi.view.control_on, false)
+    assert.deepEqual((group.pi.view.groups as { on: boolean }[]).filter((g) => g.on), [], "the off itself was taken")
+    assert.match(dom.text(), /The settings changed in the meantime/)
+  })
+})
+
+test("a limit that waits behind an off never goes over a newer one set after the return", async () => {
+  const first = pairedView({ control_on: true, limits: OPEN_LIMITS })
+  const { pi, routes, answer } = slowPi({ ...first, groups: (first.groups as { name: string }[]).map((g) => ({ ...g, on: g.name === "access" })) })
+  const box = "All commands per minute, limit"
+  const type = async (dom: Dom, text: string) => {
+    await dom.type(box, text)
+    await act(async () => dom.input(box).blur())
+    await dom.settle()
+  }
+  await render(routes, async (dom) => {
+    await dom.click(dom.input("Access"))
+    await type(dom, "50")
+    await dom.click(dom.button("Leave"))
+    await dom.click(dom.button("Come back"))
+    await type(dom, "2")
+    await answer(dom, 2, 1)
+    await answer(dom)
+    await answer(dom)
+    assert.equal((pi.view.limits as { all_per_min: number }).all_per_min, 2)
+  }, AreaWithExit)
+})
+
+test("quick changes around an off all count, in whatever order the answers come", async () => {
+  // `late` answers reach the page only when let go, after the Pi made the change.
+  for (const second of ["limit", "on"]) {
+    const { pi, routes, answer } = slowPi(pairedView({ control_on: true, limits: OPEN_LIMITS }))
+    let letGo: (() => void) | null = null
+    await render((method, url, body) => {
+      const reply = routes(method, url, body)
+      if ((body as { relock_s?: number } | undefined)?.relock_s === undefined) return reply
+      return Promise.resolve(reply).then((got) => new Promise<Answer>((resolve) => { letGo = () => resolve(got) }))
+    }, async (dom) => {
+      await dom.type("Relock seconds", "90")
+      if (second === "limit") {
+        await dom.press("Relock seconds", dom.input("All commands per minute, limit"))
+        await dom.type("All commands per minute, limit", "5")
+        await dom.press("All commands per minute, limit", dom.input(MASTER))
+      } else await dom.press("Relock seconds", dom.input(MASTER))
+      await dom.click(dom.input(MASTER))
+      // The Pi takes the relock seconds, then the off; the off's answer comes first.
+      await answer(dom, 2)
+      await answer(dom)
+      assert.equal(pi.view.control_on, false)
+      await act(async () => letGo!())
+      await dom.settle()
+      if (second === "limit") await answer(dom)
+      await answer(dom)
+      assert.doesNotMatch(dom.text(), /The settings changed/)
+      assert.deepEqual([pi.view.control_on, pi.view.relock_s], [true, 90], second)
+      assert.equal((pi.view.limits as { all_per_min: number }).all_per_min, second === "limit" ? 5 : 9)
+      assert.equal(dom.input(MASTER).checked, true)
+      assert.equal(dom.input("Relock seconds").value, "90")
+    })
   }
 })
 

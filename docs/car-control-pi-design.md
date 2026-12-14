@@ -838,15 +838,20 @@ switch, the groups, the limits and `relock_s`. It is null while the state is `fa
   from a new random value and no value an old page still holds can come back. Nothing is written, so a file that is
   restored, deleted or older cannot repeat one either.
 - **The answer** of a settings change is made under the lock that made the change, so it carries the change's own revision
-  and never that of a newer "off" from another page.
+  and never that of a newer "off" from another page. It also carries `settings_rev_was`, the revision the change was made on
+  top of (only this answer has it). An "off" is taken on any revision, so without it a page could not see that another page
+  changed something in between, and would send an "on" from before that with the new revision.
 
-The page (`useChanges.ts`) sends its changes one after the other, each with the revision of the settings answer before it, or
-of the state shown at the press. A read is not used while a change waits. Master off goes out at once and takes back every
+The page (`useChanges.ts`) sends its changes one after the other, each with the revision of the state shown at the press,
+moved on over the page's own changes only: from `settings_rev_was` to `settings_rev` of each answer, in whatever order the
+answers come. With another page's change in between the steps do not join, so the change gets the 409. A read is not used
+while a change waits. Master off goes out at once and takes back every
 "on" from before it; leaving the area takes back an "on" that was not sent. An "off" is sent a second time only when the
 first got no answer at all and nothing was switched since. After a failed change the page reads the state again; it never
 sends an "on" again by itself. To an older Pi, whose view has no `settings_rev`, it sends none.
 
 Tests: `an_on_that_comes_after_a_newer_off_is_refused`, `with_two_tabs_only_an_off_passes_on_old_settings`,
+`the_answer_to_a_change_names_the_revision_it_was_made_on_top_of`,
 `a_page_without_a_revision_can_only_turn_things_off`, `unpair_and_a_new_pairing_make_an_on_stale`,
 `a_restart_makes_every_old_page_stale_and_never_repeats_a_revision`, `an_answer_never_carries_the_revision_of_a_newer_off`,
 `a_change_that_fails_half_way_moves_the_revision_and_a_refused_one_does_not`, `a_reopened_or_reset_state_has_a_new_revision`,

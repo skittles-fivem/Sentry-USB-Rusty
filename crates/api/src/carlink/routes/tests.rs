@@ -605,6 +605,25 @@ async fn with_two_tabs_only_an_off_passes_on_old_settings() {
     assert!(v["groups"].as_array().unwrap().iter().all(|g| g["on"] == false));
 }
 
+/// An "off" is taken on any revision, so its answer says which one it came on
+/// top of: a page must not use the new one for an "on" from before another
+/// page's change.
+#[tokio::test]
+async fn the_answer_to_a_change_names_the_revision_it_was_made_on_top_of() {
+    let pi = paired_pi();
+    let (_, phone) = pi.send(call("GET", "/api/carlink")).await;
+    assert!(phone.get("settings_rev_was").is_none(), "only in the answer to a change");
+    let (_, laptop) = pi.send(call("PUT", SETTINGS).json(json!({"master_on": false}))).await;
+    assert_eq!(laptop["settings_rev_was"], phone["settings_rev"]);
+    let (s, late) = pi.send(on_view(&phone, json!({"groups": {"access": false}}))).await;
+    assert_eq!(s, StatusCode::OK, "{late}");
+    assert_eq!(late["settings_rev_was"], laptop["settings_rev"], "not the one the phone showed");
+    assert_ne!(late["settings_rev"], laptop["settings_rev"]);
+    let (_, now) = pi.send(call("GET", "/api/carlink")).await;
+    assert_eq!(now["settings_rev"], late["settings_rev"]);
+    assert!(now.get("settings_rev_was").is_none());
+}
+
 #[tokio::test]
 async fn a_page_without_a_revision_can_only_turn_things_off() {
     let pi = paired_pi();
