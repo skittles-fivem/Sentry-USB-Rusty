@@ -627,15 +627,21 @@ async fn follow_own_files() {
     let Ok(said) = sentryusb_shell::run_with_timeout(DISPATCHER_FOR, DISPATCHER, &["none", "sentryusb-check"]).await else {
         return;
     };
-    let first_look = seen.replace(files).is_none();
-    if first_look && !said.contains("changed") {
+    if seen.is_none() && !said.contains("changed") {
+        *seen = Some(files);
         return;
     }
+    // Noted as seen only once timesyncd has the list: the next look tries
+    // again otherwise, and is no first look then.
+    seen.get_or_insert_with(Default::default);
     let Some(timesyncd) = ask_timesyncd().await else { return };
     if list_differs(&configured(etc(), run), &timesyncd.loaded) {
         tracing::info!("time server: a file with time servers changed, restarting {TIMESYNCD}");
-        restart_timesyncd().await;
+        if !restart_timesyncd().await {
+            return;
+        }
     }
+    *seen = Some(files);
 }
 
 /// The time service running now.
@@ -796,7 +802,8 @@ fn etc() -> &'static Path {
 }
 
 async fn status() -> Status {
-    follow_own_files().await;
+    // On its own, so that closing the page can't stop it half way.
+    let _ = tokio::spawn(follow_own_files()).await;
     let synced = kernel_clock_synced();
     let service = active_service().await;
     let servers = configured(etc(), Path::new("/run/systemd"));
@@ -901,13 +908,15 @@ async fn apply_setting() {
 }
 
 /// A service that is off stays off.
-async fn restart_timesyncd() {
+async fn restart_timesyncd() -> bool {
     let unit = format!("{TIMESYNCD}.service");
     // Several restarts in a row must not run into systemd's start limit.
     let _ = sentryusb_shell::run_with_timeout(Duration::from_secs(5), "systemctl", &["reset-failed", &unit]).await;
     if let Err(e) = sentryusb_shell::run_with_timeout(Duration::from_secs(20), "systemctl", &["try-restart", &unit]).await {
         tracing::warn!("time server: {TIMESYNCD} did not restart: {e}");
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
