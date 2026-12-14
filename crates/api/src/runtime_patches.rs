@@ -12,8 +12,11 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-/// How long the helper may take.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the helper may take. Normally it needs a few seconds; its own
+/// limits (a stalled download, a busy service manager right after a start)
+/// add up to more than the 30 s older programs allowed, which cut off the
+/// last patches. The caller's stuck-guard hold has to cover this.
+const TIMEOUT: Duration = Duration::from_secs(120);
 /// Between asking its processes to stop and killing them.
 const GRACE: Duration = Duration::from_secs(3);
 /// Lines of error output kept for the error message.

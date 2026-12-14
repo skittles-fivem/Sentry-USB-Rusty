@@ -298,14 +298,22 @@ apply_ble_adv_helper() {
     local i=0 spec rest dst mode url
     # One curl for all the files, over one connection: eight separate calls
     # took two to five seconds of every update, mostly in TLS handshakes.
-    # A curl without --parallel (before 7.66) falls back to one call each.
+    # A curl without --parallel (before 7.66) falls back to one call each. Not
+    # after a timeout (28): a connection that stalled for 20 s would only hold
+    # up the rest of this script longer.
     local -a fetch_args
     for spec in "${specs[@]}"; do
         url="${spec%%|*}"; rest="${spec#*|}"; dst="${rest%%|*}"; mode="${rest##*|}"
         fetch_args+=("$url" -o "$tmpdir/$i")
         tmps[i]="$tmpdir/$i"; dsts[i]="$dst"; modes[i]="$mode"; i=$((i+1))
     done
-    if ! curl -fsSL --max-time 20 --parallel --parallel-max 8 "${fetch_args[@]}" 2>/dev/null; then
+    local fetch_rc=0
+    curl -fsSL --max-time 20 --parallel --parallel-max 8 "${fetch_args[@]}" 2>/dev/null || fetch_rc=$?
+    if [ "$fetch_rc" = 28 ]; then
+        warn "BLE adv: the download timed out — aborting BLE update (no partial apply)"
+        rm -rf "$tmpdir"; return 0
+    fi
+    if [ "$fetch_rc" != 0 ]; then
         for (( i = 0; i < ${#tmps[@]}; i++ )); do
             url="${specs[i]%%|*}"
             if ! curl -fsSL --max-time 15 "$url" -o "${tmps[i]}" 2>/dev/null; then
@@ -2703,36 +2711,27 @@ WantedBy=multi-user.target'
         log "stuck-guard: the installed program doesn't have it yet — skipping"
         return 0
     fi
-    local is_new=no
+    local is_new=no written=yes
     [ -f "$unit" ] || is_new=yes
 
-    # Root is read-only on a deployed unit: unlock, write, then lock back.
-    local ro_before=no
-    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
-    if [ "$ro_before" = yes ]; then
-        mount -o remount,rw / 2>/dev/null || true
-    fi
-    local written=no
-    if printf '%s\n' "$want" > "$unit.sentryusb-new" 2>/dev/null \
-        && mv -f "$unit.sentryusb-new" "$unit" 2>/dev/null; then
-        written=yes
-        if [ "$is_new" = yes ] && ! systemctl enable sentryusb-stuck-guard.service 2>/dev/null; then
-            # Without its link it would never start: install it again next time.
-            rm -f "$unit" 2>/dev/null || true
-            written=no
-        fi
-    fi
-    rm -f "$unit.sentryusb-new" 2>/dev/null || true
-    if [ "$ro_before" = yes ]; then
-        sync -f /
-        mount -o remount,ro / 2>/dev/null || true
-    fi
+    with_root_rw _stuck_guard_write || written=no
     systemctl daemon-reload 2>/dev/null || true
     if [ "$written" != yes ]; then
         err "stuck-guard: could not install $unit (read-only fs? check remountfs_rw)"
         return 1
     fi
     log "stuck-guard: installed; runs from the next boot"
+    return 0
+}
+
+# The part of the patch above that writes; shares its variables.
+_stuck_guard_write() {
+    write_text_file "$unit" "$want" || return 1
+    if [ "$is_new" = yes ] && ! systemctl enable sentryusb-stuck-guard.service 2>/dev/null; then
+        # Without its link it would never start: install it again next time.
+        rm -f "$unit" 2>/dev/null || true
+        return 1
+    fi
     return 0
 }
 
@@ -2894,32 +2893,8 @@ TIMEDNS
         return 0
     fi
 
-    # Root is read-only on a deployed unit: unlock, write, then lock back.
-    local ro_before=no
-    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
-    if [ "$ro_before" = yes ]; then
-        mount -o remount,rw / 2>/dev/null || true
-    fi
-    local failed="" conf
-    if [ "$need_script" = yes ]; then
-        if ! { mkdir -p "$nm_dir/dispatcher.d" && printf '%s\n' "$want_script" > "$script.sentryusb-new" \
-            && chmod 755 "$script.sentryusb-new" && mv -f "$script.sentryusb-new" "$script"; } 2>/dev/null; then
-            rm -f "$script.sentryusb-new" 2>/dev/null || true
-            failed="$failed $script"
-        fi
-    fi
-    for unit in $units; do
-        conf="$systemd_dir/$unit.service.d/sentryusb-dns.conf"
-        if ! { mkdir -p "$systemd_dir/$unit.service.d" && printf '%s\n' "$want_dns" > "$conf.sentryusb-new" \
-            && mv -f "$conf.sentryusb-new" "$conf"; } 2>/dev/null; then
-            rm -f "$conf.sentryusb-new" 2>/dev/null || true
-            failed="$failed $conf"
-        fi
-    done
-    if [ "$ro_before" = yes ]; then
-        sync -f / 2>/dev/null || true
-        mount -o remount,ro / 2>/dev/null || true
-    fi
+    local failed=""
+    with_root_rw _time_sync_write
     if [ -n "$failed" ]; then
         err "time-sync: could not write$failed (read-only fs? check remountfs_rw)"
         return 1
@@ -2942,12 +2917,33 @@ TIMEDNS
     return 0
 }
 
+# The part of the patch above that writes; shares its variables. What could
+# not be written is listed in "failed".
+_time_sync_write() {
+    local conf
+    if [ "$need_script" = yes ]; then
+        if ! { mkdir -p "$nm_dir/dispatcher.d" && printf '%s\n' "$want_script" > "$script.sentryusb-new" \
+            && chmod 755 "$script.sentryusb-new" && mv -f "$script.sentryusb-new" "$script"; } 2>/dev/null; then
+            rm -f "$script.sentryusb-new" 2>/dev/null || true
+            failed="$failed $script"
+        fi
+    fi
+    for unit in $units; do
+        conf="$systemd_dir/$unit.service.d/sentryusb-dns.conf"
+        write_text_file "$conf" "$want_dns" || failed="$failed $conf"
+    done
+    return 0
+}
+
 # The offline refresh comes first; then cap inode reserves to prevent data loss
-# on single-disk installs
-# running v3.20.0-v3.20.8, and the updater bounds this whole script
-# with a 30s timeout. A patch that starves behind slower ones would
-# let the device reboot onto the uncapped scripts and keep deleting
-# snapshots. It is two small awk passes, so it costs nothing here.
+# on single-disk installs running v3.20.0-v3.20.8. It is two small awk
+# passes, so it costs nothing here.
+#
+# The program that runs this script stops it after 120 s (TIMEOUT in
+# crates/api/src/runtime_patches.rs). Older programs allow only 30 s, and the
+# first run after an update is started by the older program. What comes last is
+# what gets cut off, so a patch that matters goes before apply_ble_adv_helper,
+# the only one that downloads (up to 20 s on a stalled connection).
 run_patch apply_archive_runtime
 run_patch apply_auto_www_media_hold
 run_patch apply_status_led_cleanup
@@ -2956,6 +2952,8 @@ run_patch apply_fstab_bind_nofail
 run_patch apply_hardware_watchdog
 run_patch apply_server_stop_timeout
 run_patch apply_ble_nonfatal_adv
+run_patch apply_stuck_guard
+run_patch apply_time_sync
 run_patch apply_ble_adv_helper
 run_patch apply_eatt_disable
 run_patch apply_backingfiles_bfq
@@ -2977,10 +2975,9 @@ run_patch apply_archive_service_shutdown
 run_patch apply_boot_services_off
 run_patch apply_boot_priority_dropins
 run_patch apply_server_unit_trim
-run_patch apply_stuck_guard
-run_patch apply_time_sync
 
-# Future patches that must survive an OTA update get appended here. Each
+# Future patches that must survive an OTA update get appended here, or before
+# apply_ble_adv_helper if they must not be cut off (see above). Each
 # one self-checks board / precondition / marker so the whole script stays
 # a safe no-op on non-applicable systems.
 
