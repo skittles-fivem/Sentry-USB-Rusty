@@ -275,7 +275,7 @@ async fn the_queue_busy_expired_cancelled_and_dropped_at_unpair() {
     }
     assert_eq!(r.ver(), v, "nothing written");
     assert!(!r.items().iter().any(|(i, _)| matches!(i, ItemId::BatteryHeat(_))));
-    // Master off drops what is queued with `cancelled` (past the 10/min cap first).
+    // Master off drops what is queued with `cancelled`.
     r.env.advance(61_000);
     let v = r.ver();
     let a = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0);

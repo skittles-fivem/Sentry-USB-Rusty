@@ -141,8 +141,15 @@ shows one "restarted systemd-timesyncd" and the first sync right after it;
   re-pairing. Sentry Connect 2.0.3 (139) crashes on iOS 27.3 in
   BLEManager.swift:654 (`-[CBService properties]`): an app bug.
 
+## Car control: no limits unless the owner sets one
+After test.61 (owner's decision, 2026-12-14): the Pi's fixed caps on commands are
+gone. Settings > Sentry Mate control has a part "Limits" with three optional ones.
+Going back to test.61 with a limit it does not know: control is off there, heating goes on.
+Rules, flood check and downgrade: Q126 in `docs/car-control-questions.md`. Sentry
+Mate has to write it into I.4 and has its own limits (G.3).
+
 ## Car control: other open items
-- Spec questions to Sentry Mate in `docs/car-control-questions.md` (latest Q125;
+- Spec questions to Sentry Mate in `docs/car-control-questions.md` (latest Q126;
   Q122 is accepted).
 - Not built yet: key verbs, legacy scheduled charging/departure (lc/ld, Q114:
   fine to leave out of the first release).

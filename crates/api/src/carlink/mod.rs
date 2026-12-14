@@ -1253,7 +1253,7 @@ fn failed_view(error: &str, env: &dyn Env, root: &Path) -> View {
         clock_synced: env.clock_synced(),
         control_on: false,
         groups: Vec::new(),
-        opening_per_h: 0,
+        limits: LimitsView::default(),
         car_codes: CarCodesView { required: false, slots: Vec::new(), max: sentryusb_carlink::carcode::MAX_SLOTS },
         verbs: core::supported_verbs(&verbs::CarFacts::default()),
         drops: DropsView::default(),

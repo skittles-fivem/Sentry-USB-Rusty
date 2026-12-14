@@ -225,16 +225,16 @@ async fn a_session_is_needed_even_from_loopback() {
 #[tokio::test]
 async fn changes_need_json_and_the_same_site() {
     let pi = Pi::new();
-    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").raw(r#"{"opening_per_h":1}"#, None)).await;
+    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").raw(r#"{"limits":{"opening_per_h":1}}"#, None)).await;
     assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{v}");
-    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").raw(r#"{"opening_per_h":1}"#, Some("text/plain"))).await;
+    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").raw(r#"{"limits":{"opening_per_h":1}}"#, Some("text/plain"))).await;
     assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"opening_per_h": 1})).site("cross-site")).await;
+    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"limits": {"opening_per_h": 1}})).site("cross-site")).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
-    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"opening_per_h": 1})).site("same-origin")).await;
+    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"limits": {"opening_per_h": 1}})).site("same-origin")).await;
     assert_eq!(s, StatusCode::OK);
     let (s, v) = pi
-        .send(call("PUT", "/api/carlink/settings").raw(r#"{"opening_per_h":1}"#, Some("application/json; charset=utf-8")))
+        .send(call("PUT", "/api/carlink/settings").raw(r#"{"limits":{"opening_per_h":1}}"#, Some("application/json; charset=utf-8")))
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     // Unknown fields and broken JSON are refused.
@@ -326,12 +326,12 @@ async fn settings_round_trip_and_need_a_pairing_for_the_master_switch() {
     pi.send(call("POST", "/api/carlink/pair").json(pair_body(&sm()))).await;
     let (s, v) = pi
         .send(call("PUT", "/api/carlink/settings").json(json!({
-            "master_on": true, "groups": {"charging": true, "alerts": true}, "opening_per_h": 2,
+            "master_on": true, "groups": {"charging": true, "alerts": true}, "limits": {"opening_per_h": 2},
         })))
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["control_on"], true);
-    assert_eq!(v["opening_per_h"], 2);
+    assert_eq!(v["limits"], json!({"opening_per_h": 2, "risky_per_h": null, "all_per_min": null}));
     let on: Vec<&str> = v["groups"]
         .as_array()
         .unwrap()
@@ -340,14 +340,50 @@ async fn settings_round_trip_and_need_a_pairing_for_the_master_switch() {
         .map(|g| g["name"].as_str().unwrap())
         .collect();
     assert_eq!(on, ["charging", "alerts"]);
-    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"opening_per_h": 4}))).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "never above 3");
     let (s, _) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"groups": {"basic": true}}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "only the switchable groups");
     let (_, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"master_on": false}))).await;
     assert_eq!(v["control_on"], false);
     let (_, v) = pi.send(call("GET", "/api/carlink")).await;
-    assert_eq!(v["opening_per_h"], 2);
+    assert_eq!(v["limits"], json!({"opening_per_h": 2, "risky_per_h": null, "all_per_min": null}));
+}
+
+#[tokio::test]
+async fn limits_are_off_until_set_and_checked() {
+    let pi = Pi::new();
+    let none = json!({"opening_per_h": null, "risky_per_h": null, "all_per_min": null});
+    let (_, v) = pi.send(call("GET", "/api/carlink")).await;
+    assert_eq!(v["limits"], none);
+    let put = |b: serde_json::Value| call("PUT", "/api/carlink/settings").json(b);
+    // A limit that is not named stays; null takes it away.
+    let (s, v) = pi.send(put(json!({"limits": {"opening_per_h": 0, "risky_per_h": 100}}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = pi.send(put(json!({"limits": {"all_per_min": 1}}))).await;
+    assert_eq!(v["limits"], json!({"opening_per_h": 0, "risky_per_h": 100, "all_per_min": 1}));
+    let (_, v) = pi.send(put(json!({"limits": {"risky_per_h": null, "all_per_min": null}}))).await;
+    assert_eq!(v["limits"], json!({"opening_per_h": 0, "risky_per_h": null, "all_per_min": null}));
+    for (bad, words) in [
+        (json!({"opening_per_h": 101}), "Opening commands per hour: type a number from 0 to 100, or choose No limit"),
+        (json!({"risky_per_h": 101}), "Risky commands per hour: type a number from 0 to 100, or choose No limit"),
+        (json!({"all_per_min": 0}), "All commands per minute: type a number from 1 to 100, or choose No limit"),
+        (json!({"all_per_min": 101}), "All commands per minute: type a number from 1 to 100, or choose No limit"),
+        (json!({"opening_per_h": -1}), "The request was not understood"),
+        (json!({"opening_per_h": 1.5}), "The request was not understood"),
+        (json!({"opening_per_h": "5"}), "The request was not understood"),
+        (json!({"other": 5}), "The request was not understood"),
+    ] {
+        let (s, v) = pi.send(put(json!({"limits": bad}))).await;
+        assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some(words)), "{bad}");
+    }
+    // A page of the old version: a clear answer, and nothing of it is saved.
+    for n in 0..=3 {
+        let (s, v) = pi.send(put(json!({"opening_per_h": n, "relock_s": 90}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"], "This page is from an older version. Reload it, then set the limit again");
+    }
+    let (_, v) = pi.send(call("GET", "/api/carlink")).await;
+    assert_eq!(v["limits"], json!({"opening_per_h": 0, "risky_per_h": null, "all_per_min": null}));
+    assert_eq!(v["relock_s"], 60);
 }
 
 #[tokio::test]

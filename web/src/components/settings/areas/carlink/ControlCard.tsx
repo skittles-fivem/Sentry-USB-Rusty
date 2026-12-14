@@ -1,19 +1,21 @@
 import { useState } from "react"
-import { RowInput, RowSegmented } from "@/components/settings/rows/RowControls"
+import { RowInput } from "@/components/settings/rows/RowControls"
 import { Callout, RowButton, RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { useAppDialog } from "@/components/ui/useAppDialog"
-import { GROUPS, RELOCK_MAX_S, RELOCK_MIN_S, carlink, parseView, piTime, vinOffText, type GroupName, type View } from "./api"
-
-const OPENING = ["0", "1", "2", "3"] as const
+import { GROUPS, RELOCK_MAX_S, RELOCK_MIN_S, carlink, parseView, piTime, vinOffText, type GroupName, type Limits, type View } from "./api"
+import { LimitRows } from "./LimitRows"
 
 /**
- * The Pi's own switches (I.7): the master switch, the E.4 groups and the
- * opening cap. All start off; the groups only count while the master is on.
+ * The Pi's own switches (I.7): the master switch and the E.4 groups, all off
+ * at the start (the groups only count while the master is on), and the
+ * owner's limits (I.4), none at the start.
  * A group can always be turned off; turning one on waits for the master.
  */
 export function ControlCard({ view, onView }: { view: View; onView: (view: View) => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // A limit's error is shown with the limits.
+  const [limitError, setLimitError] = useState<string | null>(null)
   const { confirm, dialog } = useAppDialog()
 
   // The text being typed; null shows the saved value.
@@ -23,14 +25,15 @@ export function ControlCard({ view, onView }: { view: View; onView: (view: View)
   const relockOk = /^\d+$/.test(relock) && relockN >= RELOCK_MIN_S && relockN <= RELOCK_MAX_S
 
   async function save(body: {
-    master_on?: boolean; groups?: Partial<Record<GroupName, boolean>>; opening_per_h?: number; relock_s?: number
+    master_on?: boolean; groups?: Partial<Record<GroupName, boolean>>; relock_s?: number; limits?: Partial<Limits>
   }) {
+    const show = body.limits ? setLimitError : setError
     setBusy(true)
-    setError(null)
+    show(null)
     try {
       onView(await carlink("PUT", "/settings", parseView, body))
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      show(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
@@ -66,7 +69,7 @@ export function ControlCard({ view, onView }: { view: View; onView: (view: View)
     await save({ master_on: next })
   }
   const holdSince = view.sentry_hold ? piTime(view.sentry_hold.since_ms) : null
-  return (
+  return (<>
     <SettingsGroup title="Control">
       {dialog}
       <SettingRow id="carlink-master" label="Accept commands from Sentry Mate"
@@ -87,12 +90,6 @@ export function ControlCard({ view, onView }: { view: View; onView: (view: View)
           </SettingRow>
         )
       })}
-      <SettingRow id="carlink-opening" label="Opening commands per hour"
-        hint="Unlock, frunk, trunk, doors, tonneau, windows vent, sunroof, HomeLink and remote start. It can be lowered, never raised above 3.">
-        <RowSegmented label="Opening commands per hour" value={String(view.opening_per_h)} disabled={busy}
-          options={OPENING.map((value) => ({ value, label: value }))}
-          onChange={(next) => { void save({ opening_per_h: Number(next) }) }} />
-      </SettingRow>
       <SettingRow id="carlink-relock" label="Lock again after unlock if no door opens within"
         hint={`${RELOCK_MIN_S} to ${RELOCK_MAX_S} seconds. After an unlock from Sentry Mate, the Pi locks the car again unless a door, the trunk or the frunk opens, someone is in the car, or it leaves Park.`}>
         <RowInput small aria-label="Relock seconds" inputMode="numeric" suffix="s" value={relock} bad={!relockOk}
@@ -114,5 +111,6 @@ export function ControlCard({ view, onView }: { view: View; onView: (view: View)
       <SettingRow id="carlink-groups" hint="The allow list is a policy, not a lock: the Pi's key in the car is a full key."
         label="About the allow list" />
     </SettingsGroup>
-  )
+    <LimitRows limits={view.limits} busy={busy} error={limitError} onSave={(limits) => { void save({ limits }) }} />
+  </>)
 }

@@ -22,7 +22,7 @@ function baseView(): Record<string, unknown> {
     clock_synced: true, control_on: false,
     groups: ["charging", "comfort", "security", "access", "alerts", "media", "software", "admin", "schedules"]
       .map((name) => ({ name, on: false })),
-    opening_per_h: 3,
+    limits: { opening_per_h: null, risky_per_h: null, all_per_min: null },
     car_codes: { required: false, slots: [], max: 16 },
     verbs: ["ping", "cancel", "log-sync", "rotate-key"],
     drops: { count: 0, reasons: {} },
@@ -156,7 +156,12 @@ test("helpers: the car slug from a carlink login, fingerprints in 8 groups of 4,
   assert.equal(parseView(pairedView()).paired?.car, "c1")
   assert.throws(() => parseView({ ...baseView(), control_on: "no" }))
   assert.throws(() => parseView({ ...baseView(), groups: [{ name: "basic", on: true }] }))
-  assert.throws(() => parseView({ ...baseView(), opening_per_h: 4 }))
+  const limits = { opening_per_h: 0, risky_per_h: 100, all_per_min: 1 }
+  assert.deepEqual(parseView({ ...baseView(), limits }).limits, limits)
+  for (const bad of [{ opening_per_h: 101 }, { risky_per_h: 1.5 }, { all_per_min: 0 }, { all_per_min: "5" }, { risky_per_h: undefined }]) {
+    assert.throws(() => parseView({ ...baseView(), limits: { ...limits, ...bad } }), JSON.stringify(bad))
+  }
+  assert.throws(() => parseView({ ...baseView(), limits: undefined }))
   assert.throws(() => parseView({ ...baseView(), relock_s: 29 }))
   assert.throws(() => parseView({ ...baseView(), relock_s: 301 }))
   assert.throws(() => parseView({ ...baseView(), sentry_hold: { since_ms: "x" } }))
@@ -565,6 +570,71 @@ test("relock seconds are saved in range, and the Sentry hold can be released", a
     await dom.click(dom.button("Release the Sentry hold"))
     assert.deepEqual(dom.sent.find((call) => call.url === "/api/carlink/sentry-hold/release")?.body, { confirm: true })
     assert.match(dom.text(), /None\. A Sentry Mode off from Sentry Mate/)
+  })
+})
+
+test("limits: none until a number is typed, checked before it is sent, and taken away again", async () => {
+  let view = pairedView({ control_on: true })
+  let refuse = false
+  await render((method, url, body) => {
+    if (url === "/api/carlink" && method === "GET") return { body: view }
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    if (url === "/api/carlink/settings") {
+      if (refuse) return { status: 400, body: { error: "The Pi said no", code: "bad_request" } }
+      view = { ...view, limits: { ...(view.limits as object), ...(body as { limits: object }).limits } }
+      return { body: view }
+    }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    const puts = () => dom.sent.filter((call) => call.url === "/api/carlink/settings").map((call) => call.body)
+    const choose = async (label: string, text: string) => {
+      const found = [...dom.container.querySelectorAll(`div[aria-label="${label}"] button`)].find((b) => b.textContent === text)
+      assert.ok(found, `${label}: ${text}`)
+      await dom.click(found as unknown as HTMLButtonElement)
+    }
+    const pressed = (label: string) => dom.container.querySelector(`div[aria-label="${label}"] button[aria-pressed="true"]`)?.textContent
+    const leave = async (label: string) => {
+      await act(async () => { dom.input(label).dispatchEvent(new dom.win.Event("focusout", { bubbles: true }) as unknown as Event) })
+      await dom.settle()
+    }
+    const names = ["Opening commands per hour", "Risky commands per hour", "All commands per minute"]
+    for (const name of names) {
+      const buttons = [...dom.container.querySelectorAll(`div[aria-label="${name}"] button`)].map((b) => b.textContent)
+      assert.deepEqual(buttons, ["No limit", "Limit"], name)
+      assert.equal(pressed(name), "No limit", name)
+      assert.equal(dom.container.querySelector(`input[aria-label="${name}, limit"]`), null, name)
+    }
+    // "Limit" alone saves nothing; a bad number is not sent.
+    const all = "All commands per minute, limit"
+    await choose(names[2], "Limit")
+    assert.match(dom.text(), /Type a number from 1 to 100\./)
+    await leave(all)
+    for (const bad of ["0", "101", "1.5", "-1", "x"]) {
+      await dom.type(all, bad)
+      await leave(all)
+    }
+    assert.deepEqual(puts(), [])
+    await dom.type(all, "20")
+    await leave(all)
+    assert.deepEqual(puts(), [{ limits: { all_per_min: 20 } }])
+    assert.equal(pressed(names[2]), "Limit")
+    // 0 is allowed for the other two, and is not "No limit".
+    await choose(names[0], "Limit")
+    await dom.type(`${names[0]}, limit`, "0")
+    await leave(`${names[0]}, limit`)
+    assert.deepEqual(puts().at(-1), { limits: { opening_per_h: 0 } })
+    assert.equal(pressed(names[0]), "Limit")
+    assert.equal(dom.input(`${names[0]}, limit`).value, "0")
+    await choose(names[0], "No limit")
+    assert.deepEqual(puts().at(-1), { limits: { opening_per_h: null } })
+    assert.equal(pressed(names[0]), "No limit")
+    const press = new dom.win.Event("mousedown", { bubbles: true, cancelable: true })
+    await act(async () => { dom.container.querySelector(`div[aria-label="${names[2]}"] button`)!.dispatchEvent(press as unknown as Event) })
+    assert.equal(press.defaultPrevented, true, "a press on the choice does not take the focus and save the typed number")
+    refuse = true
+    await choose(names[2], "No limit")
+    assert.match(dom.text(), /The Pi said no/)
+    assert.equal(pressed(names[2]), "Limit", "still set")
   })
 })
 

@@ -374,8 +374,8 @@ export function PairingCard({ view, now, onView }: { view: View; now: number; on
     const ok = await confirm({
       title: "Unpair from Sentry Mate",
       message: view.relock_watches > 0
-        ? "An auto-relock is running: unpairing drops it and the car may stay unlocked. Unpairing also removes the pairing, the command records and every car code, and turns the master switch and every group off. The opening limit, the Pi's key and the Pi's log stay."
-        : "Removes the pairing, the command records and every car code, and turns the master switch and every group off. A running auto-relock would be dropped (the car may stay unlocked). The opening limit, the Pi's key and the Pi's log stay.",
+        ? "An auto-relock is running: unpairing drops it and the car may stay unlocked. Unpairing also removes the pairing, the command records and every car code, and turns the master switch and every group off. The limits, the Pi's key and the Pi's log stay."
+        : "Removes the pairing, the command records and every car code, and turns the master switch and every group off. A running auto-relock would be dropped (the car may stay unlocked). The limits, the Pi's key and the Pi's log stay.",
       confirmLabel: "Unpair",
       danger: true,
     })

@@ -61,7 +61,7 @@ export interface View {
   clock_synced: boolean
   control_on: boolean
   groups: { name: GroupName; on: boolean }[]
-  opening_per_h: number
+  limits: Limits
   car_codes: { required: boolean; slots: { id: string; label: string; locked_until_ms: number | null }[]; max: number }
   verbs: string[]
   drops: { count: number; reasons: Record<string, number> }
@@ -75,6 +75,27 @@ export interface View {
   relock_watches: number
   /** The car command running now. */
   busy: { id: string; verb: string } | null
+}
+
+/** The owner's limits on Sentry Mate's commands (I.4); null is "No limit". */
+export interface Limits {
+  opening_per_h: number | null
+  risky_per_h: number | null
+  all_per_min: number | null
+}
+export type LimitName = keyof Limits
+
+/** The ranges the Pi takes. */
+export const LIMITS: Record<LimitName, { min: number; max: number }> = {
+  opening_per_h: { min: 0, max: 100 },
+  risky_per_h: { min: 0, max: 100 },
+  all_per_min: { min: 1, max: 100 },
+}
+
+/** Typed text as a limit, or null when it is not a whole number in range. */
+export function limitNumber(name: LimitName, text: string): number | null {
+  const value = Number(text)
+  return /^\d{1,3}$/.test(text) && value >= LIMITS[name].min && value <= LIMITS[name].max ? value : null
 }
 
 export const RELOCK_MIN_S = 30
@@ -185,8 +206,12 @@ export function parseView(value: unknown): View {
     if (!(GROUP_NAMES as readonly string[]).includes(name)) fail()
     return { name: name as GroupName, on: bool(g.on) }
   })
-  const opening = num(v.opening_per_h)
-  if (!Number.isInteger(opening) || opening > 3) fail()
+  const l = obj(v.limits)
+  const limit = (name: LimitName): number | null => {
+    if (l[name] === null) return null
+    return limitNumber(name, String(num(l[name]))) ?? fail()
+  }
+  const limits = { opening_per_h: limit("opening_per_h"), risky_per_h: limit("risky_per_h"), all_per_min: limit("all_per_min") }
   const relock = num(v.relock_s)
   if (!Number.isInteger(relock) || relock < RELOCK_MIN_S || relock > RELOCK_MAX_S) fail()
   const hold = v.sentry_hold === null || v.sentry_hold === undefined ? null : { since_ms: numOrNull(obj(v.sentry_hold).since_ms) }
@@ -217,7 +242,7 @@ export function parseView(value: unknown): View {
     clock_synced: bool(v.clock_synced),
     control_on: bool(v.control_on),
     groups,
-    opening_per_h: opening,
+    limits,
     car_codes: {
       required: bool(cc.required),
       slots: list(cc.slots).map((item) => {

@@ -375,6 +375,7 @@ precondition schedules), `crates/tesla_ble/src/actions.rs` (wake rules).
   count of accepted envelopes in the last hour.
 - **Proposal:** exempt `cancel` (and maybe `ping`, `log-sync`) from "all verbs" and say so; define
   `access_used_hour` as accepted opening-verb envelopes in the last hour.
+- **Since 2026-12-14** there are no fixed caps (Q126).
 
 ## Q28. Pi log entries other than `cmd`
 
@@ -1693,3 +1694,64 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **What the Pi does:** for 15 min after giving up it sends `error` with the text, before every state but `heating`.
 - **Proposal:** S.5: "`error` after a given-up stop (E.2) goes before `off`, `not_configured` and `not_in_park`".
 - **Accepted by Sentry Mate** as proposed.
+
+## Q126. No limits unless the owner sets one
+
+- **Section:** I.4 (all of it), I.3 step 19, I.1 (unpair), G.3, and row 2 of the risk table ("Pi caps opening verbs at
+  3 an hour either way").
+- **Decided by the owner on 2026-12-14:** "no limits unless manually set". This is a decision, not a question. It
+  replaces Q27's fixed caps; Q41's clock rule stays.
+- **What the Pi does** (`crates/carlink/src/caps.rs`): every fixed cap is gone (10 a minute, `wake`, `honk`/`flash`,
+  openings, T2, S edits, test starts). The Pi's page has three limits, each "No limit" until the owner types a number.
+- **The new I.4, for Sentry Mate to put into the spec** (heading "Pi limits (set by the owner, persisted counters)"):
+  - **By default there is no limit.** The Pi refuses `rate_limited` only where the owner set a limit on the Pi's page.
+    Nothing from Sentry Mate can set, change or read the limits.
+  - **Opening verbs per hour**, 0..=100: `unlock`, `frunk-open`, `trunk-open`, `door-open`, `tonneau` `open`,
+    `windows-vent`, `sunroof` `open`/`vent`, `homelink`, `remote-start`. 0 refuses every one.
+  - **Risky verbs per hour**, 0..=100: every command with `tier(verb, args)` = 2, the opening ones included. 0 refuses
+    every one.
+  - **All verbs per minute**, 1..=100: every command, system verbs included.
+  - A command that counts for more than one limit is refused when any one of them is reached.
+  - **Never refused by a limit:** `cancel`, `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`. They are
+    counted. Every other check still holds for them (master switch, group, busy, duplicate, Park gate).
+  - Counted are the accepted envelopes (I.3), with a limit set or not, so a limit that was just set also sees the
+    commands before it. Sliding windows over the Pi's clock, kept over a restart; while no per-minute limit is set, the
+    count of a `ping`, `cancel` or `log-sync` can be lost in a restart. The clock-step rule (Q41) is as before.
+  - `access_used_hour` (D.7) is a pure count of the opening verbs accepted in the last hour. It stops at 1000.
+  - I.3 step 19: "The owner's limits (I.4): `rate_limited` (never for the five verbs above)." Same place, same code.
+  - I.1: unpair and a new pairing keep the limits and the counters. "Reset Sentry Mate control" removes both.
+  - D.5: at most 4096 `idem` records are kept; above that the oldest goes, as in the id cache.
+- **Unchanged, as they are no limits on use:** the car-code lockout (B.5), `busy` and the depth 8 of the schedule-store
+  queue (I.5), duplicates and replays (D.5), the size caps (D.1), and the bounds of heating (E.2, S.3).
+- **Why the five are safe:** `lock` only locks, `cancel` sends nothing, and the three stops can only stop a motion or
+  heating. None can open, start or move anything. Refusing one could only leave the car open, moving or heating. A
+  flood of them reaches the car one at a time (I.5), as with every other verb.
+- **What a flood can do without a per-minute limit.** Only Sentry Mate's key can cause one; anything else is dropped
+  with nothing written. `cancel` was never limited, so this was already possible. Commands are handled one at a time.
+  - Memory and stored time stamps: at most 1000 (openings) and 100 (each other limit). Ids: 4096, as before. `idem`:
+    4096 (new; the 10 a minute kept it small until now). The outbox: 64 messages or 512 KB, as before.
+  - SD card: each command writes `state.json` once (`ping`, `cancel`, `log-sync`, every refusal) or twice (the others;
+    until now also the system verbs), plus its cached results and one log line. `state.json` is at most about 1.1 MB,
+    with 4096 ids and as many `idem` records. The log keeps 2 files of 10 MB. So the space is bounded, and the
+    rate only by the card's own speed, as it already was for refused commands. The Pi does not refuse for that.
+  - `log-sync`: finding its first entry read the whole log (up to 20 MB) each time; it now reads one line. One batch a
+    second and one request at a time, as before.
+  - `wake`, `honk` and the rest reach the car as often as Sentry Mate sends them. That can keep the car awake and use
+    its battery. The risky limit also slowed down guessing a PIN of the car (`speed-limit-deactivate` and the like);
+    without one only the car's own rules do.
+- **Saved settings:** up to test.61 the Pi saved 0 to 3 openings per hour, and 3 was the default. 3 is read as "No
+  limit". 0, 1 and 2 were set by hand and stay. Everything else in the file stays.
+- **Back to test.61 or older:** the older version can always read the saved settings, so battery heating and everything
+  else there goes on. With no limit set, or only 0 to 2 openings, it has its own fixed caps again (3 openings an hour,
+  or the 0 to 2). With any other limit set it shows control as off, because it does not know that limit (that limit and
+  the real switch are in a file of their own, `limits.json`, which it does not read). The owner can turn control on
+  there; then its own fixed caps hold, with at most the openings allowed here, but not the limits it does not know.
+  When the newer version is back, the limits hold again, and control is on again as before if nothing was changed on
+  the older version's page. If something was changed or paired there, the switch stays as it was left there.
+- **For Sentry Mate:** G.3 is its own and still limits what the owner can do from there (8 a minute, 3 risky in 10
+  minutes and 6 an hour, `wake`, `honk`/`flash`, S edits, test starts). Its reason "so the Pi's 10 / min are never
+  reached" is gone. A set limit can now be lower than G.3, so `rate_limited` from the Pi is a normal answer: "The limit
+  set on the Pi is reached".
+- **Vectors:** every case of `checks.json` still passes unchanged: `caps_ok` says "no set limit is reached". Wanted new
+  cases, each with `caps_ok:false` and the result `accept`: `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`;
+  and with `rate_limited`: `tonneau` `close`, `auto-secure`, `warmup-test-start`.

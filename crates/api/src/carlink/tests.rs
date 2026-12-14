@@ -431,7 +431,6 @@ fn the_car_code_switch_makes_rotate_key_need_a_code() {
 #[test]
 fn log_sync_answers_then_hands_out_paced_batches() {
     let mut pi = Pi::paired();
-    // Paced under the I.4 cap of 10 envelopes a minute.
     for i in 1..=25u64 {
         pi.env.advance(7_000);
         let now = pi.env.now_ms();
@@ -650,8 +649,36 @@ fn master_off_logs_a_kill_and_status_follows_the_switches() {
     assert!(matches!(logs(&outs, &pk)[0].kind, LogKind::Kill { .. }));
     let bad = SettingsUpdate { groups: Some([("basic".to_string(), true)].into()), ..Default::default() };
     assert_eq!(pi.core.set_settings(&bad, &*pi.env).unwrap_err().status, 400);
-    let bad = SettingsUpdate { opening_per_h: Some(4), ..Default::default() };
+    let bad = LimitsUpdate { all_per_min: Some(Some(0)), ..Default::default() };
+    let bad = SettingsUpdate { limits: Some(bad), ..Default::default() };
     assert_eq!(pi.core.set_settings(&bad, &*pi.env).unwrap_err().status, 400);
+}
+
+/// D.7: `access_used_hour` is a pure count, with no limit set and above 3.
+#[test]
+fn the_status_counts_openings_without_a_limit() {
+    let mut pi = Pi::paired();
+    let u = SettingsUpdate { master_on: Some(true), groups: Some([("access".to_string(), true)].into()), ..Default::default() };
+    pi.core.set_settings(&u, &*pi.env).unwrap();
+    for i in 1..=8u64 {
+        let r = req(i, i, "unlock", Obj::new(), 2);
+        let now = pi.env.now_ms();
+        let outs = pi.handle(&seal_req(&r, &sm_key(), now));
+        let job = outs.iter().find_map(|o| if let Out::Run(j) = o { Some(j.clone()) } else { None }).expect("runs");
+        let done = super::exec::CarResult {
+            status: ResStatus::Refused,
+            code: "not_in_park".into(),
+            msg: None,
+            woke: false,
+            attempts: 0,
+            before: Obj::new(),
+            after: Obj::new(),
+            may_have_run: false,
+            sched: None,
+        };
+        pi.core.finish_car(&job, &done, &*pi.env).unwrap();
+    }
+    assert_eq!(pi.up().access_used_hour, 8);
 }
 
 #[test]
@@ -1622,10 +1649,13 @@ fn finals(outs: &[Out], pi: &PublicKey) -> Vec<(Ulid, bool, Res)> {
 
 #[test]
 fn a_store_failure_after_the_receipt_stops_the_service_and_the_restart_answers() {
-    // Writes while handling a ping: 1 received, 2 caps/idem, 3 accepted, 4 final.
+    // Writes while handling a ping with a per-minute limit set: 1 received,
+    // 2 its count, 3 accepted, 4 final.
     for fail_at in 1..=4u64 {
         let mut h = hooked();
         h.pi.core.pair(&pair_req(&sm_key()), &*h.pi.env).unwrap();
+        let l = LimitsUpdate { all_per_min: Some(Some(10)), ..Default::default() };
+        h.pi.core.set_settings(&SettingsUpdate { limits: Some(l), ..Default::default() }, &*h.pi.env).unwrap();
         let pk = h.pi.pi_pub();
         let r = req(1, 1, "ping", Obj::new(), 0);
         h.arm.store(fail_at, Ordering::SeqCst);
@@ -1980,6 +2010,7 @@ fn a_state_that_cannot_open_is_retried_and_can_be_reset_locally() {
         svc.pair(pair_req(&sm_key())).unwrap();
     }
     let head = std::fs::read(root.join("log/cmd.log")).unwrap();
+    std::fs::write(root.join("limits.json"), b"{broken").unwrap();
     std::fs::write(root.join("pairing.json"), b"{broken").unwrap();
     let svc = Service::for_tests(&root, env.clone());
     assert_eq!(svc.view().state, "failed");
@@ -1991,6 +2022,7 @@ fn a_state_that_cannot_open_is_retried_and_can_be_reset_locally() {
     assert!(svc.link_config().is_none());
     // The local reset: unpaired, everything off, the log kept and extended.
     let v = svc.reset().unwrap();
+    assert!(!root.join("limits.json").exists());
     assert_eq!(v.state, "ok");
     assert!(v.paired.is_none() && !v.control_on && v.groups.iter().all(|g| !g.on));
     assert!(svc.link_config().is_none());

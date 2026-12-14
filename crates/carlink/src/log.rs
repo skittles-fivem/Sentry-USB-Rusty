@@ -230,6 +230,16 @@ impl CmdLog {
         Ok(out)
     }
 
+    /// The `n` of the oldest kept entry. Reads one line, not the log.
+    pub fn oldest_n(&self) -> Result<Option<u64>, LogError> {
+        let mut n = None;
+        self.scan(|l| {
+            n = Some(LogEntry::from_line(&l)?.n);
+            Ok(false)
+        })?;
+        Ok(n)
+    }
+
     /// One `log` payload answering `log-sync {from_n}`: consecutive entries from
     /// `from_n` (or from the oldest kept entry when `from_n` was rotated away),
     /// at most 20 and within the 24 KiB envelope cap, none above `upto_n`.
@@ -531,6 +541,7 @@ mod tests {
         let lines = log.lines().unwrap();
         let oldest = LogEntry::from_line(&lines[0]).unwrap().n;
         assert!(oldest > 1);
+        assert_eq!(log.oldest_n().unwrap(), Some(oldest));
         // The chain crosses the file boundary.
         let prev_last = read_lines(&d.path().join(PREVIOUS)).unwrap().pop().unwrap();
         let cur_first = read_lines(&d.path().join(CURRENT)).unwrap().remove(0);
