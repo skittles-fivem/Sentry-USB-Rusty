@@ -13,12 +13,21 @@
 //! 2. **The system card is frozen** (measured the same way with a read), when
 //!    it is another drive, and the web server or the archive loop is silent.
 //!    While both still answer, the car still has its drive, so it stays up.
-//! 3. **Storage is lost** (it answers with errors, or a probe hangs while the
-//!    drive does nothing) and both the web server and the archive loop are
-//!    silent.
-//! 4. **Both services run but are silent**, for three windows, whatever the
+//! 3. **The drive with the recordings only gives errors**, after it worked
+//!    earlier since the boot. This is how most drives die: the kernel waits a
+//!    few minutes, then ends every request with an error, which its counters
+//!    show as finished work. Enough by itself, for the same reason as 1. A
+//!    drive that never worked since the boot isn't helped by another restart.
+//! 4. **Storage is lost** in another way (the system card only gives errors, or
+//!    a probe hangs while the drive does nothing) and both the web server and
+//!    the archive loop are silent.
+//! 5. **Both services run but are silent**, for three windows, whatever the
 //!    drive does (memory exhausted, processes stuck in the kernel). Longer,
 //!    because the drive may just be very slow. Stopped services don't count.
+//!
+//! Someone who stops a service by hand is working on the Pi and may well
+//! unmount or unplug the drive: 3 and 4 then don't count until it runs again.
+//! Nor does a drive that was mounted read-only on purpose.
 //!
 //! A drive that is slow but finishing transfers never counts as frozen, so
 //! long archives, snapshot copies and file checks don't trigger it. Nothing
@@ -36,7 +45,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Write as _};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -47,6 +56,9 @@ use sentryusb_config::{SetupConfig, health_hold};
 const MUTABLE: &str = "/mutable";
 const PROBE_FILE: &str = ".sentryusb-alive";
 const LOG_FILE: &str = "/mutable/sentryusb-recovery.log";
+/// The same record on the system card, for when the one on /mutable can't be
+/// written: without it the hourly limit would forget those restarts.
+const SYSTEM_LOG_FILE: &str = "/root/sentryusb-recovery.log";
 const LOG_CAP: usize = 64 * 1024;
 /// Touched every 30 s by run/archiveloop (`loop_heartbeat`).
 const HEARTBEAT: &str = "/run/sentryusb-archiveloop.alive";
@@ -98,6 +110,8 @@ struct Probe {
     started: Ms,
     /// Since when every finished probe got a dead drive's error; 0 if none.
     failing_since: Ms,
+    /// A probe has reached the drive at least once.
+    worked: bool,
 }
 
 /// A whole drive's line in /proc/diskstats.
@@ -124,6 +138,8 @@ struct Sample {
     /// Since when the service has had a process, without a pause; 0 if stopped.
     web_running: Ms,
     loop_running: Ms,
+    /// Someone stopped the web server or the archive loop on purpose.
+    stopped_by_hand: bool,
 }
 
 /// For how long each sign has held without a break.
@@ -133,6 +149,8 @@ struct Evidence {
     held: bool,
     data_frozen: Duration,
     root_frozen: Duration,
+    /// The drive with the recordings worked, and now only gives errors.
+    data_failing: Duration,
     storage_lost: Duration,
     web_silent: Duration,
     loop_silent: Duration,
@@ -144,17 +162,19 @@ struct Evidence {
 enum Cause {
     DataFrozen,
     RootFrozen,
+    DataFailing,
     StorageLost,
     ServicesHung,
 }
 
 impl Cause {
-    const ALL: [Cause; 4] = [Cause::DataFrozen, Cause::RootFrozen, Cause::StorageLost, Cause::ServicesHung];
+    const ALL: [Cause; 5] = [Cause::DataFrozen, Cause::RootFrozen, Cause::DataFailing, Cause::StorageLost, Cause::ServicesHung];
 
     fn text(self) -> &'static str {
         match self {
             Cause::DataFrozen => "the drive with the recordings stopped answering",
             Cause::RootFrozen => "the system card stopped answering",
+            Cause::DataFailing => "the drive with the recordings only gives errors",
             Cause::StorageLost => "storage is lost and neither the web page nor the archive loop answers",
             Cause::ServicesHung => "neither the web page nor the archive loop answers, although both are running",
         }
@@ -162,7 +182,7 @@ impl Cause {
 }
 
 /// Whether this Pi is stuck and should be restarted now. See the module text
-/// for the four cases.
+/// for the five cases.
 fn decide(s: &Settings, e: &Evidence) -> Option<Cause> {
     if !s.enabled || e.held || e.uptime < s.arm_after {
         return None;
@@ -172,6 +192,8 @@ fn decide(s: &Settings, e: &Evidence) -> Option<Cause> {
         Some(Cause::DataFrozen)
     } else if e.root_frozen >= s.window && (web || archive) {
         Some(Cause::RootFrozen)
+    } else if e.data_failing >= s.window {
+        Some(Cause::DataFailing)
     } else if e.storage_lost >= s.window && web && archive {
         Some(Cause::StorageLost)
     } else if e.both_hung >= s.window * 3 {
@@ -225,6 +247,8 @@ struct Tracker {
     /// or the last time the guard itself didn't run.
     since: Ms,
     last: Ms,
+    /// Last look at which a service was stopped on purpose.
+    by_hand: Ms,
     data: Disk,
     root: Disk,
 }
@@ -235,6 +259,9 @@ impl Tracker {
             self.since = s.now;
         }
         self.last = s.now;
+        if s.stopped_by_hand {
+            self.by_hand = s.now;
+        }
         self.data.update(s.data_disk, s.now);
         self.root.update(s.root_disk, s.now);
 
@@ -246,6 +273,11 @@ impl Tracker {
         let frozen = |p: &Probe, d: &Disk| held_for(p.started).min(held_for(d.busy)).min(held_for(d.moved));
         // Only errors, or a probe waiting while the drive finishes nothing.
         let lost = |p: &Probe, d: &Disk| held_for(p.failing_since).max(held_for(p.started).min(held_for(d.moved)));
+
+        // Work by hand explains these, until a full window after it.
+        let hands_off = silent(self.by_hand);
+        let data_failing = if s.data.worked { held_for(s.data.failing_since).min(hands_off) } else { 0 };
+        let storage_lost = lost(&s.data, &self.data).max(lost(&s.root, &self.root)).min(hands_off);
 
         let mut data_frozen = frozen(&s.data, &self.data);
         let root_frozen = frozen(&s.root, &self.root);
@@ -264,7 +296,8 @@ impl Tracker {
             held: s.held,
             data_frozen: ms(data_frozen),
             root_frozen: ms(root_frozen),
-            storage_lost: ms(lost(&s.data, &self.data).max(lost(&s.root, &self.root))),
+            data_failing: ms(data_failing),
+            storage_lost: ms(storage_lost),
             web_silent: ms(silent(s.web_ok)),
             loop_silent: ms(silent(s.loop_beat)),
             both_hung: ms(both_running.min(silent(s.web_ok)).min(silent(s.loop_beat))),
@@ -282,27 +315,47 @@ impl Clock {
     }
 }
 
+/// What one finished probe found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    /// The transfer reached the drive.
+    Worked,
+    /// Nothing wrong with the drive, but nothing proven: not mounted, full,
+    /// read-only on purpose.
+    Nothing,
+    /// A dead drive's error.
+    Dead,
+}
+
 #[derive(Default)]
 struct ProbeSlot {
     started: AtomicU64,
     failing_since: AtomicU64,
+    worked: AtomicBool,
 }
 
 impl ProbeSlot {
-    /// Run `probe`, which may never return. True: the drive answered; false:
-    /// it answered with a dead drive's error.
-    fn run(&self, clock: &Clock, probe: impl FnOnce() -> bool) {
+    /// Run `probe`, which may never return.
+    fn run(&self, clock: &Clock, probe: impl FnOnce() -> Answer) {
         self.started.store(clock.now(), SeqCst);
-        if probe() {
-            self.failing_since.store(0, SeqCst);
-        } else {
+        let answer = probe();
+        if answer == Answer::Dead {
             let _ = self.failing_since.compare_exchange(0, clock.now(), SeqCst, SeqCst);
+        } else {
+            self.failing_since.store(0, SeqCst);
+        }
+        if answer == Answer::Worked {
+            self.worked.store(true, SeqCst);
         }
         self.started.store(0, SeqCst);
     }
 
     fn read(&self) -> Probe {
-        Probe { started: self.started.load(SeqCst), failing_since: self.failing_since.load(SeqCst) }
+        Probe {
+            started: self.started.load(SeqCst),
+            failing_since: self.failing_since.load(SeqCst),
+            worked: self.worked.load(SeqCst),
+        }
     }
 }
 
@@ -317,13 +370,14 @@ struct Shared {
     loop_beat: AtomicU64,
     web_running: AtomicU64,
     loop_running: AtomicU64,
+    web_by_hand: AtomicBool,
+    loop_by_hand: AtomicBool,
     /// When the services were last looked at; their state is unknown if old.
     observed: AtomicU64,
     /// The holds known about end at this moment.
     held_until: AtomicU64,
+    /// Restarts in either record, each once.
     restarts: Mutex<Vec<i64>>,
-    /// The log thread still has a line to write.
-    log_busy: AtomicBool,
 }
 
 impl Shared {
@@ -339,10 +393,11 @@ impl Shared {
             loop_beat: AtomicU64::new(0),
             web_running: AtomicU64::new(0),
             loop_running: AtomicU64::new(0),
+            web_by_hand: AtomicBool::new(false),
+            loop_by_hand: AtomicBool::new(false),
             observed: AtomicU64::new(0),
             held_until: AtomicU64::new(0),
             restarts: Mutex::new(Vec::new()),
-            log_busy: AtomicBool::new(false),
         }
     }
 
@@ -353,7 +408,7 @@ impl Shared {
 
 /// Is this what a dead or shut-down drive answers with? Anything else (not
 /// mounted, full) means the drive is alive. EROFS is what ext4 answers once
-/// it has gone read-only after errors.
+/// it has gone read-only after errors; see [`answer`] for the other reason.
 fn dead_drive_error(e: &std::io::Error) -> bool {
     matches!(
         e.raw_os_error(),
@@ -366,24 +421,57 @@ fn is_mounted(dir: &Path) -> std::io::Result<bool> {
     Ok(std::fs::metadata(dir)?.dev() != std::fs::metadata("/")?.dev())
 }
 
+/// Was the last mount at `target` asked to be read-only (`mount -o ro`, also
+/// as a remount)? When ext4 goes read-only by itself after errors, only the
+/// file system's own options say so, not the mount's.
+fn read_only_on_purpose(mountinfo: &str, target: &Path) -> bool {
+    mountinfo
+        .lines()
+        .filter_map(|l| {
+            let mut fields = l.split(' ').skip(4);
+            (Path::new(fields.next()?) == target).then_some(fields.next()?)
+        })
+        .next_back()
+        .is_some_and(|options| options.split(',').any(|o| o == "ro"))
+}
+
+/// What a write to `dir` that ended with `result` says about the drive.
+fn answer(result: std::io::Result<Answer>, mountinfo: &str, dir: &Path) -> Answer {
+    match result {
+        Ok(answer) => answer,
+        Err(e) if e.raw_os_error() == Some(libc::EROFS) && read_only_on_purpose(mountinfo, dir) => Answer::Nothing,
+        Err(e) if dead_drive_error(&e) => Answer::Dead,
+        Err(_) => Answer::Nothing,
+    }
+}
+
 /// One small write to `dir` that must reach the drive. Only its own file is
 /// flushed, so an archive share that stopped answering can't hold it up.
-fn write_probe(dir: &Path) -> bool {
-    let write = || -> std::io::Result<()> {
-        if is_mounted(dir)? {
-            // Rewritten in place: it never grows.
-            let file = File::options().write(true).create(true).truncate(false).open(dir.join(PROBE_FILE))?;
-            file.write_all_at(format!("{:<20}\n", unix_now()).as_bytes(), 0)?;
-            file.sync_data()?;
+/// `last_dev` is the partition the last good write went to (0: none yet).
+fn write_probe(sys: &Path, dir: &Path, last_dev: &mut u64) -> Answer {
+    let mut write = || -> std::io::Result<Answer> {
+        if !is_mounted(dir)? {
+            // systemd unmounts a drive that fell off the bus. Someone who
+            // only unmounted it left the drive itself there.
+            let node = format!("dev/block/{}:{}", libc::major(*last_dev as libc::dev_t), libc::minor(*last_dev as libc::dev_t));
+            let gone = *last_dev != 0 && !sys.join(node).try_exists().unwrap_or(true);
+            return Ok(if gone { Answer::Dead } else { Answer::Nothing });
         }
-        Ok(())
+        // Rewritten in place: it never grows.
+        let file = File::options().write(true).create(true).truncate(false).open(dir.join(PROBE_FILE))?;
+        file.write_all_at(format!("{:<20}\n", unix_now()).as_bytes(), 0)?;
+        file.sync_data()?;
+        *last_dev = file.metadata()?.dev();
+        Ok(Answer::Worked)
     };
-    !write().is_err_and(|e| dead_drive_error(&e))
+    let result = write();
+    let mounts = if result.is_err() { std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default() } else { String::new() };
+    answer(result, &mounts, dir)
 }
 
 /// One small read of this program that bypasses the page cache, so it must
 /// come from the system card.
-fn read_probe(round: u64) -> bool {
+fn read_probe(round: u64) -> Answer {
     const BLOCK: usize = 4096;
     let read = || -> std::io::Result<()> {
         let file = File::options().read(true).custom_flags(libc::O_DIRECT).open("/proc/self/exe")?;
@@ -396,7 +484,11 @@ fn read_probe(round: u64) -> bool {
         }
         Ok(())
     };
-    !read().is_err_and(|e| dead_drive_error(&e))
+    match read() {
+        Ok(()) => Answer::Worked,
+        Err(e) if dead_drive_error(&e) => Answer::Dead,
+        Err(_) => Answer::Nothing,
+    }
 }
 
 /// Any HTTP answer from the web server counts, also an error page.
@@ -494,6 +586,38 @@ fn service_running(cgroup: &Path, unit: &str) -> bool {
     })
 }
 
+/// Did someone stop this service, from `systemctl show`? Both are restarted
+/// for ever when they end by themselves, so one that crashes is "activating",
+/// or "failed" if systemd gave up. A stop by hand ends as "inactive", or with
+/// a timeout when a child had to be killed. `None`: no answer.
+fn stopped_by_hand(shown: &str) -> Option<bool> {
+    let value = |key: &str| shown.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('='));
+    let state = value("ActiveState")?;
+    Some(state == "inactive" || (state == "failed" && value("Result") == Some("timeout")))
+}
+
+/// Ask systemd about a service without a process. Starts a program, which can
+/// hang on a dead card, so it has its own thread; without an answer the last
+/// one stays.
+fn ask_about_stopped(shared: &Shared) {
+    for (unit, running, by_hand) in [
+        ("sentryusb.service", &shared.web_running, &shared.web_by_hand),
+        ("sentryusb-archive.service", &shared.loop_running, &shared.loop_by_hand),
+    ] {
+        if shared.observed.load(SeqCst) == 0 {
+            return;
+        }
+        if running.load(SeqCst) != 0 {
+            by_hand.store(false, SeqCst);
+            continue;
+        }
+        let shown = std::process::Command::new("systemctl").args(["show", "-p", "ActiveState", "-p", "Result", unit]).output();
+        if let Some(answer) = shown.ok().and_then(|o| stopped_by_hand(&String::from_utf8_lossy(&o.stdout))) {
+            by_hand.store(answer, SeqCst);
+        }
+    }
+}
+
 /// Look at the holds, the archive loop's heartbeat, the services and which
 /// drives are mounted. `last_beat` is the heartbeat file's time last seen.
 fn observe(shared: &Shared, last_beat: &mut Option<(i64, i64)>) {
@@ -526,7 +650,7 @@ fn observe(shared: &Shared, last_beat: &mut Option<(i64, i64)>) {
     }
 }
 
-// ── The record on /mutable ──────────────────────────────────────────────────
+// ── The records of restarts ──────────────────────────────────────────────────
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
@@ -570,9 +694,10 @@ fn load_log(path: &Path) -> std::io::Result<Vec<i64>> {
         let tail = &bytes[bytes.len() - LOG_CAP / 2..];
         let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
         let staged = path.with_extension("log.new");
-        std::fs::write(&staged, &tail[start..])?;
-        File::open(&staged)?.sync_all()?;
-        std::fs::rename(&staged, path)?;
+        // Not possible on the read-only system card; the next write does it.
+        let _ = std::fs::write(&staged, &tail[start..])
+            .and_then(|()| File::open(&staged)?.sync_all())
+            .and_then(|()| std::fs::rename(&staged, path));
     }
     Ok(parse_restarts(&String::from_utf8_lossy(&bytes)))
 }
@@ -583,30 +708,70 @@ fn append_log(path: &Path, line: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Owns the record. Loads it once /mutable is there (`ready`), then writes the
-/// lines it is sent and answers each; an empty line only gets the answer.
-fn log_thread(shared: &Shared, path: &Path, ready: impl Fn() -> bool, lines: &Receiver<String>, done: &SyncSender<()>) {
-    let mut loaded = false;
-    loop {
-        if !loaded && ready() {
-            if let Ok(restarts) = load_log(path) {
-                loaded = true;
-                if let Ok(mut known) = shared.restarts.lock() {
-                    known.extend(restarts);
+/// Add a line to the record on the system card, which is read-only otherwise.
+fn append_system_log(path: &Path, line: &str) -> std::io::Result<()> {
+    let _writable = sentryusb_config::rootfs::WritableRoot::acquire();
+    load_log(path)?;
+    append_log(path, line)
+}
+
+/// The deciding thread's side of one record, kept by its own thread.
+struct Record {
+    lines: SyncSender<String>,
+    /// For each line, whether it was written.
+    done: Receiver<bool>,
+    /// The thread still has a line to write.
+    busy: Arc<AtomicBool>,
+}
+
+impl Record {
+    /// Loads the record at `path` once it is there (`ready`), then adds the
+    /// lines it is handed with `append`. Either may hang.
+    fn start(
+        shared: Arc<Shared>,
+        path: PathBuf,
+        ready: impl Fn() -> bool + Send + 'static,
+        append: impl Fn(&Path, &str) -> std::io::Result<()> + Send + 'static,
+    ) -> std::io::Result<Record> {
+        let (lines, to_write) = sync_channel::<String>(1);
+        let (written, done) = sync_channel(1);
+        let busy = Arc::new(AtomicBool::new(false));
+        let still = busy.clone();
+        spawn("guard-log", move || {
+            let mut loaded = false;
+            loop {
+                if !loaded && ready() {
+                    if let Ok(restarts) = load_log(&path) {
+                        loaded = true;
+                        if let Ok(mut known) = shared.restarts.lock() {
+                            known.extend(restarts);
+                            // One that reached both records is one restart.
+                            known.sort_unstable();
+                            known.dedup();
+                        }
+                    }
+                }
+                match to_write.recv_timeout(Duration::from_secs(30)) {
+                    Ok(line) => {
+                        let ok = line.is_empty() || (ready() && append(&path, &line).is_ok());
+                        still.store(false, SeqCst);
+                        let _ = written.try_send(ok);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-        }
-        match lines.recv_timeout(Duration::from_secs(30)) {
-            Ok(line) => {
-                if !line.is_empty() && ready() {
-                    let _ = append_log(path, &line);
-                }
-                shared.log_busy.store(false, SeqCst);
-                let _ = done.try_send(());
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
+        })?;
+        Ok(Record { lines, done, busy })
+    }
+
+    /// True if `text` is safely on the drive within `wait`. An empty text is
+    /// answered but not written.
+    fn write(&self, text: &str, wait: Duration) -> bool {
+        while self.done.try_recv().is_ok() {}
+        !self.busy.swap(true, SeqCst)
+            && self.lines.try_send(text.to_string()).is_ok()
+            && self.done.recv_timeout(wait).unwrap_or(false)
     }
 }
 
@@ -628,8 +793,8 @@ struct Guard {
     tracker: Tracker,
     diskstats: Option<File>,
     outlets: Outlets,
-    log: SyncSender<String>,
-    logged: Receiver<()>,
+    record: Record,
+    system_record: Record,
     /// The present trouble has been written down, without a restart.
     reported: bool,
     stats: Vec<u8>,
@@ -666,6 +831,7 @@ impl Guard {
             loop_beat: sh.loop_beat.load(SeqCst),
             web_running: running(&sh.web_running),
             loop_running: running(&sh.loop_running),
+            stopped_by_hand: sh.web_by_hand.load(SeqCst) || sh.loop_by_hand.load(SeqCst),
         }
     }
 
@@ -688,6 +854,7 @@ impl Guard {
             return None;
         }
         self.write_down(unix, true, cause, &evidence);
+        // Counts as well if the kernel refuses.
         if let Ok(mut known) = self.shared.restarts.try_lock() {
             known.push(unix);
         }
@@ -698,35 +865,36 @@ impl Guard {
     }
 
     /// Put the reason in the kernel log (memory), then in the record on
-    /// /mutable, which may hang and gets a few seconds.
+    /// /mutable, which may hang and gets a few seconds. If that fails, in the
+    /// one on the system card, unless that card is frozen too: then nothing
+    /// can keep count, and only the wait after each boot limits the restarts.
     fn write_down(&mut self, unix: i64, restarting: bool, cause: Cause, e: &Evidence) {
         self.compose(unix, restarting, cause, e);
         if let Some(kmsg) = &mut self.outlets.kmsg {
             let _ = kmsg.write_all(self.line.as_bytes());
         }
         let text = self.line.split_once(": ").map_or("", |(_, text)| text).to_string();
-        self.hand_to_log(text);
+        let wait = self.outlets.log_wait;
+        let frozen = |d: Duration| d >= self.settings.window;
+        let system_frozen = frozen(e.root_frozen) || (frozen(e.data_frozen) && self.tracker.data.dev == self.tracker.root.dev);
+        if !self.record.write(&text, wait) && !system_frozen {
+            // Longer: the card has to be made writable and read-only again.
+            self.system_record.write(&text, wait * 3);
+        }
     }
 
     fn compose(&mut self, unix: i64, restarting: bool, cause: Cause, e: &Evidence) {
         self.line.clear();
         let _ = writeln!(
             self.line,
-            "<2>sentryusb-stuck-guard: {} UTC unix={unix} {}: {}{} (recordings drive frozen {} s, system card frozen {} s, storage lost {} s, web page silent {} s, archive loop silent {} s)",
+            "<2>sentryusb-stuck-guard: {} UTC unix={unix} {}: {}{} (recordings drive frozen {} s, system card frozen {} s, recordings drive failing {} s, storage lost {} s, web page silent {} s, archive loop silent {} s)",
             utc(unix),
             if restarting { "restart" } else { "no restart" },
             cause.text(),
             if restarting { "" } else { "; staying up, STUCK_RECOVERY_MAX_PER_HOUR reached" },
-            e.data_frozen.as_secs(), e.root_frozen.as_secs(), e.storage_lost.as_secs(),
+            e.data_frozen.as_secs(), e.root_frozen.as_secs(), e.data_failing.as_secs(), e.storage_lost.as_secs(),
             e.web_silent.as_secs(), e.loop_silent.as_secs(),
         );
-    }
-
-    fn hand_to_log(&mut self, text: String) {
-        while self.logged.try_recv().is_ok() {}
-        if !self.shared.log_busy.swap(true, SeqCst) && self.log.try_send(text).is_ok() {
-            let _ = self.logged.recv_timeout(self.outlets.log_wait);
-        }
     }
 
     /// Run everything a real restart runs, with /dev/null for the kernel, so
@@ -751,8 +919,9 @@ impl Guard {
                 let _ = kmsg.write_all(self.line.as_bytes());
             }
         }
-        // An empty line: the log thread answers it but writes nothing.
-        self.hand_to_log(String::new());
+        // An empty line: answered, but nothing is written.
+        self.record.write("", self.outlets.log_wait);
+        self.system_record.write("", self.outlets.log_wait);
         restart(&mut self.outlets);
         self.outlets = real;
     }
@@ -823,12 +992,9 @@ fn start(settings: Settings, port: u16) -> std::io::Result<Guard> {
     }
     let shared = Arc::new(Shared::new(Duration::from_secs(health_hold::uptime_secs().unwrap_or(0))));
 
-    let (log, lines) = sync_channel(1);
-    let (done, logged) = sync_channel(1);
-    let sh = shared.clone();
-    spawn("guard-log", move || {
-        log_thread(&sh, Path::new(LOG_FILE), || is_mounted(Path::new(MUTABLE)).unwrap_or(false), &lines, &done)
-    })?;
+    let mounted = || is_mounted(Path::new(MUTABLE)).unwrap_or(false);
+    let record = Record::start(shared.clone(), LOG_FILE.into(), mounted, append_log)?;
+    let system_record = Record::start(shared.clone(), SYSTEM_LOG_FILE.into(), || true, append_system_log)?;
     let sh = shared.clone();
     spawn("guard-observe", move || {
         let mut last_beat = None;
@@ -838,10 +1004,16 @@ fn start(settings: Settings, port: u16) -> std::io::Result<Guard> {
         }
     })?;
     let sh = shared.clone();
+    spawn("guard-ask", move || loop {
+        ask_about_stopped(&sh);
+        std::thread::sleep(POLL);
+    })?;
+    let sh = shared.clone();
+    let mut last_dev = 0;
     spawn("guard-write", move || loop {
         // Not during a hold: setup and repairs may want to unmount the drive.
         if sh.held_until.load(SeqCst) <= sh.clock.now() {
-            sh.data.run(&sh.clock, || write_probe(Path::new(MUTABLE)));
+            sh.data.run(&sh.clock, || write_probe(Path::new("/sys"), Path::new(MUTABLE), &mut last_dev));
         }
         std::thread::sleep(STORAGE_PROBE_EVERY);
     })?;
@@ -882,8 +1054,8 @@ fn start(settings: Settings, port: u16) -> std::io::Result<Guard> {
             sync_wait: Duration::from_secs(5),
             last_resort: kernel_reboot,
         },
-        log,
-        logged,
+        record,
+        system_record,
         reported: false,
         stats: Vec::with_capacity(32 * 1024),
         line: String::with_capacity(1024),

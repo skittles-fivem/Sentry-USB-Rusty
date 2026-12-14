@@ -31,6 +31,8 @@ impl Pi {
                 uptime: Duration::from_secs(3600),
                 data_disk: Some(DiskReading { dev: DATA, in_flight: 1, completed: 1000 }),
                 root_disk: Some(DiskReading { dev: ROOT, in_flight: 0, completed: 1000 }),
+                data: Probe { worked: true, ..Probe::default() },
+                root: Probe { worked: true, ..Probe::default() },
                 web_running: 1,
                 loop_running: 1,
                 ..Sample::default()
@@ -186,17 +188,90 @@ fn stopped_services_and_old_scripts_are_not_hung() {
 }
 
 #[test]
-fn a_drive_that_answers_with_errors_is_not_frozen_but_counts_with_both_services_gone() {
+fn a_drive_that_times_out_and_then_only_gives_errors_restarts_the_pi() {
+    // The usual death: the kernel waits a few minutes, then ends every request
+    // with an error, which diskstats shows as finished. The web page and the
+    // heartbeat still answer from memory.
+    let mut pi = Pi::healthy();
+    pi.freeze_data();
+    assert_eq!(pi.run(3 * MIN), None);
+    pi.data_moves = true;
+    pi.data_probe_returns = true;
+    pi.s.data.failing_since = pi.s.now;
+    assert_eq!(pi.run(5 * MIN - 10_000), None, "not before 5 minutes of errors");
+    assert_eq!(pi.run(MIN), Some(Cause::DataFailing));
+
+    // One good write in between: it is alive.
     let mut pi = Pi::healthy();
     pi.s.data.failing_since = pi.s.now;
-    assert_eq!(pi.run(600 * MIN), None, "the web page still answers");
+    assert_eq!(pi.run(4 * MIN), None);
+    pi.s.data.failing_since = 0;
+    assert_eq!(pi.run(MIN), None);
+    pi.s.data.failing_since = pi.s.now;
+    assert_eq!(pi.run(4 * MIN), None);
+
+    // Broken since the boot: another restart doesn't help, the web page does.
+    let mut pi = Pi::healthy();
+    pi.s.data.worked = false;
+    pi.s.data.failing_since = pi.s.now;
+    assert_eq!(pi.run(600 * MIN), None);
+}
+
+#[test]
+fn a_system_card_with_errors_counts_with_both_services_gone() {
+    let mut pi = Pi::healthy();
+    pi.s.root.failing_since = pi.s.now;
+    assert_eq!(pi.run(600 * MIN), None, "the car still has its drive");
     pi.web = false;
     assert_eq!(pi.run(600 * MIN), None);
+    // Both crashed and can't be started from the dead card.
     pi.archive = false;
     pi.s.web_running = 0;
     pi.s.loop_running = 0;
     assert_eq!(pi.run(5 * MIN - 10_000), None);
     assert_eq!(pi.run(MIN), Some(Cause::StorageLost));
+}
+
+#[test]
+fn someone_working_on_the_drive_by_hand_is_left_alone() {
+    // Services stopped by hand, then the drive unplugged or its file system
+    // frozen.
+    let stopped = || {
+        let mut pi = Pi::healthy();
+        pi.web = false;
+        pi.archive = false;
+        pi.s.web_running = 0;
+        pi.s.loop_running = 0;
+        pi.s.stopped_by_hand = true;
+        assert_eq!(pi.run(10 * MIN), None);
+        pi
+    };
+    let mut pi = stopped();
+    pi.s.data.failing_since = pi.s.now;
+    assert_eq!(pi.run(600 * MIN), None);
+
+    let mut pi = stopped();
+    pi.freeze_data();
+    pi.s.data_disk = Some(DiskReading { dev: DATA, in_flight: 0, completed: 5000 });
+    assert_eq!(pi.run(600 * MIN), None);
+
+    // Started again: the full time from there.
+    pi.s.stopped_by_hand = false;
+    pi.s.web_running = pi.s.now;
+    pi.s.loop_running = pi.s.now;
+    assert_eq!(pi.run(5 * MIN - 20_000), None);
+    assert_eq!(pi.run(MIN), Some(Cause::StorageLost));
+}
+
+#[test]
+fn a_stop_by_hand_is_told_from_a_crash() {
+    let shown = |state: &str, result: &str| stopped_by_hand(&format!("Result={result}\nActiveState={state}\n"));
+    assert_eq!(shown("inactive", "success"), Some(true));
+    assert_eq!(shown("failed", "timeout"), Some(true), "a child had to be killed");
+    for (state, result) in [("activating", "core-dump"), ("failed", "exit-code"), ("failed", "start-limit-hit"), ("active", "success"), ("deactivating", "success")] {
+        assert_eq!(shown(state, result), Some(false), "{state} {result}");
+    }
+    assert_eq!(stopped_by_hand(""), None, "systemd didn't answer");
 }
 
 #[test]
@@ -392,21 +467,51 @@ fn only_errors_of_a_dead_drive_count_as_lost() {
     for code in [libc::ENOENT, libc::ENOSPC, libc::EINVAL, libc::EACCES] {
         assert!(!dead_drive_error(&std::io::Error::from_raw_os_error(code)));
     }
-    // /mutable not mounted: nothing is written to the system card, all is well.
+    assert_ne!(read_probe(3), Answer::Dead);
+}
+
+#[test]
+fn a_drive_that_is_read_only_on_purpose_is_not_dead() {
+    let dir = Path::new("/mutable");
+    let failed = |code| Err(std::io::Error::from_raw_os_error(code));
+    let normal = "22 1 179:2 / / ro,noatime shared:1 - ext4 /dev/root ro\n30 22 8:2 / /mutable rw,relatime shared:2 - ext4 /dev/sda2 rw\n";
+    // `mount -o remount,ro` changes both lists, ext4 after an error only its own.
+    let by_hand = normal.replace("rw,relatime", "ro,relatime").replace("sda2 rw", "sda2 ro");
+    let after_error = normal.replace("sda2 rw", "sda2 ro,emergency_ro");
+    assert_eq!(answer(failed(libc::EROFS), &by_hand, dir), Answer::Nothing);
+    assert_eq!(answer(failed(libc::EROFS), &after_error, dir), Answer::Dead);
+    assert_eq!(answer(failed(libc::EROFS), normal, dir), Answer::Dead);
+    assert_eq!(answer(failed(libc::EIO), &by_hand, dir), Answer::Dead);
+    assert_eq!(answer(failed(libc::ENOSPC), normal, dir), Answer::Nothing);
+    assert_eq!(answer(Ok(Answer::Worked), "", dir), Answer::Worked);
+}
+
+#[test]
+fn an_unmounted_drive_is_dead_only_if_it_left_the_bus() {
+    // Nothing may be written to the system card instead.
     let here = Path::new("/usr");
-    if !is_mounted(here).unwrap() {
-        assert!(write_probe(here));
-        assert!(!here.join(PROBE_FILE).exists());
+    if is_mounted(here).unwrap() {
+        return;
     }
-    assert!(write_probe(Path::new("/no/such/folder")));
-    assert!(read_probe(3));
+    let sys = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(sys.path().join("dev/block/8:2")).unwrap();
+    let probe = |mut last: u64| write_probe(sys.path(), here, &mut last);
+    assert_eq!(probe(0), Answer::Nothing, "never mounted since the boot");
+    assert_eq!(probe(libc::makedev(8, 2)), Answer::Nothing, "unmounted by hand, still plugged in");
+    assert_eq!(probe(libc::makedev(8, 18)), Answer::Dead);
+    assert!(!here.join(PROBE_FILE).exists());
+    assert_eq!(write_probe(sys.path(), Path::new("/no/such/folder"), &mut 0), Answer::Nothing);
 }
 
 #[test]
 fn the_write_probe_reaches_its_file_and_never_grows() {
     let dir = tempfile::tempdir_in("/dev/shm").unwrap();
     if is_mounted(dir.path()).unwrap() {
-        assert!(write_probe(dir.path()) && write_probe(dir.path()));
+        let mut dev = 0;
+        for _ in 0..2 {
+            assert_eq!(write_probe(Path::new("/sys"), dir.path(), &mut dev), Answer::Worked);
+        }
+        assert_ne!(dev, 0);
         assert_eq!(std::fs::metadata(dir.path().join(PROBE_FILE)).unwrap().len(), 21);
     }
 }
@@ -437,11 +542,8 @@ fn any_http_answer_means_the_web_server_lives() {
 /// A guard on temporary files: the kernel's are `kmsg` and `sysrq` in `dir`.
 fn test_guard(dir: &Path, settings: Settings) -> Guard {
     let shared = Arc::new(Shared::new(Duration::from_secs(7200)));
-    let log_path = dir.join("recovery.log");
-    let (log, lines) = sync_channel(1);
-    let (done, logged) = sync_channel(1);
-    let sh = shared.clone();
-    std::thread::spawn(move || log_thread(&sh, &log_path, || true, &lines, &done));
+    let record = Record::start(shared.clone(), dir.join("recovery.log"), || true, append_log).unwrap();
+    let system_record = Record::start(shared.clone(), dir.join("system.log"), || true, append_log).unwrap();
     shared.data_dev.store(dev_key((8, 0)), SeqCst);
     // Work queued, and the numbers never change.
     std::fs::write(dir.join("diskstats"), "   8       0 sda 7 0 0 0 8 0 0 0 1 0 0\n").unwrap();
@@ -458,8 +560,8 @@ fn test_guard(dir: &Path, settings: Settings) -> Guard {
             sync_wait: Duration::ZERO,
             last_resort: || {},
         },
-        log,
-        logged,
+        record,
+        system_record,
         reported: false,
         stats: Vec::new(),
         line: String::new(),
@@ -471,7 +573,10 @@ fn test_guard(dir: &Path, settings: Settings) -> Guard {
 fn hang_a_probe(guard: &Guard) -> std::io::PipeWriter {
     let (mut never, keep) = std::io::pipe().unwrap();
     let sh = guard.shared.clone();
-    std::thread::spawn(move || sh.data.run(&sh.clock, || never.read(&mut [0u8]).is_ok()));
+    std::thread::spawn(move || sh.data.run(&sh.clock, || {
+        let _ = never.read(&mut [0u8]);
+        Answer::Worked
+    }));
     while guard.shared.data.read().started == 0 {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -507,6 +612,7 @@ fn a_hung_probe_does_not_stop_the_guard_and_the_pi_restarts() {
     assert_eq!(record.lines().count(), 1);
     assert!(record.contains("stopped answering"));
     assert_eq!(parse_restarts(&record).len(), 1, "counted after the restart: {record}");
+    assert_eq!(read("system.log"), "", "the system card is left alone while /mutable takes it");
     drop(keep);
 }
 
@@ -519,7 +625,7 @@ fn at_the_limit_it_notes_the_trouble_once_and_stays_up() {
         let short = Settings { window: Duration::from_millis(50), max_per_hour: limit, ..settings() };
         let mut guard = test_guard(dir.path(), short);
         // Answers once the record has been loaded.
-        guard.hand_to_log(String::new());
+        assert!(guard.record.write("", Duration::from_secs(5)));
         let keep = hang_a_probe(&guard);
         for _ in 0..30 {
             assert_eq!(guard.tick(), None);
@@ -542,7 +648,8 @@ fn a_record_that_cannot_be_written_does_not_hold_up_the_restart() {
     let mut guard = test_guard(dir.path(), short);
     guard.outlets.log_wait = Duration::from_millis(50);
     // The log thread is stuck on the card with an earlier line.
-    guard.shared.log_busy.store(true, SeqCst);
+    guard.record.busy.store(true, SeqCst);
+    guard.system_record.busy.store(true, SeqCst);
     let keep = hang_a_probe(&guard);
     let begin = Instant::now();
     while guard.tick().is_none() {
@@ -551,4 +658,74 @@ fn a_record_that_cannot_be_written_does_not_hold_up_the_restart() {
     }
     assert_eq!(std::fs::read_to_string(dir.path().join("sysrq")).unwrap(), "sb");
     drop(keep);
+}
+
+/// Ticks until it restarts; `None` if it stays up for `ms`.
+fn tick_for(guard: &mut Guard, ms: u64) -> Option<Cause> {
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_millis(ms) {
+        if let Some(cause) = guard.tick() {
+            return Some(cause);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+/// The next boot of the same Pi, on a drive whose record can be read but hangs
+/// on every write once the trouble starts.
+fn boot_with_hanging_record(dir: &Path, keep: &mut Vec<std::io::PipeWriter>) -> Guard {
+    let short = Settings { window: Duration::from_millis(50), ..settings() };
+    let mut guard = test_guard(dir, short);
+    guard.outlets.log_wait = Duration::from_millis(500);
+    let (never, open) = std::io::pipe().unwrap();
+    keep.push(open);
+    guard.record = Record::start(guard.shared.clone(), dir.join("recovery.log"), || true, move |_, _| {
+        (&never).read(&mut [0u8]).map(|_| ())
+    })
+    .unwrap();
+    // Both answer once they have loaded.
+    assert!(guard.record.write("", Duration::from_secs(5)) && guard.system_record.write("", Duration::from_secs(5)));
+    keep.push(hang_a_probe(&guard));
+    guard
+}
+
+#[test]
+fn restarts_the_frozen_drive_cannot_record_still_count_after_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut keep = Vec::new();
+    for _ in 0..2 {
+        let mut guard = boot_with_hanging_record(dir.path(), &mut keep);
+        assert_eq!(tick_for(&mut guard, 20_000), Some(Cause::DataFrozen));
+        // A second apart, so they are two restarts.
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    let record = std::fs::read_to_string(dir.path().join("system.log")).unwrap();
+    assert_eq!(parse_restarts(&record).len(), 2, "{record}");
+    let mut guard = boot_with_hanging_record(dir.path(), &mut keep);
+    assert_eq!(tick_for(&mut guard, 1500), None, "2 an hour is the limit");
+    assert!(guard.reported);
+}
+
+#[test]
+fn a_frozen_system_card_is_not_asked_to_keep_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut keep = Vec::new();
+    let mut guard = boot_with_hanging_record(dir.path(), &mut keep);
+    // Everything on one card.
+    guard.shared.root_dev.store(dev_key((8, 0)), SeqCst);
+    assert_eq!(tick_for(&mut guard, 20_000), Some(Cause::DataFrozen));
+    assert!(!dir.path().join("system.log").exists());
+}
+
+#[test]
+fn a_restart_in_both_records_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = unix_now();
+    for name in ["recovery.log", "system.log"] {
+        append_log(&dir.path().join(name), &format!("{} UTC unix={now} restart: x\n", utc(now))).unwrap();
+    }
+    let guard = test_guard(dir.path(), settings());
+    assert!(guard.record.write("", Duration::from_secs(5)) && guard.system_record.write("", Duration::from_secs(5)));
+    assert_eq!(*guard.shared.restarts.lock().unwrap(), vec![now]);
 }

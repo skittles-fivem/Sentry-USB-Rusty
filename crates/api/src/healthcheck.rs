@@ -729,6 +729,8 @@ const DIAGNOSTICS_SCRIPT: &str = r#"{
 
   echo "====== stuck-Pi recovery (last 30) ======"
   timeout 2 tail -30 /mutable/sentryusb-recovery.log 2>/dev/null || echo "no restarts recorded"
+  # Those that could not be written to /mutable.
+  timeout 2 tail -30 /root/sentryusb-recovery.log 2>/dev/null || true
   echo ""
 
   echo "====== persistent kernel history (last 500) ======"
