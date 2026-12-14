@@ -206,3 +206,30 @@ test("the home-location picker works without WebGL2", async () => environment(as
   assert.deepEqual(requests, [])
   assert.deepEqual(errors, [])
 }))
+
+test("a home moved on the map or by a radius button holds back the reload of an updated page", async () => environment(async ({ win }) => {
+  const { HomeLocationRow } = await import("../components/settings/areas/car/HomeLocationRow.tsx")
+  const { reloadHeld } = await import("./holdReload.ts")
+  const { createRoot } = await import("react-dom/client")
+  const container = win.document.createElement("div")
+  win.document.body.append(container)
+  const root = createRoot(container as unknown as HTMLElement)
+  const click = (label: string) => act(async () => {
+    const button = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === label)
+    assert.ok(button, `expected a ${label} button`)
+    button.click()
+  })
+  try {
+    await act(async () => root.render(createElement(HomeLocationRow, {
+      state: { enabled: true, home: { lat: 10.5, lon: 20.25, radiusM: 150 }, storesDiffer: false }, onSaved: () => {},
+    })))
+    await click("Edit on map")
+    assert.equal(reloadHeld(), false)
+    await click("200m")
+    assert.equal(reloadHeld(), true)
+    await click("Cancel")
+    assert.equal(reloadHeld(), false)
+  } finally {
+    await act(async () => root.unmount())
+  }
+}))

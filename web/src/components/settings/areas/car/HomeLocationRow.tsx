@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 import { HomeGeofencePicker } from "@/components/settings/HomeGeofencePicker"
 import { RowButton, RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
+import { useHoldReload } from "@/lib/holdReload"
 import { configDraft } from "@/lib/settings/configDraft"
 import { homeMoved, saveHomeLocation, type HomeLocation, type KeepAccessoryState } from "./homeLocation"
 
@@ -43,6 +44,7 @@ function HomeEditor({ saved, storesDiffer, onSaved, onClose }: {
   }, [])
 
   const moved = homeMoved(saved, draft)
+  useHoldReload(moved) // The map and the radius buttons are no form fields.
   const risky = moved && (atRisk === null || atRisk > 0)
   const canSave = draft.lat !== null && draft.lon !== null && (moved || storesDiffer)
 

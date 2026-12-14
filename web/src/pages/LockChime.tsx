@@ -25,6 +25,7 @@ import {
 } from "@/components/icons"
 import MultiFileUploader, { type FileEntry } from "../components/upload/MultiFileUploader"
 import { SelectMenu } from "@/components/ui/SelectMenu"
+import { useHoldReload } from "@/lib/holdReload"
 import { useObjectUrl } from "@/hooks/useObjectUrl"
 
 const API_BASE = "/api"
@@ -338,6 +339,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
   const [libPage, setLibPage] = useState(1)
   const [pendingFile, setPendingFile] = useState<File | null>(null)
   const [pendingName, setPendingName] = useState("")
+  useHoldReload(pendingFile !== null || uploading)
   const [gains, setGains] = useState<Record<string, number>>({})
   const [activeGainApplied, setActiveGainApplied] = useState(0)
   const [assActiveGainApplied, setAssActiveGainApplied] = useState(0)

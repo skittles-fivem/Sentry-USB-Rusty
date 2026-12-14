@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react"
 import { watchTyping } from "@/lib/holdReload"
-import { checkVersion, noticeShown, subscribeNotice } from "@/lib/update/pageVersion"
+import { checkVersion, noticeShown, pageUnchecked, subscribeNotice } from "@/lib/update/pageVersion"
 import { wsClient } from "@/lib/ws"
 
 /**
@@ -14,7 +14,8 @@ export function UpdatedNotice() {
     let dropped = false
     const stopTyping = watchTyping()
     const stopSocket = wsClient.onStatusChange((connected) => {
-      if (connected && dropped) void checkVersion()
+      // Also on the first connection, when the Pi was away while the page loaded.
+      if (connected && (dropped || pageUnchecked())) void checkVersion()
       dropped = !connected
     })
     const onVisible = () => { if (!document.hidden) void checkVersion() }

@@ -25,10 +25,21 @@ class Socket {
   send() {}
 }
 
-/** An open page: `pi.version` is what the Pi answers (null: signed out), `pi.page` the page it serves. */
+/** The websocket opens. */
+async function connect() {
+  const { wsClient } = await import("../../lib/ws.ts")
+  wsClient.connect()
+  const socket = Socket.last!
+  await act(async () => { socket.readyState = 1; socket.onopen!(); await new Promise((resolve) => setTimeout(resolve, 10)) })
+}
+
+/**
+ * An open page: `pi.version` is what the Pi answers (null: signed out), `pi.page` the page it serves
+ * (null: cannot be read), `pi.away` leaves every request without an answer.
+ */
 async function openPage(run: (page: {
   win: Window
-  pi: { version: Reply; page: string }
+  pi: { version: Reply; page: string | null; away: boolean }
   reloads: () => number
   versionReads: () => number
   notice: () => Element | null
@@ -43,11 +54,12 @@ async function openPage(run: (page: {
   const descriptors = Object.keys(values).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
   const oldFetch = globalThis.fetch
-  const pi = { version: start, page: "index-old" }
+  const pi: { version: Reply; page: string | null; away: boolean } = { version: start, page: "index-old", away: false }
   let reads = 0
   let reloads = 0
   globalThis.fetch = async (input, init) => {
-    if (String(input) === "/") return new Response(PAGE(pi.page))
+    if (pi.away) return new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))))
+    if (String(input) === "/") return pi.page === null ? new Response("", { status: 502 }) : new Response(PAGE(pi.page))
     assert.equal(String(input), "/api/system/version")
     assert.equal(init?.cache, "no-store")
     reads++
@@ -117,17 +129,45 @@ test("an open page reloads itself once when the Pi runs another version", async 
 
 test("a websocket that comes back asks for the version, the first connection does not", async () => {
   await openPage(async ({ pi, reloads, versionReads }) => {
-    const { wsClient } = await import("../../lib/ws.ts")
-    const connect = async () => {
-      wsClient.connect()
-      const socket = Socket.last!
-      await act(async () => { socket.readyState = 1; socket.onopen!(); await new Promise((resolve) => setTimeout(resolve, 10)) })
-    }
     const before = versionReads()
     await connect()
     assert.equal(versionReads(), before)
     pi.version = { version: NEW, running_version: NEW }
     await act(async () => Socket.last!.close())
+    await connect()
+    assert.equal(reloads(), 1)
+  })
+})
+
+test("the first connection asks too when the version could not be read while the page loaded", async () => {
+  await openPage(async ({ pi, reloads }) => {
+    pi.version = { version: NEW, running_version: NEW }
+    pi.page = "index-new"
+    await connect()
+    assert.equal(reloads(), 1)
+  }, null)
+})
+
+test("the first connection asks too when the page could not be compared while it loaded", async () => {
+  await openPage(async ({ pi, reloads, reopen }) => {
+    pi.version = { version: NEW, running_version: NEW }
+    pi.page = null
+    await reopen()
+    assert.equal(reloads(), 0)
+    pi.page = "index-new"
+    await connect()
+    assert.equal(reloads(), 1)
+  })
+})
+
+test("a look that waits for a Pi that was away does not swallow the one when it is back", async () => {
+  await openPage(async ({ pi, reloads, showTab }) => {
+    await connect()
+    await act(async () => Socket.last!.close())
+    pi.away = true
+    await showTab()
+    pi.away = false
+    pi.version = { version: NEW, running_version: NEW }
     await connect()
     assert.equal(reloads(), 1)
   })

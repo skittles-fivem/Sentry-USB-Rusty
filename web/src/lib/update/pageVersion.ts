@@ -11,7 +11,10 @@ let loaded: string | null = null
 let stale = false
 let reloading = false
 let notice = false
-let checking: Promise<void> | null = null
+/** Whether this page was compared with the one the Pi serves. */
+let compared = false
+/** The look at work. */
+let look: AbortController | null = null
 const listeners = new Set<() => void>()
 
 function setNotice(value: boolean) {
@@ -28,6 +31,11 @@ export function subscribeNotice(listener: () => void): () => void {
 /** Whether to say that Sentry USB was updated. */
 export function noticeShown(): boolean {
   return notice
+}
+
+/** Whether a look is still owed: the version or the page could not be read yet. */
+export function pageUnchecked(): boolean {
+  return !compared
 }
 
 /** Notes the reload for `version`; false when there was one, or it cannot be noted. */
@@ -47,29 +55,28 @@ function firstReloadFor(version: string): boolean {
  * can come after an update (signed out, offline), and a browser may reopen a
  * tab from an old copy; the name of the page's program changes with its content.
  */
-async function servesAnotherPage(): Promise<boolean> {
+async function servesAnotherPage(signal?: AbortSignal): Promise<boolean> {
   const own = document.querySelector('script[type="module"][src^="/assets/"]')?.getAttribute("src")
   if (!own) return false
-  const response = await fetch("/", { cache: "no-store" })
+  const response = await fetch("/", { cache: "no-store", signal })
   if (!response.ok) throw new Error(String(response.status))
   const page = await response.text()
   return page.includes('src="/assets/') && !page.includes(`"${own}"`)
 }
 
-/** Takes in a `/api/system/version` reply. */
-async function noteVersion(reply: { version?: unknown; running_version?: unknown }): Promise<void> {
+/** Takes in a `/api/system/version` reply. Fails when the page could not be compared. */
+async function noteVersion(reply: { version?: unknown; running_version?: unknown }, signal?: AbortSignal): Promise<void> {
   // The version file changes before the restart, while the old program still
   // serves the old page. A Pi without `running_version` only has the file's.
   const version = String(reply.running_version || reply.version || "").trim()
   if (!version || reloading) return
-  if (loaded === null) {
-    loaded = version
-    try {
-      stale = await servesAnotherPage()
-    } catch {
-      loaded = null // Not known yet: the next read tries again.
-      return
-    }
+  // Several readers ask when the page loads: one comparison is enough. A look
+  // makes its own, because an older one may hang on a Pi that went away.
+  const first = loaded === null
+  loaded ??= version
+  if (!compared && version === loaded && (first || signal)) {
+    if (await servesAnotherPage(signal)) stale = true
+    compared = true
   }
   if (reloading) return
   if (!stale && version === loaded) {
@@ -82,26 +89,42 @@ async function noteVersion(reply: { version?: unknown; running_version?: unknown
   }
 }
 
-/** Reads what the Pi says about its version. Every reader goes through here, so the page notices a new one. */
-export async function readVersion<T extends { version?: string }>(signal?: AbortSignal): Promise<T> {
+async function fetchVersion(signal?: AbortSignal) {
   const response = await fetch("/api/system/version", { cache: "no-store", signal })
   if (!response.ok) throw new Error(String(response.status))
-  const reply = await response.json()
-  if (reply && typeof reply === "object") void noteVersion(reply)
+  return response.json()
+}
+
+/** Reads what the Pi says about its version. Every reader goes through here, so the page notices a new one. */
+export async function readVersion<T extends { version?: string }>(): Promise<T> {
+  const reply = await fetchVersion()
+  if (reply && typeof reply === "object") noteVersion(reply).catch(() => {}) // The next look tries again.
   return reply
 }
 
-/** Looks whether the Pi was updated. One look at a time. */
-export function checkVersion(): Promise<void> {
-  checking ??= readVersion(AbortSignal.timeout(15000))
-    .then(() => {}, () => {}) // Signed out or offline: the next look tries again.
-    .finally(() => { checking = null })
-  return checking
+/**
+ * Looks whether the Pi was updated. A new look replaces the one at work, which
+ * may still be waiting for a Pi that was restarting.
+ */
+export async function checkVersion(): Promise<void> {
+  look?.abort()
+  const own = look = new AbortController()
+  const timeout = setTimeout(() => own.abort(), 15000)
+  try {
+    const reply = await fetchVersion(own.signal)
+    if (reply && typeof reply === "object") await noteVersion(reply, own.signal)
+  } catch {
+    // Signed out or offline: the next look tries again.
+  } finally {
+    clearTimeout(timeout)
+    if (look === own) look = null
+  }
 }
 
 /** For tests: a freshly loaded page. */
 export function resetPageVersionForTests() {
   loaded = null
-  stale = reloading = notice = false
-  checking = null
+  stale = compared = reloading = notice = false
+  look?.abort()
+  look = null
 }

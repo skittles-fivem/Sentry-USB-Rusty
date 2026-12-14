@@ -15,6 +15,7 @@ import {
 import { cn } from "@/lib/utils"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { useAppDialog } from "@/components/ui/useAppDialog"
+import { useHoldReload } from "@/lib/holdReload"
 import { responseError, uploadRelativePath } from "@/lib/file-upload"
 
 type SortOption =
@@ -92,6 +93,7 @@ export default function Files() {
   const [visibleCount, setVisibleCount] = useState(100)
   const [uploads, setUploads] = useState<UploadProgress[]>([])
   const [uploading, setUploading] = useState(false)
+  useHoldReload(uploads.some((u) => !u.done || u.error)) // Dropped files can be retried only from here.
   const [dragging, setDragging] = useState(false)
   const uploadRef = useRef<HTMLInputElement>(null)
   const folderRef = useRef<HTMLInputElement>(null)
