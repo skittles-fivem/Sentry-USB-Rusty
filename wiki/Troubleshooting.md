@@ -115,6 +115,8 @@ The Pi sets its clock from a time server after every start. Car control refuses 
 
 The Pi has a list of time servers: those you set yourself, then your router, the time server your router offers, and several internet ones. When it connects it asks them all at once and uses the first in the list that answers. The warning shows only if none does.
 
+A server that is the only one to answer is not used while its time is older than the Pi knows it to be. Once the internet is there, the Pi compares its clock with several servers and corrects it if it is off.
+
 1. Some routers and firewalls block the port time servers use (UDP 123, outbound). Allow it, or use a time server inside your network.
 2. Open **Settings → Display & Units → Time server**, enter the address of a time server that answers and press **Save**. The page says whether it answers. The others stay in use after it, for when the Pi is on another network.
 3. Leave it empty for automatic.

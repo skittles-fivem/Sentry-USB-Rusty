@@ -66,8 +66,10 @@ enum Command {
     StuckGuard,
     /// Ask time servers all at once, for 2.5 s at most, and print those that
     /// have the time as "answered SERVER", in the order given, then those that
-    /// have another time than the others as "wrong SERVER". Called by
-    /// setup/pi/nm-timesync.sh.
+    /// have another time than the others as "wrong SERVER". When no two agree,
+    /// "doubtful" are those behind the time the Pi saved, and "refused" those
+    /// older than this program or years ahead; when several do, "clock right" or
+    /// "clock off" tells about the Pi's own. Called by setup/pi/nm-timesync.sh.
     AskTimeServers {
         #[arg(required = true)]
         servers: Vec<String>,
@@ -701,11 +703,20 @@ async fn run_subcommand(cmd: Command) -> i32 {
         Command::StatusLedRestore => { sentryusb_status_led::restore(); 0 }
         Command::StuckGuard => stuck_guard::run(),
         Command::AskTimeServers { servers } => {
-            let round = sentryusb_api::time_sync::ask_all(&servers, 123).await;
-            for (what, servers) in [("answered", round.answered), ("wrong", round.wrong)] {
+            let round = sentryusb_api::time_sync::ask_all(&servers, 123, sentryusb_api::time_sync::Floor::read(built())).await;
+            let lists = [
+                ("answered", round.answered),
+                ("wrong", round.wrong),
+                ("doubtful", round.doubtful),
+                ("refused", round.refused),
+            ];
+            for (what, servers) in lists {
                 for server in servers {
                     println!("{what} {server}");
                 }
+            }
+            if let Some(off) = round.clock_off {
+                println!("clock {}", if off { "off" } else { "right" });
             }
             0
         }
@@ -875,15 +886,29 @@ mod snapshot_lock_tests {
     }
 }
 
+/// When this program was built, in unix seconds (build.rs).
+fn built() -> u64 {
+    env!("SENTRYUSB_BUILT").parse().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_knows_when_it_was_built() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!((1_767_225_600..=now).contains(&built()), "{}", built());
+    }
 
     /// The network script calls it by this name.
     #[test]
     fn the_network_script_can_ask_time_servers() {
         let script = include_str!("../../../setup/pi/nm-timesync.sh");
         assert!(script.contains("\"$program\" ask-time-servers -- \"$@\""));
+        for word in ["answered", "wrong", "doubtful", "refused", "clock"] {
+            assert!(script.contains(&format!("{word}=$(sed -n 's/^{word} //p'")), "{word}");
+        }
         let args = Args::try_parse_from(["sentryusb", "ask-time-servers", "--", "192.0.2.1", "pool.example"]).unwrap();
         assert!(matches!(args.command, Some(Command::AskTimeServers { servers }) if servers == ["192.0.2.1", "pool.example"]));
     }

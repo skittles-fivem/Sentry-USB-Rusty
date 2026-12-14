@@ -112,11 +112,32 @@ list off. Now:
   whose time is more than 5 s from what most others say goes last (one against
   one: the earlier time is the wrong one). Without the program or an answer the
   order stays as it was; a new list is in its plain order.
+- A server that answers alone (the router, before the internet is up) is used:
+  better than no clock. Not when it is more than 2 minutes behind
+  `/mutable/clock_checkpoint`, older than the program (build date), or more than 5
+  years ahead of all the Pi knows: then it is left out of the list (`# left-out=`
+  in the file) until a later round finds its time right. timesyncd does not ask it
+  meanwhile, so the server also asks again without internet, every 5 minutes
+  while one is left out and the clock is unsynced. Names for the same address count
+  as one server. Several servers that agree win over all of this. The checkpoint
+  may be the wrong one, so after 3 minutes online without a sync a lone server that
+  is only behind the checkpoint is used after all; one older than the program or
+  years ahead never is.
+- After every new connection a synced clock is compared once with what several
+  servers agree on (`sentryusb-compare`), when NetworkManager says the internet
+  is there or at the once-a-minute look while online. timesyncd is restarted only
+  if the clock is more than 5 s off, and then it is looked at once more. Five
+  rounds at most per connection. Only with timesyncd: chrony and ntp look after
+  their clock themselves. The kernel's sync state is only read.
 - While online and unsynced the server does that again after 15, 30 and 60 s,
   then every 3 minutes (`Retry` in `crates/api/src/time_sync.rs`).
 - archiveloop's `set_time` lets timesyncd do it first (about 10 s) and steps the
   clock only when that fails, as a stepped clock counts as unsynced.
 - Without NetworkManager nothing of this runs, as before.
+- Open: a checkpoint saved while the clock was ahead stays ahead (it only goes
+  forward). Without internet a good local time server then stays left out when it
+  is the only one that answers. A lone server that is wrong but less than 5 years
+  ahead cannot be told from a right one, and is used.
 
 **An open page reloads itself after an update** (`web/src/lib/update/pageVersion.ts`):
 once per version, or a notice with a button while something is unsaved. Pages from
@@ -127,7 +148,8 @@ test.61 or older need one reload by hand.
 
 To check on the Pi: `journalctl -b -u NetworkManager-dispatcher -u systemd-timesyncd`
 shows one "restarted systemd-timesyncd" and the first sync right after it;
-`cat /run/systemd/timesyncd.conf.d/90-sentryusb-dhcp.conf` shows the list.
+`cat /run/systemd/timesyncd.conf.d/90-sentryusb-dhcp.conf` shows the list;
+`/run/sentryusb-timesync/compare` is gone a few minutes after the internet is there.
 
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network
@@ -152,8 +174,13 @@ shows one "restarted systemd-timesyncd" and the first sync right after it;
 After test.61 (owner's decision, 2026-12-14): the Pi's fixed caps on commands are
 gone. Settings > Sentry Mate control has a part "Limits" with three optional ones.
 Going back to test.61 with a limit it does not know: control is off there, heating goes on.
-Rules, flood check and downgrade: Q126 in `docs/car-control-questions.md`. Sentry
-Mate has to write it into I.4 and has its own limits (G.3).
+Rules, flood check and downgrade: Q126 in `docs/car-control-questions.md`. It is in
+I.4 since contract v1.3.5 (Sentry Mate `fb89857`), and Sentry Mate's own limits
+(G.3) are gone too.
+
+Open: a power loss in `rotate_sm_key` (`crates/carlink/src/state.rs`) between the
+writes of `pairing.json` and `limits.json` leaves control off until the owner turns
+it on again. To be closed when `rotate-key` is built (so far the Pi only answers the verb).
 
 ## Car control: other open items
 - Spec questions to Sentry Mate in `docs/car-control-questions.md` (latest Q126;

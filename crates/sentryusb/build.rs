@@ -40,4 +40,12 @@ release binary.</p></div></body></html>";
     // Re-run when the embed folder changes so a wiped `static/` gets its
     // placeholder back on the next build.
     println!("cargo:rerun-if-changed=static");
+    // No time server can be right with a time before this. An older value, from
+    // a build that did not run this again, is as true.
+    let built = std::env::var("SOURCE_DATE_EPOCH").ok().filter(|at| at.parse::<u64>().is_ok()).unwrap_or_else(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.map_or(0, |d| d.as_secs()).to_string()
+    });
+    println!("cargo:rustc-env=SENTRYUSB_BUILT={built}");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 }

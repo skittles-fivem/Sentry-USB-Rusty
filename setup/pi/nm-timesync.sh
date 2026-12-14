@@ -11,17 +11,27 @@
 #    program, 2.5 s at most), and those that answer go to the front; one whose
 #    time is not that of the others goes to the end. Without the program or an
 #    answer the order stays as it is, or is the plain one for a new list.
+#    One that answers alone is used: better than no clock. But not when its
+#    time is behind what the Pi knows has passed, or years ahead: that one is
+#    left out until a later round finds its time right.
 # 3. Restarts the time service when a connection comes up and the clock is
-#    not synced yet, so it tries at once. A synced one is never restarted.
+#    not synced yet, so it tries at once.
+# 4. A synced clock may have its time from a single server that is wrong. So
+#    after each new connection the clock is compared once with what several
+#    servers agree on, as soon as they answer. Only a clock that is clearly
+#    off (5 s) makes a synced time service start over. Only for timesyncd.
 # Runs after 50-write-resolv-conf, so names can be looked up.
 # Sentry USB's own calls: "sentryusb-rebuild" makes the list for what is
 # connected now and restarts nothing; "sentryusb-retry" does 2 and 3 again
 # while timesyncd has not synced the clock, and is quiet when that is no use;
+# with "long" it takes a lone server only the Pi's saved time speaks against;
+# "sentryusb-compare" does 4 when it is still to be done;
 # "sentryusb-check" makes the list again, and says "changed", only when the
 # servers set on the Pi are not the ones it was made with.
 umask 022
 iface="${1:-}"
 action="${2:-}"
+patient="${3:-}"
 state=${SENTRYUSB_TIMESYNC_STATE:-/run/sentryusb-timesync}
 conf=${SENTRYUSB_TIMESYNCD_CONF:-/etc/systemd/timesyncd.conf}
 runtime=${SENTRYUSB_TIMESYNCD_RUNTIME:-/run/systemd/timesyncd.conf.d}
@@ -30,8 +40,14 @@ program=${SENTRYUSB_PROGRAM:-/opt/sentryusb/sentryusb}
 # and the list below holds. They are all in it, and the server looks whether
 # they changed (sentryusb-check).
 dropin=$runtime/90-sentryusb-dhcp.conf
+# There while the clock is still to be compared for this connection; holds how
+# often that was tried.
+pending=$state/compare
 answered=""
 wrong=""
+doubtful=""
+refused=""
+clock=""
 
 # Several events, the server and archiveloop may call this at once.
 one_at_a_time() {
@@ -106,8 +122,10 @@ own_servers() {
     END { for (i = 0; i < count; i++) print list[i] }' "${files[@]}" /dev/null
 }
 
-# Asks all servers given at once; sets "answered" to those with the time, and
-# "wrong" to those whose time is not that of the others.
+# Asks all servers given at once; sets "answered" to those with the time,
+# "wrong" to those whose time is not that of the others, and when no two agree
+# "doubtful" to those behind the time the Pi saved and "refused" to those older
+# than the program or years ahead. "clock" is right or off when several agree, else empty.
 ask() {
   local said
   systemctl -q is-active systemd-timesyncd.service 2>/dev/null || return 0
@@ -115,9 +133,15 @@ ask() {
   said=$(timeout -k 1 4 "$program" ask-time-servers -- "$@" 2>/dev/null)
   answered=$(sed -n 's/^answered //p' <<< "$said")
   wrong=$(sed -n 's/^wrong //p' <<< "$said")
+  doubtful=$(sed -n 's/^doubtful //p' <<< "$said")
+  refused=$(sed -n 's/^refused //p' <<< "$said")
+  clock=$(sed -n 's/^clock //p' <<< "$said")
+  # The saved time may be the wrong one. It must not keep the only server there
+  # is away for ever.
+  if [ -n "$patient" ] && [ -z "$answered" ]; then answered=$doubtful doubtful=""; fi
 }
 
-words() { tr -s ' ' '\n' <<< "$1" | sort; }
+words() { tr -s ' ' '\n' <<< "$1" | awk NF | sort; }
 
 # The servers set on the Pi that the runtime file was made with.
 own_before() { sed -n 's/^# own=//p' "$dropin" 2>/dev/null; }
@@ -125,7 +149,7 @@ own_before() { sed -n 's/^# own=//p' "$dropin" 2>/dev/null; }
 # Write the runtime file when it is not right. Succeeds only when its list
 # changed. Asks the servers with "ask", or when the clock is not synced.
 rebuild() {
-  local own router offered fallback have want servers
+  local own router offered fallback have out want servers rest
   own=$(own_servers | paste -sd ' ' -)
   router=$(gateway)
   offered=$(cat "$state"/dhcp-* 2>/dev/null | tr -s ' ' '\n')
@@ -141,17 +165,26 @@ rebuild() {
   } | awk 'NF && !seen[$0]++')
   if [ "${1:-}" = ask ] || unsynced; then ask "${servers[@]}"; fi
   have=$(sed -n 's/^NTP=\(.\)/\1/p' "$dropin" 2>/dev/null)
+  out=$(words "$(sed -n 's/^# left-out=//p' "$dropin" 2>/dev/null)" | grep -Fx -f <(printf '%s\n' "${servers[@]}") | paste -sd ' ' -)
   if [ -n "$answered" ]; then
     mapfile -t servers < <(
       { grep -Fx -f <(printf '%s\n' "${servers[@]}") <<< "$answered"
         printf '%s\n' "${servers[@]}" | grep -vFx -f <(echo "${wrong:- }")
         printf '%s\n' "${servers[@]}"; } | awk 'NF && !seen[$0]++')
-  elif [ "$own" = "$(own_before)" ] && [ "$(words "$have")" = "$(words "${servers[*]}")" ]; then
+  elif [ "$own" = "$(own_before)" ] && [ "$(words "$have $out")" = "$(words "${servers[*]}")" ]; then
     # Nobody was asked or answered: the order from when they did is better.
-    read -ra servers <<< "$have"
+    read -ra servers <<< "$have $out"
   fi
+  # Left out until the next answers say something else: at the end of the list
+  # timesyncd would still come to it while the others are silent.
+  if [ -n "$answered$doubtful$refused" ]; then
+    out=$(printf '%s\n' "$doubtful" "$refused" | awk NF | paste -sd ' ' -)
+  fi
+  mapfile -t rest < <(printf '%s\n' "${servers[@]}" | grep -vFx -f <(words "${out:--}"))
+  if [ "${#rest[@]}" -gt 0 ]; then servers=("${rest[@]}"); else out=""; fi
   want="# Managed by Sentry USB: all time servers in the order they are tried, those that answered first.
 # own=$own
+# left-out=$out
 # gateway=$router
 # router=$(paste -sd ' ' - <<< "$offered")
 [Time]
@@ -162,10 +195,9 @@ NTP=${servers[*]}"
   [ "$have" != "${servers[*]}" ]
 }
 
-# Restart the time service in use, only when the clock is surely not synced.
-nudge() {
+# Restart the time service in use.
+restart() {
   local unit
-  unsynced || return 0
   for unit in systemd-timesyncd ntpsec ntp chrony; do
     systemctl -q is-active "$unit.service" 2>/dev/null || continue
     # Several events in a row must not run into systemd's start limit.
@@ -176,18 +208,47 @@ nudge() {
   done
 }
 
+# Only when the clock is surely not synced.
+nudge() { if unsynced; then restart; fi; }
+
+# From now on the clock is to be compared, see 4 above.
+compare_later() {
+  systemctl -q is-active systemd-timesyncd.service || return 0
+  mkdir -p "$state" && echo 0 > "$pending"
+} 2>/dev/null
+
+# Compare a synced clock with what several servers agree on. Five rounds at
+# most, as elsewhere no two may ever answer; a clock that was off is looked at
+# once more.
+compare() {
+  local tries
+  [ -e "$pending" ] || return 0
+  systemctl -q is-active systemd-timesyncd.service 2>/dev/null || return 0
+  tries=$(cat "$pending" 2>/dev/null)
+  [[ "$tries" =~ ^[0-4]$ ]] || tries=4
+  rebuild ask
+  if [ "$clock" = right ] || [ "$tries" = 4 ]; then rm -f "$pending"; else echo $((tries + 1)) > "$pending"; fi
+  if [ "$clock" = off ]; then restart; fi
+}
+
 case "$action" in
   up|dhcp4-change)
     one_at_a_time
+    # A renewed address is no new connection.
+    [ "$action" != up ] || compare_later
     record "$iface" "${DHCP4_NTP_SERVERS:-}"
     rebuild
     nudge
     ;;
   connectivity-change)
-    if [ "${CONNECTIVITY_STATE:-}" = FULL ] && unsynced; then
+    if [ "${CONNECTIVITY_STATE:-}" = FULL ]; then
       one_at_a_time
-      rebuild
-      nudge
+      if unsynced; then
+        rebuild
+        nudge
+      else
+        compare
+      fi
     fi
     ;;
   down)
@@ -207,6 +268,7 @@ case "$action" in
         esac
       done <<< "$offered"
     fi
+    compare_later
     rebuild ask
     ;;
   sentryusb-retry)
@@ -215,10 +277,17 @@ case "$action" in
     unsynced || exit 0
     if rebuild ask || [ -n "$answered" ]; then nudge; fi
     ;;
+  sentryusb-compare)
+    one_at_a_time
+    unsynced || compare
+    ;;
   sentryusb-check)
     [ -e "$dropin" ] || exit 0
     one_at_a_time
-    if [ "$(own_servers | paste -sd ' ' -)" != "$(own_before)" ] && rebuild ask; then echo changed; fi
+    if [ "$(own_servers | paste -sd ' ' -)" != "$(own_before)" ]; then
+      compare_later
+      if rebuild ask; then echo changed; fi
+    fi
     ;;
 esac
 exit 0
