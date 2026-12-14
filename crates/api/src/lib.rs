@@ -8,6 +8,7 @@ pub mod drives_handler;
 pub mod status;
 pub mod system;
 pub mod system_packages;
+pub mod time_sync;
 pub mod files;
 pub mod lock_chime;
 pub mod terminal;

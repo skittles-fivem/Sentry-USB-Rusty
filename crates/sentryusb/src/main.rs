@@ -257,6 +257,8 @@ async fn main() {
         // only once the owner paired this Pi on its own page; commands stay
         // refused until the owner turns them on there.
         sentryusb_api::carlink::spawn();
+        // Notes whether the clock is synced, for the Time server setting.
+        sentryusb_api::time_sync::spawn();
     }
 
     // Drive store (SQLite)

@@ -146,6 +146,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/ping", get(crate::system::ping))
         .route("/api/system/rtc-status", get(crate::system::get_rtc_status))
         .route("/api/system/clock-status", get(crate::system::get_clock_status))
+        .route(
+            "/api/system/time-sync",
+            get(crate::time_sync::get_time_sync).put(crate::time_sync::set_time_server),
+        )
         .route("/api/system/ssh-pubkey", get(crate::system::get_ssh_pubkey))
         .route("/api/system/ssh-keygen", post(crate::system::generate_ssh_key))
         .route("/api/system/check-internet", get(crate::update::check_internet))

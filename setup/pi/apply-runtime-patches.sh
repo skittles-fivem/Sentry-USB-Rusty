@@ -2736,6 +2736,212 @@ WantedBy=multi-user.target'
     return 0
 }
 
+# ── Clock: the router's time server, name lookups, an early retry ───────
+#
+# Some routers block outbound UDP 123: the clock never synced and car control
+# refused every command. And /etc/resolv.conf points into /tmp on the
+# read-only system, while the time services run with a private, empty /tmp,
+# so they could not look up a server given by name. This installs
+#   - a NetworkManager script that hands the time server the router offers to
+#     systemd-timesyncd and restarts an unsynced time service when a
+#     connection comes up (same text as setup/pi/nm-timesync.sh);
+#   - PrivateTmp=no for each installed time service, only where resolv.conf
+#     points into /tmp.
+# Time servers set on the Pi (the Time server setting, or someone's own file
+# such as 50-local.conf) are never touched and win over the router's. Fresh
+# installs get the same from crates/setup/src/readonly.rs.
+apply_time_sync() {
+    local nm_dir=${SENTRYUSB_NM_DIR:-/etc/NetworkManager}
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local unit_dirs=${SENTRYUSB_UNIT_DIRS:-/usr/lib/systemd/system /lib/systemd/system}
+    local resolv=${SENTRYUSB_RESOLV_CONF:-/etc/resolv.conf}
+    local script=$nm_dir/dispatcher.d/60-sentryusb-timesync
+    local want_script want_dns
+    want_script=$(cat <<'TIMESYNC'
+#!/bin/bash
+# Managed by Sentry USB. NetworkManager runs this when a connection changes.
+# 1. Hands the time server the router offers (DHCP) to systemd-timesyncd:
+#    many routers block outbound UDP 123 but answer time requests themselves.
+#    It goes into a file under /run, gone after a restart, and only while no
+#    time server is set on the Pi (the Time server setting or a file someone
+#    wrote): those win. The usual internet servers follow it, as a fallback.
+# 2. Restarts the time service when a connection comes up and the clock is
+#    not synced yet, so it tries at once. A synced one is never restarted.
+# Runs after 50-write-resolv-conf, so names can be looked up.
+# "sentryusb-rebuild" (Sentry USB's own call) does part 1 for what is
+# connected now.
+umask 022
+iface="${1:-}"
+action="${2:-}"
+state=${SENTRYUSB_TIMESYNC_STATE:-/run/sentryusb-timesync}
+conf=${SENTRYUSB_TIMESYNCD_CONF:-/etc/systemd/timesyncd.conf}
+runtime=${SENTRYUSB_TIMESYNCD_RUNTIME:-/run/systemd/timesyncd.conf.d}
+# Read after 50-local.conf and the like, so a server added by hand is first.
+dropin=$runtime/90-sentryusb-dhcp.conf
+
+# Remember the time servers ($2) the router offers on interface $1.
+record() {
+  local name=${1//[^A-Za-z0-9_.-]/_} server list=""
+  set -f
+  for server in $2; do
+    [[ "$server" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || continue
+    case "$server" in 0.*|127.*|22[4-9].*|2[3-5][0-9].*) continue ;; esac
+    list="$list $server"
+  done
+  set +f
+  if [ -n "$list" ]; then
+    mkdir -p "$state" && echo "$list" > "$state/dhcp-$name"
+  else
+    rm -f "$state/dhcp-$name"
+  fi
+}
+
+# Write, replace or remove the runtime file. Succeeds only when it changed.
+rebuild() {
+  local servers fallback want
+  servers=$(cat "$state"/dhcp-* 2>/dev/null | tr -s ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
+  if grep -Eqs '^[[:space:]]*NTP[[:space:]]*=[[:space:]]*[^[:space:]]' "$conf" "$conf.d"/*.conf; then
+    servers=""
+  fi
+  if [ -z "$servers" ]; then
+    [ -e "$dropin" ] || return 1
+    rm -f "$dropin"
+    return 0
+  fi
+  # A server set in a file turns the built-in list off, so name it here too:
+  # a router may offer a time server that does not answer.
+  fallback=$(timeout 5 timedatectl show-timesync -p FallbackNTPServers --value 2>/dev/null)
+  [ -n "$fallback" ] || fallback="0.debian.pool.ntp.org 1.debian.pool.ntp.org 2.debian.pool.ntp.org 3.debian.pool.ntp.org"
+  want="# Managed by Sentry USB: the time server the router offers, then the usual ones.
+[Time]
+NTP=$servers
+NTP=$fallback"
+  [ "$(cat "$dropin" 2>/dev/null)" != "$want" ] || return 1
+  mkdir -p "$runtime" && printf '%s\n' "$want" > "$dropin.new" && mv -f "$dropin.new" "$dropin"
+}
+
+# Restart the time service in use, only when the clock is surely not synced.
+nudge() {
+  local unit
+  [ "$(timeout 5 timedatectl show -p NTPSynchronized --value 2>/dev/null)" = no ] || return 0
+  for unit in systemd-timesyncd ntpsec ntp chrony; do
+    systemctl -q is-active "$unit.service" 2>/dev/null || continue
+    # Several events in a row must not run into systemd's start limit.
+    systemctl reset-failed "$unit.service" 2>/dev/null
+    systemctl --no-block try-restart "$unit.service" 2>/dev/null
+    return 0
+  done
+}
+
+case "$action" in
+  up|dhcp4-change)
+    record "$iface" "${DHCP4_NTP_SERVERS:-}"
+    rebuild
+    nudge
+    ;;
+  connectivity-change)
+    if [ "${CONNECTIVITY_STATE:-}" = FULL ]; then nudge; fi
+    ;;
+  down)
+    record "$iface" ""
+    if rebuild; then nudge; fi
+    ;;
+  sentryusb-rebuild)
+    if offered=$(timeout 5 nmcli -t -f GENERAL.DEVICE,DHCP4 device show 2>/dev/null); then
+      rm -f "$state"/dhcp-*
+      device=""
+      while IFS= read -r line; do
+        case "$line" in
+          GENERAL.DEVICE:*) device=${line#*:} ;;
+          DHCP4.OPTION*:ntp_servers\ =\ *) record "$device" "${line#*:ntp_servers = }" ;;
+        esac
+      done <<< "$offered"
+    fi
+    rebuild
+    ;;
+esac
+exit 0
+TIMESYNC
+)
+    want_dns=$(cat <<'TIMEDNS'
+# Managed by Sentry USB: /etc/resolv.conf points into /tmp, which the time
+# service must see to look up its servers.
+[Service]
+PrivateTmp=no
+TIMEDNS
+)
+
+    local need_script=no
+    if [ -d "$nm_dir" ] && { [ "$(cat "$script" 2>/dev/null)" != "$want_script" ] || [ ! -x "$script" ]; }; then
+        need_script=yes
+    fi
+    local units="" unit dir
+    case "$(readlink "$resolv" 2>/dev/null)" in
+        /tmp/*)
+            for unit in systemd-timesyncd ntpsec ntp chrony; do
+                [ "$(cat "$systemd_dir/$unit.service.d/sentryusb-dns.conf" 2>/dev/null)" != "$want_dns" ] || continue
+                for dir in "$systemd_dir" $unit_dirs; do
+                    # An alias (ntp for ntpsec) is a symlink; only real units count.
+                    if [ -f "$dir/$unit.service" ] && [ ! -L "$dir/$unit.service" ]; then
+                        units="$units $unit"
+                        break
+                    fi
+                done
+            done ;;
+    esac
+    if [ "$need_script" = no ] && [ -z "$units" ]; then
+        log "time-sync: already current"
+        return 0
+    fi
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    local failed="" conf
+    if [ "$need_script" = yes ]; then
+        if ! { mkdir -p "$nm_dir/dispatcher.d" && printf '%s\n' "$want_script" > "$script.sentryusb-new" \
+            && chmod 755 "$script.sentryusb-new" && mv -f "$script.sentryusb-new" "$script"; } 2>/dev/null; then
+            rm -f "$script.sentryusb-new" 2>/dev/null || true
+            failed="$failed $script"
+        fi
+    fi
+    for unit in $units; do
+        conf="$systemd_dir/$unit.service.d/sentryusb-dns.conf"
+        if ! { mkdir -p "$systemd_dir/$unit.service.d" && printf '%s\n' "$want_dns" > "$conf.sentryusb-new" \
+            && mv -f "$conf.sentryusb-new" "$conf"; } 2>/dev/null; then
+            rm -f "$conf.sentryusb-new" 2>/dev/null || true
+            failed="$failed $conf"
+        fi
+    done
+    if [ "$ro_before" = yes ]; then
+        sync -f / 2>/dev/null || true
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    if [ -n "$failed" ]; then
+        err "time-sync: could not write$failed (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+
+    # Take effect now where the clock is not synced; a synced time service
+    # keeps running and reads this at its next start.
+    systemctl daemon-reload 2>/dev/null || true
+    if [ -x "$script" ]; then
+        timeout 12 "$script" none sentryusb-rebuild >/dev/null 2>&1 || true
+    fi
+    if [ "$(timeout 5 timedatectl show -p NTPSynchronized --value 2>/dev/null)" = no ]; then
+        for unit in systemd-timesyncd ntpsec ntp chrony; do
+            systemctl -q is-active "$unit.service" 2>/dev/null || continue
+            systemctl --no-block try-restart "$unit.service" 2>/dev/null || true
+            break
+        done
+    fi
+    log "time-sync: the router's time server is used, and time servers can be looked up by name"
+    return 0
+}
+
 # The offline refresh comes first; then cap inode reserves to prevent data loss
 # on single-disk installs
 # running v3.20.0-v3.20.8, and the updater bounds this whole script
@@ -2772,6 +2978,7 @@ run_patch apply_boot_services_off
 run_patch apply_boot_priority_dropins
 run_patch apply_server_unit_trim
 run_patch apply_stuck_guard
+run_patch apply_time_sync
 
 # Future patches that must survive an OTA update get appended here. Each
 # one self-checks board / precondition / marker so the whole script stays

@@ -13,7 +13,7 @@ Settings is split into nine areas. Each area shows a one-line summary of how it'
 | **Network & Remote Access** | Wi-Fi and Ethernet status, the Pi's hostname, the WiFi hotspot, Away Mode, Travel Mode and Sentry Cloud |
 | **Notifications** | Where notifications go and which events you hear about |
 | **Integrations** | Home Assistant, and community wraps and lock chimes |
-| **Display & Units** | The measurement system, temperature, distance and tire pressure units, tire pressure ranges, the time zone, and the holiday theme in December |
+| **Display & Units** | The measurement system, temperature, distance and tire pressure units, tire pressure ranges, the time zone, the time server, and the holiday theme in December |
 | **Updates** | The installed version, checking for updates, automatic updates, and installing an update from a file |
 | **Security & Privacy** | The web login, device counting, and the list of data Sentry USB sends |
 | **System & Maintenance** | The Pi's status, health check, speed test, USB connect and disconnect, restart, the clock battery, backup and restore |

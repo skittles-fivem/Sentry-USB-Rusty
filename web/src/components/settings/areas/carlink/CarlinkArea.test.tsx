@@ -496,11 +496,27 @@ test("a state that cannot be opened offers a confirmed local reset", async () =>
 test("an unsynced clock says why commands are refused", async () => {
   await render((method, url) => {
     if (url === "/api/carlink" && method === "GET") return { body: pairedView({ clock_synced: false }) }
+    if (url === "/api/system/time-sync") return { body: { synced: false, setting: "", problem: "no_answer", show_warning: true } }
     if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
     return { status: 404, body: {} }
   }, async (dom) => {
     assert.match(dom.text(), /Every command is refused until NTP has synced the Pi's clock/)
     assert.match(dom.text(), /after the clock was set/)
+    assert.match(dom.text(), /Time server not reachable \(UDP port 123 may be blocked by your router\)\. Set one under Time server/)
+  })
+})
+
+test("an unsynced clock kept by another time service names that service's file, not the setting that is off", async () => {
+  await render((method, url) => {
+    if (url === "/api/carlink" && method === "GET") return { body: pairedView({ clock_synced: false }) }
+    if (url === "/api/system/time-sync") {
+      return { body: { synced: false, setting: "", setting_used: false, service: "ntpsec", service_file: "/etc/ntpsec/ntp.conf", problem: "no_answer", show_warning: true } }
+    }
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    assert.match(dom.text(), /Allow outbound UDP port 123 in your router, or set a time server that answers in \/etc\/ntpsec\/ntp\.conf/)
+    assert.doesNotMatch(dom.text(), /Set one under Time server/)
   })
 })
 

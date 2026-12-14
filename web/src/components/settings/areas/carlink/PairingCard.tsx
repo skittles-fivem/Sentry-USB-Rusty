@@ -4,6 +4,7 @@ import { RowInput } from "@/components/settings/rows/RowControls"
 import { Callout, RowButton, RowError, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { useAppDialog } from "@/components/ui/useAppDialog"
 import { settingsHref } from "@/lib/settings/areas"
+import { otherServiceAdvice, timeWarning, useTimeSync } from "@/lib/timeSync"
 import {
   ago, carFromUser, carlink, copyText, groupFingerprint, parsePreview, parseView, piTime, vinOffText, type KeyPreview, type View,
 } from "./api"
@@ -45,10 +46,20 @@ function Tick({ checked, onChange, children, disabled }: {
 
 /** D.4: why the clock counts as not synced, and that it clears by itself. */
 export function ClockNotSynced() {
+  const { sync } = useTimeSync()
+  const warning = timeWarning(sync)
+  const advice = otherServiceAdvice(sync)
   return (
     <Callout tone="amber" title="Clock not synced yet">
       Every command is refused until NTP has synced the Pi's clock. This also happens for a few minutes after the clock
       was set (at start, or from the internet or the car's clock) and clears once NTP has checked it again.
+      {warning && (
+        <p className="mt-1.5">
+          {warning}. {advice ?? (
+            <>Set one under <Link className="underline" to={settingsHref({ area: "display", row: "time-server" })}>Time server</Link>.</>
+          )}
+        </p>
+      )}
     </Callout>
   )
 }

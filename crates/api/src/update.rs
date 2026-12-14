@@ -84,8 +84,8 @@ fn hash_serial(serial: &str) -> String {
     hex::encode(digest(&SHA256, format!("{}{}", serial, TELEMETRY_SALT).as_bytes()).as_ref())
 }
 
-/// GET /api/system/check-internet
-pub async fn check_internet(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+/// Whether the Pi reaches the internet now (two seconds at most).
+pub(crate) async fn internet_reachable() -> bool {
     use futures_util::future::select_ok;
     use std::time::Duration;
     use tokio::net::TcpStream;
@@ -104,7 +104,12 @@ pub async fn check_internet(State(_s): State<AppState>) -> (StatusCode, Json<ser
             Ok(())
         }),
     ];
-    let connected = select_ok(probes).await.is_ok();
+    select_ok(probes).await.is_ok()
+}
+
+/// GET /api/system/check-internet
+pub async fn check_internet(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let connected = internet_reachable().await;
     (StatusCode::OK, Json(serde_json::json!({"connected": connected})))
 }
 
