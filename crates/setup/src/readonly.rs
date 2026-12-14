@@ -1067,7 +1067,7 @@ case "$2" in
 esac
 "#;
 
-/// Hands the router's time server to systemd-timesyncd and restarts an
+/// Gives systemd-timesyncd one list of time servers and restarts an
 /// unsynced time service when a connection comes up. The shell setup scripts
 /// and the after-update patch carry the same text.
 const NM_TIMESYNC_SCRIPT: &str = include_str!("../../../setup/pi/nm-timesync.sh");

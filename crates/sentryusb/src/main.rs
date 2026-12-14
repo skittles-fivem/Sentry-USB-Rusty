@@ -64,6 +64,14 @@ enum Command {
     /// Restart the Pi when it is powered but has stopped working (a dead
     /// card, hung services). Runs as sentryusb-stuck-guard.service.
     StuckGuard,
+    /// Ask time servers all at once, for 2.5 s at most, and print those that
+    /// have the time as "answered SERVER", in the order given, then those that
+    /// have another time than the others as "wrong SERVER". Called by
+    /// setup/pi/nm-timesync.sh.
+    AskTimeServers {
+        #[arg(required = true)]
+        servers: Vec<String>,
+    },
     /// Run one command with root and boot writable, then put back whichever
     /// was read-only, coordinated with every other writer on the Pi.
     WritableRoot {
@@ -690,6 +698,15 @@ async fn run_subcommand(cmd: Command) -> i32 {
         }
         Command::StatusLedRestore => { sentryusb_status_led::restore(); 0 }
         Command::StuckGuard => stuck_guard::run(),
+        Command::AskTimeServers { servers } => {
+            let round = sentryusb_api::time_sync::ask_all(&servers, 123).await;
+            for (what, servers) in [("answered", round.answered), ("wrong", round.wrong)] {
+                for server in servers {
+                    println!("{what} {server}");
+                }
+            }
+            0
+        }
         Command::WritableRoot { command } => {
             let rw = sentryusb_config::rootfs::WritableRoot::acquire();
             if !rw.is_held() {
@@ -853,5 +870,19 @@ mod snapshot_lock_tests {
         assert!(!flocked_names_make_snapshot(Some("")));
         assert!(!flocked_names_make_snapshot(Some("/root/bin/manage_free_space.sh")));
         assert!(!flocked_names_make_snapshot(Some("/root/bin/make_snapshot.sh.bak")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The network script calls it by this name.
+    #[test]
+    fn the_network_script_can_ask_time_servers() {
+        let script = include_str!("../../../setup/pi/nm-timesync.sh");
+        assert!(script.contains("\"$program\" ask-time-servers -- \"$@\""));
+        let args = Args::try_parse_from(["sentryusb", "ask-time-servers", "--", "192.0.2.1", "pool.example"]).unwrap();
+        assert!(matches!(args.command, Some(Command::AskTimeServers { servers }) if servers == ["192.0.2.1", "pool.example"]));
     }
 }

@@ -96,6 +96,7 @@ test("the warning mentions car control, and a refused value says why", async () 
     assert.match(dom.text(), /Clock not synced yet · pool\.example/)
     assert.match(dom.text(), /Time server not reachable \(UDP port 123 may be blocked by your router\)/)
     assert.match(dom.text(), /Car control refuses every command until the clock is synced/)
+    assert.match(dom.text(), /The Pi asked your router and several internet time servers\. Allow outbound UDP port 123/)
     await dom.type("a b")
     await dom.click(dom.save()!)
     assert.match(dom.text(), /Enter one IP address or host name/)
@@ -116,7 +117,7 @@ test("another time service without an answer: the advice is one that can be foll
   await draw(() => Response.json(other), async (dom) => {
     assert.match(dom.text(), /Time server not reachable/)
     assert.match(dom.text(), /Allow outbound UDP port 123 in your router, or set a time server that answers in \/etc\/ntpsec\/ntp\.conf on the Pi\./)
-    assert.doesNotMatch(dom.text(), /try your router's address/)
+    assert.doesNotMatch(dom.text(), /several internet time servers/)
   })
 })
 
@@ -124,10 +125,16 @@ test("no time service: that is the reason, and a saved server is not confirmed",
   const off = { ...base, synced: false, server_synced: false, service: null, server: null, source: null, reachable: null, problem: "no_service", show_warning: true }
   await draw((method) => Response.json(method === "PUT" ? { ...off, setting: "192.0.2.7", test: "answered" } : off), async (dom) => {
     assert.match(dom.text(), /No time service is running on this Pi/)
-    assert.doesNotMatch(dom.text(), /try your router's address/)
+    assert.doesNotMatch(dom.text(), /several internet time servers/)
     await dom.type("192.0.2.7")
     await dom.click(dom.save()!)
     assert.match(dom.text(), /Saved, but no time service is running on this Pi\./)
     assert.doesNotMatch(dom.text(), /This time server answers/)
+  })
+})
+
+test("the router itself as the time server is named as such", async () => {
+  await draw(() => Response.json({ ...base, source: "gateway" }), async (dom) => {
+    assert.match(dom.text(), /Clock synced · 192\.0\.2\.1, your router/)
   })
 })

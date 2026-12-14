@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The NetworkManager script that hands the router's time server to
-# systemd-timesyncd and nudges an unsynced time service, and the runtime patch
-# that installs it. Fake folders and stubbed tools; never the real system.
+# The NetworkManager script that gives systemd-timesyncd one list of time
+# servers and nudges an unsynced time service, and the runtime patch that
+# installs it. Fake folders and stubbed tools; never the real system.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 scratch=$(mktemp -d)
@@ -39,6 +39,26 @@ cat > "$bin/nmcli" <<STUB
 [ -e "$scratch/nmcli" ] || exit 1
 cat "$scratch/nmcli"
 STUB
+cat > "$bin/ip" <<STUB
+#!/bin/sh
+[ "\$*" = "-4 route show default" ] || exit 1
+cat "$scratch/routes"
+STUB
+# Sentry USB's program: answers for the servers named in the file "answers"
+# (those in "wrong" have another time than the others),
+# and syncs the clock like another caller would when "sync-meanwhile" is there.
+cat > "$bin/program" <<STUB
+#!/bin/sh
+[ "\$1 \$2" = "ask-time-servers --" ] || exit 2
+shift 2
+echo "asked \$*" >> "$calls"
+echo "INFO some log line"
+for server; do grep -qxF -- "\$server" "$scratch/answers" && echo "answered \$server"; done
+for server; do grep -qxF -- "\$server" "$scratch/wrong" && echo "wrong \$server"; done
+[ ! -e "$scratch/sync-meanwhile" ] || echo yes > "$scratch/synced"
+[ ! -e "$scratch/hang" ] || exec sleep 60
+exit 0
+STUB
 chmod +x "$bin"/*
 export PATH="$bin:$PATH"
 
@@ -50,21 +70,28 @@ export SENTRYUSB_TIMESYNCD_CONF=$scratch/etc/timesyncd.conf
 export SENTRYUSB_TIMESYNCD_RUNTIME=$scratch/run
 mkdir -p "$scratch/etc/timesyncd.conf.d"
 printf '[Time]\n#NTP=\n#FallbackNTP=pool-a.example\n' > "$SENTRYUSB_TIMESYNCD_CONF"
+export SENTRYUSB_PROGRAM=$bin/program
+: > "$scratch/routes"; : > "$scratch/answers"; : > "$scratch/wrong"
 dropin=$scratch/run/90-sentryusb-dhcp.conf
+internet="pool-a.example pool-b.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28"
+# The runtime file holds exactly these servers, after the line that clears
+# what the other files named.
+holds() { [ "$(grep '^NTP=' "$dropin")" = "NTP=
+NTP=$1" ] || { cat "$dropin" >&2; fail "$2"; }; }
 hook() { : > "$calls"; bash "$root/setup/pi/nm-timesync.sh" "$@"; }
 restarts() { grep -c 'try-restart' "$calls" || true; }
 
 # 1. The router's server is used first, the usual ones after it, and the
 #    unsynced service is restarted once.
 DHCP4_NTP_SERVERS="192.0.2.1 192.0.2.2" hook wlan0 up
-[ "$(grep '^NTP=' "$dropin")" = $'NTP=192.0.2.1 192.0.2.2\nNTP=pool-a.example pool-b.example' ] || fail "runtime file"
+holds "192.0.2.1 192.0.2.2 $internet" "runtime file"
 grep -qx '\[Time\]' "$dropin" || fail "section"
 grep -qx 'systemctl --no-block try-restart systemd-timesyncd.service' "$calls" || fail "nudge"
 [ "$(restarts)" = 1 ] || fail "one restart"
 
 # 2. A changed offer replaces it; junk and unusable addresses are ignored.
 DHCP4_NTP_SERVERS='198.51.100.7 * 0.0.0.0 127.0.0.1 239.1.1.1 evil;reboot' hook wlan0 dhcp4-change
-grep -qx 'NTP=198.51.100.7' "$dropin" || fail "changed offer"
+holds "198.51.100.7 $internet" "changed offer"
 
 # 3. A synced service is never restarted, whatever the event, and nothing is
 #    restarted when the state cannot be read.
@@ -74,50 +101,159 @@ for state in yes ''; do
   CONNECTIVITY_STATE=FULL hook '' connectivity-change
   [ "$(restarts)" = 0 ] || fail "restarted with synced='$state'"
 done
-grep -qx 'NTP=192.0.2.9' "$dropin" || fail "the file is still refreshed"
+holds "192.0.2.9 $internet" "the file is still refreshed"
+if grep -q asked "$calls"; then fail "a synced clock: nobody is asked"; fi
 echo no > "$scratch/synced"
 
 # 4. Two connections: both count, and each goes with its own connection.
 DHCP4_NTP_SERVERS=192.0.2.5 hook eth0 up
-grep -qx 'NTP=192.0.2.5 192.0.2.9' "$dropin" || fail "two connections"
+holds "192.0.2.5 192.0.2.9 $internet" "two connections"
 hook eth0 down
-grep -qx 'NTP=192.0.2.9' "$dropin" || fail "one connection left"
-# The last one no longer offers a server: the file goes.
+holds "192.0.2.9 $internet" "one connection left"
+# The last one no longer offers a server: the others stay.
 hook wlan0 dhcp4-change
-[ ! -e "$dropin" ] || fail "removed when the offer is gone"
+holds "$internet" "the offer is gone"
 DHCP4_NTP_SERVERS=192.0.2.9 hook wlan0 up
 hook wlan0 down
-[ ! -e "$dropin" ] || fail "removed when the connection is gone"
+holds "$internet" "the connection is gone"
 
-# 5. A time server set on the Pi wins: nothing automatic is written, and a
-#    file already there is taken away. 50-local.conf itself is never touched.
-DHCP4_NTP_SERVERS=192.0.2.9 hook wlan0 up
-[ -e "$dropin" ]
+# 5. A time server set on the Pi is first, then the gateway (of the route used
+#    first), the router's offer and the internet, each once. The files
+#    themselves are never touched.
+printf 'default via 198.51.100.1 dev eth0 proto dhcp metric 600\ndefault via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.50 metric 100 \ndefault via 198.51.100.9 dev usb0 metric 50 linkdown\n' > "$scratch/routes"
 for own in 50-local.conf 60-sentryusb-time-server.conf; do
-  printf '[Time]\nNTP=203.0.113.1\n' > "$scratch/etc/timesyncd.conf.d/$own"
-  DHCP4_NTP_SERVERS=192.0.2.9 hook wlan0 dhcp4-change
-  [ ! -e "$dropin" ] || fail "$own must win"
-  [ "$(restarts)" = 1 ] || fail "still nudged with $own"
-  [ "$(cat "$scratch/etc/timesyncd.conf.d/$own")" = $'[Time]\nNTP=203.0.113.1' ] || fail "$own was changed"
+  # The setting's file repeats the usual servers on a second line.
+  text=$'[Time]\nNTP=203.0.113.1\n'
+  [ "$own" = 50-local.conf ] || text+=$'NTP=pool-b.example\n'
+  printf '%s' "$text" > "$scratch/etc/timesyncd.conf.d/$own"
+  DHCP4_NTP_SERVERS="192.0.2.1 192.0.2.9" hook wlan0 dhcp4-change
+  holds "203.0.113.1 192.0.2.1 192.0.2.9 $internet" "$own is first, then the gateway"
+  [ "$(restarts)" = 1 ] || fail "nudged with $own"
+  [ "$(cat "$scratch/etc/timesyncd.conf.d/$own")" = "${text%$'\n'}" ] || fail "$own was changed"
   rm "$scratch/etc/timesyncd.conf.d/$own"
 done
-# It is read after 50-local.conf, so a file added later is tried first too.
+grep -qx '# gateway=192.0.2.1' "$dropin" && grep -qx '# router=192.0.2.1 192.0.2.9' "$dropin" || fail "where they come from"
+# Two files and the main one, read the way systemd does; other sections,
+# comments and junk do not count.
+printf '[Other]\nNTP=no.example\n[Time]\nNTP=192.0.2.3 192.0.2.1\nFallbackNTP=no.example\n' > "$SENTRYUSB_TIMESYNCD_CONF"
+printf '[Time]\n#NTP=no.example\nNTP = 203.0.113.2 $(x) -x\r\n' > "$scratch/etc/timesyncd.conf.d/60-x.conf"
+hook wlan0 dhcp4-change
+holds "192.0.2.3 192.0.2.1 203.0.113.2 $internet" "several files"
+printf '[Time]\nNTP=\nNTP=203.0.113.2\n' > "$scratch/etc/timesyncd.conf.d/60-x.conf"
+hook wlan0 dhcp4-change
+holds "203.0.113.2 192.0.2.1 $internet" "an empty line clears"
+rm "$scratch/etc/timesyncd.conf.d/60-x.conf"
+printf '[Time]\n#NTP=\n' > "$SENTRYUSB_TIMESYNCD_CONF"
+
+# 5b. The owner's case: the own file names the silent gateway. All are asked
+#     at once, those that answer come first in the order of the list, the
+#     silent ones after them, and timesyncd is restarted once.
+printf '[Time]\nNTP=192.0.2.1\n' > "$scratch/etc/timesyncd.conf.d/50-local.conf"
+printf '%s\n' 129.6.15.28 pool-b.example not-in-the-list.example > "$scratch/answers"
+hook wlan0 up
+grep -qx "asked 192.0.2.1 $internet" "$calls" || fail "all are asked"
+holds "pool-b.example 129.6.15.28 192.0.2.1 pool-a.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1" "those that answer first"
+[ "$(restarts)" = 1 ] || fail "one restart"
+# Synced: an event does not put the silent one back in front.
+echo yes > "$scratch/synced"
+hook wlan0 dhcp4-change
+grep -q '^NTP=pool-b.example ' "$dropin" || fail "the order was lost"
+[ ! -s "$calls" ] || fail "synced: nothing to do"
+# The gateway answers too: it is number 1.
+echo no > "$scratch/synced"
+echo 192.0.2.1 >> "$scratch/answers"
+hook none sentryusb-retry
+holds "192.0.2.1 pool-b.example 129.6.15.28 pool-a.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1" "the gateway is first"
+[ "$(restarts)" = 1 ] || fail "retry restarts"
+# The clock got synced while asking: no restart.
+touch "$scratch/sync-meanwhile"
+hook none sentryusb-retry
+[ "$(restarts)" = 0 ] || fail "restarted a clock synced meanwhile"
+rm "$scratch/sync-meanwhile"
+# A retry with a synced clock, or where timesyncd is not used, does nothing.
+hook none sentryusb-retry
+[ ! -s "$calls" ] || fail "retry while synced"
+echo no > "$scratch/synced"; echo ntpsec > "$scratch/active"
+hook none sentryusb-retry
+[ ! -s "$calls" ] || fail "retry without timesyncd"
+hook wlan0 up
+if grep -q asked "$calls"; then fail "asked for another time service"; fi
+echo systemd-timesyncd > "$scratch/active"
+# The gateway has another time than the others: it goes to the very end.
+echo no > "$scratch/synced"
+printf '%s\n' 129.6.15.28 pool-b.example > "$scratch/answers"; echo 192.0.2.1 > "$scratch/wrong"
+hook none sentryusb-retry
+sorted="pool-b.example 129.6.15.28 pool-a.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 192.0.2.1"
+holds "$sorted" "a gateway with a wrong clock is last"
+# A round without any answer keeps the good order and restarts nothing.
+: > "$scratch/answers"; : > "$scratch/wrong"
+hook none sentryusb-retry
+holds "$sorted" "a lost round threw the order away"
+[ "$(restarts)" = 0 ] || fail "restarted although nobody answers"
+# A connection that comes up then nudges, with that order.
+hook wlan0 up
+holds "$sorted" "up without an answer"
+[ "$(restarts)" = 1 ] || fail "up nudges"
+# Nobody answers and there is no list yet: the plain order.
+rm "$dropin"
+hook none sentryusb-retry
+holds "192.0.2.1 $internet" "plain order"
+[ "$(restarts)" = 1 ] || fail "a new list is loaded"
+# The program hangs, is an old one or is missing: the plain order too, soon.
+touch "$scratch/hang"; before=$SECONDS
+hook wlan0 up
+[ $((SECONDS - before)) -le 8 ] || fail "waited for a hanging program"
+holds "192.0.2.1 $internet" "hanging program"
+[ "$(restarts)" = 1 ] || fail "nudged with a hanging program"
+rm "$scratch/hang"
+for SENTRYUSB_PROGRAM in "$scratch/missing" "$bin/mount"; do
+  hook wlan0 up
+  holds "192.0.2.1 $internet" "no program"
+  [ "$(restarts)" = 1 ] || fail "nudged without the program"
+done
+SENTRYUSB_PROGRAM=$bin/program
+# The runtime file is read last, so it hides a file edited later. The server
+# looks for that: the list is made again, also while the clock is synced.
 [[ "$(basename "$dropin")" > 60-sentryusb-time-server.conf ]]
+echo yes > "$scratch/synced"
+[ -z "$(hook none sentryusb-check)" ] && [ ! -s "$calls" ] || fail "nothing was edited"
+printf '[Time]\nNTP=192.0.2.5\n' > "$scratch/etc/timesyncd.conf.d/50-local.conf"
+echo pool-b.example > "$scratch/answers"
+[ "$(hook none sentryusb-check)" = changed ] || fail "an edited file"
+holds "pool-b.example 192.0.2.5 192.0.2.1 pool-a.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28" "the edited server is in, those that answer first"
+[ "$(restarts)" = 0 ] || fail "the server restarts it, not the check"
+[ -z "$(hook none sentryusb-check)" ] || fail "only once"
+: > "$scratch/answers"
+printf '[Time]\nNTP=192.0.2.6 192.0.2.5\n' > "$scratch/etc/timesyncd.conf.d/50-local.conf"
+hook none sentryusb-check > /dev/null
+holds "192.0.2.6 192.0.2.5 192.0.2.1 $internet" "nobody answers: the edited order"
+printf '[Time]\nNTP=192.0.2.5 192.0.2.6\n' > "$scratch/etc/timesyncd.conf.d/50-local.conf"
+[ "$(hook none sentryusb-check)" = changed ] || fail "only the order was edited"
+holds "192.0.2.5 192.0.2.6 192.0.2.1 $internet" "the new order"
+rm "$scratch/etc/timesyncd.conf.d/50-local.conf"
+hook none sentryusb-check > /dev/null
+holds "192.0.2.1 $internet" "a removed file"
+# Without our file the others count as they are.
+mv "$dropin" "$scratch/kept"
+[ -z "$(hook none sentryusb-check)" ] && [ ! -e "$dropin" ] || fail "check without our file"
+mv "$scratch/kept" "$dropin"
+echo no > "$scratch/synced"
+: > "$scratch/routes"
 
 # 6. Sentry USB's own call reads what is connected now, and restarts nothing.
 printf 'GENERAL.DEVICE:wlan0\nDHCP4.OPTION[1]:requested_ntp_servers = 1\nDHCP4.OPTION[2]:ntp_servers = 192.0.2.44\n\nGENERAL.DEVICE:lo\n' > "$scratch/nmcli"
 hook none sentryusb-rebuild
-grep -qx 'NTP=192.0.2.44' "$dropin" || fail "rebuild from nmcli"
+grep -q '^NTP=192.0.2.44 ' "$dropin" || fail "rebuild from nmcli"
 [ "$(restarts)" = 0 ] || fail "rebuild restarts nothing"
 # NetworkManager not answering keeps what is known.
 rm "$scratch/nmcli"
 hook none sentryusb-rebuild
-grep -qx 'NTP=192.0.2.44' "$dropin" || fail "kept without nmcli"
+grep -q '^NTP=192.0.2.44 ' "$dropin" || fail "kept without nmcli"
 
-# 7. timesyncd gives no list of its own: the Debian servers are the fallback.
+# 7. timesyncd gives no list of its own: the Debian servers are used.
 : > "$scratch/fallback"
 DHCP4_NTP_SERVERS=192.0.2.3 hook wlan0 up
-grep -q '^NTP=0.debian.pool.ntp.org ' "$dropin" || fail "fallback names"
+grep -q '^NTP=192.0.2.3 0.debian.pool.ntp.org 1.debian' "$dropin" || fail "fallback names"
 
 # 8. Other time services: only the running one is restarted.
 for service in ntpsec ntp chrony; do
@@ -186,7 +322,7 @@ cmp "$script" "$root/setup/pi/nm-timesync.sh" || fail "installed script differs 
 [ "$(grep -E '^(mount|sync)' "$calls")" = $'mount -o remount,rw /\nsync -f /\nmount -o remount,ro /' ] || fail "root relock"
 grep -qx 'systemctl daemon-reload' "$calls"
 [ "$(restarts)" = 1 ] || fail "unsynced: one restart"
-grep -qx 'NTP=192.0.2.44' "$dropin" || fail "router's server used at once"
+grep -q '^NTP=192.0.2.44 ' "$dropin" || fail "router's server used at once"
 
 # 12. Again: nothing changes, root stays locked.
 : > "$calls"
