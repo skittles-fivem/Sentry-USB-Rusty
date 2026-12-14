@@ -3045,7 +3045,7 @@ save switches the warm-up on (`switched_on(was_on, now_on)`: it was off and is n
 Sentry Mate's `warmup-set` (`warmup_set_settings`, the saved setting against `on`), both after the config is written
 and the runtime reconfigured. A save that keeps it on, or only switches it off, changes nothing. No clock is read
 here, so the car's time never counts as synced (D.4 stays the one rule). Whether the off must come after the hold is
-`// SPEC-Q122` (any off-to-on save counts). The page's text for an unsynced hold adds "or until you switch the
+Q122, accepted as built (any off-to-on save counts). The page's text for an unsynced hold adds "or until you switch the
 warm-up off and on".
 
 **A Stop while a start is being sent.** `Runtime::in_flight` lists the warm-up starts being sent, each with its
@@ -3100,4 +3100,35 @@ no time limit runs out, one off), `a_test_start_counts_as_being_sent_before_its_
 `a_test_started_after_the_hold_keeps_its_re_sends`, `a_stop_takes_the_hold_before_it_gets_the_ble`. Web: the
 unsynced-hold text.
 
-**New question:** Q122 (does an off before the hold count for Q120's "off and then on", `// SPEC-Q122`).
+**Q122** (does an off before the hold count for Q120's "off and then on"): accepted as built. The page says "Heating
+may start now" when a save lifts a hold (`holdLifted` in the answer).
+
+## Review of f03e7a1 (heating commands)
+
+Sentry Mate's review (`docs/sentry-mate-review-f03e7a1.md`), all 11 items. Where this section and an older one
+differ, this one is right. Nothing on the wire changed.
+
+- **Three answers to a start (item 1).** `Outcome::Failed` now means "certainly not run"; `Outcome::Unknown` is "may
+  have run" (no usable answer once the frame may have been written). Right before the frame goes out the start saves
+  "may be heating" with its method (`winter_precondition::Maybe`, `battery_heat::Run::maybe_since`), so a power cut
+  in that moment leaves it too. It is taken back when the start certainly did not run. It ends with an off the car
+  answered, a release, the car asleep, or a later accepted start of that method (heating on record from the first
+  try, for the 2 h cap). `decide_maybe`: the automation's own retry may resolve it; in every other case the runner
+  sends the off. It never shows as heating; the Pi page gets `maybeHeating`.
+- **Commands in flight (items 2, 6, 7, 8).** `Runtime::in_flight` lists starts and offs (`InFlight`: number, owner,
+  held, ended, what it was decided on). A Stop waits for starts from before it; a "Start heating" waits for offs from
+  before it and for the runner's own, then plans again; so they never wait for each other. `start_wanted` has the
+  last word before the frame: a start decided before a Stop, a cancel or another run is not sent. A cancel while a
+  test's start is out marks it, and the test it records is ending from the start.
+- **The wait is never made with the BLE in hand (item 8).** `exec::run_warmup`: wait, the shared manual turn, the
+  BLE, look again; if something began in between, give both back and wait again. The deadline and a cancel end it.
+- **The page (items 3, 7).** A command runs in its own task (`detached`): the server drops a handler when its
+  connection closes. "Start heating" waits at most 45 s for an off on its way, then 409.
+- **Held-back test (item 4).** `held_back` alone decides its re-sends, inside and outside the window.
+- **Saved owner (item 5).** The test's owner and command id are saved. A test an older version saved has neither: it
+  counts as Sentry Mate's, ended by cancel all, master off, unpair and the stop flag.
+- **Storage failure (item 9).** D.3's state ends Sentry Mate's test and blocks every heating start (`block_starts`);
+  stops go out. A paired Pi whose state does not open at start is in it too; an unpaired one is not. A failed write
+  of a page operation does not stop the service, so it blocks nothing.
+- **Re-send to a sleeping car (item 10).** `StartKind::Resend` sends nothing, wakes nothing and ends the heating.
+- **Cable (item 11).** `CP_chargeCablePresent` counts as a fallback only when it says "present".

@@ -412,6 +412,8 @@ export interface WinterStatus {
   /** The method that started the heating now running; it is also the one that stops it. */
   heatingMethod: WinterMethod | null
   heatingSince: number | null
+  /** The car gave no answer to a start with this method, so it may be heating. */
+  maybeHeating?: WinterMethod | null
   lastAction: string | null
   lastActionAt: number | null
   lastError: string | null
@@ -439,6 +441,8 @@ export interface WinterResponse {
   settings: WinterSettings
   status: WinterStatus
   sync?: SyncView | null
+  /** Only in the answer to a save: it ended the hold of a "Stop heating" (Q122). */
+  holdLifted?: boolean
 }
 
 /**
