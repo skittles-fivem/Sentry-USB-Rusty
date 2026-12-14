@@ -455,7 +455,7 @@ impl Exec<'_> {
             BleState::Error | BleState::AdapterOff => {
                 let msg = match car.ble_why {
                     Some(BleWhy::TelemetryOff) => "Bluetooth telemetry is off on the Pi",
-                    Some(BleWhy::NoAnswerYet) => "the car has not answered the Pi over Bluetooth yet",
+                    Some(BleWhy::NoAnswerYet) => "the Pi has no answer from the car over Bluetooth on record yet",
                     Some(BleWhy::RepairRequired) => "the Pi must be paired with the car again",
                     Some(BleWhy::Paused) => "Bluetooth on the Pi is paused while it keeps the car awake",
                     Some(BleWhy::Reconnecting) => "the Pi is reconnecting to the car",

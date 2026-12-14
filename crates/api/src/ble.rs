@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use sentryusb_ble_health::{
-    DEFAULT_HEALTH_PATH, HealthInput, HealthRecord, Severity, classify_health, read_at,
+    DEFAULT_HEALTH_PATH, FaultKind, HealthInput, HealthRecord, Severity, classify_health, read_at,
 };
 
 use sentryusb_carlink::payload::BleWhy;
@@ -564,6 +564,9 @@ fn wake_controls_gate(
     Err(match health.code {
         // Before "no answer yet": without a new pairing no answer can come.
         "repair_required" => Some(BleWhy::RepairRequired),
+        // The link works but the car's answers do not, or the Pi's adapter
+        // failed: a real fault, not a reconnect.
+        "reconnecting" if record.is_some_and(|r| r.fault != FaultKind::TransportError) => None,
         _ if last <= 0 => last_authenticated_success_ts.map(|_| BleWhy::NoAnswerYet),
         "paused_archiving" | "paused_keep_awake" => Some(BleWhy::Paused),
         "reconnecting" => Some(BleWhy::Reconnecting),
@@ -1424,11 +1427,13 @@ mod tests {
             (gate(on, None, ok, Some("keep_awake"), false), BleWhy::Paused),
             (gate(on, None, ok, Some("keep_awake"), true), BleWhy::Paused),
             (gate(on, rec(FaultKind::TransportError, 1_020), ok, None, false), BleWhy::Reconnecting),
-            (gate(on, rec(FaultKind::ProtocolError, 1_020), ok, None, false), BleWhy::Reconnecting),
         ];
         for (i, (got, why)) in cases.into_iter().enumerate() {
             assert_eq!(got, Err(Some(why)), "case {i}");
         }
+        // A real fault: refused, no reason, answered before or not.
+        assert_eq!(gate(on, rec(FaultKind::ProtocolError, 1_020), ok, None, false), Err(None));
+        assert_eq!(gate(on, rec(FaultKind::ProtocolError, 1_020), Some(0), None, false), Err(None));
         // A fault answered since then does not count.
         assert_eq!(gate(on, rec(FaultKind::TransportError, 900), ok, None, false), Ok(()));
         // Settings or telemetry that cannot be read: refused, no reason.

@@ -582,13 +582,14 @@ impl BleState {
 pub enum BleWhy {
     /// Bluetooth telemetry is switched off on the Pi.
     TelemetryOff,
-    /// The car has never answered yet.
+    /// The Pi has no answer from the car on record (an answer to a pairing
+    /// check alone is forgotten at a restart).
     NoAnswerYet,
     /// The car no longer accepts the Pi's key.
     RepairRequired,
     /// Keep-awake or archiving holds the radio.
     Paused,
-    /// The last exchange failed; the Pi is retrying.
+    /// The car could not be reached or the link dropped; the Pi is retrying.
     Reconnecting,
 }
 
