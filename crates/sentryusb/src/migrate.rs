@@ -104,15 +104,14 @@ pub async fn run_startup_migration() -> bool {
     // Hashes the running program, so not on a worker thread.
     let version = current_version.clone();
     let plan = tokio::task::spawn_blocking(move || sentryusb_api::auto_update::startup_plan(&version)).await;
-    let (automatic, finish) = match plan {
-        Ok(StartupPlan::Ordinary) => (false, false),
-        Ok(StartupPlan::Verify) => (true, false),
-        Ok(StartupPlan::Finish) => (false, true),
+    let plan = match plan {
         Ok(StartupPlan::Skip) => return false,
+        Ok(plan) => plan,
         Err(e) => { warn!("Cannot check the automatic update: {e}"); return false; }
     };
     let marker_file = format!("{}/.migrated-{}", MIGRATE_DIR, current_version);
-    if !automatic && tokio::fs::metadata(&marker_file).await.is_ok() {
+    let (automatic, finish) = (plan == StartupPlan::Verify, plan == StartupPlan::Finish);
+    if plan.trusts_marker() && tokio::fs::metadata(&marker_file).await.is_ok() {
         return true;
     }
 

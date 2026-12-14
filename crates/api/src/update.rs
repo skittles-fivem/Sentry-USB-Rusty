@@ -188,7 +188,7 @@ pub(crate) async fn start_install(
                 }));
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-                let e = crate::update_restart::restart().await;
+                let e = crate::update_restart::restart(async {}).await;
                 crate::update_log::status(&hub, serde_json::json!({"status":"error", "error":e.to_string()}));
             }
             Err(e) => crate::update_log::status(&hub, serde_json::json!({

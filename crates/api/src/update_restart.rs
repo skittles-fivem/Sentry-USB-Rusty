@@ -20,7 +20,9 @@ type Command = (&'static str, &'static [&'static str]);
 const WAYS: [Command; 3] = [("reboot", &[]), ("systemctl", &["reboot", "--no-block"]), ("reboot", &["-f"])];
 
 /// Restarts the Pi. Returns only if it would not restart in any way.
-pub(crate) async fn restart() -> anyhow::Error {
+/// `before_force` runs just before the forced restart, which stops no service
+/// and so leaves no shutdown receipt.
+pub(crate) async fn restart(before_force: impl Future<Output = ()>) -> anyhow::Error {
     if let Err(e) = start_trace().await {
         warn!("The shutdown can't be written to the update log: {e:#}");
     }
@@ -35,16 +37,23 @@ pub(crate) async fn restart() -> anyhow::Error {
             // waiting for the answer), so look before trying the next way.
             crate::update::await_reboot(Duration::from_secs(if accepted { 90 } else { 3 })).await;
         },
+        before_force,
     )
     .await
 }
 
-async fn restart_with<R, W>(mut run: impl FnMut(Command) -> R, mut not_restarted: impl FnMut(bool) -> W) -> anyhow::Error
+async fn restart_with<R, W>(
+    mut run: impl FnMut(Command) -> R, mut not_restarted: impl FnMut(bool) -> W, before_force: impl Future<Output = ()>,
+) -> anyhow::Error
 where
     R: Future<Output = anyhow::Result<()>>,
     W: Future<Output = ()>,
 {
+    let mut before_force = Some(before_force);
     for way in WAYS {
+        if way.1.contains(&"-f") && let Some(first) = before_force.take() {
+            first.await;
+        }
         let result = run(way).await;
         if let Err(e) = &result {
             warn!("{} {} failed: {e:#}", way.0, way.1.join(" "));
@@ -126,6 +135,7 @@ mod tests {
                 waited.borrow_mut().push(accepted);
                 async {}
             },
+            async {},
         ).await;
         (ran.into_inner(), waited.into_inner(), error.to_string())
     }
@@ -143,9 +153,33 @@ mod tests {
     #[tokio::test]
     async fn an_accepted_restart_is_waited_for_and_nothing_else_is_run() {
         let ran = RefCell::new(0);
-        let restart = restart_with(|_| { *ran.borrow_mut() += 1; async { Ok(()) } }, |_| std::future::pending());
+        let restart = restart_with(|_| { *ran.borrow_mut() += 1; async { Ok(()) } }, |_| std::future::pending(),
+            async { panic!("not forced") });
         assert!(tokio::time::timeout(Duration::from_millis(50), restart).await.is_err());
         assert_eq!(ran.into_inner(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_record_says_so_before_the_restart_is_forced() {
+        use crate::update_attempt::{self, Attempt, StartupPlan};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("attempt.json");
+        let mut attempt = Attempt::new("old-boot", "cycle", "v1.0.0", "v2.0.0");
+        attempt.phase = "awaiting_reboot".into();
+        attempt.binary_sha256 = "new-program".into();
+        update_attempt::save(&path, &attempt).unwrap();
+        let recorded = RefCell::new(Vec::new());
+        restart_with(
+            |_| {
+                recorded.borrow_mut().push(update_attempt::load(&path).unwrap().unwrap().restart_unconfirmed);
+                async { Err(anyhow::anyhow!("no bus")) }
+            },
+            |_| async {},
+            update_attempt::expect_no_receipt(&path, &attempt),
+        ).await;
+        assert_eq!(recorded.into_inner(), [false, false, true]);
+        // So the forced restart ends in a verified update, not an interrupted one.
+        assert_eq!(update_attempt::startup_plan(&path, "new-boot", || Ok("new-program".into()), "v2.0.0"), StartupPlan::Verify);
     }
 
     /// Four rounds of the trace with a stand-in for systemctl: the update log

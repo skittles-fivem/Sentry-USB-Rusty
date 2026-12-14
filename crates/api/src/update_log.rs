@@ -17,8 +17,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
+
+use regex::Regex;
 
 /// The file moves to `.1` before it grows past this.
 const MAX_BYTES: u64 = 1_000_000;
@@ -124,10 +126,36 @@ fn status_line(data: &serde_json::Value) -> String {
     line
 }
 
+/// What the log must not keep: it stays on the card and goes into the
+/// diagnostics people share, and a failed command brings all its output with
+/// it (the Bluetooth action names the car and its address there).
+fn without_private_data(message: &str) -> String {
+    static PRIVATE: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
+        let re = |pattern: &str| Regex::new(pattern).expect("a constant pattern");
+        [
+            // A download link's query can hold a signature.
+            (re(r"(https?://[^\s?]+)\?[^\s)]+"), "$1?[hidden]"),
+            // Also the shortened form, `vin=abc…1234`.
+            (re(r#"(?i)\b(vin)(["']?\s*[=:]\s*)[^\s,;)]+"#), "$1$2[hidden]"),
+            (re(r"(?i)\b[A-HJ-NPR-Z0-9]{17}\b"), "[VIN]"),
+            // The name the car sends over Bluetooth is made from its VIN.
+            (re(r"\bS[0-9a-fA-F]{16}[A-Z]\b"), "[car]"),
+            (re(r"(?i)(?:[0-9a-f]{2}[:_-]){5}[0-9a-f]{2}"), "[address]"),
+        ]
+    });
+    let text = sentryusb_notify::redact_credential_values(message.to_string());
+    PRIVATE.iter().fold(text, |text, (pattern, with)| pattern.replace_all(&text, *with).into_owned())
+}
+
 /// One log line: local time, seconds since boot, the boot, then the message.
 /// The clock can be wrong until the network is up; the uptime never is.
 fn format_line(now: chrono::DateTime<chrono::Local>, uptime: f64, boot: &str, tag: &str, message: &str) -> String {
-    let mut text = message.trim().lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+    static COLOURS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("a constant pattern"));
+    let message = without_private_data(&COLOURS.replace_all(message, ""));
+    // The patch script starts its lines with the tag they already have.
+    let message = message.trim();
+    let message = message.strip_prefix(&format!("[{tag}] ")).unwrap_or(message);
+    let mut text = message.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
     if text.len() > MAX_MESSAGE {
         text.truncate(text.floor_char_boundary(MAX_MESSAGE));
         text.push('…');
@@ -278,9 +306,42 @@ mod tests {
     #[test]
     fn a_message_stays_on_one_line() {
         let line = format_line(chrono::Local::now(), 1.0, "abcd1234", "t", "one\n\n  • two\u{1b}[31m\n");
-        assert!(line.ends_with("[t] one | • two [31m\n"), "{line}");
+        assert!(line.ends_with("[t] one | • two\n"), "{line}");
         let long = format_line(chrono::Local::now(), 1.0, "abcd1234", "t", &"é".repeat(MAX_MESSAGE));
         assert!(long.len() < MAX_MESSAGE + 100 && long.ends_with("…\n"));
+    }
+
+    /// The message of a line, as it is in the file.
+    fn logged(tag: &str, message: &str) -> String {
+        let line = format_line(chrono::Local::now(), 1.0, "abcd1234", tag, message);
+        line.trim_end().split_once(&format!("[{tag}] ")).unwrap().1.to_string()
+    }
+
+    #[test]
+    fn colours_and_a_repeated_tag_are_left_out() {
+        assert_eq!(logged("patches", "\u{1b}[0;32m[patches]\u{1b}[0m bfq: already active on sda"), "bfq: already active on sda");
+        assert_eq!(logged("t", "\u{1b}[1;38;5;9mred\u{1b}[m \u{1b}[2Kline"), "red line");
+    }
+
+    #[test]
+    fn the_car_and_credentials_are_not_kept() {
+        // What a failed Bluetooth action prints, with made-up values.
+        let text = logged("auto_update", "v2.0.0 waits for a later archive: command failed (exit 1): \
+            \u{1b}[32m INFO\u{1b}[0m sentryusb-ble-action: verb=sentry-state domain=None vin=1FA…0001\n\
+            scanning for Tesla (expecting beacon name S0123456789abcdefC)\n\
+            connected (held until link drops) — peer=AA:BB:CC:DD:EE:FF scan_rssi=-60\n\
+            /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF for 1FAKEVNN000000001\nError: timed out after 60s");
+        for private in ["1FA", "0001", "0123456789abcdef", "AA:BB", "AA_BB", "FF"] {
+            assert!(!text.contains(private), "{private}: {text}");
+        }
+        for kept in ["v2.0.0 waits for a later archive", "verb=sentry-state", "scan_rssi=-60", "timed out after 60s"] {
+            assert!(text.contains(kept), "{kept}: {text}");
+        }
+        let text = logged("t", "password=made-up at https://example.com/file.zip?sig=made-up (HTTP 403)");
+        assert!(!text.contains("made-up") && text.contains("https://example.com/file.zip") && text.contains("HTTP 403"), "{text}");
+        // Nothing an update needs is taken for a private value.
+        let plain = format!("v2026.49.4 at 2026-12-14T10:11:12+00:00, sha256 {}, unit sentryusb-auto-update-1765708272123-811", "0a".repeat(32));
+        assert_eq!(logged("t", &plain), plain);
     }
 
     #[test]

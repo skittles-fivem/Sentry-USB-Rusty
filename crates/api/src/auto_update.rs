@@ -364,20 +364,11 @@ async fn coordinate(state: &AppState) -> Result<()> {
             Path::new("/tmp/archive-cycle.lock"), Duration::from_secs(5))).await??;
         ensure!(valid_cycle(&c), "Archive cancellation accepted before installation");
         install::commit(&staged, &mut attempt).await?;
-        // No automatic replay after power loss; this phase means all required
-        // files were installed and the expected reboot has been requested.
-        // Nothing from here on makes the update a failed one: only its restart
-        // is missing, and the next start must still run its migration.
-        attempt.phase = "awaiting_reboot".into();
-        tracing::info!("[auto-update] All files of {} are installed", attempt.target);
-        match install::arm_shutdown_receipt(&attempt).await {
-            Ok(()) => tracing::info!("[auto-update] The shutdown receipt is armed"),
-            Err(e) => {
-                tracing::warn!("[auto-update] The shutdown receipt could not be armed: {e:#}");
-                attempt.restart_unconfirmed = true;
-            }
-        }
-        update_attempt::save(&update_attempt::current_path(), &attempt)?;
+        // No automatic replay after power loss; only the restart is missing
+        // now, and the next start must still run the migration. So there is
+        // no `?` from here to the restart.
+        let staged_as = attempt.clone();
+        update_attempt::installed(&update_attempt::current_path(), &mut attempt, install::arm_shutdown_receipt(&staged_as)).await;
         // Root read-only again and on the card before the restart.
         let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
         crate::update_log::status(&state.hub, serde_json::json!({"status":"restarting"}));
@@ -385,7 +376,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
         // so instead of leaving an everlasting in-progress state. A slow
         // shutdown must not end the attempt: the receipt helper and startup
         // verification both require "awaiting_reboot".
-        Err(crate::update_restart::restart().await)
+        Err(crate::update_restart::restart(update_attempt::expect_no_receipt(&update_attempt::current_path(), &attempt)).await)
     }.await;
     if let Err(e) = result {
         tracing::error!("[auto-update] {e:#}");
@@ -464,14 +455,16 @@ pub fn startup_plan(version: &str) -> update_attempt::StartupPlan {
 pub async fn recover_after_startup(migration_ok: bool) {
     let result = (|| -> Result<()> {
         let Some(mut a) = update_attempt::load(&update_attempt::current_path())? else { return Ok(()); };
-        if !a.terminal() {
+        let version = crate::update::read_current_version();
+        if a.terminal() {
+            if a.settle("", true, &version, migration_ok) {
+                tracing::info!("[auto-update] The startup steps of {} are done", a.target);
+                update_attempt::save(&update_attempt::current_path(), &a)?;
+            }
+        } else {
             let boot = crate::update::read_boot_id().context("Boot ID unavailable")?;
             let matches = !a.binary_sha256.is_empty() && install::sha256(Path::new("/proc/self/exe")).ok().as_deref() == Some(a.binary_sha256.as_str());
-            // The restart was not a clean one, but every file was in place:
-            // the next start runs the migration if this one could not.
-            a.installed = a.phase == "awaiting_reboot";
-            a.phase = a.boot_outcome(&boot, matches, migration_ok).into();
-            a.detail = format!("Update from {} to {}; startup outcome: {}", a.source, a.target, a.phase);
+            a.settle(&boot, matches, &version, migration_ok);
             tracing::info!("[auto-update] {} (running the new program: {matches}, startup migration done: {migration_ok})", a.detail);
             update_attempt::save(&update_attempt::current_path(), &a)?;
         }

@@ -19,8 +19,8 @@ pub struct Attempt {
     pub verifying_boot_id: String,
     #[serde(default)]
     pub timestamp: i64,
-    /// Every file was in place when the restart went wrong, so the startup
-    /// migration still has to run.
+    /// Every file was in place when the restart went wrong, and the startup
+    /// migration has not worked since, so it still has to run.
     #[serde(default)]
     pub installed: bool,
     /// The restart could not be carried out, or its receipt not arranged, so
@@ -42,6 +42,13 @@ pub enum StartupPlan {
     Skip,
 }
 
+impl StartupPlan {
+    /// Whether the marker of an earlier migration of the same version settles
+    /// it. Not after an update: the version may have been installed before,
+    /// and another one's scripts be in place since.
+    pub fn trusts_marker(self) -> bool { self == Self::Ordinary }
+}
+
 impl Attempt {
     pub fn new(boot: &str, cycle: &str, source: &str, target: &str) -> Self {
         Self { schema: 1, id: format!("auto-update-{}-{}", chrono::Utc::now().timestamp_millis(), std::process::id()),
@@ -54,6 +61,26 @@ impl Attempt {
     pub fn boot_outcome(&self, boot: &str, binary_matches: bool, migration_ok: bool) -> &'static str {
         if self.phase != "verifying" || self.verifying_boot_id != boot || self.boot_id == boot || !binary_matches { "interrupted" }
         else if !migration_ok { "failed" } else { "verified" }
+    }
+    /// Records how the startup of the installed `version` went. False if there
+    /// was nothing to record.
+    pub fn settle(&mut self, boot: &str, binary_matches: bool, version: &str, migration_ok: bool) -> bool {
+        if self.terminal() {
+            // An interrupted update whose migration has now run.
+            let finished = self.installed && migration_ok && self.target == version;
+            if finished { self.installed = false; }
+            return finished;
+        }
+        // The restart was not a clean one, but every file was in place: the
+        // next start runs the migration if this one could not.
+        self.installed = !migration_ok && match self.phase.as_str() {
+            "awaiting_reboot" => true,
+            "installing" => binary_matches && self.target == version,
+            _ => false,
+        };
+        self.phase = self.boot_outcome(boot, binary_matches, migration_ok).into();
+        self.detail = format!("Update from {} to {}; startup outcome: {}", self.source, self.target, self.phase);
+        true
     }
     pub fn summary(&self) -> String {
         match self.phase.as_str() {
@@ -104,7 +131,9 @@ pub fn clear_after_manual_repair(path: &Path) -> anyhow::Result<()> {
 /// `running` is the hash of the running program: when it is the attempt's, the
 /// files were committed (a failed commit puts the old ones back). Such an
 /// update is never skipped for a restart that failed, which would leave the
-/// new program with the old scripts.
+/// new program with the old scripts. That includes one still "installing":
+/// the version file comes after the program and the source the migration
+/// unpacks, so with both in place the migration can do the rest.
 pub fn startup_plan(path: &Path, boot: &str, running: impl FnOnce() -> anyhow::Result<String>, version: &str) -> StartupPlan {
     let a = match load(path) {
         Ok(None) => return StartupPlan::Ordinary,
@@ -125,7 +154,7 @@ pub fn startup_plan(path: &Path, boot: &str, running: impl FnOnce() -> anyhow::R
             Err(e) => tracing::warn!("Automatic update did not complete an expected shutdown: {e:#}"),
         }
     }
-    if in_place && (a.phase == "awaiting_reboot" || (a.phase == "interrupted" && a.installed)) {
+    if in_place && (matches!(a.phase.as_str(), "installing" | "awaiting_reboot") || (a.phase == "interrupted" && a.installed)) {
         tracing::info!("All files of {version} are installed; running its startup steps");
         return StartupPlan::Finish;
     }
@@ -179,6 +208,42 @@ pub fn save(path: &Path, attempt: &Attempt) -> anyhow::Result<()> {
     })();
     if result.is_err() { let _ = std::fs::remove_file(temp); }
     result
+}
+
+/// `save` for after the files are installed, when nothing may keep the Pi
+/// from restarting: a failure is only logged, and a stalled card is not
+/// waited for. The next start finishes the update from the older record.
+async fn save_or_log(path: &Path, attempt: &Attempt) {
+    let (path, attempt) = (path.to_owned(), attempt.clone());
+    let saving = tokio::task::spawn_blocking(move || save(&path, &attempt));
+    match tokio::time::timeout(std::time::Duration::from_secs(20), saving).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => tracing::warn!("The update record could not be saved: {e:#}"),
+        Ok(Err(e)) => tracing::warn!("The update record could not be saved: {e}"),
+        Err(_) => tracing::warn!("The update record could not be saved: the card does not answer"),
+    }
+}
+
+/// Every file is installed: nothing from here on makes the update a failed
+/// one or keeps the Pi from restarting. Recorded first, because arming the
+/// receipt takes a while and the car can cut the power meanwhile.
+pub(crate) async fn installed(path: &Path, attempt: &mut Attempt, arm_receipt: impl Future<Output = anyhow::Result<()>>) {
+    attempt.phase = "awaiting_reboot".into();
+    tracing::info!("[auto-update] All files of {} are installed", attempt.target);
+    save_or_log(path, attempt).await;
+    match arm_receipt.await {
+        Ok(()) => tracing::info!("[auto-update] The shutdown receipt is armed"),
+        Err(e) => {
+            tracing::warn!("[auto-update] The shutdown receipt could not be armed: {e:#}");
+            attempt.restart_unconfirmed = true;
+            save_or_log(path, attempt).await;
+        }
+    }
+}
+
+/// Records that the restart about to happen leaves no shutdown receipt.
+pub(crate) async fn expect_no_receipt(path: &Path, attempt: &Attempt) {
+    save_or_log(path, &Attempt { restart_unconfirmed: true, ..attempt.clone() }).await;
 }
 
 #[cfg(test)]
@@ -264,13 +329,15 @@ mod tests {
         assert_eq!(planned("failed", |_| {}), (StartupPlan::Verify, "verifying".into()));
         // Power cut during a restart that hung: no receipt, but every file is there.
         assert_eq!(planned("awaiting_reboot", |_| {}), (StartupPlan::Finish, "awaiting_reboot".into()));
+        // ... or right after the last file, before the record said so.
+        assert_eq!(planned("installing", |_| {}), (StartupPlan::Finish, "installing".into()));
         // ... and its migration has not worked yet on the boot after that.
         assert_eq!(planned("interrupted", |a| a.installed = true), (StartupPlan::Finish, "interrupted".into()));
     }
 
     #[test]
     fn a_failed_install_or_migration_is_still_not_replayed() {
-        for phase in ["failed", "awaiting_reboot"] {
+        for phase in ["failed", "awaiting_reboot", "installing"] {
             let other_program = |a: &mut Attempt| a.binary_sha256 = "rolled-back-program".into();
             assert_eq!(planned(phase, other_program).0, StartupPlan::Skip, "{phase}");
             assert_eq!(planned(phase, |a| a.binary_sha256.clear()).0, StartupPlan::Skip, "{phase}");
@@ -281,10 +348,69 @@ mod tests {
             let began = |a: &mut Attempt| { a.verifying_boot_id = "boot-between".into(); a.installed = true; };
             assert_eq!(planned(phase, began).0, StartupPlan::Skip, "{phase}");
         }
-        for phase in ["preparing", "installing", "interrupted"] {
+        for phase in ["preparing", "interrupted"] {
             assert_eq!(planned(phase, |_| {}).0, StartupPlan::Skip, "{phase}");
         }
-        assert_eq!(planned("awaiting_reboot", |a| a.target = "v3.0.0".into()).0, StartupPlan::Skip);
+        for phase in ["awaiting_reboot", "installing"] {
+            assert_eq!(planned(phase, |a| a.target = "v3.0.0".into()).0, StartupPlan::Skip, "{phase}");
+        }
+    }
+
+    #[test]
+    fn an_unclean_restart_is_migrated_until_it_worked_once() {
+        for phase in ["installing", "awaiting_reboot"] {
+            let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+            let mut a = Attempt::new("boot-1", "cycle", "v1.0.0", "v2.0.0");
+            a.phase = phase.into();
+            a.binary_sha256 = "new-program".into();
+            save(&p, &a).unwrap();
+            // The migration fails on the first start and works on the second.
+            for (boot, migrated, next) in [("boot-2", false, true), ("boot-3", true, false)] {
+                let plan = startup_plan(&p, boot, || Ok("new-program".into()), "v2.0.0");
+                assert_eq!(plan, StartupPlan::Finish, "{phase} {boot}");
+                // A marker left from when v2.0.0 was installed before says nothing.
+                assert!(!plan.trusts_marker());
+                let mut a = load(&p).unwrap().unwrap();
+                assert!(a.settle(boot, true, "v2.0.0", migrated));
+                assert_eq!((a.phase.as_str(), a.installed), ("interrupted", next), "{phase} {boot}");
+                save(&p, &a).unwrap();
+            }
+            assert_eq!(startup_plan(&p, "boot-4", || Ok("new-program".into()), "v2.0.0"), StartupPlan::Skip);
+            assert!(!load(&p).unwrap().unwrap().settle("boot-4", true, "v2.0.0", false));
+        }
+        assert!(StartupPlan::Ordinary.trusts_marker() && !StartupPlan::Verify.trusts_marker());
+        // Cut off before all files were there: nothing to finish.
+        for (matches, version) in [(false, "v2.0.0"), (true, "v1.0.0")] {
+            let mut a = Attempt::new("boot-1", "cycle", "v1.0.0", "v2.0.0");
+            a.phase = "installing".into();
+            a.settle("boot-2", matches, version, false);
+            assert!(a.phase == "interrupted" && !a.installed);
+        }
+    }
+
+    #[tokio::test]
+    async fn installed_files_are_recorded_before_the_receipt_is_armed() {
+        let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+        let mut a = Attempt::new("boot", "cycle", "v1.0.0", "v2.0.0");
+        a.phase = "installing".into(); save(&p, &a).unwrap();
+        installed(&p, &mut a, async {
+            assert_eq!(load(&p).unwrap().unwrap().phase, "awaiting_reboot");
+            anyhow::bail!("no systemd")
+        }).await;
+        assert!(load(&p).unwrap().unwrap().restart_unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_saved_does_not_stop_the_restart() {
+        // A file where the folder should be: every save fails.
+        let d = tempfile::tempdir().unwrap(); std::fs::write(d.path().join("full"), "").unwrap();
+        let p = d.path().join("full/attempt.json");
+        let mut a = Attempt::new("boot", "cycle", "v1.0.0", "v2.0.0");
+        assert!(save(&p, &a).is_err());
+        let armed = std::cell::Cell::new(false);
+        installed(&p, &mut a, async { armed.set(true); Ok(()) }).await;
+        expect_no_receipt(&p, &a).await;
+        assert!(armed.get() && a.phase == "awaiting_reboot");
     }
 
     #[test]
