@@ -114,6 +114,7 @@ function create_drive () {
 
   log_progress "Allocating ${size}K for $filename..."
   rm -f "$filename"
+  rm -f "$filename.opts" &> /dev/null
   truncate --size="$size"K "$filename"
   if [ "$useexfat" = true  ]
   then

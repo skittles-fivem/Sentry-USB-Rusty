@@ -46,13 +46,27 @@ usb_storage_ready
 export CAM_SIZE=32G
 
 # Late readiness resumes startup without a reboot or archive connection.
+# Polls every second for the first minute, then every 10 s.
 sleeps=0
+slept=0
+ready_after=3
 sleep() {
   sleeps=$((sleeps + 1))
-  if [[ $sleeps == 2 ]]; then printf image > "$scratch/backingfiles/cam_disk.bin"; fi
+  slept=$((slept + $1))
+  if (( slept >= ready_after )); then printf image > "$scratch/backingfiles/cam_disk.bin"; fi
 }
 wait_for_usb_storage
-[[ $sleeps == 2 && $logs == *'USB storage ready after 20s'* ]]
+[[ $sleeps == 3 && $slept == 3 && $logs == *'USB storage ready after 3s'* ]]
+rm "$scratch/backingfiles/cam_disk.bin"
+logs=""
+sleeps=0
+slept=0
+ready_after=75
+wait_for_usb_storage
+# 60 one-second polls, then two 10 s polls (60 -> 70 -> 80).
+[[ $sleeps == 62 && $slept == 80 && $logs == *'USB storage ready after 80s'* ]]
+[[ $(grep -c 'USB storage unavailable' <<<"$logs") == 2 ]]
+[[ $logs == *'(0s)'* && $logs == *'(60s)'* ]]
 
 # The USB API may start after the archive service, or time out after binding.
 attempts=0

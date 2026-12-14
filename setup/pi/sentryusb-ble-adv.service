@@ -12,6 +12,9 @@ ExecStart=/usr/local/bin/sentryusb-ble-adv.sh
 # every 10s. A crash still restarts; a clean native standdown stays stopped.
 Restart=on-failure
 RestartSec=10
+# Lower CPU and (under bfq) I/O priority so archiveloop hands the car its
+# drive first at boot. Same as the boot-priority.conf runtime drop-in.
+Nice=10
 
 [Install]
 WantedBy=multi-user.target

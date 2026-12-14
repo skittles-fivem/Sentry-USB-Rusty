@@ -528,15 +528,23 @@ fn remove_unused_swap_file_in(swap_file: &Path, proc_swaps: &Path, sys_block: &P
     !is_swap && !behind_loop && std::fs::remove_file(swap_file).is_ok()
 }
 
-/// Stock services that only cost boot time on a Sentry USB: registering
-/// extra program formats, and a bootloader firmware check that also installs
-/// whatever is waiting. The same list as apply_boot_services_off in
-/// setup/pi/apply-runtime-patches.sh.
 /// Starts between full checks of the data partition; the after-update patch
 /// uses the same number.
 pub const MUTABLE_FULL_CHECK_EVERY: &str = "10";
 
-const UNUSED_BOOT_SERVICES: &[&str] = &["systemd-binfmt.service", "rpi-eeprom-update.service"];
+/// Stock services that only cost boot time on a Sentry USB: registering
+/// extra program formats, a bootloader firmware check that also installs
+/// whatever is waiting, the local keyboard layout and console font (the HDMI
+/// console still works with the kernel defaults), and the e2scrub cleanup of
+/// LVM scrub snapshots (no LVM here). The same list as
+/// apply_boot_services_off in setup/pi/apply-runtime-patches.sh.
+const UNUSED_BOOT_SERVICES: &[&str] = &[
+    "systemd-binfmt.service",
+    "rpi-eeprom-update.service",
+    "keyboard-setup.service",
+    "console-setup.service",
+    "e2scrub_reap.service",
+];
 
 /// Turns off the stock boot services a Sentry USB has no use for. Returns
 /// what was turned off, for the setup log.
@@ -1163,6 +1171,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(systemd.join("rpi-eeprom-update.service")).unwrap(), "[Unit]\n");
 
         assert!(run().is_empty());
+
+        // The console and e2scrub units are masked the same way when present.
+        for unit in ["keyboard-setup.service", "console-setup.service", "e2scrub_reap.service"] {
+            std::fs::write(units.join(unit), "").unwrap();
+        }
+        assert_eq!(run(), vec!["keyboard-setup.service", "console-setup.service", "e2scrub_reap.service"]);
+        for unit in ["keyboard-setup.service", "console-setup.service", "e2scrub_reap.service"] {
+            assert_eq!(std::fs::read_link(systemd.join(unit)).unwrap(), Path::new("/dev/null"));
+        }
+        assert!(run().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The runtime patch masks the same list on installed Pis.
+    #[test]
+    fn unused_boot_services_match_runtime_patch() {
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        let start = patch.find("apply_boot_services_off() {").unwrap();
+        let body = &patch[start..];
+        let line = body.lines().find(|l| l.trim_start().starts_with("for unit in ")).unwrap();
+        let listed: Vec<&str> = line
+            .trim()
+            .trim_start_matches("for unit in ")
+            .trim_end_matches("; do")
+            .split_whitespace()
+            .collect();
+        assert_eq!(listed, UNUSED_BOOT_SERVICES);
     }
 }

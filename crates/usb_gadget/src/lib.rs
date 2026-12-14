@@ -279,9 +279,54 @@ pub fn enable() -> Result<()> {
 
     // Kernel 6.18+ on rockchip64 needs three seconds for LUN attributes to
     // propagate before binding, or mass storage may activate with no medium.
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    // That failure cannot be detected afterwards (the LUN file reads back at
+    // once and the car just sees no medium), so the delay is skipped only
+    // where it is known not to be needed: a Raspberry Pi on a kernel older
+    // than 6.18, where the legacy shell enable_gadget.sh has always bound
+    // with no delay. Pis on 6.18+ and every other board keep it.
+    if bind_settle_needed(
+        &read_device_tree_string("model"),
+        &read_device_tree_string("compatible"),
+        &fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
+    ) {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
 
     bind_udc(&gadget)
+}
+
+/// Read a device-tree property as text (NUL separators become spaces).
+/// Empty when absent or unreadable.
+fn read_device_tree_string(name: &str) -> String {
+    fs::read(Path::new("/proc/device-tree").join(name))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " ").trim().to_string())
+        .unwrap_or_default()
+}
+
+fn is_raspberry_pi(model: &str, compatible: &str) -> bool {
+    model.trim_start().starts_with("Raspberry Pi")
+        || compatible.contains("raspberrypi")
+        || compatible.contains("brcm,bcm27")
+}
+
+/// `(major, minor)` of a kernel release such as `6.12.47+rpt-rpi-v8`.
+fn kernel_version(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.trim().split(|c: char| !c.is_ascii_digit());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// False only for a Raspberry Pi on a kernel older than 6.18. Other boards,
+/// Pis on 6.18+, and anything unreadable keep the fixed pre-bind delay.
+fn bind_settle_needed(model: &str, compatible: &str, release: &str) -> bool {
+    if !is_raspberry_pi(model, compatible) {
+        return true;
+    }
+    match kernel_version(release) {
+        Some(v) => v >= (6, 18),
+        None => true,
+    }
 }
 
 /// Bind the UDC, clearing stale bindings and retrying transient failures.
@@ -436,6 +481,61 @@ fn format_size(bytes: u64) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raspberry_pi_on_older_kernels_skips_the_bind_settle_delay() {
+        for model in [
+            "Raspberry Pi 4 Model B Rev 1.4",
+            "Raspberry Pi 5 Model B Rev 1.0",
+            "Raspberry Pi Zero 2 W Rev 1.0",
+            "Raspberry Pi 3 Model A Plus Rev 1.0",
+        ] {
+            assert!(!bind_settle_needed(model, "", "6.12.47+rpt-rpi-v8"), "{model}");
+            assert!(!bind_settle_needed(model, "", "6.6.74+rpt-rpi-2712"), "{model}");
+            assert!(!bind_settle_needed(model, "", "5.15.84-v8+"), "{model}");
+        }
+        assert!(!bind_settle_needed("", "raspberrypi,4-model-b brcm,bcm2711", "6.17.0"));
+        assert!(!bind_settle_needed("", "brcm,bcm2712", "6.12.1\n"));
+    }
+
+    #[test]
+    fn raspberry_pi_on_6_18_or_newer_keeps_the_bind_settle_delay() {
+        let pi = "Raspberry Pi 4 Model B Rev 1.4";
+        assert!(bind_settle_needed(pi, "", "6.18.0+rpt-rpi-v8"));
+        assert!(bind_settle_needed(pi, "", "6.18.44-v8+"));
+        assert!(bind_settle_needed(pi, "", "6.19.2"));
+        assert!(bind_settle_needed(pi, "", "7.0.0"));
+        // Unknown kernel release: keep the delay.
+        assert!(bind_settle_needed(pi, "", ""));
+        assert!(bind_settle_needed(pi, "", "garbage"));
+    }
+
+    #[test]
+    fn other_or_unknown_boards_keep_the_bind_settle_delay() {
+        for release in ["6.1.0", "6.12.47", "6.18.1"] {
+            assert!(bind_settle_needed(
+                "Radxa ROCK Pi 4B",
+                "radxa,rockpi4b rockchip,rk3399",
+                release
+            ));
+            assert!(bind_settle_needed("Radxa Zero", "radxa,zero amlogic,g12a", release));
+            assert!(bind_settle_needed("", "", release));
+            assert!(bind_settle_needed(
+                "OrangePi Zero2",
+                "xunlong,orangepi-zero2 allwinner,sun50i-h616",
+                release
+            ));
+        }
+    }
+
+    #[test]
+    fn kernel_version_parses_release_strings() {
+        assert_eq!(kernel_version("6.12.47+rpt-rpi-v8"), Some((6, 12)));
+        assert_eq!(kernel_version("6.18-rc1"), Some((6, 18)));
+        assert_eq!(kernel_version(" 5.15.84-v8+\n"), Some((5, 15)));
+        assert_eq!(kernel_version("6"), None);
+        assert_eq!(kernel_version(""), None);
+    }
 
     #[test]
     fn storage_requires_a_real_writable_mount_and_nonempty_images() {

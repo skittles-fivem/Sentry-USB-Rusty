@@ -374,6 +374,8 @@ test_disable_gadget() { disable_calls=$((disable_calls + 1)); return "$disable_r
 test_enable_gadget() { enable_calls=$((enable_calls + 1)); return "$enable_result"; }
 clear_archive_status() { :; }
 sync_disk_media_to_host() { :; }
+boot_mark() { :; }
+drive_images_attached() { return 1; }
 fix_errors_in_images() { :; }
 curl() { :; }
 sleep() { :; }

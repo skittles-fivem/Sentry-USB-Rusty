@@ -72,4 +72,15 @@ apply_boot_services_off | grep -q 'next restart: cloud-init$'
 apply_boot_services_off | grep -q 'nothing to turn off'
 ! grep -q '^mount' "$calls"
 
+# 5. The console and e2scrub units are masked too when installed.
+mkdir -p "$scratch/units-a"
+for u in keyboard-setup.service console-setup.service e2scrub_reap.service; do
+    : > "$scratch/units-a/$u"
+done
+apply_boot_services_off | grep -q 'next restart: keyboard-setup.service console-setup.service e2scrub_reap.service$'
+for u in keyboard-setup.service console-setup.service e2scrub_reap.service; do
+    [ "$(readlink "$SENTRYUSB_SYSTEMD_DIR/$u")" = /dev/null ]
+done
+apply_boot_services_off | grep -q 'nothing to turn off'
+
 echo "boot services off: ok"

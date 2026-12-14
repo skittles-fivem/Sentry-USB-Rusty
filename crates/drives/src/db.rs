@@ -593,6 +593,9 @@ impl DriveStore {
     }
 
     fn load_locked(&self, import_candidates: &[&str]) -> Result<()> {
+        // Route count read by the drive-cache check below, reused by
+        // refresh_counts so a startup counts `routes` once, not twice.
+        let mut known_route_count: Option<i64> = None;
         {
             let mut guard = self.conn.lock().unwrap();
             schema::migrate(&guard).context("load: migrate")?;
@@ -736,14 +739,7 @@ impl DriveStore {
                 )?;
             }
 
-            let clock_changed={
-                // The separate telemetry daemon can commit while the frame
-                // plan is being read. Reserve the writer before those reads:
-                // a deferred WAL snapshot cannot upgrade after another commit.
-                let tx=mg.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let changed=clock_migration::install(&tx,None).context("load: migrate drive frame clock tags")?;
-                tx.commit()?;changed
-            };
+            let clock_changed = install_clock_migration(&mut mg)?;
 
             // Checkpoint the WAL after any import/backfill writes so the
             // subsequent grouper query runs against the main DB file with
@@ -759,7 +755,14 @@ impl DriveStore {
             // rewrites aggregate columns without touching updated_at or
             // row counts, so the validity marker still matches a cache
             // built from the OLD formula's numbers.
-            if !formula_gate_fired && !clock_changed && is_drive_cache_valid(&mg)? {
+            let cache_valid = if !formula_gate_fired && !clock_changed {
+                let (valid, route_count) = drive_cache_status(&mg)?;
+                known_route_count = route_count;
+                valid
+            } else {
+                false
+            };
+            if cache_valid {
                 info!("[drives] Drive list cache is current; skipping rebuild on startup");
             } else {
                 rebuild_drive_list_cache(&mg).context("load: build drive cache")?;
@@ -770,7 +773,7 @@ impl DriveStore {
         // overview cache so the next request recomputes.
         self.route_overview_gen.fetch_add(1, Ordering::Release);
         *self.route_overview_cache.lock().unwrap() = None;
-        self.refresh_counts()?;
+        self.refresh_counts_with(known_route_count)?;
         Ok(())
     }
 
@@ -3543,8 +3546,18 @@ impl DriveStore {
     /// delete_routes_by_files) maintain the counters incrementally so
     /// ingest doesn't pay two table scans per clip.
     fn refresh_counts(&self) -> Result<()> {
+        self.refresh_counts_with(None)
+    }
+
+    /// [`Self::refresh_counts`], reusing a `routes` COUNT(*) the caller
+    /// has just taken (startup's drive-cache check) instead of scanning
+    /// the table again.
+    fn refresh_counts_with(&self, known_route_count: Option<i64>) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let rc: i64 = conn.query_row("SELECT COUNT(*) FROM routes", [], |r| r.get(0))?;
+        let rc: i64 = match known_route_count {
+            Some(rc) => rc,
+            None => conn.query_row("SELECT COUNT(*) FROM routes", [], |r| r.get(0))?,
+        };
         let pc: i64 =
             conn.query_row("SELECT COUNT(*) FROM processed_files", [], |r| r.get(0))?;
         self.route_count.store(rc, Ordering::Relaxed);
@@ -3779,7 +3792,7 @@ fn read_import_history_inner(conn: &Connection) -> Result<Vec<ImportHistoryEntry
 /// the validity markers (route_count / tags_count / max_updated_at)
 /// describe exactly the data the cache is built from. If the DB changes
 /// after the snapshot, the markers stop matching live counts and
-/// `is_drive_cache_valid` treats the cache as stale — self-correcting.
+/// `drive_cache_status` treats the cache as stale — self-correcting.
 struct DriveCacheInputs {
     summaries: Vec<RouteSummary>,
     tags: std::collections::HashMap<String, Vec<String>>,
@@ -3979,6 +3992,26 @@ fn write_drive_caches(conn: &Connection, a: &DriveCacheArtifacts) -> Result<()> 
     Ok(())
 }
 
+/// Startup's drive-frame clock migration. Once it has run (version "2"),
+/// `clock_migration::install` returns at once, so the IMMEDIATE transaction
+/// is skipped: on every ordinary start it only took the write lock (racing
+/// the telemetry daemon's writers, busy_timeout 5 s) to read one meta row.
+/// The version is only ever removed inside replace_data's own transaction,
+/// which installs it again before committing, so a "2" read here with no
+/// transaction open is stable.
+fn install_clock_migration(conn: &mut Connection) -> Result<bool> {
+    if meta_get(conn, clock_migration::VERSION_KEY)?.as_deref() == Some("2") {
+        return Ok(false);
+    }
+    // The separate telemetry daemon can commit while the frame plan is
+    // being read. Reserve the writer before those reads: a deferred WAL
+    // snapshot cannot upgrade after another commit.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = clock_migration::install(&tx, None).context("load: migrate drive frame clock tags")?;
+    tx.commit()?;
+    Ok(changed)
+}
+
 /// Single-lock-context rebuild for callers that already hold the
 /// connection (startup's `load_locked`, where nothing else is running
 /// yet). Request paths use [`DriveStore::rebuild_caches_off_lock`]
@@ -3993,18 +4026,32 @@ fn rebuild_drive_list_cache(conn: &Connection) -> Result<()> {
 /// Compares route count and drive_tags row count stored at cache-build time
 /// against live COUNT(*) values. Two cheap queries per startup skip the
 /// expensive grouper run on restarts where nothing changed.
-fn is_drive_cache_valid(conn: &Connection) -> Result<bool> {
-    let cache = schema::meta_get(conn, "drive_list_cache")?;
-    if cache.map_or(true, |s| s.is_empty()) {
-        return Ok(false);
+/// Also returns the live `routes` COUNT(*) when it was taken (None when
+/// the check stopped before counting), so startup can reuse it for the
+/// in-memory route counter.
+fn drive_cache_status(conn: &Connection) -> Result<(bool, Option<i64>)> {
+    // Only whether a non-empty cache exists matters here: ask SQLite for
+    // its length instead of copying the whole drive list JSON (hundreds of
+    // KB on a long history) into a String on every start.
+    let cache_len: Option<i64> = conn
+        .query_row(
+            "SELECT length(value) FROM meta WHERE key = 'drive_list_cache'",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten();
+    if cache_len.map_or(true, |n| n == 0) {
+        return Ok((false, None));
     }
 
     let stored_rc = schema::meta_get(conn, "drive_list_cache_route_count")?
         .and_then(|s| s.parse::<i64>().ok());
     let current_rc: i64 =
         conn.query_row("SELECT COUNT(*) FROM routes", [], |r| r.get(0))?;
+    let rc = Some(current_rc);
     if stored_rc != Some(current_rc) {
-        return Ok(false);
+        return Ok((false, rc));
     }
 
     let stored_tc = schema::meta_get(conn, "drive_list_cache_tags_count")?
@@ -4012,12 +4059,12 @@ fn is_drive_cache_valid(conn: &Connection) -> Result<bool> {
     let current_tc: i64 =
         conn.query_row("SELECT COUNT(*) FROM drive_tags", [], |r| r.get(0))?;
     if stored_tc != Some(current_tc) {
-        return Ok(false);
+        return Ok((false, rc));
     }
 
     let algo = schema::meta_get(conn, "drive_list_cache_algo")?;
     if algo.as_deref() != Some(DRIVE_LIST_CACHE_ALGO_VERSION) {
-        return Ok(false);
+        return Ok((false, rc));
     }
 
     // Detect in-place route updates (same row count, changed aggregates).
@@ -4037,10 +4084,10 @@ fn is_drive_cache_valid(conn: &Connection) -> Result<bool> {
         .query_row("SELECT COALESCE(MAX(updated_at), 0) FROM routes", [], |r| r.get(0))
         .unwrap_or(-1);
     if stored_max_ua != Some(current_max_ua) {
-        return Ok(false);
+        return Ok((false, rc));
     }
 
-    Ok(true)
+    Ok((true, rc))
 }
 
 /// Insert-or-update a single route row with all v2 aggregate columns.
@@ -6308,6 +6355,64 @@ mod tests {
             km < 10.0,
             "stats cache must reflect the recomputed aggregates, not the stale 999km: {stats}"
         );
+    }
+
+    /// A restart on a DB whose clock migration already ran must not take
+    /// the write lock for it: the telemetry daemon may be writing, and
+    /// load() used to open an IMMEDIATE transaction just to read one meta
+    /// row. With another connection holding the writer and no busy wait,
+    /// the migrated case must still succeed; the unmigrated one must still
+    /// take the writer. A reload also keeps the route counter right with
+    /// the count reused from the cache check.
+    #[test]
+    fn clock_migration_on_migrated_db_takes_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drive-data.db");
+        let path = path.to_str().unwrap();
+        let store = DriveStore::open(path).unwrap();
+        let pts: Vec<GpsPoint> = vec![[37.7749, -122.4194], [37.7760, -122.4180]];
+        for f in ["2025-01-01/2025-01-01_10-00-00-front.mp4", "2025-01-01/2025-01-01_10-01-00-front.mp4"] {
+            store
+                .add_route(f, "2025-01-01", &pts, &[4, 4], &[1, 1], &[20.0, 21.0], &[0.0, 0.0], 0, 2, &[], &[])
+                .unwrap();
+        }
+        store.load().unwrap();
+        store.route_count.store(-1, Ordering::Relaxed);
+        store.load().unwrap();
+        assert_eq!(store.route_count(), 2, "route count reused from the cache check");
+
+        let mut conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA busy_timeout = 0").unwrap();
+        assert_eq!(meta_get(&conn, clock_migration::VERSION_KEY).unwrap().as_deref(), Some("2"));
+        let other = Connection::open(path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(!install_clock_migration(&mut conn).expect("migrated DB must not need the writer"));
+        other.execute_batch("ROLLBACK").unwrap();
+
+        schema::meta_del(&conn, clock_migration::VERSION_KEY).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(install_clock_migration(&mut conn).is_err(), "the migration must still take the writer");
+        other.execute_batch("ROLLBACK").unwrap();
+        install_clock_migration(&mut conn).unwrap();
+        assert_eq!(meta_get(&conn, clock_migration::VERSION_KEY).unwrap().as_deref(), Some("2"));
+    }
+
+    /// The cache check reads only the drive list's length, but must still
+    /// treat a missing or empty cache as invalid.
+    #[test]
+    fn drive_cache_status_handles_missing_and_empty_cache() {
+        let store = DriveStore::open_memory().unwrap();
+        store.with_locked_conn(|c| {
+            let _ = schema::meta_del(c, "drive_list_cache");
+            assert_eq!(drive_cache_status(c).unwrap(), (false, None));
+            meta_set(c, "drive_list_cache", "").unwrap();
+            assert_eq!(drive_cache_status(c).unwrap(), (false, None));
+        });
+        store.drive_cache_dirty.store(true, Ordering::Release);
+        store.load().unwrap();
+        store.with_locked_conn(|c| {
+            assert_eq!(drive_cache_status(c).unwrap(), (true, Some(0)));
+        });
     }
 
     #[test]

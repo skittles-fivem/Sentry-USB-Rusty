@@ -69,4 +69,53 @@ run_picker >"$tmp/incompatible.out" 2>&1
 [ ! -e "$root_bin/sentryusb-ble-action" ]
 grep -q 'removed incompatible helper link' "$tmp/incompatible.out"
 
+# CPU detection reads /proc/cpuinfo with builtins; it must pick exactly what
+# the earlier grep rules picked. Fixtures cover Pi 5, Pi 4, Pi 3/Zero 2 W,
+# RK3399 big.LITTLE, LSE without crypto, and an upper-case part number.
+chmod 755 "$install" "$root_bin"
+grep_rules() {
+  if grep -qE '^Features.*\batomics\b' "$1" && grep -qE '^Features.*\baes\b' "$1"; then echo linux-arm64-a76
+  elif grep -qE '^CPU part[[:space:]]*:[[:space:]]*0x[dD]08' "$1"; then echo linux-arm64-a72
+  else echo linux-arm64-a53; fi
+}
+cpu() { printf 'processor\t: 0\nBogoMIPS\t: 108.00\nFeatures\t: %s\nCPU implementer\t: 0x41\nCPU part\t: %s\n\n' "$1" "$2"; }
+fx="$tmp/cpuinfo"; mkdir -p "$fx"
+cpu 'fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp' 0xd0b > "$fx/pi5"
+cpu 'fp asimd evtstrm crc32 cpuid' 0xd08 > "$fx/pi4"
+cpu 'fp asimd evtstrm crc32 cpuid' 0xd03 > "$fx/pi3"
+{ cpu 'fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid' 0xd03; cpu 'fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid' 0xd08; } > "$fx/rk3399"
+cpu 'fp asimd evtstrm crc32 atomics cpuid' 0xd05 > "$fx/lse-no-aes"
+cpu 'fp asimd evtstrm crc32 cpuid' 0xD08 > "$fx/upper"
+{ cpu 'fp asimd atomics' 0xd03; cpu 'fp asimd aes' 0xd03; } > "$fx/split-lines"
+printf 'Features\t: fp asimd aes atomics' > "$fx/no-newline"
+for name in pi5 pi4 pi3 rk3399 lse-no-aes upper split-lines no-newline; do
+  for v in linux-arm64-a76 linux-arm64-a72 linux-arm64-a53; do
+    make_executable "$install/sentryusb-$v"
+  done
+  rm -f "$install/active-variant"
+  SENTRYUSB_UNAME_M=aarch64 SENTRYUSB_CPUINFO="$fx/$name" run_picker >"$tmp/detect.out" 2>&1
+  want=$(grep_rules "$fx/$name")
+  got=$(cat "$install/active-variant")
+  if [ "$got" != "$want" ]; then
+    echo "cpu detection for $name: got $got, grep rules give $want" >&2
+    exit 1
+  fi
+done
+[ "$(grep_rules "$fx/pi5")" = linux-arm64-a76 ] && [ "$(grep_rules "$fx/pi4")" = linux-arm64-a72 ] \
+  && [ "$(grep_rules "$fx/pi3")" = linux-arm64-a53 ] && [ "$(grep_rules "$fx/rk3399")" = linux-arm64-a72 ]
+
+# Kernel arch other than aarch64: same answers as before.
+rm -f "$install/active-variant"
+SENTRYUSB_UNAME_M=armv7l run_picker >/dev/null 2>&1
+if [ "${HOSTTYPE:-}" != aarch64 ] && command -v dpkg >/dev/null 2>&1 && [ "$(dpkg --print-architecture)" = armhf ]; then :; else
+  [ "$(cat "$install/active-variant")" = linux-armv7 ]
+fi
+
+# Under systemd, log lines go to stderr (the journal) instead of logger.
+printf '#!/bin/sh\ntouch "%s/logger-ran"\n' "$tmp" > "$tmp/logger"; chmod +x "$tmp/logger"
+JOURNAL_STREAM=8:1234 PATH="$tmp:$PATH" SENTRYUSB_INSTALL_DIR="$install" SENTRYUSB_ROOT_BIN="$root_bin" \
+  bash "$picker" >"$tmp/journal.out" 2>&1
+[ ! -e "$tmp/logger-ran" ]
+grep -q 'sentryusb-pick-binary: selected variant=' "$tmp/journal.out"
+
 echo "sentryusb picker auxiliary-link tests passed"

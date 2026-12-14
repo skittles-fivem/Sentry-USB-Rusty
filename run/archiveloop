@@ -23,19 +23,58 @@ if ! : >> "$LOG_FILE" 2>/dev/null; then
   : > "$LOG_FILE" 2>/dev/null || true
 fi
 
+# date(1)'s default output format for this locale (what "$(date)" printed
+# before), so log lines read exactly as they always have. Looked up once and
+# exported so child shells that use the exported log() don't fork for it.
+if [ -z "${LOG_DATE_FMT:-}" ]
+then
+  LOG_DATE_FMT=$(locale date_fmt 2>/dev/null) || LOG_DATE_FMT=""
+  [ -n "$LOG_DATE_FMT" ] || LOG_DATE_FMT='%a %b %e %H:%M:%S %Z %Y'
+  export LOG_DATE_FMT
+fi
+
+# Set LOG_NOW to the current time in date(1)'s default format, without a
+# fork (no date, no command substitution).
+function log_date () {
+  printf -v LOG_NOW "%(${LOG_DATE_FMT:-%a %b %e %H:%M:%S %Z %Y})T" -1
+}
+
 function log () {
   case "$*" in
     *ERROR*|*Error:*|*Failed*|*failed*|*timed\ out*|*stalled*|*not\ mounted*|*Not\ Mounted*|*Could\ not*|*connection\ dead*)
       [ -z "${ARCHIVE_STAGE_FAILURE_FILE:-}" ] || touch "$ARCHIVE_STAGE_FAILURE_FILE" 2>/dev/null || true ;;
   esac
-  echo "$( date ):" "$@" >> "$LOG_FILE" 2>/dev/null || true
-  if [[ "$(stat --format="%s" "$LOG_FILE" 2>/dev/null)" -gt 1000000 ]] 2>/dev/null
+  log_date
+  echo "$LOG_NOW:" "$@" >> "$LOG_FILE" 2>/dev/null || true
+  # The size check forks stat, so it runs on the first line of each process
+  # or subshell and then every 50 lines: truncation is at most 50 lines late.
+  # A subshell inherits the parent's counter, so the count restarts whenever
+  # BASHPID (no fork) differs from the one that last counted.
+  if [ "${LOG_PID:-}" != "$BASHPID" ]
+  then
+    LOG_PID=$BASHPID
+    LOG_LINES=0
+  fi
+  LOG_LINES=$(( LOG_LINES + 1 ))
+  if (( LOG_LINES % 50 == 1 )) &&
+     [[ "$(stat --format="%s" "$LOG_FILE" 2>/dev/null)" -gt 1000000 ]] 2>/dev/null
   then
     local log_file2="${LOG_FILE}.2"
     tail -n 5000 "$LOG_FILE" > "${log_file2}" 2>/dev/null
     mv "$log_file2" "$LOG_FILE" 2>/dev/null || true
     log "(log truncated)"
   fi
+}
+
+# Boot timing (logging only): "boot_phase=NAME uptime=SECONDS" lines from
+# startup until the car first has its drive, to see where boot time goes.
+# Inactive (no output) once the boot connect is done.
+BOOT_MARKS_ACTIVE=1
+function boot_mark () {
+  [ "${BOOT_MARKS_ACTIVE:-0}" = 1 ] || return 0
+  local up
+  read -r up _ < /proc/uptime 2>/dev/null || up='?'
+  log "boot_phase=$1 uptime=$up"
 }
 
 function log_errors_on_exit {
@@ -105,7 +144,8 @@ source /root/bin/system-temperature.sh
 # That also covers a mid-cycle toggle: enabling Travel Mode between
 # awake_start and awake_stop still kills the nudge loop instead of
 # leaving it nudging the car every 5 minutes for the rest of the trip.
-trap 'status_led_archive fault; archive_cycle_end; clear_archive_status; /root/bin/awake_stop || true' EXIT
+# It also ends the boot CPU boost if the service stops inside that window.
+trap 'status_led_archive fault; archive_cycle_end; clear_archive_status; { ! declare -F apply_cpu_governor > /dev/null || apply_cpu_governor; } || true; /root/bin/awake_stop || true' EXIT
 
 # Reason passed to awake_start so nudge log lines show what is keeping the car awake.
 export KEEP_AWAKE_REASON=Archive
@@ -148,7 +188,8 @@ function timestamp () {
   local prefix=${1:-}
   while IFS= read -r line
   do
-    echo "$(date): $prefix$line"
+    log_date
+    echo "$LOG_NOW: $prefix$line"
   done
 }
 
@@ -423,15 +464,39 @@ function sync_disk_media_to_host () {
     fi
   fi
 
-  # Clear stale autofs mount-option cache files for media disks.
-  # These are regenerated on next access. Stale files can cause mount
-  # failures after disk images are recreated (wizard re-run / disk wipe).
-  for img in music_disk.bin lightshow_disk.bin boombox_disk.bin
-  do
-    rm -f "/backingfiles/${img}.opts"
-  done
+  clear_stale_media_opts_caches /backingfiles
 
   log "Done reverse-syncing disk media to host paths."
+}
+
+# Clear stale autofs mount-option cache files for media disks.
+# These are regenerated on next access (auto.www runs mountoptsforimage,
+# i.e. sfdisk + blkid). Stale files can cause mount failures after disk
+# images are recreated (wizard re-run / disk wipe), so a cache is removed
+# when its image is gone or newer than it (the same rule auto.www applies
+# on every lookup), or when the cache is dated in the future (the clock
+# stepped back since it was written, so -nt can no longer be trusted).
+# A current cache is kept: deleting it unconditionally made every boot
+# re-probe all three images before the car got its drive.
+function clear_stale_media_opts_caches () {
+  local dir="${1:-/backingfiles}"
+  local img opts now mtime
+  printf -v now '%(%s)T' -1
+  for img in music_disk.bin lightshow_disk.bin boombox_disk.bin
+  do
+    opts="${dir}/${img}.opts"
+    [ -e "$opts" ] || continue
+    if [ ! -e "${dir}/${img}" ] || [ "${dir}/${img}" -nt "$opts" ]
+    then
+      rm -rf "$opts"
+      continue
+    fi
+    mtime=$(stat -c %Y "$opts" 2>/dev/null) || mtime=""
+    case "$mtime" in
+      ''|*[!0-9]*) rm -rf "$opts" ;;
+      *) if [ "$mtime" -gt "$((now + 60))" ]; then rm -rf "$opts"; fi ;;
+    esac
+  done
 }
 
 # Serializes gadget teardown/bring-up between the main loop, the gadget
@@ -461,9 +526,21 @@ CAM_CLEANUP_DEFERRED=/mutable/sentryusb_cam_cleanup_deferred
 # Run "$@" holding the gadget-cycle lock. Single definition so the fd
 # number and lock path can never drift between call sites — a mismatch
 # would silently stop the mutual exclusion.
+#
+# Re-entrant within one holder: code already running under the lock (the
+# boot clean+connect sequence) calls helpers that take it again; a second
+# flock on a new open of the file would block forever. GADGET_LOCK_HELD is
+# deliberately not exported, so other processes never inherit it, and
+# run_bounded's lock-free worker clears it.
 function with_gadget_lock () {
+  if [ "${GADGET_LOCK_HELD:-}" = 1 ]
+  then
+    "$@"
+    return
+  fi
   (
     flock 209
+    GADGET_LOCK_HELD=1
     "$@"
   ) 209>"$GADGET_CYCLE_LOCK"
 }
@@ -561,6 +638,7 @@ function run_bounded () {
   (
     eval "exec $fd<&-"
     exec 209>&-
+    GADGET_LOCK_HELD=
     "$@"
   ) &
   pid=$!
@@ -649,10 +727,22 @@ function connect_usb_drives_to_host_locked() {
   # and causing the Tesla to stop writing dashcam footage.
   if /root/bin/disable_gadget.sh 2>/dev/null; then
     log "Disabled stale USB gadget before sync"
-    if ! fix_errors_in_images
+    # At boot the clean (run under the same lock hold) has already checked
+    # every image with the gadget down, and unmounted the cam drive cleanly
+    # since; anything else (a failed umount, an image still attached)
+    # brings the second check back.
+    if [ "${IMAGES_CHECKED_GADGET_DOWN:-0}" = 1 ] && ! drive_images_attached
     then
-      log "ERROR: a disk image may still be mounted; not presenting the drive"
-      return 1
+      log "images already checked this boot with the drive down; skipping second fsck"
+    else
+      IMAGES_CHECKED_GADGET_DOWN=0
+      boot_mark fsck2_start
+      if ! fix_errors_in_images
+      then
+        log "ERROR: a disk image may still be mounted; not presenting the drive"
+        return 1
+      fi
+      boot_mark fsck2_done
     fi
   else
     log "ERROR: could not release USB gadget; skipping disk maintenance and reconnect"
@@ -663,7 +753,12 @@ function connect_usb_drives_to_host_locked() {
   # (recorded in /mutable/LockChime/.active_name) gets copied into the cam disk
   # during the sync step.
   local port="${SENTRYUSB_PORT:-80}"
-  curl -sf -X POST "http://127.0.0.1:${port}/api/lockchime/randomize-on-connect" > /dev/null 2>&1 || true
+  # Bounded: the car is waiting for its drive and the gadget lock is held. On
+  # a timeout the previously active chime is synced, as when the server is down.
+  local chime_rc=0
+  curl -sf --connect-timeout 1 --max-time 10 -X POST "http://127.0.0.1:${port}/api/lockchime/randomize-on-connect" > /dev/null 2>&1 || chime_rc=$?
+  # 28 = curl's own time limit. The server may still finish the pick later.
+  [ "$chime_rc" != 28 ] || log "Lock chime randomize took over 10 s; syncing the current chime"
   if sync_user_media_to_cam
   then
     record_cam_media_sync_success || log "ERROR: failed to record synced user-media inventory"
@@ -682,11 +777,14 @@ function connect_usb_drives_to_host_locked() {
   rm -f "$EXFAT_RECLAIM_STAMP"
   # First connect after boot only (its marker lives in /tmp).
   recover_one_snapshot_toc || log "snapshot TOC recovery failed (exit $?)"
+  IMAGES_CHECKED_GADGET_DOWN=0
+  boot_mark enable_gadget
   if /root/bin/enable_gadget.sh; then
     if ! usb_gadget_is_active; then
       log "ERROR: USB enable completed without a bound disk; drive was not presented"
       return 1
     fi
+    boot_mark gadget_bound
   else
     local result=$?
     log "ERROR: enable_gadget.sh failed (exit $result); drive was not presented"
@@ -1429,7 +1527,13 @@ function ensure_mountpoint_is_mounted_with_retry () {
 function ensure_cam_file_is_mounted () {
   log "Ensuring cam file is mounted..."
   disconnect_usb_drives_from_host || return 1
-  ensure_mountpoint_is_mounted_with_retry "$CAM_MOUNT" || return 1
+  boot_mark cam_mount_start
+  if ! ensure_mountpoint_is_mounted_with_retry "$CAM_MOUNT"
+  then
+    IMAGES_CHECKED_GADGET_DOWN=0
+    return 1
+  fi
+  boot_mark cam_mounted
   log "Ensured cam file is mounted."
 }
 
@@ -1447,6 +1551,9 @@ function unmount_mount_point () {
   then
     log "Unmounted $mount_point."
   else
+    # The image may still be live behind a lazy unmount: never skip the
+    # second boot fsck after this.
+    IMAGES_CHECKED_GADGET_DOWN=0
     log "Failed to unmount $mount_point, trying lazy unmount."
     if umount -l "$mount_point" >> "$LOG_FILE" 2>&1
     then
@@ -1503,6 +1610,23 @@ function check_if_usb_gadget_is_mounted () {
   ensure_usb_drives_connected || log "ERROR: failed to recover inactive USB gadget"
 }
 
+# Touched after every successful trim of the cam drive.
+CAM_TRIM_STAMP=${CAM_TRIM_STAMP:-/mutable/sentryusb_cam_trim_stamp}
+
+# True when the cam drive hasn't been trimmed in the last 24 h (stamp
+# missing, older, unreadable, or more than 2 days in the future).
+# A stamp a little in the future is normal on a Pi without an RTC: the clock
+# restarts from the hourly checkpoint, which can predate the last trim. That
+# counts as recent (the 24 h then run on the Pi's own clock); only a stamp
+# far ahead, from a clock that was badly wrong when it was written, is due.
+function cam_trim_due () {
+  local stamp now
+  stamp=$(stat -c %Y "$CAM_TRIM_STAMP" 2>/dev/null) || return 0
+  printf -v now '%(%s)T' -1
+  [[ "$stamp" =~ ^[0-9]+$ ]] || return 0
+  (( stamp - now > 172800 || now - stamp >= 86400 ))
+}
+
 function trim_free_space() {
   local mount_point="$1"
 
@@ -1514,6 +1638,7 @@ function trim_free_space() {
     log "Trimming free space in $mount_point, which has $(filefrag "$image" | awk '{print $2}') extents"
     if fstrim "$mount_point" >> "$LOG_FILE" 2>&1
     then
+      [ "$mount_point" != "$CAM_MOUNT" ] || touch "$CAM_TRIM_STAMP" 2>/dev/null || true
       log "Trim complete, image now has $(filefrag "$image" | awk '{print $2}') extents"
     else
       log "Trimming free space in $mount_point failed."
@@ -1546,18 +1671,49 @@ function disconnect_usb_drives_from_host () {
 function disconnect_usb_drives_from_host_locked () {
   status_led_archive working 2>/dev/null || true
   log "Disconnecting usb from host..."
+  IMAGES_CHECKED_GADGET_DOWN=0
   if /root/bin/disable_gadget.sh
   then
+    boot_mark fsck1_start
     if ! fix_errors_in_images
     then
       log "ERROR: a disk image may still be mounted; not mounting it again"
       return 1
+    fi
+    boot_mark fsck1_done
+    # Boot only: let the connect that follows under the same lock hold skip
+    # its second pass, but only if every image was checked unattached.
+    if [ "${BOOT_SINGLE_CHECK:-0}" = 1 ] && ! drive_images_attached
+    then
+      IMAGES_CHECKED_GADGET_DOWN=1
     fi
   else
     log "ERROR: disable_gadget.sh failed (exit $?), skipping fsck"
     return 1
   fi
   log "Disconnected usb from host."
+}
+
+# True when any drive image is attached to a loop device (mounted, lazily
+# unmounted, or a loop left behind), or when that can't be determined.
+function drive_images_attached () {
+  local list
+  list=$(losetup -l -n -O BACK-FILE 2>/dev/null) || return 0
+  [[ "$list" == *_disk.bin* ]]
+}
+
+# Boot: clean the cam drive and present the drives in one gadget-lock hold,
+# so the images are checked once (by the clean's disconnect) instead of
+# twice. Nothing else can take the gadget or mount the images in between:
+# the Rust server's cycles and the stall watchdog take the same lock.
+function boot_clean_and_connect_locked () {
+  BOOT_SINGLE_CHECK=1
+  IMAGES_CHECKED_GADGET_DOWN=0
+  boot_mark boot_clean_start
+  clean_cam_mount "$1" || log "ERROR: boot cam cleanup ($1) failed"
+  boot_mark boot_clean_done
+  BOOT_SINGLE_CHECK=0
+  connect_usb_drives_to_host_locked
 }
 
 function convert_seconds_to_nice_time () {
@@ -3642,6 +3798,15 @@ function car_file_inventory_loop {
   echo -n carfileinventory > /proc/self/comm
   local interval="${CAR_FILE_INVENTORY_INTERVAL:-600}"
   [[ "$interval" =~ ^[0-9]+$ ]] && [ "$interval" -ge 60 ] || interval=600
+  # Let the boot connect finish first (at most 180 s): copying cam_disk.bin
+  # while the boot fsck/cleanup works on it only competes for the SD card,
+  # and that copy would be of an image under repair anyway.
+  local waited=0
+  until usb_gadget_is_active || (( waited >= 180 ))
+  do
+    sleep 2
+    waited=$((waited + 2))
+  done
   while true
   do
     car_file_inventory_once || log "car file inventory: could not list the car's drive this time"
@@ -4039,9 +4204,9 @@ function clean_cam_mount {
   log "cleaning cam mount"
   ensure_cam_file_is_mounted || return 1
 
-  # Delete the files that fsck "recovered". These are generally files
-  # that were deleted previously by the car or teslausb
-  archive_run_command find "${CAM_MOUNT}" \( \( -type f -name FSCK\*.REC \) -o \( -type f -name "*~[0-9].MP4" \) \) -exec rm -rf -- {} + || { ARCHIVE_ALL_STAGES_OK=0; [ -z "${ARCHIVE_STAGE_FAILURE_FILE:-}" ] || touch "$ARCHIVE_STAGE_FAILURE_FILE"; }
+  # One traversal deletes both the files that fsck "recovered" (generally
+  # files deleted previously by the car or teslausb) and short recordings.
+  archive_run_command find "${CAM_MOUNT}" -type f \( -name 'FSCK*.REC' -o -name '*~[0-9].MP4' -o \( -name '*.mp4' -size -100000c \) \) -delete || { ARCHIVE_ALL_STAGES_OK=0; [ -z "${ARCHIVE_STAGE_FAILURE_FILE:-}" ] || touch "$ARCHIVE_STAGE_FAILURE_FILE"; }
   # exFAT counterpart: orphans rescued by "fsck.exfat -s". fix_errors_in_image
   # normally deletes these already; this catches a manual fsck or an
   # interrupted reclaim.
@@ -4049,9 +4214,6 @@ function clean_cam_mount {
   then
     archive_run_command rm -rf -- "${CAM_MOUNT}/LOST+FOUND" || { ARCHIVE_ALL_STAGES_OK=0; [ -z "${ARCHIVE_STAGE_FAILURE_FILE:-}" ] || touch "$ARCHIVE_STAGE_FAILURE_FILE"; }
   fi
-
-  # Delete short recordings
-  archive_run_command find "${CAM_MOUNT}" -type f -name \*.mp4 -size -100000c -delete || { ARCHIVE_ALL_STAGES_OK=0; [ -z "${ARCHIVE_STAGE_FAILURE_FILE:-}" ] || touch "$ARCHIVE_STAGE_FAILURE_FILE"; }
 
   if [ "$mode" = "freespace" ] && ! archive_cancel_requested
   then
@@ -4085,7 +4247,17 @@ function clean_cam_mount {
   clean_empty_cam_directories || { ARCHIVE_ALL_STAGES_OK=0; [ -z "${ARCHIVE_STAGE_FAILURE_FILE:-}" ] || touch "$ARCHIVE_STAGE_FAILURE_FILE"; }
 
   # Trim the camera archive to reduce the number of blocks in the snapshot.
-  if ! archive_cancel_requested; then trim_free_space "$CAM_MOUNT" || ARCHIVE_ALL_STAGES_OK=0; fi
+  # At boot only once a day (the car is waiting for its drive); trimming
+  # never affects data, and archive cycles still trim every time.
+  if archive_cancel_requested
+  then
+    :
+  elif [ "$mode" = boot ] && ! cam_trim_due
+  then
+    log "skipping boot trim of $CAM_MOUNT (trimmed within the last day)"
+  else
+    trim_free_space "$CAM_MOUNT" || ARCHIVE_ALL_STAGES_OK=0
+  fi
 
   unmount_cam_file
 
@@ -4703,14 +4875,18 @@ function usb_storage_ready () {
   return 1
 }
 
+# Polls every second for the first minute (a USB SSD that enumerates a
+# few seconds late then costs at most ~1 s, not up to 10 s, before the car
+# gets its drive), then every 10 s. Logs once a minute either way.
 function wait_for_usb_storage () {
-  local waited=0
+  local waited=0 step
   until usb_storage_ready; do
     if (( waited % 60 == 0 )); then
       log "USB storage unavailable: waiting for writable /backingfiles and a usable disk image (${waited}s)"
     fi
-    sleep 10
-    waited=$((waited + 10))
+    if (( waited < 60 )); then step=1; else step=10; fi
+    sleep "$step"
+    waited=$((waited + step))
   done
   if (( waited > 0 )); then log "USB storage ready after ${waited}s; continuing startup"; fi
 }
@@ -4728,6 +4904,36 @@ function connect_usb_at_startup () {
       return 0
     fi
   done
+}
+
+# Boot: clean the cam drive (removing what fsck recovered) and present the
+# drives, in one gadget-lock hold so the images are checked once. Retries
+# use the normal path, which checks the images again.
+function boot_clean_and_connect () {
+  if ! has_cam_disk
+  then
+    connect_usb_at_startup
+    return
+  fi
+  local mode=boot
+  if [ -e "$CAM_CLEANUP_PENDING" ]
+  then
+    log "Completing cam cleanup deferred from an interrupted archive"
+    mode=freespace
+  fi
+  if ! with_gadget_lock boot_clean_and_connect_locked "$mode"
+  then
+    status_led_archive fault 2>/dev/null || true
+    log "USB startup did not complete; retrying in 10 seconds"
+    sleep 10
+    wait_for_usb_storage
+    if usb_gadget_is_active
+    then
+      log "USB startup binding verified after retry"
+    else
+      connect_usb_at_startup
+    fi
+  fi
 }
 
 function cloud_upload_step () {
@@ -7070,16 +7276,72 @@ function set_sys_param() {
   fi
 }
 
+# Full CPU speed until the car has its drive, then the configured governor.
+# CPU_GOVERNOR=default leaves the governor alone, as does a board without
+# policy0 or without "performance" (the configured value is written at once,
+# as before). The marker file says the boost is ours to undo and holds the
+# governor that was in place before it: only one undo happens, and never
+# over a governor somebody changed in the meantime. The undo runs after the
+# boot connect, from a 90 s cap job, and from the EXIT trap (a service stop
+# inside the boost window must not leave "performance" on in a parked car).
+CPU_GOVERNOR_POLICY=${CPU_GOVERNOR_POLICY:-/sys/devices/system/cpu/cpufreq/policy0}
+BOOT_GOVERNOR_BOOST=${BOOT_GOVERNOR_BOOST:-/tmp/sentryusb_boot_governor_boost}
+function boost_cpu_governor_for_boot () {
+  local before=""
+  rm -f "$BOOT_GOVERNOR_BOOST"
+  if [ "${CPU_GOVERNOR:-conservative}" != default ] &&
+     [[ " $(cat "$CPU_GOVERNOR_POLICY/scaling_available_governors" 2>/dev/null) " == *" performance "* ]] &&
+     before=$(cat "$CPU_GOVERNOR_POLICY/scaling_governor" 2>/dev/null) &&
+     printf '%s\n' "$before" > "$BOOT_GOVERNOR_BOOST" &&
+     echo performance > "$CPU_GOVERNOR_POLICY/scaling_governor" 2>/dev/null
+  then
+    log "CPU governor: performance until the car has its drive"
+    # Cap: storage that never comes up must not leave it on.
+    ( sleep 90; apply_cpu_governor ) &
+  else
+    rm -f "$BOOT_GOVERNOR_BOOST"
+    set_sys_param "$CPU_GOVERNOR_POLICY/scaling_governor" CPU_GOVERNOR conservative
+  fi
+}
+
+# Undo the boot boost (once), only while "performance" is still in place.
+# The setting is re-read from the saved config, so a change saved in the web
+# UI during the boost wins; if it is now "default", the governor that was in
+# place before the boost comes back. A governor changed in the meantime (by
+# the web UI, which writes it live, or another service) is left alone.
+function apply_cpu_governor () {
+  local before=""
+  [ -e "$BOOT_GOVERNOR_BOOST" ] || return 0
+  read -r before < "$BOOT_GOVERNOR_BOOST" 2>/dev/null || before=""
+  rm "$BOOT_GOVERNOR_BOOST" 2>/dev/null || return 0
+  [ "$(cat "$CPU_GOVERNOR_POLICY/scaling_governor" 2>/dev/null)" = performance ] || return 0
+  if declare -F refresh_saved_settings > /dev/null
+  then
+    refresh_saved_settings CPU_GOVERNOR || true
+  fi
+  if [ "${CPU_GOVERNOR:-}" = default ]
+  then
+    if [ -n "$before" ] && [ "$before" != performance ]
+    then
+      echo "$before" > "$CPU_GOVERNOR_POLICY/scaling_governor" 2>/dev/null || true
+    fi
+  else
+    set_sys_param "$CPU_GOVERNOR_POLICY/scaling_governor" CPU_GOVERNOR conservative
+  fi
+}
+
 export -f ensure_mountpoint_is_mounted
 export -f retry
 export -f ensure_mountpoint_is_mounted_with_retry
 export -f log
+export -f log_date
 
 echo "==============================================" >> "$LOG_FILE"
 # Before the first log line, so the log, snapshots and status file aren't
 # dated weeks in the past on a boot without network time.
 restore_clock_from_checkpoint || true
 log "Starting archiveloop at $(awk '{print $1}' /proc/uptime) seconds uptime..."
+boot_mark archiveloop_start
 
 # One-line boot forensics: distinguishes a car power-cut from a PMIC
 # brownout or watchdog reset when reconstructing an incident later.
@@ -7089,7 +7351,7 @@ log "Boot reason: power_reset=$(od -An -tx1 /proc/device-tree/chosen/power/power
 
 set_sys_param /proc/sys/vm/dirty_background_bytes DIRTY_BACKGROUND_BYTES 65536
 set_sys_param /proc/sys/vm/dirty_ratio DIRTY_RATIO 80
-set_sys_param /sys/devices/system/cpu/cpufreq/policy0/scaling_governor CPU_GOVERNOR conservative
+boost_cpu_governor_for_boot
 
 /root/bin/temperature_monitor &
 
@@ -7108,6 +7370,7 @@ set_sys_param /sys/devices/system/cpu/cpufreq/policy0/scaling_governor CPU_GOVER
 # spinning the CPU.
 function camdiskworkers {
   echo -n camdiskworkers > /proc/self/comm
+  BOOT_MARKS_ACTIVE=0
   until has_cam_disk && usb_storage_ready
   do
     sleep 10
@@ -7158,6 +7421,7 @@ kmsgmirror &
 # available while storage is missing; the archive worker waits here and
 # resumes automatically if the mount/image becomes available later.
 wait_for_usb_storage
+boot_mark storage_ready
 
 # Travel Mode crash-restart guard: the service runs with Restart=always, so
 # any archiveloop crash re-enters this startup path with the system still in
@@ -7174,6 +7438,9 @@ wait_for_usb_storage
 if travel_mode_active && usb_gadget_is_active
 then
   log "Travel Mode: USB gadget still bound at startup (service restart) — keeping it connected; skipping boot-time fsck, cleaning and gadget cycle"
+  # The car already has its drive: end the boot CPU boost now.
+  BOOT_MARKS_ACTIVE=0
+  apply_cpu_governor
   status_led_archive ready
   # a crashed run may have left a stale in-progress marker
   clear_archive_status
@@ -7185,25 +7452,17 @@ then
   fi
 else
   # Cleanup/connect below check images only after successful USB teardown.
-  if has_cam_disk
-  then
-    # always remove files that fsck recoverd
-    if [ -e "$CAM_CLEANUP_PENDING" ]
-    then
-      log "Completing cam cleanup deferred from an interrupted archive"
-      clean_cam_mount freespace || log "ERROR: boot cam cleanup (freespace) failed"
-    else
-      clean_cam_mount boot || log "ERROR: boot cam cleanup failed"
-    fi
-  fi
-
+  #
   # Present the drive to the car BEFORE the boot snapshot. The snapshot is
   # a reflink copy of the live image — safe while the car writes, exactly
   # like every mid-loop snapshot — and taking it here used to cost the car
   # ~50 extra seconds without a drive on every power-on. The lock chime is
   # synced inside connect (before enable), so the car still sees a single
   # plug-in with everything already in place.
-  connect_usb_at_startup
+  boot_clean_and_connect
+  boot_mark boot_connect_done
+  BOOT_MARKS_ACTIVE=0
+  apply_cpu_governor
   status_led_archive ready
 
   if has_cam_disk

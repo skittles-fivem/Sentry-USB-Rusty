@@ -87,5 +87,35 @@ cat "$CAR_FILES_LOG" >> "$CAR_FILES_LOG.old"; mv "$CAR_FILES_LOG.old" "$CAR_FILE
 car_files_record "$list" "$now"
 grep -q '2026-10-01' "$CAR_FILES_LOG" && fail "a line older than 8 days was kept"
 
+# The first inventory waits for the boot connect (polling every 2 s, at
+# most 180 s) so its copy doesn't compete with the boot fsck/cleanup.
+src=$(extract car_file_inventory_loop)
+[ -n "$src" ] || { echo "car_file_inventory_loop not found in $script" >&2; exit 1; }
+src=${src//\/proc\/self\/comm/\/dev\/null}
+eval "$src"
+inventory_loop_case() {
+  # $1: sleeps after which the gadget becomes active (never if empty).
+  (
+    slept=0 active_after=$1
+    usb_gadget_is_active() { [ -n "$active_after" ] && [ "$slept" -ge "$active_after" ]; }
+    sleep() {
+      if [ "$1" = 2 ]; then slept=$((slept + 1)); return 0; fi
+      exit 0  # the loop's interval sleep: stop after one inventory
+    }
+    car_file_inventory_once() {
+      printf 'inventory after %s polls active=%s\n' "$slept" "$(usb_gadget_is_active && echo yes || echo no)"
+    }
+    snapshot_health_check() { :; }
+    car_files_daily_summary() { :; }
+    car_file_inventory_loop
+  )
+}
+out=$(inventory_loop_case 3)
+[ "$out" = "inventory after 3 polls active=yes" ] || fail "inventory did not wait for the gadget: $out"
+out=$(inventory_loop_case 0)
+[ "$out" = "inventory after 0 polls active=yes" ] || fail "inventory waited with the gadget already up: $out"
+out=$(inventory_loop_case "")
+[ "$out" = "inventory after 90 polls active=no" ] || fail "inventory wait not capped at 180 s: $out"
+
 [ "$failures" -eq 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo "car file log tests passed"
