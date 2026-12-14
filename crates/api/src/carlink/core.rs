@@ -25,8 +25,8 @@ use sentryusb_carlink::json::Value;
 use sentryusb_carlink::keys::{self, KeyError, KeyRole, PiKey, PublicKey};
 use sentryusb_carlink::log::{CmdLog, LogError};
 use sentryusb_carlink::payload::{
-    CarCodeWhat, FinalInfo, KillWhat, LogBatch, LogEntry, LogKind, Origin, PairWhat, RelockDropped, RelockWhy, Res,
-    ResStatus, Status, Will,
+    BleState, CarCodeWhat, FinalInfo, KillWhat, LogBatch, LogEntry, LogKind, Origin, PairWhat, RelockDropped, RelockWhy, Res,
+    ResStatus, SchedOff, Status, Will,
 };
 use sentryusb_carlink::registry::{self, Group, Row};
 use sentryusb_carlink::state::{Pairing, PendingCmd, Settings, StateDir, StateError, Store};
@@ -1258,6 +1258,9 @@ impl Core {
             version: env.version(),
             log_n: self.log.head().n,
             relock_s: Some(u64::from(settings.relock_s)),
+            ble_why: car.ble_why.filter(|_| car.ble == BleState::Error),
+            // The switch is on; only the zone keeps `schedules` out of `allow`.
+            sched_off: (info.tz_unknown && settings.groups.contains(&Group::Schedules)).then_some(SchedOff::TzUnknown),
         })
     }
 

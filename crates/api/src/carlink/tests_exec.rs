@@ -477,6 +477,22 @@ async fn results_carry_the_rows_keys() {
     let t = super::tests_exec::t();
     t.env.car.lock().unwrap().ble = sentryusb_carlink::payload::BleState::NoKey;
     assert_eq!(sc(&t.run("lock", "{}").await), (ResStatus::Failed, "no_session"));
+
+    // The health gate's refusal names its reason; without one, the plain text.
+    use sentryusb_carlink::payload::{BleState, BleWhy};
+    let mut seen = std::collections::BTreeSet::new();
+    for why in BleWhy::ALL.into_iter().map(Some).chain([None]) {
+        let t = super::tests_exec::t();
+        {
+            let mut c = t.env.car.lock().unwrap();
+            (c.ble, c.ble_why) = (BleState::Error, why);
+        }
+        let r = t.run("lock", "{}").await;
+        assert_eq!(sc(&r), (ResStatus::Failed, "ble_down"));
+        let msg = r.msg.clone().unwrap();
+        assert_eq!(msg == "Bluetooth on the Pi is not working", why.is_none(), "{msg}");
+        assert!(seen.insert(msg));
+    }
 }
 
 #[tokio::test(start_paused = true)]

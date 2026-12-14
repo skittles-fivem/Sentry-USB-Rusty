@@ -2520,6 +2520,9 @@ fn fault_for_anyhow_error(error: &anyhow::Error) -> FaultKind {
         })
     {
         FaultKind::RepairRequired
+    } else if error.downcast_ref::<scan::AdapterFailure>().is_some() {
+        // Not the link to the car: the Pi must not report it as reconnecting.
+        FaultKind::ProtocolError
     } else if is_connect_failure(error)
         || is_transport_error(error)
         || is_query_response_timeout(error)
@@ -2656,6 +2659,13 @@ fn note_connect_failure(state: &mut SessionState) {
     }
 }
 
+/// The connect failure for an adapter that could not be found.
+fn no_adapter(e: anyhow::Error) -> anyhow::Error {
+    e.context(scan::AdapterFailure)
+        .context(ConnectFailure)
+        .context("locating BLE adapter")
+}
+
 async fn ensure_connected(state: &mut SessionState) -> Result<()> {
     if state.conn.is_some() {
         return Ok(());
@@ -2674,9 +2684,7 @@ async fn ensure_connected(state: &mut SessionState) -> Result<()> {
                 note_connect_failure(state);
                 sleep(state.backoff).await;
                 state.backoff = (state.backoff * 2).min(RECONNECT_BACKOFF_MAX);
-                return Err(e)
-                    .context(ConnectFailure)
-                    .context("locating BLE adapter");
+                return Err(no_adapter(e));
             }
         },
     };
@@ -3280,6 +3288,24 @@ mod tests {
             ))),
             FaultKind::ProtocolError,
         );
+    }
+
+    #[test]
+    fn a_failed_adapter_is_not_a_link_fault() {
+        use super::{is_connect_failure, no_adapter, scan::AdapterFailure, ConnectFailure};
+        let locate = no_adapter(anyhow::anyhow!("no BLE adapter available"));
+        let scan = anyhow::anyhow!("starting BLE scan")
+            .context(AdapterFailure)
+            .context(ConnectFailure)
+            .context("scan failed");
+        for e in [locate, scan] {
+            assert_eq!(fault_for_anyhow_error(&e), FaultKind::ProtocolError, "{e:#}");
+            // Still a connect failure for the retry logic, with no link to drop.
+            assert!(is_connect_failure(&e) && !is_transport_error(&e), "{e:#}");
+        }
+        // The adapter works, the car does not answer: the link.
+        let away = anyhow::anyhow!("scan timed out after 30s").context(ConnectFailure).context("scan failed");
+        assert_eq!(fault_for_anyhow_error(&away), FaultKind::TransportError);
     }
 
     #[test]

@@ -19,6 +19,17 @@ pub struct ScanResult {
     pub rssi: Option<i16>,
 }
 
+/// Marker (anyhow context): the Pi's own Bluetooth adapter failed (missing,
+/// switched off, bluez not running), so the car was never looked for.
+#[derive(Debug, Clone, Copy)]
+pub struct AdapterFailure;
+
+impl std::fmt::Display for AdapterFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the Pi's Bluetooth adapter failed")
+    }
+}
+
 /// First BLE adapter btleplug finds. On Linux this is typically `hci0`.
 pub async fn first_adapter() -> Result<Adapter> {
     let manager = Manager::new()
@@ -89,11 +100,13 @@ pub async fn scan_for_vin(
     let mut events = adapter
         .events()
         .await
-        .context("subscribing to btleplug events")?;
+        .context("subscribing to btleplug events")
+        .context(AdapterFailure)?;
     adapter
         .start_scan(ScanFilter::default())
         .await
-        .context("starting BLE scan")?;
+        .context("starting BLE scan")
+        .context(AdapterFailure)?;
 
     let scan_result = timeout(timeout_dur, async {
         while let Some(event) = events.next().await {

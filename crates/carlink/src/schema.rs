@@ -247,6 +247,12 @@ pub fn check_status(m: &Obj) -> Result<(), SchemaError> {
     if get(m, "relock_s").is_some_and(|r| !r.as_u64().is_some_and(|r| (30..=300).contains(&r))) {
         return Err(err("relock_s", "out_of_range"));
     }
+    // Optional reasons; a word this build does not know is not an error.
+    for k in ["ble_why", "sched_off"] {
+        if get(m, k).is_some_and(|w| w.as_str().is_none()) {
+            return Err(err(k, "not_a_string"));
+        }
+    }
     if let Some(w) = get(m, "warmup") {
         let w = w.as_obj().ok_or_else(|| err("warmup", "not_an_object"))?;
         let state = need_str(w, "state")?;

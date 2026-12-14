@@ -7,8 +7,10 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use sentryusb_ble_health::{
-    DEFAULT_HEALTH_PATH, HealthInput, HealthRecord, Severity, classify_health, read_at,
+    DEFAULT_HEALTH_PATH, FaultKind, HealthInput, HealthRecord, Severity, classify_health, read_at,
 };
+
+use sentryusb_carlink::payload::BleWhy;
 
 use crate::router::AppState;
 
@@ -57,15 +59,14 @@ fn distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 /// Whether telemetry is explicitly enabled. Keep-awake is independent; startup
 /// migration converts legacy VIN-implied enablement.
 pub fn is_ble_enabled() -> bool {
-    let config_path = sentryusb_config::find_config_path();
-    if let Ok((active, commented)) = sentryusb_config::parse_file(config_path) {
-        if let Some(v) =
-            sentryusb_config::get_config_value(&active, &commented, "BLE_ENABLED")
-        {
-            return matches!(v.as_str(), "yes" | "true" | "1");
-        }
-    }
-    false
+    ble_enabled_setting() == Some(true)
+}
+
+/// The telemetry switch; `None` when the configuration cannot be read.
+fn ble_enabled_setting() -> Option<bool> {
+    let (active, commented) = sentryusb_config::parse_file(sentryusb_config::find_config_path()).ok()?;
+    let v = sentryusb_config::get_config_value(&active, &commented, "BLE_ENABLED");
+    Some(v.is_some_and(|v| matches!(v.as_str(), "yes" | "true" | "1")))
 }
 
 /// Whether `run/awake_start` uses BLE, independently of telemetry sampling.
@@ -431,14 +432,7 @@ pub async fn ble_vin_set(
 /// state samples. Unauthenticated body-controller pings do not prove pairing
 /// health. The response also counts state samples from the last ten minutes.
 fn authenticated_activity(conn: &rusqlite::Connection, since: i64) -> (i64, i64) {
-    let max_ts: Option<i64> = conn
-        .query_row(
-            "SELECT MAX(ts) FROM telemetry_samples WHERE source = 'state'",
-            [],
-            |row| row.get(0),
-        )
-        .ok()
-        .flatten();
+    let max_ts = newest_authenticated_ts(conn);
     let count = conn
         .query_row(
             "SELECT count(*) FROM telemetry_samples WHERE source = 'state' AND ts >= ?1",
@@ -447,6 +441,18 @@ fn authenticated_activity(conn: &rusqlite::Connection, since: i64) -> (i64, i64)
         )
         .unwrap_or(0);
     (max_ts.unwrap_or(0), count)
+}
+
+/// Newest authenticated sampler row (0 without one); `None` when the table
+/// cannot be read.
+fn newest_authenticated_ts(conn: &rusqlite::Connection) -> Option<i64> {
+    conn.query_row(
+        "SELECT MAX(ts) FROM telemetry_samples WHERE source = 'state'",
+        [],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .map(|ts| ts.unwrap_or(0))
 }
 
 fn health_is_configured(
@@ -506,17 +512,21 @@ pub(crate) fn charging_controls_health_is_green(
     )
 }
 
+/// The wake-controls gate's answer. A refusal carries its reason, or `None`
+/// for a fault no `BleWhy` names.
+pub(crate) type WakeGate = Result<(), Option<BleWhy>>;
+
 /// `wake_controls_health_is_ok` with its own read-only connection to the
 /// telemetry database (the car-control executor, which wakes the car itself).
-/// Blocking; false when the database cannot be opened.
-pub(crate) fn wake_controls_health_is_ok_blocking(now_ts: i64) -> bool {
+/// Blocking; refused without a reason when the database cannot be opened.
+pub(crate) fn wake_controls_gate_blocking(now_ts: i64) -> WakeGate {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     match rusqlite::Connection::open_with_flags(sentryusb_drives::DEFAULT_DB_PATH, flags) {
         Ok(conn) => {
             let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-            wake_controls_health_is_ok(&conn, now_ts)
+            wake_controls_gate_at(newest_authenticated_ts(&conn), now_ts)
         }
-        Err(_) => false,
+        Err(_) => Err(None),
     }
 }
 
@@ -525,26 +535,43 @@ pub(crate) fn wake_controls_health_is_ok_blocking(now_ts: i64) -> bool {
 /// within 60 s, which a parked car polled every 180 s, or a sleeping one,
 /// rarely has; this also accepts the quiet "delayed"/"idle" states once the
 /// car has answered at least once. Faults, re-pair, and keep-awake/archive
-/// radio pauses still block.
-fn ble_health_allows_wake_controls(
-    enabled: bool,
+/// radio pauses still block. `enabled` and the success ts are `None` when they
+/// could not be read: refused, without a reason they would give if known.
+fn wake_controls_gate(
+    enabled: Option<bool>,
     record: Option<HealthRecord>,
-    last_authenticated_success_ts: i64,
+    last_authenticated_success_ts: Option<i64>,
     radio_owner: Option<&str>,
     archiving: bool,
     now_ts: i64,
-) -> bool {
-    if !enabled || last_authenticated_success_ts <= 0 {
-        return false;
+) -> WakeGate {
+    match enabled {
+        Some(true) => {}
+        Some(false) => return Err(Some(BleWhy::TelemetryOff)),
+        None => return Err(None),
     }
+    let last = last_authenticated_success_ts.unwrap_or(0);
     let health = classify_health(&HealthInput {
         record,
-        last_authenticated_success_ts,
+        last_authenticated_success_ts: last,
         radio_owner,
         archiving,
         now_ts,
     });
-    health.severity == Severity::Green || matches!(health.code, "delayed" | "idle")
+    if last > 0 && (health.severity == Severity::Green || matches!(health.code, "delayed" | "idle")) {
+        return Ok(());
+    }
+    Err(match health.code {
+        // Before "no answer yet": without a new pairing no answer can come.
+        "repair_required" => Some(BleWhy::RepairRequired),
+        // The link works but the car's answers do not, or the Pi's adapter
+        // failed: a real fault, not a reconnect.
+        "reconnecting" if record.is_some_and(|r| r.fault != FaultKind::TransportError) => None,
+        _ if last <= 0 => last_authenticated_success_ts.map(|_| BleWhy::NoAnswerYet),
+        "paused_archiving" | "paused_keep_awake" => Some(BleWhy::Paused),
+        "reconnecting" => Some(BleWhy::Reconnecting),
+        _ => None,
+    })
 }
 
 /// Server-side health gate for the charge limit and climate controls.
@@ -561,18 +588,23 @@ pub(crate) fn latest_authenticated_sample_ts(conn: &rusqlite::Connection) -> i64
 /// `wake_controls_health_is_ok` given the sampler's newest authenticated
 /// row ts; reads only the health record and radio owner files.
 pub(crate) fn wake_controls_health_is_ok_at(sampler_ts: i64, now_ts: i64) -> bool {
-    let probe_ts = LAST_BLE_SUCCESS_TS.load(Ordering::Relaxed);
+    wake_controls_gate_at(Some(sampler_ts), now_ts).is_ok()
+}
+
+/// The gate with its reason; `sampler_ts` is `None` when it could not be read.
+fn wake_controls_gate_at(sampler_ts: Option<i64>, now_ts: i64) -> WakeGate {
+    let probe_ts = Some(LAST_BLE_SUCCESS_TS.load(Ordering::Relaxed)).filter(|ts| *ts > 0);
     let last_authenticated_success_ts = probe_ts.max(sampler_ts);
     let record = match read_at(std::path::Path::new(DEFAULT_HEALTH_PATH)) {
         Ok(record) => record,
         Err(e) => {
             tracing::warn!("could not read BLE health record for vehicle controls: {e}");
-            return false;
+            return Err(None);
         }
     };
     let radio_owner = read_radio_owner();
-    ble_health_allows_wake_controls(
-        is_ble_enabled(),
+    wake_controls_gate(
+        ble_enabled_setting(),
         record,
         last_authenticated_success_ts,
         radio_owner.as_deref(),
@@ -1365,6 +1397,53 @@ mod tests {
             false,
             1_040,
         ));
+    }
+
+    fn ble_health_allows_wake_controls(
+        enabled: bool,
+        record: Option<HealthRecord>,
+        last: i64,
+        radio_owner: Option<&str>,
+        archiving: bool,
+        now_ts: i64,
+    ) -> bool {
+        wake_controls_gate(Some(enabled), record, Some(last), radio_owner, archiving, now_ts).is_ok()
+    }
+
+    #[test]
+    fn a_refused_wake_gate_says_why_or_nothing() {
+        let rec = |fault, since_ts| Some(HealthRecord { fault, since_ts });
+        let gate = |enabled, record, last, owner, archiving| wake_controls_gate(enabled, record, last, owner, archiving, 1_040);
+        let (on, ok) = (Some(true), Some(1_000));
+        let repair = rec(FaultKind::RepairRequired, 900);
+        let cases = [
+            (gate(Some(false), repair, Some(0), Some("keep_awake"), false), BleWhy::TelemetryOff),
+            (gate(on, None, Some(0), None, false), BleWhy::NoAnswerYet),
+            // Nothing to connect "again" before the first answer.
+            (gate(on, rec(FaultKind::TransportError, 1_020), Some(0), None, false), BleWhy::NoAnswerYet),
+            (gate(on, repair, ok, None, false), BleWhy::RepairRequired),
+            (gate(on, repair, Some(0), None, false), BleWhy::RepairRequired),
+            (gate(on, repair, ok, Some("keep_awake"), true), BleWhy::RepairRequired),
+            (gate(on, None, ok, Some("keep_awake"), false), BleWhy::Paused),
+            (gate(on, None, ok, Some("keep_awake"), true), BleWhy::Paused),
+            (gate(on, rec(FaultKind::TransportError, 1_020), ok, None, false), BleWhy::Reconnecting),
+        ];
+        for (i, (got, why)) in cases.into_iter().enumerate() {
+            assert_eq!(got, Err(Some(why)), "case {i}");
+        }
+        // A real fault: refused, no reason, answered before or not.
+        assert_eq!(gate(on, rec(FaultKind::ProtocolError, 1_020), ok, None, false), Err(None));
+        assert_eq!(gate(on, rec(FaultKind::ProtocolError, 1_020), Some(0), None, false), Err(None));
+        // A fault answered since then does not count.
+        assert_eq!(gate(on, rec(FaultKind::TransportError, 900), ok, None, false), Ok(()));
+        // Settings or telemetry that cannot be read: refused, no reason.
+        assert_eq!(gate(None, None, ok, None, false), Err(None));
+        assert_eq!(gate(on, None, None, None, false), Err(None));
+        // An unreadable table is not "no answer yet".
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        assert_eq!(newest_authenticated_ts(&conn), None);
+        conn.execute_batch("CREATE TABLE telemetry_samples (ts INTEGER PRIMARY KEY, source TEXT NOT NULL);").unwrap();
+        assert_eq!(newest_authenticated_ts(&conn), Some(0));
     }
 
     #[test]
