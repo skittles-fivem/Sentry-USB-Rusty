@@ -232,15 +232,15 @@ impl CarCodes {
 
 ```rust
 pub struct Caps { /* sliding windows of accept times, per bucket */ }
-pub enum Bucket { All, Wake, HonkFlash, Opening, Tier2, SEdit, WarmupTest }
-pub struct CapLimits { pub opening_per_h: u8 /* 0..=3, owner setting */ }
+pub enum Bucket { All, Opening, Tier2 }
+pub struct Limits { pub opening_per_h: Option<u32>, pub risky_per_h: Option<u32>, pub all_per_min: Option<u32> }
+                                                         // the owner's, None (no limit) by default (SPEC-Q126)
 impl Caps {
-    pub fn check(&self, buckets: &[Bucket], now_ms: u64, lim: &CapLimits) -> Result<(), Bucket>;
+    pub fn full(&self, buckets: &[Bucket], now_ms: u64, limits: &Limits) -> Option<Bucket>;
     pub fn record(&mut self, buckets: &[Bucket], now_ms: u64);
     pub fn used(&self, b: Bucket, now_ms: u64) -> u32;   // access_used_hour = used(Opening)
 }
-// All 10/min (every accepted envelope, system verbs included, SPEC-Q27), Wake 2/min,
-// HonkFlash 4/10 min, Opening 0..=3/h, Tier2 6/h, SEdit 30/h, WarmupTest 6/h.
+// All per minute (every accepted envelope, system verbs included, SPEC-Q27), Opening and Tier2 per hour.
 pub fn buckets(row: &Row, args: &Obj, tier: u8) -> Vec<Bucket>;
 ```
 
@@ -845,9 +845,9 @@ Cards, top to bottom:
    stops any command at once. No code is needed to turn it off."), then one switch per group with the E.4 verb
    list as hint ("Charging: charge port, charging start and stop, charge limit and current", …; "Schedules: also
    shares the schedules with Sentry Mate, in a later update"), all default off, disabled while the master switch is
-   off; "Opening commands per hour" segmented 0 / 1 / 2 / 3 ("Unlock, frunk, trunk, doors, tonneau, windows vent,
-   sunroof, HomeLink and remote start. It can be lowered, never raised above 3."); and the line "The allow list is
-   a policy, not a lock: the Pi's key in the car is a full key."
+   off; the line "The allow list is
+   a policy, not a lock: the Pi's key in the car is a full key."; and a part **Limits** with "Opening commands per
+   hour", "Risky commands per hour" and "All commands per minute", each "No limit" or a number (Q126).
 5. **Car codes**: the switch "Require a car code for risky commands" (default off; disabled with "Add a person
    first" while there is no slot), the warning from B.6 when off, the slot list (label, id to give Sentry Mate's
    admin, "Locked until …") with Remove (the last one while the switch is on shows "Turn off Require a car code
@@ -1817,7 +1817,8 @@ line in `lib.rs` names the v1.2 contract and `f2ad7d8`.
 - `carcode::verify`: the clock-step clamp first (a failure stamped > 900 s ahead re-stamped to now, a lock cut to
   ≤ now + 900 s, `last_step` never back); expose a `car_code(slot, code, now) -> slot_after` shape for the vector.
   `cc_rule(tier, cc, pi_switch)` helper for the `cc_rule` op.
-- Caps: counted only at accept for every accepted envelope, system verbs included; `cancel` counted, never refused;
+- Caps: counted only at accept for every accepted envelope, system verbs included; `cancel` counted, never refused
+  (since Q126 no limit by default, and `lock` and the stops are never refused either);
   `access_used_hour` = accepted opening envelopes; I.4 clamp for cap stamps, `idem` records and id-cache `recv_ms`.
 
 **A9. I.3 (`src/check.rs`).** (Q22, Q23, Q25, Q26, Q27, Q39, Q43, I.3, `checks.json`)
@@ -2126,7 +2127,7 @@ Owner rules that shape this piece (none may be weakened by an implementation cho
 - **Off by default.** Nothing is published and no S verb runs until the owner pairs, turns on the master switch and
   turns on the `schedules` group (and, for the two test verbs, `comfort`). The S verbs go through the normal I.3
   pipeline: only Sentry-Mate-signed envelopes, silent drops, a duplicate id gets the cached result, refused until
-  NTP-synced, and the I.4 caps (S edits 30/h, `warmup-test-start` 6/h, already in `caps.rs`).
+  NTP-synced, and the owner's I.4 limits (none by default, Q126).
 - **The Pi's existing features keep working unchanged** for an owner who never pairs: the Schedules page, Winter
   battery warm-up (Sentry Mate MQTT pack temperature, time window, keep in range / warm once, manual battery
   preconditioning by default, never falls back to Climate, stops on unplug or out of Park, 2 h cap, Test now) and
@@ -3295,3 +3296,23 @@ Tests: `an_unknown_gear_releases_climate_and_a_failed_read_does_not`,
   [`a_start_that_cannot_be_saved_never_contacts_the_car`, `a_start_that_cannot_be_saved_delays_no_stop`,
   `a_disk_that_fills_up_during_the_reads_holds_the_frame_back`,
   `the_storage_is_tested_before_a_start_but_not_every_time`].
+
+## No limits unless the owner sets one (Q126, owner's decision of 2026-12-14)
+
+The rules, the flood check and what a downgrade does are in Q126 of `docs/car-control-questions.md`. In the code:
+
+- `caps::Limits` (in `Settings`) holds the three limits. `Resolved::never_limited` names the five verbs no limit refuses.
+- `Caps` keeps the newest 1000 stamps of opening verbs and 100 of each other bucket. 100 is the largest limit, so a
+  dropped stamp never loosens one. Counters of the removed caps in an older `state.json` are read and dropped.
+- `settings.json` keeps `opening_per_h` (0..=3, 3 for "No limit"). A new key `limits` is there only for what the old
+  form can't say: a risky or per-minute limit, or 3 and more openings. An older version refuses that key.
+- `Store::record_accept` writes nothing for a system verb without an `idem` while no per-minute limit is set. `IDEM_HARD`
+  bounds the `idem` map. `CmdLog::oldest_n` reads one line.
+- API: the view has `limits: {opening_per_h, risky_per_h, all_per_min}`, a number or `null`. `PUT /api/carlink/settings`
+  takes the same object; a name that is left out stays, `null` removes the limit. A page of test.61 or older that sends
+  `opening_per_h` gets 400 "This page is from an older version. Reload it, then set the limit again", and nothing of that
+  request is saved.
+
+Tests: `nothing_is_limited_by_default`, `limits_opening_risky_and_all`, `zero_openings_stays_blocked`,
+`a_stop_is_never_rate_limited`, `settings_of_older_versions_are_read`, `limits_round_trip_and_an_older_version_fails_safe`,
+`a_flood_keeps_the_counters_small`, `a_flood_cannot_grow_the_state_without_bound`, `limits_are_off_until_set_and_checked`.

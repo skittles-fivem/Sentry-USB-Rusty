@@ -631,12 +631,8 @@ impl Core {
     /// D.8 `log-sync` (answer Q29): at most 200 entries per request, from
     /// `from_n` (or the oldest kept entry) up to the `log_n` at the request.
     pub(crate) fn log_sync_range(&self, from_n: u64) -> (u64, u64) {
-        let oldest = self
-            .log
-            .lines()
-            .ok()
-            .and_then(|l| l.first().and_then(|f| LogEntry::from_line(f).ok()).map(|e| e.n))
-            .unwrap_or(1);
+        // One line, not the whole log: nothing limits how often this is asked.
+        let oldest = self.log.oldest_n().ok().flatten().unwrap_or(1);
         let start = from_n.max(oldest);
         (start, start.saturating_add(LOG_SYNC_MAX - 1).min(self.log.head().n))
     }
@@ -1401,7 +1397,7 @@ impl Core {
             clock_synced: env.clock_synced(),
             control_on: settings.master_on,
             groups: Group::SWITCHABLE.iter().map(|g| GroupView { name: g.as_str(), on: settings.groups.contains(g) }).collect(),
-            opening_per_h: settings.opening_per_h,
+            limits: LimitsView::of(&settings.limits),
             car_codes: CarCodesView {
                 required: cc.required,
                 slots: cc
@@ -1700,11 +1696,13 @@ impl Core {
                 }
             }
         }
-        if let Some(n) = req.opening_per_h {
-            if n > sentryusb_carlink::caps::OPENING_MAX {
-                return Err(UiError::bad("Opening commands per hour is 0 to 3"));
-            }
-            s.opening_per_h = n;
+        // Up to test.61 the page sent 0 to 3 here, with 3 as its default. What
+        // the owner means by it now is not clear, so nothing is saved.
+        if req.opening_per_h.is_some() {
+            return Err(UiError::bad("This page is from an older version. Reload it, then set the limit again"));
+        }
+        if let Some(l) = &req.limits {
+            l.apply(&mut s.limits)?;
         }
         if let Some(n) = req.relock_s {
             if !(sentryusb_carlink::state::RELOCK_MIN_S..=sentryusb_carlink::state::RELOCK_MAX_S).contains(&n) {

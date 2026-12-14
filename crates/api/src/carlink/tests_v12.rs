@@ -102,7 +102,7 @@ fn a_repeat_pairing_runs_the_full_unpair_wipe() {
 #[test]
 fn log_sync_covers_at_most_200_entries() {
     let mut pi = Pi::paired();
-    // 230 pings at 7 s (under the I.4 cap): each logs its entry.
+    // 230 pings: each logs its entry.
     for i in 1..=230u64 {
         pi.env.advance(7_000);
         let now = pi.env.now_ms();
