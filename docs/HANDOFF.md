@@ -77,6 +77,12 @@ check the car. See "v1.3.4" in `docs/car-control-pi-design.md`. Open for Sentry
 Mate: Q125 (that error is shown before `off`). Sentry Mate has yet to copy the 13 new cases
 of `crates/carlink/vectors/pi-extra/park.json`.
 
+Review of `4cff6b2`: all four points are fixed (off tried for 30 min after a
+restart, no car contact while the state cannot be saved, no re-lock with something
+open after a remote start, a release is installed by itself at most 3 times). A
+stop for a moving trunk or tonneau is cancel, final, then the stop; the telemetry
+poll after such a motion waits 8 s (`crates/tesla_telemetry/src/motion_hold.rs`).
+
 Release notes of test.60 tell people to leave battery heating schedules off until
 the next version.
 
