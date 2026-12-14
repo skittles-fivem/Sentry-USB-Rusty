@@ -368,6 +368,7 @@ export default function Schedules() {
         onDelete={s => setDeleting({ kind: "battery-heat", schedule: s })}
         onRun={s => void batteryAction(`battery-heat-${s.id}`, `/api/battery-heat/${s.id}/run`, { method: "POST" })}
         onStop={s => void batteryAction(`battery-heat-${s.id}`, `/api/battery-heat/${s.id}/stop`, { method: "POST" })}
+        onSeen={id => void batteryAction(`battery-heat-${id}`, `/api/battery-heat/${id}/seen`, { method: "POST" })}
         onAdd={() => setEditor({ kind: "battery-heat-new", schedule: null })}
       />
 
@@ -1008,7 +1009,7 @@ function useBatteryHeat() {
   return { state, reload, adopt }
 }
 
-function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, onRun, onStop, onAdd }: {
+function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, onRun, onStop, onSeen, onAdd }: {
   state: BatteryListState
   sync: SyncState
   busyKey: string | null
@@ -1017,6 +1018,7 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
   onDelete: (s: BatteryHeatSchedule) => void
   onRun: (s: BatteryHeatSchedule) => void
   onStop: (s: BatteryHeatSchedule) => void
+  onSeen: (id: number) => void
   onAdd: () => void
 }) {
   const { tempF } = useUnits()
@@ -1034,6 +1036,18 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
       </p>
       {state.kind === "loading" && <p className="t-sm text-slate-500">Loading…</p>}
       {state.kind === "error" && <p className="t-sm text-red-300" role="alert">{state.message}</p>}
+      {data?.stopFailed?.map(({ id, name, at }) => {
+        const title = name.trim() || "Battery heat"
+        return (
+          <div key={id} className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
+            <span>“{title}” was deleted, but the Pi could not confirm that its heating stopped ({formatNextRun(at)}). Check the car.</span>
+            <button type="button" className={secondaryButton} disabled={busyKey === `battery-heat-${id}`} onClick={() => onSeen(id)}
+              aria-label={`Dismiss the message about ${title}`}>
+              OK
+            </button>
+          </div>
+        )
+      })}
       {data && data.items.length === 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="t-sm text-slate-500">No battery heat schedules.</p>

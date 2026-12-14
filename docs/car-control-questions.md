@@ -1692,3 +1692,4 @@ Entries Q91 to Q98 come from the review of piece 3.
   `not_in_park` hide it the same way.
 - **What the Pi does:** for 15 min after giving up it sends `error` with the text, before every state but `heating`.
 - **Proposal:** S.5: "`error` after a given-up stop (E.2) goes before `off`, `not_configured` and `not_in_park`".
+- **Accepted by Sentry Mate** as proposed.

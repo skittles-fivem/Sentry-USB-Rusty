@@ -489,7 +489,12 @@ pub(crate) async fn stop(how: How, owner: HeatOwner, last_try: bool, wanted: &(d
     let ble = ble();
     let r = stop_with(&prod_ctx(&ble), how, last_try, wanted).await;
     match r {
-        StopOutcome::Sent(Outcome::Ok, _) => after_send().await,
+        StopOutcome::Sent(Outcome::Ok, _) => {
+            if how == How::Manual {
+                crate::battery_heat::off_accepted();
+            }
+            after_send().await;
+        }
         // E.2 v1.3 (Q105, Q110): an ASLEEP reading ends every heating on
         // record, the other feature's too; the caller records its own.
         StopOutcome::NothingToStop => {
@@ -511,6 +516,21 @@ pub(crate) fn asleep_ends_all_heating() -> bool {
     let w = crate::winter_precondition::heating_ended_asleep();
     let b = crate::battery_heat::heating_ended_asleep();
     w || b
+}
+
+/// A body controller reading this recent says what the car does now (as in the
+/// status cache).
+const SEEN_ASLEEP_MS: u64 = 10 * 60_000;
+
+/// Whether the telemetry daemon's newest reading of this car says ASLEEP. Reads
+/// its small file, never the car.
+pub(crate) fn car_seen_asleep() -> bool {
+    let ble = ble();
+    let env = prod_ctx(&ble).env;
+    let Some(r) = env.readings() else { return false };
+    let ours = env.vin().and_then(|v| sentryusb_carlink::keys::vin_h(&v).ok()).is_some_and(|h| h == r.vin_h);
+    let now = env.mono_ms();
+    ours && r.bcs.is_some_and(|b| b.s.sleep == Sleep::Asleep && now.checked_sub(b.at_mono).is_some_and(|age| age <= SEEN_ASLEEP_MS))
 }
 
 // ---------------------------------------------------------------- reads

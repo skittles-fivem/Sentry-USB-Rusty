@@ -73,8 +73,8 @@ optional reads that no longer mark Bluetooth as broken.
 Contract v1.3.4 (Sentry Mate `f4c760f`) is built, E.2 included: a Climate or Max
 stop that can't read the gear is tried again every 60 s; after the 2 h cap (and
 three tries in a row) the heating ends without an off, as an error that says to
-check the car. See "v1.3.4" in `docs/car-control-pi-design.md`. Open for Sentry
-Mate: Q125 (that error is shown before `off`). Sentry Mate has yet to copy the 13 new cases
+check the car. See "v1.3.4" in `docs/car-control-pi-design.md`. Q125 (that error
+is shown before `off`) is accepted. Sentry Mate has yet to copy the 13 new cases
 of `crates/carlink/vectors/pi-extra/park.json`.
 
 Review of `4cff6b2`: all four points are fixed (off tried for 30 min after a
@@ -82,6 +82,8 @@ restart, no car contact while the state cannot be saved, no re-lock with somethi
 open after a remote start, a release is installed by itself at most 3 times). A
 stop for a moving trunk or tonneau is cancel, final, then the stop; the telemetry
 poll after such a motion waits 8 s (`crates/tesla_telemetry/src/motion_hold.rs`).
+
+Review of `1d84071a`, findings 3 to 5: battery heat's "check the car" now outlives a restart and a deleted schedule until an accepted off, a sleeping car or a new run settles it, and the warm-up's own off records nothing once a person's Stop ended that heating.
 
 Release notes of test.60 tell people to leave battery heating schedules off until
 the next version.

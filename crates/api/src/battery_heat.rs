@@ -69,6 +69,8 @@
 //! DELETE /api/battery-heat/{id}
 //! POST   /api/battery-heat/{id}/run   start this schedule's run now
 //! POST   /api/battery-heat/{id}/stop  end this schedule's run now
+//! POST   /api/battery-heat/{id}/seen  put away the "could not confirm that the
+//!                                     heating stopped" of a deleted schedule
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -831,6 +833,16 @@ fn count_again(loaded: &mut Option<Loaded>) {
 }
 
 impl Track {
+    /// Neither a run nor what an earlier one left is on record.
+    fn over(&self) -> bool {
+        self.run.is_none() && self.left.is_none()
+    }
+
+    /// The last run's off never got through, and nothing settled that since.
+    fn stop_failed(&self) -> Option<&Last> {
+        self.last.as_ref().filter(|l| l.error && l.reason == STOP_FAILED_REASON)
+    }
+
     /// The owner ends what is on record (see [`Run::end`]): the run, and what an
     /// earlier one left. Returns whether there was anything.
     fn end(&mut self) -> bool {
@@ -842,7 +854,7 @@ impl Track {
         if let Some(run) = self.run.as_mut() {
             run.end();
         }
-        self.run.is_some() || self.left.is_some()
+        !self.over()
     }
 
     /// The off `step` goes out next: counted for what was read from the file
@@ -1029,6 +1041,14 @@ struct SavedRun {
     loaded_offs: Option<u32>,
 }
 
+/// The last run ended with [`STOP_FAILED_REASON`] ([`Last`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedStopFailed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SavedEntry {
@@ -1049,6 +1069,9 @@ struct SavedEntry {
     /// The offs tried for it after a restart ([`Loaded::offs`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maybe_offs: Option<u32>,
+    /// Nothing else tells the owner to check the car, so it outlives a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_failed: Option<SavedStopFailed>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1060,7 +1083,9 @@ struct Saved {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Entry {
     schedule: Schedule,
-    /// Deleted while heating: kept until its stop went out.
+    /// Deleted while heating: kept until its stop went out, and if that never
+    /// got through until the owner was told ([`settle_stop_failed`]). On the page
+    /// it is only a message then.
     deleted: bool,
     track: Track,
 }
@@ -1086,6 +1111,7 @@ fn to_saved(entries: &[Entry], now: u64, now_unix: i64) -> Saved {
                 maybe_until: e.track.left.map(|l| unix(l.until)),
                 maybe_full: e.track.left.is_some(),
                 maybe_offs: offs(e.track.left.and_then(|l| l.loaded)),
+                stop_failed: e.track.stop_failed().map(|l| SavedStopFailed { detail: l.detail.clone(), at: l.at }),
             })
             .collect(),
     }
@@ -1119,6 +1145,7 @@ fn from_saved(saved: Saved, now: u64, now_unix: i64) -> Vec<Entry> {
                     let until = future(t + i64::from(more) * 60).min(now + GIVE_UP_SECS);
                     Left { until, loaded: loaded(e.maybe_offs), owed: true, off_after: 0 }
                 }),
+                last: e.stop_failed.map(|l| Last { error: true, reason: STOP_FAILED_REASON, detail: l.detail, at: l.at }),
                 ..Track::default()
             },
             schedule: e.schedule,
@@ -1285,16 +1312,45 @@ fn after_end(entries: &mut Vec<Entry>, index: usize, scheduled: bool, local: Loc
     }
 }
 
-/// Deleted schedules go once neither a run nor what one left is on record.
+/// Deleted schedules go once neither a run nor what one left is on record. One
+/// whose off never got through stays as a message ([`Entry::deleted`]).
 fn drop_deleted(entries: &mut Vec<Entry>) {
-    entries.retain(|e| !e.deleted || e.track.run.is_some() || e.track.left.is_some());
+    entries.retain(|e| !e.deleted || !e.track.over() || e.track.stop_failed().is_some());
+}
+
+/// The heating is off for sure: "check the car" goes, the error of a schedule
+/// and the message of a deleted one. Returns whether there were any.
+fn settle_stop_failed(entries: &mut Vec<Entry>) -> bool {
+    let before = entries.len();
+    entries.retain(|e| !e.deleted || !e.track.over());
+    let mut any = entries.len() != before;
+    for e in entries.iter_mut().filter(|e| e.track.stop_failed().is_some()) {
+        e.track.last = None;
+        any = true;
+    }
+    any
+}
+
+/// The car accepted an off of battery heating, whoever sent it: see
+/// [`settle_stop_failed`].
+pub(crate) fn off_accepted() {
+    if let Some(shared) = SHARED.get() {
+        settle_and_save(shared);
+    }
+}
+
+fn settle_and_save(shared: &Shared) {
+    let mut entries = lock(&shared.entries);
+    if settle_stop_failed(&mut entries) {
+        save(&entries);
+    }
 }
 
 /// A BCS reading said ASLEEP (E.2 v1.3, Q105, Q110): a sleeping car is not
 /// heating, so every run with heating on record has ended ("the car
 /// finished"), with nothing sent and no wake. Runs still waiting to start are
-/// left alone, without the "may be heating" of an earlier try. Returns whether
-/// any of that was on record.
+/// left alone, without the "may be heating" of an earlier try. "Check the car"
+/// goes ([`settle_stop_failed`]). Returns whether any of that was on record.
 pub(crate) fn heating_ended_asleep() -> bool {
     let shared = shared();
     let ended = {
@@ -1334,8 +1390,7 @@ fn end_heating_runs(entries: &mut Vec<Entry>, now: u64, now_unix: i64, local: Lo
             after_end(entries, index, run.occurrence.is_some(), local);
         }
     }
-    drop_deleted(entries);
-    any
+    settle_stop_failed(entries) || any
 }
 
 /// Record the result of one command for `schedule`. `asleep`: the stop found
@@ -1370,6 +1425,12 @@ fn record_step(
 /// the lock held.
 async fn tick(shared: &Shared) {
     let gate = tokio::fs::read_to_string(crate::auto_update::GATE_PATH).await.ok();
+    // "Check the car" also ends when the telemetry daemon saw the car asleep: no
+    // read of our own for it.
+    let message = lock(&shared.entries).iter().any(|e| e.track.stop_failed().is_some());
+    if message && heat::car_seen_asleep() {
+        settle_and_save(shared);
+    }
     let ids: Vec<u64> = lock(&shared.entries).iter().map(|e| e.schedule.id).collect();
     for id in ids {
         // A few steps per schedule: Begin, then Start in the same pass.
@@ -1580,6 +1641,12 @@ fn status_body(e: &Entry, now: u64, now_unix: i64, local: LocalTime, car: Option
     body
 }
 
+/// The deleted schedules whose heating could not be confirmed as stopped.
+fn stop_failed_body(entries: &[Entry]) -> Vec<serde_json::Value> {
+    let gone = entries.iter().filter(|e| e.deleted && e.track.over());
+    gone.filter_map(|e| Some(json!({ "id": e.schedule.id, "name": e.schedule.name, "at": e.track.stop_failed()?.at }))).collect()
+}
+
 fn full_body() -> serde_json::Value {
     let gate = std::fs::read_to_string(crate::auto_update::GATE_PATH).ok();
     let now_unix = winter::unix_now();
@@ -1607,6 +1674,7 @@ fn full_body() -> serde_json::Value {
         .collect();
     json!({
         "items": items,
+        "stopFailed": stop_failed_body(&entries),
         "maxSchedules": MAX_SCHEDULES,
         // Sentry Mate's broker is set up (Winter battery warm-up), and
         // whether a live battery temperature is coming in now.
@@ -1877,6 +1945,37 @@ pub async fn stop(Path(id): Path<u64>) -> (StatusCode, Json<serde_json::Value>) 
         .await
         .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, format!("stop task failed: {e}"))));
     reply(result)
+}
+
+/// The owner read a deleted schedule's message. One that is gone already is fine.
+fn put_away(entries: &mut Vec<Entry>, id: u64) -> u64 {
+    entries.retain(|e| e.schedule.id != id || !e.deleted || !e.track.over());
+    id
+}
+
+/// POST /api/battery-heat/{id}/seen: put away that message.
+pub async fn seen(Path(id): Path<u64>) -> (StatusCode, Json<serde_json::Value>) {
+    let result = tokio::task::spawn_blocking(move || change(|entries| Ok(put_away(entries, id))))
+        .await
+        .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, format!("save task failed: {e}"))));
+    reply(result)
+}
+
+/// How many schedules say "check the car"; `add`: first put a deleted one and
+/// one that still exists there, else take the latter away after.
+#[cfg(test)]
+pub(crate) fn test_stop_failed(add: bool) -> usize {
+    let mut entries = lock(&shared().entries);
+    for (id, deleted) in [(800_001, true), (800_002, false)].into_iter().filter(|_| add) {
+        let schedule = serde_json::from_value(json!({"id": id, "daysOfWeek": 62, "startTime": 360})).unwrap();
+        let last = Some(Last { error: true, reason: STOP_FAILED_REASON, detail: None, at: 0 });
+        entries.push(Entry { schedule, deleted, track: Track { last, ..Track::default() } });
+    }
+    let count = entries.iter().filter(|e| e.track.stop_failed().is_some()).count();
+    if !add {
+        entries.retain(|e| e.schedule.id != 800_002);
+    }
+    count
 }
 
 #[cfg(test)]
@@ -3195,6 +3294,153 @@ mod tests {
             lock(&shared().entries).clear();
         }
         publish_hold(&[]);
+    }
+
+    /// One schedule whose off never got through, at the end of its last try.
+    fn gives_up(deleted: bool) -> Vec<Entry> {
+        let mut entries = vec![Entry { schedule: sched(), deleted: false, track: heating_track(NOW) }];
+        if deleted {
+            remove(&mut entries, 1).unwrap();
+        }
+        let (now, t) = (NOW + GIVE_UP_SECS, at(1, 9, 0));
+        record_step(&mut entries, &sched(), Step::Stop(StopWhy::Cancelled), Sent::Command(Outcome::Failed), Some("out of range".into()), false, now - 60, 0, t);
+        let e = &entries[0];
+        let step = decide(&e.schedule, e.deleted, &e.track, &car(), now, t).unwrap();
+        assert_eq!(step, STOP_FAILED);
+        record_step(&mut entries, &sched(), step, Sent::Nothing, None, false, now, 1_700_000_000, t);
+        entries
+    }
+
+    fn restarted(entries: &[Entry]) -> Vec<Entry> {
+        let text = serde_json::to_string(&to_saved(entries, NOW, 1_700_000_000)).unwrap();
+        from_saved(serde_json::from_str(&text).unwrap(), 50, 1_700_000_600)
+    }
+
+    /// "Check the car" outlives a restart, until the next run begins. Any other
+    /// end is not saved, and a file without it (an older version) loads.
+    #[test]
+    fn a_stop_that_never_got_through_is_still_said_after_a_restart() {
+        let entries = gives_up(false);
+        let mut back = restarted(&entries);
+        assert_eq!(back[0].track.last, entries[0].track.last);
+        let body = status_body(&back[0], 50, 1_700_000_600, at(1, 9, 10), None);
+        assert_eq!((&body["state"], &body["reason"], &body["detail"], &body["at"]), (&json!("error"), &json!("stop-failed"), &json!("out of range"), &json!(1_700_000_000)));
+        assert!(stop_failed_body(&back).is_empty(), "said by the schedule itself");
+        begin_now(&mut back, 1, 60).unwrap();
+        assert_eq!(restarted(&back)[0].track.last, None);
+        back[0].track = Track { last: Some(Last { error: true, reason: "refused", detail: None, at: 7 }), ..Track::default() };
+        let text = serde_json::to_string(&to_saved(&back, NOW, 0)).unwrap();
+        assert!(!text.contains("stop_failed") && !text.contains("stopFailed"), "{text}");
+    }
+
+    /// A schedule deleted while it heats whose off never gets through: the page
+    /// says so, also after a restart, until it is settled. Nothing else sees it.
+    #[test]
+    fn a_deleted_schedule_whose_off_never_got_through_is_said_until_settled() {
+        let t = at(1, 9, 10);
+        let entries = restarted(&gives_up(true));
+        assert_eq!(stop_failed_body(&entries), [json!({"id": 1, "name": "Work", "at": 1_700_000_000})]);
+        assert!(wire_split(&entries).0.is_empty() && wire_split(&entries).1 == 0);
+        assert_eq!(decide(&sched(), true, &entries[0].track, &car(), NOW, at(2, 6, 0)), None);
+        assert!(begin_now(&mut entries.clone(), 1, NOW).is_err() && remove(&mut entries.clone(), 1).is_err());
+        // Another schedule, and one still being stopped, are left alone.
+        let live = Entry { schedule: Schedule { id: 2, ..sched() }, deleted: false, track: Track::default() };
+        let stopping = Entry { schedule: Schedule { id: 3, ..sched() }, deleted: true, track: heating_track(NOW) };
+        let all = || [entries.clone(), vec![live.clone(), stopping.clone()]].concat();
+        assert_eq!(stop_failed_body(&all()).len(), 1);
+        let ids = |e: &[Entry]| e.iter().map(|e| e.schedule.id).collect::<Vec<_>>();
+        let mut kept = all();
+        drop_deleted(&mut kept);
+        assert_eq!(ids(&kept), [1, 2, 3]);
+        assert!(settle_stop_failed(&mut kept) && !settle_stop_failed(&mut kept));
+        assert_eq!(ids(&kept), [2, 3], "an accepted off");
+        let mut read = all();
+        for id in [1, 2, 3, 9] {
+            put_away(&mut read, id);
+        }
+        assert_eq!(ids(&read), [2, 3], "the owner");
+        let mut asleep = entries.clone();
+        assert!(end_heating_runs(&mut asleep, NOW, 0, t) && asleep.is_empty(), "asleep");
+        // What a refused off left ends the same way.
+        let left = Left { until: NOW, loaded: None, owed: false, off_after: 0 };
+        let mut entries = vec![Entry { schedule: sched(), deleted: true, track: Track { left: Some(left), ..Track::default() } }];
+        assert_eq!(decide(&sched(), true, &entries[0].track, &car(), NOW, t), Some(Step::Forget));
+        record_step(&mut entries, &sched(), Step::Forget, Sent::Nothing, None, false, NOW, 5, t);
+        assert_eq!(stop_failed_body(&entries).len(), 1);
+    }
+
+    /// A one-time schedule that ended with "check the car" runs no more by
+    /// itself: an accepted off or a sleeping car settles it, also on disk. Any
+    /// other end stays.
+    #[test]
+    fn check_the_car_of_a_schedule_that_still_exists_is_settled_too() {
+        let mut once = restarted(&gives_up(false));
+        once[0].schedule.one_time = true;
+        once[0].schedule.enabled = false;
+        let refused = Some(Last { error: true, reason: "refused", detail: None, at: 7 });
+        once.push(Entry { schedule: Schedule { id: 2, ..sched() }, deleted: false, track: Track { last: refused.clone(), ..Track::default() } });
+        let settles: [fn(&mut Vec<Entry>) -> bool; 2] = [settle_stop_failed, |e| end_heating_runs(e, NOW, 0, at(1, 9, 10))];
+        for settle in settles {
+            let mut entries = once.clone();
+            assert!(settle(&mut entries) && !settle(&mut entries));
+            assert_eq!(entries.len(), 2);
+            assert_eq!((&entries[0].track.last, &entries[1].track.last), (&None, &refused));
+            assert_eq!(entries[0].schedule, once[0].schedule);
+            assert_eq!(restarted(&entries)[0].track.last, None);
+            assert_eq!(status_body(&entries[0], NOW, 0, at(1, 9, 10), None)["state"], "idle");
+        }
+    }
+
+    /// "Check the car" goes with an off that the warm-up sent, and with the
+    /// telemetry daemon's own reading that this car is asleep now.
+    #[tokio::test(start_paused = true)]
+    async fn an_off_or_a_sleeping_car_settles_check_the_car() {
+        use crate::carlink::env::Env as _;
+        use crate::carlink::heat::set_test_car;
+        use sentryusb_tesla_ble::carlink::read::{Bcs, Sleep};
+        use sentryusb_tesla_ble::carlink::readings::{At, Readings};
+        use sentryusb_tesla_ble::proto::vcsec;
+        let _g = winter::test_runtime().await;
+        let env = std::sync::Arc::new(crate::carlink::env::FakeEnv::new(1_790_000_000_000));
+        env.follow_tokio();
+        let t = set_test_car(crate::carlink::sim::SimCar::new(env.clone()), env.clone());
+        // A schedule that still exists, turned off so that it begins no new run.
+        let live = || {
+            let mut e = gives_up(false);
+            e[0].schedule.enabled = false;
+            e
+        };
+        for entries in [gives_up(true), live()] {
+            *lock(&shared().entries) = entries;
+            assert_eq!(heat::stop(How::Manual, heat::HeatOwner::Warmup, false, &|| true).await, StopOutcome::Sent(Outcome::Ok, None));
+            assert!(lock(&shared().entries).iter().all(|e| !e.deleted && e.track.last.is_none()));
+        }
+        lock(&shared().entries).clear();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        *env.readings.lock().unwrap() = Some(file.clone());
+        let [gone_sh, live_sh] = [gives_up(true), live()].map(|e| Shared { entries: Mutex::new(e), wake: Notify::new() });
+        let contact = t.car.ops().len();
+        let ours = sentryusb_carlink::keys::vin_h(&env.vin().unwrap()).unwrap();
+        for (what, car, sleep, age, gone) in [
+            ("awake", &ours, Sleep::Awake, 0, false),
+            ("long ago", &ours, Sleep::Asleep, 11 * 60_000, false),
+            ("another car", &"00".repeat(16), Sleep::Asleep, 0, false),
+            ("asleep", &ours, Sleep::Asleep, 60_000, true),
+        ] {
+            let mut r = Readings::new(car.clone());
+            let status = vcsec::VehicleStatus { vehicle_sleep_status: if sleep == Sleep::Asleep { 2 } else { 1 }, ..Default::default() };
+            let s = Bcs::from_proto(&status);
+            assert_eq!(s.sleep, sleep);
+            r.bcs = Some(At { at_mono: env.mono_ms() - age, s });
+            r.store(&file).unwrap();
+            tick(&gone_sh).await;
+            assert_eq!(lock(&gone_sh.entries).is_empty(), gone, "{what}");
+            tick(&live_sh).await;
+            assert_eq!(lock(&live_sh.entries)[0].track.last.is_none(), gone, "{what}");
+        }
+        assert_eq!(t.car.ops().len(), contact, "the car is not asked");
     }
 
     /// Item 6: a run stopped, edited or deleted while its gate reads sends no
