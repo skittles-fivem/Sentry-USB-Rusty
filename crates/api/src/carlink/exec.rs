@@ -1050,7 +1050,9 @@ impl Exec<'_> {
                     // I.5: a verb that must not run twice is never resent
                     // after an ambiguous outcome.
                     if once {
-                        return end(ResStatus::Failed, code, Some(MAYBE_DONE));
+                        // I.5 "Cancel": a cancel that came meanwhile says so.
+                        let m = if self.cancel.is_set() { CANCEL_MAYBE } else { MAYBE_DONE };
+                        return end(ResStatus::Failed, code, Some(m));
                     }
                     last_unknown = Some(code);
                     last = (code, msg);
