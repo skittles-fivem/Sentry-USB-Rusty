@@ -296,9 +296,14 @@ pub async fn after_archive(State(state): State<AppState>, ConnectInfo(peer): Con
     // Own the task even if the HTTP connection goes away during installation.
     match tokio::spawn(async move { coordinate(&state).await }).await {
         Ok(Ok(())) => crate::json_ok(),
-        Ok(Err(e)) => crate::json_error(StatusCode::CONFLICT, &format!("{e:#}")),
+        Ok(Err(e)) => after_archive_error(&e),
         Err(_) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Update task interrupted"),
     }
+}
+
+/// The archive loop writes this answer to its log on the card.
+fn after_archive_error(e: &anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    crate::json_error(StatusCode::CONFLICT, &crate::update_log::without_private_data(&format!("{e:#}")))
 }
 
 async fn coordinate(state: &AppState) -> Result<()> {
@@ -578,6 +583,13 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn the_archive_loop_gets_no_private_data_to_log() {
+        let e = anyhow::anyhow!("connected peer=AA:BB:CC:DD:EE:FF\nbeacon S0123456789abcdefC, vin=1FA\u{2026}0001").context("The car is not parked");
+        let (code, Json(body)) = after_archive_error(&e);
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "The car is not parked: connected peer=[address]\nbeacon [car], vin=[hidden]");
+    }
     #[test]
     fn pending_install_notice_expires_when_attempt_finishes_or_is_superseded() {
         let mut a = Attempt::new("boot", "cycle", "v1.0.0", "v2.0.0");
