@@ -51,6 +51,10 @@ const WATCH_EVERY: Duration = Duration::from_secs(60);
 /// last one repeats.
 const RETRY_AFTER: [Duration; 4] =
     [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(180)];
+/// The same without internet, while a server of the network here is left out
+/// because of its time: timesyncd no longer asks it, and its clock may be set by
+/// now.
+const RETRY_LOCAL_AFTER: Duration = Duration::from_secs(300);
 /// How long asking all servers at once may take.
 const ASK_ALL_FOR: Duration = Duration::from_millis(2500);
 /// Once two agree on the time, the others get this long.
@@ -446,11 +450,11 @@ pub struct Round {
     pub answered: Vec<String>,
     /// They answered too, but their time is not that of the others.
     pub wrong: Vec<String>,
-    /// No two servers agree, and these are behind the time the Pi saved, or
-    /// years ahead.
+    /// No two servers agree, and these are behind the time the Pi saved.
     pub doubtful: Vec<String>,
-    /// No two servers agree, and these are older than this program.
-    pub behind: Vec<String>,
+    /// No two servers agree, and these are older than this program or years
+    /// ahead: never used on their word alone.
+    pub refused: Vec<String>,
     /// Is the Pi's clock off? None when no two servers agree.
     pub clock_off: Option<bool>,
 }
@@ -468,9 +472,9 @@ fn judge(servers: &[String], clocks: &[Option<(IpAddr, f64)>], own: f64, floor: 
     for (server, clock) in servers.iter().zip(clocks) {
         let Some((_, clock)) = clock else { continue };
         // What several servers say counts, whatever the Pi believes.
-        let list = if agree < 2 && *clock < built - FLOOR_SLACK {
-            &mut round.behind
-        } else if agree < 2 && (saved.is_some_and(|at| *clock < at - FLOOR_SLACK) || *clock > newest + TOO_FAR_AHEAD) {
+        let list = if agree < 2 && (*clock < built - FLOOR_SLACK || *clock > newest + TOO_FAR_AHEAD) {
+            &mut round.refused
+        } else if agree < 2 && saved.is_some_and(|at| *clock < at - FLOOR_SLACK) {
             &mut round.doubtful
         } else if (clock - time).abs() <= SAME_TIME {
             &mut round.answered
@@ -583,21 +587,31 @@ impl Reload {
     }
 }
 
-/// When to ask all time servers again while online and unsynced.
+/// When to ask all time servers again while unsynced: online soon, offline only
+/// now and then while a server is left out.
 #[derive(Default)]
 struct Retry {
     next: Option<Instant>,
     tries: usize,
+    /// The next time offline.
+    local: Option<Instant>,
 }
 
 impl Retry {
     /// Is it time? The network script asks at once when a connection comes up,
     /// so the first time is a while after that.
-    fn due(&mut self, now: Instant, synced: bool, online: bool) -> bool {
+    fn due(&mut self, now: Instant, synced: bool, online: bool, left_out: bool) -> bool {
         if synced || !online {
+            let local = self.local.filter(|_| !synced && left_out);
             *self = Retry::default();
-            return false;
+            if synced || !left_out {
+                return false;
+            }
+            let due = local.is_some_and(|at| now >= at);
+            self.local = local.filter(|_| !due).or(Some(now + RETRY_LOCAL_AFTER));
+            return due;
         }
+        self.local = None;
         if self.next.is_some_and(|next| now < next) {
             return false;
         }
@@ -618,17 +632,22 @@ impl Retry {
 }
 
 /// What to call the network script with, if anything. A synced clock is only
-/// compared, while that is `pending`. `long`: unsynced for minutes although
-/// online, so a server that answers alone is used even when it is behind the
-/// time the Pi saved, as that may be the wrong one.
+/// compared, while that is `pending`, and only online. `long`: unsynced for
+/// minutes although online, so a server that answers alone is used even when it
+/// is behind the time the Pi saved, as that may be the wrong one.
 fn script_call(synced: bool, online: bool, pending: bool, ask_again: bool, long: bool) -> Option<&'static [&'static str]> {
     match (synced, online) {
-        (_, false) => None,
-        (true, _) => pending.then_some(&["none", "sentryusb-compare"]),
+        (true, false) => None,
+        (true, true) => pending.then_some(&["none", "sentryusb-compare"]),
         (false, _) if !ask_again => None,
         (false, _) if long => Some(&["none", "sentryusb-retry", "long"]),
         (false, _) => Some(&["none", "sentryusb-retry"]),
     }
+}
+
+/// Has the network script left a server out of timesyncd's list?
+fn server_left_out(run: &Path) -> bool {
+    std::fs::read_to_string(run.join("timesyncd.conf.d").join(ROUTER_FILE)).is_ok_and(|text| !noted(&text, "left-out").is_empty())
 }
 
 /// Notes whether the clock is synced, so the page can tell a clock that just
@@ -636,14 +655,16 @@ fn script_call(synced: bool, online: bool, pending: bool, ask_again: bool, long:
 /// servers again with growing waits, and restarts a timesyncd that does not
 /// know the servers set by now. While the clock is synced this reads one kernel
 /// value and timesyncd's files once a minute and sends nothing, except to compare
-/// the clock with several servers after a new connection.
+/// the clock with several servers after a new connection. Another time service
+/// looks after its clock itself.
 pub fn spawn() {
     tokio::spawn(async {
         let (mut reload, mut retry) = (Reload::default(), Retry::default());
         loop {
             follow_own_files().await;
             let synced = kernel_clock_synced();
-            let pending = Path::new(COMPARE_PENDING).exists();
+            // Only for timesyncd, so that no one is asked for nothing.
+            let pending = synced && Path::new(COMPARE_PENDING).exists() && active_service().await == Some(TIMESYNCD);
             let online = (!synced || pending) && crate::update::internet_reachable().await;
             let now = Instant::now();
             let long = {
@@ -651,13 +672,14 @@ pub fn spawn() {
                 watch.note(now, synced, online);
                 watch.long_enough(now)
             };
-            let call = script_call(synced, online, pending, retry.due(now, synced, online), long);
-            if online && active_service().await == Some(TIMESYNCD) {
+            let left_out = !synced && server_left_out(Path::new("/run/systemd"));
+            let call = script_call(synced, online, pending, retry.due(now, synced, online, left_out), long);
+            if (online || call.is_some()) && active_service().await == Some(TIMESYNCD) {
                 let restarted = match call {
                     Some(args) => call_script(args).await,
                     None => false,
                 };
-                if !synced && !restarted {
+                if online && !synced && !restarted {
                     reload_if_due(&mut reload).await;
                 }
             }
@@ -1276,25 +1298,56 @@ mod tests {
         let start = Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
         let mut retry = Retry::default();
-        assert!(!retry.due(at(0), false, false), "offline");
+        assert!(!retry.due(at(0), false, false, false), "offline");
         assert_eq!(retry.wait(at(0), false), Duration::from_secs(15));
         // Online from here: the network script has just asked.
-        assert!(!retry.due(at(10), false, true));
+        assert!(!retry.due(at(10), false, true, false));
         assert_eq!(retry.wait(at(10), false), Duration::from_secs(15));
         let mut tries = vec![];
         let mut now = 10;
         while now < 700 {
             now += retry.wait(at(now), false).as_secs();
-            if retry.due(at(now), false, true) {
+            if retry.due(at(now), false, true, false) {
                 tries.push(now - 10);
             }
         }
         assert_eq!(tries, vec![15, 45, 105, 285, 465, 645]);
         // Synced: nothing, and from the start when it gets lost.
-        assert!(!retry.due(at(2000), true, false));
+        assert!(!retry.due(at(2000), true, false, false));
         assert_eq!(retry.wait(at(2000), true), WATCH_EVERY);
-        assert!(!retry.due(at(3000), false, true));
-        assert!(retry.due(at(3015), false, true));
+        assert!(!retry.due(at(3000), false, true, false));
+        assert!(retry.due(at(3015), false, true, false));
+    }
+
+    #[test]
+    fn a_server_left_out_is_asked_again_now_and_then_offline() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut retry = Retry::default();
+        let mut tries = vec![];
+        let mut now = 0;
+        while now < 1000 {
+            if retry.due(at(now), false, false, true) {
+                tries.push(now);
+            }
+            now += retry.wait(at(now), false).as_secs();
+        }
+        assert_eq!(tries, vec![300, 600, 900]);
+        // Nothing is left out any more, or the clock is synced: from the start.
+        assert!(!retry.due(at(2000), false, false, false));
+        assert!(!retry.due(at(2001), false, false, true));
+        assert!(!retry.due(at(2100), true, false, true));
+        assert!(!retry.due(at(2400), false, false, true));
+        // Online the short waits count, from the start.
+        assert!(!retry.due(at(2410), false, true, true));
+        assert!(retry.due(at(2425), false, true, true));
+
+        let run = tempfile::tempdir().unwrap();
+        assert!(!server_left_out(run.path()));
+        for (line, out) in [("# left-out=", false), ("# left-out=192.0.2.1", true)] {
+            put(&run.path().join("timesyncd.conf.d").join(ROUTER_FILE), &format!("{line}\n[Time]\nNTP=\nNTP=pool.example\n"));
+            assert_eq!(server_left_out(run.path()), out, "{line}");
+        }
     }
 
     #[test]
@@ -1518,9 +1571,9 @@ mod tests {
         judge(&names, &clocks, at(own), Floor { built: BUILT, saved })
     }
 
-    fn round(answered: &[&str], wrong: &[&str], doubtful: &[&str], behind: &[&str], clock_off: Option<bool>) -> Round {
+    fn round(answered: &[&str], wrong: &[&str], doubtful: &[&str], refused: &[&str], clock_off: Option<bool>) -> Round {
         let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
-        Round { answered: list(answered), wrong: list(wrong), doubtful: list(doubtful), behind: list(behind), clock_off }
+        Round { answered: list(answered), wrong: list(wrong), doubtful: list(doubtful), refused: list(refused), clock_off }
     }
 
     #[test]
@@ -1531,8 +1584,10 @@ mod tests {
         assert_eq!(judged(&[(1, saved - 60)], saved, Some(saved)).answered, ["0"], "the Pi's clock ran ahead a little");
         assert_eq!(judged(&[(1, saved - DAY)], saved, Some(saved)), round(&[], &[], &["0"], &[], None));
         assert_eq!(judged(&[(1, BUILT - DAY)], saved, Some(saved)), round(&[], &[], &[], &["0"], None));
-        assert_eq!(judged(&[(1, BUILT - DAY)], 0, None).behind, ["0"], "no saved time: the build date is left");
-        assert_eq!(judged(&[(1, now + 3650 * DAY)], saved, Some(saved)).doubtful, ["0"], "years ahead");
+        assert_eq!(judged(&[(1, BUILT - DAY)], 0, None).refused, ["0"], "no saved time: the build date is left");
+        assert_eq!(judged(&[(1, now + 3650 * DAY)], saved, Some(saved)), round(&[], &[], &[], &["0"], None), "years ahead");
+        assert_eq!(judged(&[(1, now + 3650 * DAY)], 0, None).refused, ["0"], "years ahead of the build date");
+        assert_eq!(judged(&[(1, now + 3650 * DAY), (2, saved - DAY)], saved, Some(saved)), round(&[], &[], &["1"], &["0"], None));
         // Two that do not agree: the one behind is not kept as a spare.
         assert_eq!(judged(&[(1, saved - DAY), (2, now)], saved, Some(saved)), round(&["1"], &[], &["0"], &[], None));
         // The router by address and by name is one server.
@@ -1578,6 +1633,7 @@ mod tests {
         assert_eq!(script_call(false, true, true, false, true), None, "not yet");
         assert_eq!(script_call(false, true, true, true, false), Some(&["none", "sentryusb-retry"][..]));
         assert_eq!(script_call(false, true, true, true, true), Some(&["none", "sentryusb-retry", "long"][..]));
-        assert_eq!(script_call(false, false, true, true, true), None);
+        assert_eq!(script_call(false, false, true, true, false), Some(&["none", "sentryusb-retry"][..]), "offline, a server is left out");
+        assert_eq!(script_call(false, false, true, false, false), None);
     }
 }

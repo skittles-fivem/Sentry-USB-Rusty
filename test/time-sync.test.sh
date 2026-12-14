@@ -45,8 +45,8 @@ cat > "$bin/ip" <<STUB
 cat "$scratch/routes"
 STUB
 # Sentry USB's program: answers for the servers named in the file "answers"
-# (those in "wrong" have another time than the others, those in "doubtful" and
-# "behind" are behind what the Pi knows), says what "clock" holds,
+# (those in "wrong" have another time than the others, those in "doubtful" are
+# behind the time the Pi saved, those in "refused" can not be right), says what "clock" holds,
 # and syncs the clock like another caller would when "sync-meanwhile" is there.
 cat > "$bin/program" <<STUB
 #!/bin/sh
@@ -57,7 +57,7 @@ echo "INFO some log line"
 for server; do grep -qxF -- "\$server" "$scratch/answers" && echo "answered \$server"; done
 for server; do grep -qxF -- "\$server" "$scratch/wrong" && echo "wrong \$server"; done
 for server; do grep -qxF -- "\$server" "$scratch/doubtful" && echo "doubtful \$server"; done
-for server; do grep -qxF -- "\$server" "$scratch/behind" && echo "behind \$server"; done
+for server; do grep -qxF -- "\$server" "$scratch/refused" && echo "refused \$server"; done
 cat "$scratch/clock"
 [ ! -e "$scratch/sync-meanwhile" ] || echo yes > "$scratch/synced"
 [ ! -e "$scratch/hang" ] || exec sleep 60
@@ -76,7 +76,7 @@ mkdir -p "$scratch/etc/timesyncd.conf.d"
 printf '[Time]\n#NTP=\n#FallbackNTP=pool-a.example\n' > "$SENTRYUSB_TIMESYNCD_CONF"
 export SENTRYUSB_PROGRAM=$bin/program
 : > "$scratch/routes"; : > "$scratch/answers"; : > "$scratch/wrong"
-: > "$scratch/doubtful"; : > "$scratch/behind"; : > "$scratch/clock"
+: > "$scratch/doubtful"; : > "$scratch/refused"; : > "$scratch/clock"
 dropin=$scratch/run/90-sentryusb-dhcp.conf
 internet="pool-a.example pool-b.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28"
 # The runtime file holds exactly these servers, after the line that clears
@@ -245,10 +245,10 @@ mv "$scratch/kept" "$dropin"
 echo no > "$scratch/synced"
 : > "$scratch/routes"
 
-# 5c. The gateway alone answers, with a time behind what the Pi knows: it is
+# 5c. The gateway alone answers, with a time that can not be right: it is
 #     left out, so timesyncd never comes to it while the others are silent.
 printf 'default via 192.0.2.1 dev wlan0\n' > "$scratch/routes"
-for why in doubtful behind; do
+for why in doubtful refused; do
   rm -f "$dropin"
   hook none sentryusb-rebuild
   holds "192.0.2.1 $internet" "before it answers"
@@ -267,13 +267,13 @@ for why in doubtful behind; do
   holds "pool-b.example pool-a.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28" "$why: another one answers"
   : > "$scratch/answers"
   # Online for minutes and nobody else answers: the saved time may be wrong,
-  # the day the program was built is not.
+  # so it does not count. A server that is refused stays out.
   hook none sentryusb-retry long
   if [ "$why" = doubtful ]; then
     holds "192.0.2.1 $internet" "the only one is used in the end"
     [ "$(restarts)" = 1 ] || fail "the only one is loaded"
   else
-    [ "$(restarts)" = 0 ] && ! grep '^NTP=' "$dropin" | grep -qw 192.0.2.1 || fail "older than the program: never"
+    [ "$(restarts)" = 0 ] && ! grep '^NTP=' "$dropin" | grep -qw 192.0.2.1 || fail "refused: never"
   fi
   # It has the time of the others now: back in front.
   : > "$scratch/$why"; printf '%s\n' 192.0.2.1 pool-b.example > "$scratch/answers"
@@ -323,6 +323,13 @@ hook wlan0 up; echo no > "$scratch/synced"
 compare; [ ! -s "$calls" ] && [ -e "$pending" ] || fail "compared while unsynced"
 echo yes > "$scratch/synced"; echo chrony > "$scratch/active"
 compare; [ ! -s "$calls" ] || fail "compared for another service"
+# With another service there is nothing to compare, so nothing stays pending.
+rm "$pending"
+for service in chrony ntp ntpsec; do
+  echo "$service" > "$scratch/active"
+  hook wlan0 up; hook none sentryusb-rebuild
+  [ ! -e "$pending" ] || fail "$service: a check is pending for ever"
+done
 echo systemd-timesyncd > "$scratch/active"; echo no > "$scratch/synced"
 : > "$scratch/clock"; : > "$scratch/answers"; : > "$scratch/wrong"; : > "$scratch/routes"
 rm "$dropin"

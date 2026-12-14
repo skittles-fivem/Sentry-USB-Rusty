@@ -67,9 +67,9 @@ enum Command {
     /// Ask time servers all at once, for 2.5 s at most, and print those that
     /// have the time as "answered SERVER", in the order given, then those that
     /// have another time than the others as "wrong SERVER". When no two agree,
-    /// "doubtful" or "behind" are those behind the time the Pi saved or the day
-    /// this program was built; when several do, "clock right" or "clock off"
-    /// tells about the Pi's own. Called by setup/pi/nm-timesync.sh.
+    /// "doubtful" are those behind the time the Pi saved, and "refused" those
+    /// older than this program or years ahead; when several do, "clock right" or
+    /// "clock off" tells about the Pi's own. Called by setup/pi/nm-timesync.sh.
     AskTimeServers {
         #[arg(required = true)]
         servers: Vec<String>,
@@ -708,7 +708,7 @@ async fn run_subcommand(cmd: Command) -> i32 {
                 ("answered", round.answered),
                 ("wrong", round.wrong),
                 ("doubtful", round.doubtful),
-                ("behind", round.behind),
+                ("refused", round.refused),
             ];
             for (what, servers) in lists {
                 for server in servers {
@@ -906,7 +906,7 @@ mod tests {
     fn the_network_script_can_ask_time_servers() {
         let script = include_str!("../../../setup/pi/nm-timesync.sh");
         assert!(script.contains("\"$program\" ask-time-servers -- \"$@\""));
-        for word in ["answered", "wrong", "doubtful", "behind", "clock"] {
+        for word in ["answered", "wrong", "doubtful", "refused", "clock"] {
             assert!(script.contains(&format!("{word}=$(sed -n 's/^{word} //p'")), "{word}");
         }
         let args = Args::try_parse_from(["sentryusb", "ask-time-servers", "--", "192.0.2.1", "pool.example"]).unwrap();

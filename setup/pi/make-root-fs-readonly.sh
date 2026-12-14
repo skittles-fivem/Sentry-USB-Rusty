@@ -318,18 +318,19 @@ DISPATCHER
 #    time is not that of the others goes to the end. Without the program or an
 #    answer the order stays as it is, or is the plain one for a new list.
 #    One that answers alone is used: better than no clock. But not when its
-#    time is behind what the Pi knows has passed: that one is left out.
+#    time is behind what the Pi knows has passed, or years ahead: that one is
+#    left out until a later round finds its time right.
 # 3. Restarts the time service when a connection comes up and the clock is
 #    not synced yet, so it tries at once.
 # 4. A synced clock may have its time from a single server that is wrong. So
 #    after each new connection the clock is compared once with what several
 #    servers agree on, as soon as they answer. Only a clock that is clearly
-#    off (5 s) makes a synced time service start over.
+#    off (5 s) makes a synced time service start over. Only for timesyncd.
 # Runs after 50-write-resolv-conf, so names can be looked up.
 # Sentry USB's own calls: "sentryusb-rebuild" makes the list for what is
 # connected now and restarts nothing; "sentryusb-retry" does 2 and 3 again
 # while timesyncd has not synced the clock, and is quiet when that is no use;
-# with "long" it takes a lone server the Pi's saved time speaks against;
+# with "long" it takes a lone server only the Pi's saved time speaks against;
 # "sentryusb-compare" does 4 when it is still to be done;
 # "sentryusb-check" makes the list again, and says "changed", only when the
 # servers set on the Pi are not the ones it was made with.
@@ -351,7 +352,7 @@ pending=$state/compare
 answered=""
 wrong=""
 doubtful=""
-behind=""
+refused=""
 clock=""
 
 # Several events, the server and archiveloop may call this at once.
@@ -429,8 +430,8 @@ own_servers() {
 
 # Asks all servers given at once; sets "answered" to those with the time,
 # "wrong" to those whose time is not that of the others, and when no two agree
-# "doubtful" to those behind the time the Pi saved and "behind" to those older
-# than the program. "clock" is right or off when several agree, else empty.
+# "doubtful" to those behind the time the Pi saved and "refused" to those older
+# than the program or years ahead. "clock" is right or off when several agree, else empty.
 ask() {
   local said
   systemctl -q is-active systemd-timesyncd.service 2>/dev/null || return 0
@@ -439,7 +440,7 @@ ask() {
   answered=$(sed -n 's/^answered //p' <<< "$said")
   wrong=$(sed -n 's/^wrong //p' <<< "$said")
   doubtful=$(sed -n 's/^doubtful //p' <<< "$said")
-  behind=$(sed -n 's/^behind //p' <<< "$said")
+  refused=$(sed -n 's/^refused //p' <<< "$said")
   clock=$(sed -n 's/^clock //p' <<< "$said")
   # The saved time may be the wrong one. It must not keep the only server there
   # is away for ever.
@@ -482,8 +483,8 @@ rebuild() {
   fi
   # Left out until the next answers say something else: at the end of the list
   # timesyncd would still come to it while the others are silent.
-  if [ -n "$answered$doubtful$behind" ]; then
-    out=$(printf '%s\n' "$doubtful" "$behind" | awk NF | paste -sd ' ' -)
+  if [ -n "$answered$doubtful$refused" ]; then
+    out=$(printf '%s\n' "$doubtful" "$refused" | awk NF | paste -sd ' ' -)
   fi
   mapfile -t rest < <(printf '%s\n' "${servers[@]}" | grep -vFx -f <(words "${out:--}"))
   if [ "${#rest[@]}" -gt 0 ]; then servers=("${rest[@]}"); else out=""; fi
@@ -517,7 +518,10 @@ restart() {
 nudge() { if unsynced; then restart; fi; }
 
 # From now on the clock is to be compared, see 4 above.
-compare_later() { mkdir -p "$state" && echo 0 > "$pending"; } 2>/dev/null
+compare_later() {
+  systemctl -q is-active systemd-timesyncd.service || return 0
+  mkdir -p "$state" && echo 0 > "$pending"
+} 2>/dev/null
 
 # Compare a synced clock with what several servers agree on. Five rounds at
 # most, as elsewhere no two may ever answer; a clock that was off is looked at

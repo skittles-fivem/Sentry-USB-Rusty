@@ -114,17 +114,21 @@ list off. Now:
   order stays as it was; a new list is in its plain order.
 - A server that answers alone (the router, before the internet is up) is used:
   better than no clock. Not when it is more than 2 minutes behind
-  `/mutable/clock_checkpoint`, or older than the program (build date): then it is
-  left out of the list (`# left-out=` in the file) until a later round clears it.
-  Names for the same address count as one server. Several servers that agree win
-  over both. The checkpoint may be the wrong one, so after 3 minutes online
-  without a sync a lone server behind it is used after all; one older than the
-  program never is.
+  `/mutable/clock_checkpoint`, older than the program (build date), or more than 5
+  years ahead of all the Pi knows: then it is left out of the list (`# left-out=`
+  in the file) until a later round finds its time right. timesyncd does not ask it
+  meanwhile, so the server also asks again without internet, every 5 minutes
+  while one is left out and the clock is unsynced. Names for the same address count
+  as one server. Several servers that agree win over all of this. The checkpoint
+  may be the wrong one, so after 3 minutes online without a sync a lone server that
+  is only behind the checkpoint is used after all; one older than the program or
+  years ahead never is.
 - After every new connection a synced clock is compared once with what several
   servers agree on (`sentryusb-compare`), when NetworkManager says the internet
   is there or at the once-a-minute look while online. timesyncd is restarted only
   if the clock is more than 5 s off, and then it is looked at once more. Five
-  rounds at most per connection. The kernel's sync state is only read.
+  rounds at most per connection. Only with timesyncd: chrony and ntp look after
+  their clock themselves. The kernel's sync state is only read.
 - While online and unsynced the server does that again after 15, 30 and 60 s,
   then every 3 minutes (`Retry` in `crates/api/src/time_sync.rs`).
 - archiveloop's `set_time` lets timesyncd do it first (about 10 s) and steps the
@@ -132,7 +136,8 @@ list off. Now:
 - Without NetworkManager nothing of this runs, as before.
 - Open: a checkpoint saved while the clock was ahead stays ahead (it only goes
   forward). Without internet a good local time server then stays left out when it
-  is the only one that answers.
+  is the only one that answers. A lone server that is wrong but less than 5 years
+  ahead cannot be told from a right one, and is used.
 
 **An open page reloads itself after an update** (`web/src/lib/update/pageVersion.ts`):
 once per version, or a notice with a button while something is unsaved. Pages from
