@@ -161,6 +161,20 @@ fn end(status: ResStatus, code: &'static str, msg: Option<&str>) -> End {
     End { status, code, msg: msg.map(clean_msg) }
 }
 
+/// A not-done final after a written try that got no usable answer: it says
+/// so, whatever ended the command. The status and code stay; the cause is
+/// kept, cut so the whole fits D.6's length.
+fn maybe_done(mut e: End) -> End {
+    const TAIL: &str = "; a send got no usable reply; it may have happened";
+    e.msg = Some(match e.msg {
+        Some(m) if m == MAYBE_DONE || m == CANCEL_MAYBE => m,
+        Some(m) if !m.is_empty() => m.chars().take(MSG_MAX - TAIL.len()).collect::<String>() + TAIL,
+        _ if e.status == ResStatus::Cancelled => CANCEL_MAYBE.into(),
+        _ => MAYBE_DONE.into(),
+    });
+    e
+}
+
 struct Exec<'a> {
     job: &'a Job,
     port: &'a dyn CarPort,
@@ -818,8 +832,16 @@ impl Exec<'_> {
         }
     }
 
-    /// Steps 5 and 6, with the retries.
+    /// Steps 5 and 6, with the retries. Every end that is not `done` after a
+    /// try with no usable answer says that it may have happened. A later try
+    /// that was not run or not sent does not clear that (`ran`). The key-card
+    /// wait has its own words.
     async fn send_loop(&mut self, cmd: &CarCmd) -> End {
+        let e = self.send_tries(cmd).await;
+        if self.ran && e.status != ResStatus::Done && verbs::confirm(cmd) != Confirm::Whitelist { maybe_done(e) } else { e }
+    }
+
+    async fn send_tries(&mut self, cmd: &CarCmd) -> End {
         let est = self.est(Some(cmd));
         let resolved: Resolved = self.job.resolved;
         // I.5 resend class: `once` is never resent after a send with no
@@ -835,6 +857,7 @@ impl Exec<'_> {
         let mut last: (&'static str, String);
         // The code of the last written send when it got no usable answer
         // (I.5, answer Q68: a cancel after it ends `failed`, not `cancelled`).
+        // Only the code: `send_loop` adds the words for any earlier such try.
         let mut last_unknown: Option<&'static str> = None;
         let cancelled = |u: Option<&'static str>| match u {
             Some(code) => end(ResStatus::Failed, code, Some(CANCEL_MAYBE)),

@@ -242,6 +242,69 @@ test("pairing: the trust statement word for word, the fingerprint, and Save only
   })
 })
 
+test("an empty certificate pin warns and never blocks Save; no warning where no pin applies", async () => {
+  const base = pairedView()
+  const link = { broker_url: "mqtts://sm.example.com:443", user: "carlink-c1-0123abcd", spki_pin: null as string | null }
+  const view = pairedView({ link, connection: { ...(base.connection as object), state: "error", detail: "certificate not trusted" } })
+  let current: unknown = pairedView({ paired: null, link: null })
+  const warning = /No certificate pin/
+  await render((method, url) => {
+    if (url === "/api/carlink" && method === "GET") return { body: current }
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    if (url === "/api/carlink/pair/preview") return { body: { fingerprint: SM_FP, kid: "cccccccccccccccc", vin_h: null } }
+    if (url === "/api/carlink/pair") { current = view; return { body: view } }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    assert.match(dom.text(), /Needed unless your Sentry Mate has a publicly trusted certificate/)
+    await dom.type("Broker URL", "mqtts://sm.example.com:443")
+    await dom.type("User name", "carlink-c1-0123abcd")
+    await dom.type("Password", "pw")
+    assert.doesNotMatch(dom.text(), warning, "not before the form is filled in")
+    await dom.type("Sentry Mate key", "smk1:one")
+    assert.match(dom.text(), warning)
+    await dom.type("Certificate pin", "ab".repeat(32))
+    assert.doesNotMatch(dom.text(), warning)
+    await dom.type("Certificate pin", "")
+    assert.match(dom.text(), warning)
+    await dom.type("Broker URL", "mqtt://sm.example.com:443")
+    assert.doesNotMatch(dom.text(), warning, "a pin does not apply to mqtt://")
+    await dom.type("Broker URL", "mqtts://sm.example.com:443")
+    await dom.click([...dom.container.querySelectorAll("label")]
+      .find((label) => label.textContent === "This matches the fingerprint Sentry Mate shows")!.querySelector("input") as unknown as HTMLInputElement)
+    assert.equal(dom.button("Save").disabled, false, "warned, not blocked")
+    await dom.click(dom.button("Save"))
+    assert.equal(dom.sent.filter((call) => call.url === "/api/carlink/pair").length, 1)
+    assert.match(dom.text(), /spk1:AAAA/)
+    assert.match(dom.text(), warning, "still said after saving while it cannot connect")
+    // The form where the pin can be added to this link says it too.
+    await dom.click(dom.button("Change broker password"))
+    assert.match(dom.text(), warning)
+    await dom.type("New certificate pin", "ab".repeat(32))
+    assert.doesNotMatch(dom.text(), warning)
+  })
+})
+
+test("changing the link warns about an empty pin unless the saved link works without one", async () => {
+  const link = { broker_url: "mqtts://sm.example.com:443", user: "carlink-c1-0123abcd", spki_pin: null as string | null }
+  const warning = /No certificate pin/
+  for (const [state, warned] of [["connected", false], ["off", false], ["connecting", true], ["error", true]] as const) {
+    const base = pairedView()
+    const view = pairedView({ link, connection: { ...(base.connection as object), state } })
+    await render((method, url) => {
+      if (url === "/api/carlink" && method === "GET") return { body: view }
+      if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+      return { status: 404, body: {} }
+    }, async (dom) => {
+      await dom.click(dom.button("Change broker password"))
+      assert.equal(warning.test(dom.text()), warned, state)
+      await dom.type("New broker URL", "mqtts://other.example.net:443")
+      assert.match(dom.text(), warning, state)
+      await dom.type("New broker URL", "mqtt://other.example.net:443")
+      assert.doesNotMatch(dom.text(), warning, state)
+    })
+  }
+})
+
 test("pairing again needs the second box, Replace the Sentry Mate this Pi trusts", async () => {
   const view = pairedView()
   await render((method, url) => {

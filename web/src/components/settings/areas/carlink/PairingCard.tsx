@@ -14,6 +14,23 @@ function Fingerprint({ value, label }: { value: string; label: string }) {
   return <code aria-label={label} className={MONO}>{groupFingerprint(value)}</code>
 }
 
+/** A pin only applies to mqtts://; the Pi refuses any other address form. */
+const pinMissing = (url: string, pin: string | null | undefined) => url.trim().startsWith("mqtts://") && !pin?.trim()
+
+/** The saved link has no pin and the Pi is not connected: the missing pin may be why. */
+const savedPinMissing = ({ link, connection }: View) =>
+  !!link && pinMissing(link.broker_url, link.spki_pin) && (connection.state === "error" || connection.state === "connecting")
+
+/** A public certificate needs no pin, so this only warns. */
+function NoPinWarning() {
+  return (
+    <Callout tone="amber" title="No certificate pin">
+      Without the pin from Sentry Mate's pairing dialog, the Pi can only connect if your Sentry Mate has a publicly
+      trusted certificate. Its own default certificate is not one.
+    </Callout>
+  )
+}
+
 /** A required tick box with its sentence. */
 function Tick({ checked, onChange, children, disabled }: {
   checked: boolean; onChange: (next: boolean) => void; children: ReactNode; disabled?: boolean
@@ -194,7 +211,7 @@ export function PairForm({ view, onView, onCancel }: {
           onChange={(event) => setKey(event.target.value)} />
       </SettingRow>
       {carMismatch && <SettingRow id="carlink-pairing"><RowError>The car does not match the user name</RowError></SettingRow>}
-      <SettingRow id="carlink-pairing" label="Certificate pin" hint="Optional: the TLS SPKI SHA-256 Sentry Mate's dialog shows (64 hex digits; colons, spaces and either case are fine)">
+      <SettingRow id="carlink-pairing" label="Certificate pin" hint="Needed unless your Sentry Mate has a publicly trusted certificate: the TLS SPKI SHA-256 its dialog shows (64 hex digits; colons, spaces and either case are fine)">
         <RowInput aria-label="Certificate pin" value={pin} spellCheck={false} onChange={(event) => setPin(event.target.value)} />
       </SettingRow>
       <SettingRow id="carlink-pairing" below={<div className="space-y-2.5">
@@ -219,6 +236,7 @@ export function PairForm({ view, onView, onCancel }: {
             <Tick checked={replaceConfirm} onChange={setReplaceConfirm}>Replace the Sentry Mate this Pi trusts</Tick>
           </div>
         )}
+        {filled && pinMissing(url, pin) && <NoPinWarning />}
         {error && <RowError>{error}</RowError>}
         <div className="flex flex-wrap gap-2">
           <RowButton kind="solid" disabled={!ready} onClick={() => { void save() }}>{saving ? "Saving..." : "Save"}</RowButton>
@@ -237,6 +255,9 @@ function LinkForm({ view, onView, onCancel }: { view: View; onView: (view: View)
   const [pin, setPin] = useState(view.link?.spki_pin ?? "")
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // An unchanged link that works without a pin gets no warning.
+  const warnPin = pinMissing(url, pin)
+    && (savedPinMissing(view) || !!view.link?.spki_pin || url.trim() !== view.link?.broker_url)
 
   async function save() {
     const body: Record<string, string> = {}
@@ -274,6 +295,7 @@ function LinkForm({ view, onView, onCancel }: { view: View; onView: (view: View)
           <RowInput aria-label="New certificate pin" className="mt-1" value={pin} spellCheck={false} onChange={(event) => setPin(event.target.value)} />
         </label>
       </div>
+      {warnPin && <NoPinWarning />}
       {error && <RowError>{error}</RowError>}
       <div className="flex flex-wrap gap-2">
         <RowButton kind="solid" disabled={saving} onClick={() => { void save() }}>{saving ? "Saving..." : "Save"}</RowButton>
@@ -357,6 +379,7 @@ export function PairingCard({ view, now, onView }: { view: View; now: number; on
   }
 
   const c = view.connection
+  const noPin = savedPinMissing(view)
   const dropReasons = Object.entries(view.drops.reasons).map(([reason, count]) => `${reason} ${count}`).join(", ")
 
   return (
@@ -383,7 +406,10 @@ export function PairingCard({ view, now, onView }: { view: View; now: number; on
         <RowButton onClick={() => { void copy() }}>{copied ? "Copied" : "Copy"}</RowButton>
       </SettingRow>
       <SettingRow id="carlink-connection" label="Connection" hint={connectionLine(view)}
-        below={!view.clock_synced && <ClockNotSynced />}>
+        below={(!view.clock_synced || noPin) && <div className="space-y-2">
+          {!view.clock_synced && <ClockNotSynced />}
+          {noPin && mode === "show" && <NoPinWarning />}
+        </div>}>
         <span className="text-xs text-slate-400">{c.state === "connected" ? "Connected" : c.state === "error" ? "Not connected" : c.state === "connecting" ? "Connecting" : "Off"}</span>
       </SettingRow>
       <SettingRow id="carlink-connection" label="Sentry Mate last checked this Pi" hint={view.clock_synced ? "Clock synced" : "Clock not synced"}>
