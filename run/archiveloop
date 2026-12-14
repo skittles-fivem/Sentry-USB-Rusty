@@ -7925,7 +7925,14 @@ function camdiskworkers {
     # `|| true` is load-bearing: the script runs under -e, and wait -n
     # returns the dead worker's nonzero status — without the guard the
     # supervisor itself dies before it can log, reap, or restart.
-    wait -n || true
+    # The loop too: after a restart, bash 5.2's `wait -n` still returns for
+    # the workers killed below (`wait` does not clear them), and taking that
+    # for a new crash killed and restarted healthy workers every 10 s.
+    while kill -0 "$snap_pid" 2>/dev/null && kill -0 "$cfi_pid" 2>/dev/null &&
+          kill -0 "$fsm_pid" 2>/dev/null && kill -0 "$gsw_pid" 2>/dev/null
+    do
+      wait -n || true
+    done
     log "cam-disk worker exited unexpectedly; restarting snapshot/space/watchdog workers"
     kill "$snap_pid" "$cfi_pid" "$fsm_pid" "$gsw_pid" 2>/dev/null || true
     wait 2>/dev/null || true
