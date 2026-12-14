@@ -8,6 +8,7 @@ import { serviceAdvice, timeWarning, useTimeSync } from "@/lib/timeSync"
 import {
   ago, carFromUser, carlink, copyText, groupFingerprint, parsePreview, parseView, piTime, vinOffText, type KeyPreview, type View,
 } from "./api"
+import type { Change } from "./useChanges"
 
 const MONO = "font-mono text-[11.5px] tracking-tight text-slate-200 break-all"
 
@@ -69,7 +70,7 @@ export function ClockNotSynced() {
  * the pairing, the switches, the car codes and the command records; the log
  * and the Pi key stay (moved aside if they cannot be read).
  */
-export function ResetCard({ error, onView }: { error: string | null; onView: (view: View) => void }) {
+export function ResetCard({ error, onChange }: { error: string | null; onChange: Change }) {
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<string | null>(null)
   const { confirm, dialog } = useAppDialog()
@@ -85,7 +86,7 @@ export function ResetCard({ error, onView }: { error: string | null; onView: (vi
     setBusy(true)
     setFailed(null)
     try {
-      onView(await carlink("POST", "/reset", parseView, { confirm: true }))
+      await onChange(() => carlink("POST", "/reset", parseView, { confirm: true }))
     } catch (err) {
       setFailed(err instanceof Error ? err.message : String(err))
     } finally {
@@ -122,9 +123,10 @@ function NeedsVin() {
  * needs a second tick. SPEC-Q56: the spec defines no combined pairing text,
  * so each value has its own field.
  */
-export function PairForm({ view, onView, onCancel }: {
+export function PairForm({ view, onChange, onPaired, onCancel }: {
   view: View
-  onView: (view: View) => void
+  onChange: Change
+  onPaired?: () => void
   onCancel?: () => void
 }) {
   const replacing = view.paired
@@ -190,9 +192,9 @@ export function PairForm({ view, onView, onCancel }: {
         body.replace_fingerprint = replaceFor
         body.replace_confirm = replaceConfirm
       }
-      const next = await carlink("POST", "/pair", parseView, body)
+      await onChange(() => carlink("POST", "/pair", parseView, body))
       setPass("")
-      onView(next)
+      onPaired?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -259,7 +261,7 @@ export function PairForm({ view, onView, onCancel }: {
 }
 
 /** B.3: a new broker password (and the URL, user or pin) typed on the Pi. */
-function LinkForm({ view, onView, onCancel }: { view: View; onView: (view: View) => void; onCancel: () => void }) {
+function LinkForm({ view, onChange, onCancel }: { view: View; onChange: Change; onCancel: () => void }) {
   const [url, setUrl] = useState(view.link?.broker_url ?? "")
   const [user, setUser] = useState(view.link?.user ?? "")
   const [pass, setPass] = useState("")
@@ -280,7 +282,7 @@ function LinkForm({ view, onView, onCancel }: { view: View; onView: (view: View)
     setSaving(true)
     setError(null)
     try {
-      onView(await carlink("PUT", "/link", parseView, body))
+      await onChange(() => carlink("PUT", "/link", parseView, body))
       onCancel()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -332,7 +334,7 @@ function connectionLine(view: View): string {
 }
 
 /** The pairing: the form while unpaired, else what was paired and its actions. */
-export function PairingCard({ view, now, onView }: { view: View; now: number; onView: (view: View) => void }) {
+export function PairingCard({ view, now, onChange }: { view: View; now: number; onChange: Change }) {
   const [mode, setMode] = useState<"show" | "link" | "repair">("show")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -343,7 +345,7 @@ export function PairingCard({ view, now, onView }: { view: View; now: number; on
   if (!paired) {
     return (
       <SettingsGroup title="Pairing">
-        <PairForm view={view} onView={onView} />
+        <PairForm view={view} onChange={onChange} />
       </SettingsGroup>
     )
   }
@@ -352,7 +354,7 @@ export function PairingCard({ view, now, onView }: { view: View; now: number; on
     setBusy(true)
     setError(null)
     try {
-      onView(await carlink(method, path, parseView, { confirm: true }))
+      await onChange(() => carlink(method, path, parseView, { confirm: true }))
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -428,8 +430,8 @@ export function PairingCard({ view, now, onView }: { view: View; now: number; on
       </SettingRow>
       <SettingRow id="carlink-connection" label="Messages"
         hint={`${c.outbox} waiting to send${c.outbox_dropped ? `, ${c.outbox_dropped} dropped from the queue` : ""} · ${view.drops.count} ignored${dropReasons ? ` (${dropReasons})` : ""}`} />
-      {mode === "link" && <LinkForm view={view} onView={onView} onCancel={() => setMode("show")} />}
-      {mode === "repair" && <PairForm view={view} onView={(next) => { setMode("show"); onView(next) }} onCancel={() => setMode("show")} />}
+      {mode === "link" && <LinkForm view={view} onChange={onChange} onCancel={() => setMode("show")} />}
+      {mode === "repair" && <PairForm view={view} onChange={onChange} onPaired={() => setMode("show")} onCancel={() => setMode("show")} />}
       {mode === "show" && (
         <SettingRow id="carlink-pairing" below={<div className="space-y-2">
           {error && <RowError>{error}</RowError>}

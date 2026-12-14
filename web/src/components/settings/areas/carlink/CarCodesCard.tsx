@@ -5,9 +5,10 @@ import { Modal } from "@/components/ui/Modal"
 import { useAppDialog } from "@/components/ui/useAppDialog"
 import { carlink, parseEnrol, parseView, piTime, svgDataUrl, type EnrolStart, type View } from "./api"
 import { TRUST_POINTS } from "./trustText"
+import type { Change } from "./useChanges"
 
 /** B.5 Add person: the QR and the secret, shown once, and the code that finishes it. */
-function EnrolDialog({ start, onClose, onView }: { start: EnrolStart; onClose: () => void; onView: (view: View) => void }) {
+function EnrolDialog({ start, onClose, onChange }: { start: EnrolStart; onClose: () => void; onChange: Change }) {
   const [code, setCode] = useState("")
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -18,7 +19,7 @@ function EnrolDialog({ start, onClose, onView }: { start: EnrolStart; onClose: (
     setSaving(true)
     setError(null)
     try {
-      onView(await carlink("POST", "/car-codes/finish", parseView, { token: start.token, code }))
+      await onChange(() => carlink("POST", "/car-codes/finish", parseView, { token: start.token, code }))
       onClose()
     } catch (err) {
       // B.5: a code is never tried twice; the next one comes within 30 s.
@@ -56,7 +57,7 @@ function EnrolDialog({ start, onClose, onView }: { start: EnrolStart; onClose: (
 }
 
 /** The Pi-held second factor (B.5): the switch, the people and Add person. Works paired or not. */
-export function CarCodesCard({ view, now, onView }: { view: View; now: number; onView: (view: View) => void }) {
+export function CarCodesCard({ view, now, onChange }: { view: View; now: number; onChange: Change }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // Dropped (and so forgotten) when the dialog closes.
@@ -65,11 +66,11 @@ export function CarCodesCard({ view, now, onView }: { view: View; now: number; o
   const cc = view.car_codes
   const none = cc.slots.length === 0
 
-  async function run(action: () => Promise<View>) {
+  async function run(...change: Parameters<Change>) {
     setBusy(true)
     setError(null)
     try {
-      onView(await action())
+      await onChange(...change)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -105,12 +106,15 @@ export function CarCodesCard({ view, now, onView }: { view: View; now: number; o
   return (
     <SettingsGroup title="Car codes">
       {dialog}
-      {enrol && <EnrolDialog start={enrol} onView={onView} onClose={() => setEnrol(null)} />}
+      {enrol && <EnrolDialog start={enrol} onChange={onChange} onClose={() => setEnrol(null)} />}
       <SettingRow id="carlink-car-code-required" label="Require a car code for risky commands"
         hint={none ? "Add a person first" : "Only this switch protects against a hacked Sentry Mate."}
         below={!cc.required && <Callout tone="amber">{carCodeOff.label} {carCodeOff.text}</Callout>}>
         <RowSwitch label="Require a car code for risky commands" checked={cc.required} disabled={busy || (none && !cc.required)}
-          onChange={(next) => { void run(() => carlink("PUT", "/car-codes/required", parseView, { on: next })) }} />
+          onChange={(next) => {
+            void run(() => carlink("PUT", "/car-codes/required", parseView, { on: next }),
+              (now) => ({ ...now, car_codes: { ...now.car_codes, required: next } }))
+          }} />
       </SettingRow>
       {cc.slots.map((slot) => {
         const last = cc.required && cc.slots.length === 1

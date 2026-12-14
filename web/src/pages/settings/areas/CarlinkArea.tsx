@@ -6,6 +6,7 @@ import { PairingCard, ResetCard } from "@/components/settings/areas/carlink/Pair
 import { PiLogCard } from "@/components/settings/areas/carlink/PiLogCard"
 import { TrustStatement } from "@/components/settings/areas/carlink/TrustStatement"
 import { CarlinkError, carlink, parseView, type View } from "@/components/settings/areas/carlink/api"
+import { useChanges } from "@/components/settings/areas/carlink/useChanges"
 import { Callout, SettingRow, SettingsBlock, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { settingsHref } from "@/lib/settings/areas"
 
@@ -20,7 +21,7 @@ type Blocked = { kind: "login" } | { kind: "error"; message: string }
  * Nothing here is reachable from Sentry Mate.
  */
 export default function CarlinkArea() {
-  const [view, setView] = useState<View | null>(null)
+  const [saved, setView] = useState<View | null>(null)
   const [blocked, setBlocked] = useState<Blocked | null>(null)
   const [now, setNow] = useState(() => Date.now())
 
@@ -29,14 +30,17 @@ export default function CarlinkArea() {
     setBlocked(null)
     setNow(Date.now())
   }, [])
+  const { change, startRead, withWaiting } = useChanges(show)
+  const view = saved && withWaiting(saved)
 
   useEffect(() => {
     let current = true
     const load = () => {
+      const isOld = startRead()
       carlink("GET", "", parseView)
-        .then((next) => { if (current) show(next) })
+        .then((next) => { if (current && !isOld()) show(next) })
         .catch((err: unknown) => {
-          if (!current) return
+          if (!current || isOld()) return
           if (err instanceof CarlinkError && err.code === "login_required") setBlocked({ kind: "login" })
           else setBlocked({ kind: "error", message: err instanceof Error ? err.message : String(err) })
         })
@@ -47,7 +51,7 @@ export default function CarlinkArea() {
       current = false
       clearInterval(timer)
     }
-  }, [show])
+  }, [show, startRead])
 
   if (blocked?.kind === "login") {
     return (
@@ -87,12 +91,12 @@ export default function CarlinkArea() {
         </SettingsGroup>
       )}
       {view.state === "failed" ? (
-        <ResetCard error={view.error} onView={show} />
+        <ResetCard error={view.error} onChange={change} />
       ) : (
         <>
-          <PairingCard view={view} now={now} onView={show} />
-          {view.paired && <ControlCard view={view} onView={show} />}
-          <CarCodesCard view={view} now={now} onView={show} />
+          <PairingCard view={view} now={now} onChange={change} />
+          {view.paired && <ControlCard view={view} onChange={change} />}
+          <CarCodesCard view={view} now={now} onChange={change} />
         </>
       )}
       <PiLogCard headN={view.log.head_n} />

@@ -19,23 +19,23 @@ const ROWS: { name: LimitName; id: string; label: string; hint: string }[] = [
 ]
 
 /** The owner's limits on Sentry Mate's commands (I.4): none until one is set here. */
-export function LimitRows({ limits, busy, error, onSave }: {
-  limits: Limits; busy: boolean; error: string | null; onSave: (change: Partial<Limits>) => void
+export function LimitRows({ limits, error, onSave }: {
+  limits: Limits; error: string | null; onSave: (change: Partial<Limits>) => void
 }) {
   return (
     <SettingsGroup title="Limits">
       {ROWS.map((row) => (
-        <LimitRow key={row.name} {...row} value={limits[row.name]} busy={busy} onSave={(value) => onSave({ [row.name]: value })} />
+        <LimitRow key={row.name} {...row} value={limits[row.name]} onSave={(value) => onSave({ [row.name]: value })} />
       ))}
       <SettingRow id="carlink-opening" label="About the limits"
-        hint="Lock, the stop commands, cancel and Sentry Mate's own connection checks always go through and are not counted."
+        hint="Lock, stopping the trunk, the bed cover or the warm-up test, cancel and Sentry Mate's own connection checks always go through and are not counted."
         below={error && <RowError>{error}</RowError>} />
     </SettingsGroup>
   )
 }
 
-function LimitRow({ name, id, label, hint, value, busy, onSave }: {
-  name: LimitName; id: string; label: string; hint: string; value: number | null; busy: boolean
+function LimitRow({ name, id, label, hint, value, onSave }: {
+  name: LimitName; id: string; label: string; hint: string; value: number | null
   onSave: (value: number | null) => void
 }) {
   // The text being typed; null shows the saved value. "Limit" opens an empty
@@ -56,7 +56,7 @@ function LimitRow({ name, id, label, hint, value, busy, onSave }: {
       below={open && number === null && <span className="t-xs text-[11.5px]">Type a number from {min} to {max}.</span>}>
       {/* A press keeps the focus in the box, so "No limit" does not first save the number typed there. */}
       <div onMouseDown={(e) => e.preventDefault()}>
-        <RowSegmented label={label} value={open ? "limit" : "none"} disabled={busy}
+        <RowSegmented label={label} value={open ? "limit" : "none"}
           options={[{ value: "none", label: "No limit" }, { value: "limit", label: "Limit" }]}
           onChange={(next) => {
             if (next === "limit") {
@@ -69,7 +69,7 @@ function LimitRow({ name, id, label, hint, value, busy, onSave }: {
       </div>
       {open && (
         <RowInput small aria-label={`${label}, limit`} inputMode="numeric" autoFocus={value === null} value={text}
-          bad={text !== "" && number === null} disabled={busy} onChange={(e) => setDraft(e.target.value.trim())}
+          bad={text !== "" && number === null} onChange={(e) => setDraft(e.target.value.trim())}
           onKeyDown={(e) => { if (e.key === "Enter") commit() }} onBlur={commit} />
       )}
     </SettingRow>
