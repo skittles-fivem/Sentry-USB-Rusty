@@ -81,6 +81,42 @@ const REFUSED_RETRY_SECS: u64 = 10 * 60;
 /// A failed command shows as the "error" state for this long.
 const ERROR_SHOWN_SECS: u64 = 15 * 60;
 
+/// Heating read from the file at a start of the service is not given up before
+/// this long after that start, however old its times look (the clock may have
+/// jumped since): its off is tried for that long first.
+const LOADED_TRY_SECS: u64 = 30 * 60;
+/// How many offs heating read from the file gets in all, over every restart. A
+/// try a minute for 3 h: more than one start of the service can need.
+pub(crate) const LOADED_OFFS_MAX: u32 = 180;
+
+/// Heating on record that a start of the service read from the file, here and
+/// in `battery_heat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Loaded {
+    /// When it was read (monotonic).
+    pub at: u64,
+    /// The offs tried since the first restart. Saved before each one goes out,
+    /// so restarts (or a clock that starts over at each of them) never keep the
+    /// offs going for ever.
+    pub offs: u32,
+}
+
+impl Loaded {
+    /// Not given up yet, whatever its age.
+    pub(crate) fn waits(self, now: u64) -> bool {
+        !self.worn_out() && now < self.at + LOADED_TRY_SECS
+    }
+
+    /// It had every off it gets.
+    pub(crate) fn worn_out(self) -> bool {
+        self.offs >= LOADED_OFFS_MAX
+    }
+}
+
+/// How long a state file that was written counts as writable without another
+/// try ([`savable`]).
+const SAVE_TRUSTED_SECS: u64 = 5 * 60;
+
 /// Where the heating state survives a restart, so climate the old process
 /// turned on still gets turned off at the high mark or the cap.
 const STATE_PATH: &str = "/mutable/sentryusb-winter-precondition.json";
@@ -1178,6 +1214,11 @@ pub(crate) struct Control {
     last_run: Option<(u64, u64)>,
     /// No command before this, after one failed.
     hold_until: Option<u64>,
+    /// No start before this: the last one was not sent because the Pi could not
+    /// save its state. Kept apart from `hold_until`, so it delays no stop.
+    unsaved_until: Option<u64>,
+    /// What is on record was read from the file ([`Loaded`]).
+    loaded: Option<Loaded>,
     /// No safety stop before this, after one failed. Safety stops ignore
     /// `hold_until`, so a failure of some other command never delays them.
     safety_hold_until: Option<u64>,
@@ -1250,9 +1291,21 @@ impl Control {
     /// Whether a Climate or Max stop gives up if it can't read the gear either
     /// (E.2, `park::heat_stop`): past the cap, and not at the first trouble.
     /// Each try is a new connection, so a short Bluetooth failure at the cap
-    /// never leaves the heating on.
+    /// never leaves the heating on. Heating read from the file is tried for
+    /// longer ([`Loaded`]).
     fn last_try(&self, m: Method, now: u64) -> bool {
-        self.past_cap(m, now) && self.unread_since(m, now).is_some_and(|t| now.saturating_sub(t) >= GIVE_UP_AFTER_SECS)
+        self.worn_out()
+            || (self.past_cap(m, now)
+                && !self.loaded_waits(now)
+                && self.unread_since(m, now).is_some_and(|t| now.saturating_sub(t) >= GIVE_UP_AFTER_SECS))
+    }
+
+    fn loaded_waits(&self, now: u64) -> bool {
+        self.loaded.is_some_and(|l| l.waits(now))
+    }
+
+    fn worn_out(&self) -> bool {
+        self.loaded.is_some_and(Loaded::worn_out)
     }
 
     /// Whether heating with `m` (on record, or a start with no usable answer) is
@@ -1418,6 +1471,7 @@ pub(crate) fn decide(i: &Inputs, c: &Control) -> (State, Option<Action>) {
         None | Some(Action::MarkDone(_)) => false,
         // Only a failed safety stop delays the next one.
         Some(a) if a.is_safety_stop() => c.safety_hold_until.is_some_and(|t| i.now < t),
+        Some(Action::Start(_)) if c.unsaved_until.is_some_and(|t| i.now < t) => true,
         Some(_) => c.hold_until.is_some_and(|t| i.now < t),
     };
     let refused = match (action, c.start_refused) {
@@ -1469,7 +1523,9 @@ fn decide_maybe(i: &Inputs, c: &Control, state: State, wanted: Option<Action>, n
         } else if k.test.is_some() {
             StopWhy::TestEnd
         } else {
-            let retried = wanted == Some(Action::Start(method)) && !i.starts_blocked;
+            // Nor is it resolved by a start the Pi can't save.
+            let unsaved = c.unsaved_until.is_some_and(|t| i.now < t);
+            let retried = wanted == Some(Action::Start(method)) && !i.starts_blocked && !unsaved;
             let no_data = state == State::NoData && !i.starts_blocked && i.method == method && i.now.saturating_sub(k.tried) < MAYBE_NO_DATA_SECS;
             if c.heating.is_none() && (retried || no_data) {
                 continue;
@@ -1799,7 +1855,7 @@ fn decide_unheld(i: &Inputs, c: &Control) -> (State, Option<Action>) {
 /// the car refused (it already ended heating, or can't) counts as done: the
 /// heating is no longer ours, and asking again would only wake the car. Not so
 /// for "may be heating" ([`Maybe`]): it stays, and the runner asks again after
-/// REFUSED_RETRY_SECS, until the 2 h cap. A start with no usable answer is a
+/// REFUSED_RETRY_SECS, until the 2 h cap (and [`Loaded`]). A start with no usable answer is a
 /// failure here; its "may be heating" was set before it went out
 /// ([`start_wanted`]) and stays. A refused off past the cap that ends the mark
 /// brings the cap's rest whatever its reason.
@@ -1811,8 +1867,10 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
     let mut capped = matches!(action, Action::Stop { why, .. } if why.is_capped());
     if let (Outcome::Refused, Action::Stop { method, why }) = (outcome, action) {
         let confirmed = c.heating.is_some_and(|h| h.method == method);
+        let (worn_out, loaded_waits) = (c.worn_out(), c.loaded_waits(now));
         if let Some(k) = c.maybe_mut(method).as_mut().filter(|_| !confirmed) {
-            let last = why != StopWhy::Requested && now.saturating_sub(k.since) >= MAX_HEAT_SECS;
+            let old = now.saturating_sub(k.since) >= MAX_HEAT_SECS;
+            let last = why != StopWhy::Requested && (worn_out || (old && !loaded_waits));
             if !last {
                 k.off_after = Some(now + REFUSED_RETRY_SECS);
                 c.hold_until = None;
@@ -1886,6 +1944,9 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
     // A test run is the heating on record: it ends with it.
     if c.heating.is_none() {
         c.test = None;
+    }
+    if !c.on_record() {
+        c.loaded = None;
     }
 }
 
@@ -2308,6 +2369,9 @@ struct SavedControl {
     /// Starts with no usable answer ([`Maybe`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     maybe: Vec<SavedMaybe>,
+    /// The offs tried after a restart ([`Loaded::offs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loaded_offs: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2350,6 +2414,7 @@ fn save_control(c: &Control, now_mono: u64, now_unix: i64) -> SavedControl {
                 SavedMaybe { method: m.as_str().to_string(), since: unix(k.since), test: k.test.is_some(), test_from, test_id: test_id.flatten() }
             })
             .collect(),
+        loaded_offs: c.loaded.map(|l| l.offs).filter(|n| *n > 0),
     }
 }
 
@@ -2388,8 +2453,10 @@ fn restore_control(s: &SavedControl, now_mono: u64, now_unix: i64) -> Control {
             maybe[m as usize] = Some(Maybe { since: past(k.since), tried: now_mono, test, off_after: None });
         }
     }
+    let on_record = heating.is_some() || maybe.iter().any(Option::is_some);
     Control {
         heating,
+        loaded: on_record.then(|| Loaded { at: now_mono, offs: s.loaded_offs.unwrap_or(0) }),
         cooldown_until,
         last_run,
         once_done: s.once_done,
@@ -2456,9 +2523,52 @@ fn write_file(saved: &SavedControl) -> bool {
     result.is_ok()
 }
 
+/// When each state file was last written, as long as that worked (monotonic).
+static WRITTEN_AT: Mutex<std::collections::BTreeMap<&'static str, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
 /// Write a state file (this one or battery heat's) atomically, with fsync.
+pub(crate) fn write_state(path: &'static str, bytes: &[u8]) -> std::io::Result<()> {
+    let mut at = lock(&WRITTEN_AT);
+    let result = write_state_file(path, bytes);
+    if result.is_ok() {
+        at.insert(path, mono_now());
+    } else {
+        at.remove(path);
+    }
+    result
+}
+
+/// Whether the state file `path` can be written, asked before a heating start
+/// touches the car. `write` writes what the file should hold now. Not at every
+/// start while all is well: a write that worked lately is enough. After one that
+/// failed every start tries again, so starts come back with the storage.
+pub(crate) fn savable(path: &'static str, write: impl FnOnce() -> bool) -> bool {
+    let written = lock(&WRITTEN_AT).get(path).copied();
+    written.is_some_and(|t| mono_now().saturating_sub(t) < SAVE_TRUSTED_SECS) || write()
+}
+
+/// [`savable`] for the warm-up's own file.
+pub(crate) fn can_save() -> bool {
+    savable(STATE_PATH, || {
+        let saved = to_save(&lock(runtime()).control, mono_now());
+        write_saved(saved)
+    })
+}
+
+/// An off of the runner goes out next: for heating read from the file it is
+/// counted on disk first ([`Loaded::offs`]). The off goes out in any case.
+fn count_off() {
+    let saved = {
+        let mut rt = lock(runtime());
+        let Some(l) = rt.control.loaded.as_mut().filter(|l| !l.worn_out()) else { return };
+        l.offs += 1;
+        to_save(&rt.control, mono_now())
+    };
+    write_saved(saved);
+}
+
 #[cfg(not(test))]
-pub(crate) fn write_state(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+fn write_state_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     let path = std::path::Path::new(path);
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return Err(std::io::Error::other("bad state path"));
@@ -2473,12 +2583,20 @@ static TEST_DISK_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// with [`test_runtime`]'s guard, which starts with a working disk.
 #[cfg(test)]
 pub(crate) fn test_disk_full(full: bool) {
+    let mut at = lock(&WRITTEN_AT);
     TEST_DISK_FULL.store(full, std::sync::atomic::Ordering::SeqCst);
+    at.clear();
+}
+
+/// The disk fills up just after a save that worked.
+#[cfg(test)]
+pub(crate) fn test_disk_fills_up() {
+    TEST_DISK_FULL.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The tests write no file.
 #[cfg(test)]
-pub(crate) fn write_state(_: &str, _: &[u8]) -> std::io::Result<()> {
+fn write_state_file(_: &str, _: &[u8]) -> std::io::Result<()> {
     if TEST_DISK_FULL.load(std::sync::atomic::Ordering::SeqCst) { Err(std::io::Error::other("no space left on device")) } else { Ok(()) }
 }
 
@@ -2644,7 +2762,7 @@ async fn send_start(
     before_send: &(dyn Fn() -> Ready + Send + Sync),
 ) -> Sent {
     use crate::carlink::heat::{self, StartOutcome};
-    match heat::start(m.how(), key, kind, before_send).await {
+    match heat::start(m.how(), key, kind, &can_save, before_send).await {
         StartOutcome::Sent(o, msg) => answered(o, msg, m.ask(true)),
         StartOutcome::NotWanted => Sent::NotWanted,
         StartOutcome::Asleep => Sent::Asleep,
@@ -3264,7 +3382,10 @@ async fn tick(shared: &Shared) {
             let kind = if resend { StartKind::Resend } else { StartKind::First };
             send_start(m, HeatKey::Window(occurrence.unwrap_or(0)), kind, &|| start_wanted(seq, m)).await
         }
-        Action::Stop { method, why } => send_stop(method, &|| why.is_safety() || still_wanted(&lock(runtime()), seq)).await,
+        Action::Stop { method, why } => {
+            count_off();
+            send_stop(method, &|| why.is_safety() || still_wanted(&lock(runtime()), seq)).await
+        }
         Action::MarkDone(_) => return,
     };
     // Neither accepted nor without a usable answer: the start certainly did
@@ -3292,6 +3413,7 @@ async fn tick(shared: &Shared) {
         tracing::warn!("[winter-precondition] {} refused by its own reads while heating: sending {}", action.verb(), stop.verb());
         action = stop;
         state = stop_state;
+        count_off();
         result = send_stop(method, &|| true).await;
     }
     let now = mono_now();
@@ -3369,6 +3491,10 @@ async fn tick(shared: &Shared) {
         // for a while, whatever came of the stop. The readings decided on may
         // still be the old ones, so the next pass would only be refused again.
         rt.control.hold_until = Some(now + RETRY_SECS);
+    }
+    if matches!((action, &result), (Action::Start(_), Err((_, e))) if e.ends_with(crate::carlink::heat::NOT_SAVED)) {
+        // Only the Pi's storage is in the way: the next start waits, no stop.
+        rt.control.unsaved_until = rt.control.hold_until.take();
     }
     note_once_clock(&mut rt.control, once_before, synced);
     publish_manual_hold(&rt.control);
@@ -5394,6 +5520,8 @@ mod tests {
             cooldown_until: Some(3000),
             last_run: Some((100, 200)),
             hold_until: Some(1800),
+            unsaved_until: Some(1800),
+            loaded: Some(Loaded { at: 900, offs: 7 }),
             safety_hold_until: Some(1800),
             start_refused: Some((Method::Manual, 1900)),
             once_done: Some(OCC),
@@ -5417,7 +5545,8 @@ mod tests {
         assert_eq!(r.heating, Some(Heating { method: Method::Max, since: 1000 + shift, last_sent: 1600 + shift }));
         assert_eq!(r.cooldown_until, Some(3000 + shift));
         assert_eq!(r.last_run, Some((100 + shift, 200 + shift)));
-        assert_eq!((r.hold_until, r.safety_hold_until, r.start_refused), (None, None, None));
+        assert_eq!((r.hold_until, r.unsaved_until, r.safety_hold_until, r.start_refused), (None, None, None, None));
+        assert_eq!(r.loaded, Some(Loaded { at: 1_000_000, offs: 7 }));
         assert_eq!(r.once_done, Some(OCC));
         // P4.10: a test run keeps its start (so its 30-min end) and its
         // `ending` (a cancel before the restart still stops it, and Q119
@@ -6859,7 +6988,7 @@ mod tests {
             } else {
                 tick(&sh).await;
                 let c = control();
-                assert!(c.hold_until.is_some(), "{what}: not again at once");
+                assert!(c.unsaved_until.is_some() && c.hold_until.is_none(), "{what}: not again at once, and no stop waits");
                 let rt = lock(runtime());
                 let settings = lock(&sh.settings).clone();
                 assert_eq!(status_body(&settings, &rt, mono_now(), local_now())["lastError"], json!(WHY));
@@ -6867,7 +6996,7 @@ mod tests {
                     assert_eq!(wire_state(&settings, &rt, mono_now(), local_now()), (State::Error, Some(WHY.into())));
                 }
             }
-            assert!(sent_cmds(t).is_empty() && t.car.ops().contains(&"drive"), "{what}: {:?}", t.car.ops());
+            assert!(t.car.events().is_empty(), "{what}: the car is left alone: {:?}", t.car.ops());
             assert_eq!((control().heating, control().maybe), (before.heating, [None; 3]), "{what}");
             // The page's Stop and the runner's.
             if what == "page" {
@@ -6880,6 +7009,40 @@ mod tests {
             }
             assert_eq!(sent_cmds(t), [command(How::Climate, false)], "{what}");
             assert!(!control().on_record(), "{what}");
+        }
+    }
+
+    /// The storage fails between that look and the frame: nothing goes out
+    /// either. The next tries leave the car alone; with the storage back the
+    /// automatic start comes by itself at the next one.
+    #[tokio::test(start_paused = true)]
+    async fn a_disk_that_fills_up_during_the_reads_holds_the_frame_back() {
+        for what in ["automatic", "re-send"] {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            let since = mono_now() - RESEND_SECS;
+            if what == "re-send" {
+                lock(runtime()).control = heating(Method::Climate, since, since);
+            }
+            *t.car.0.read_ms.lock().unwrap() = 1000;
+            let full = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                test_disk_fills_up();
+            };
+            tokio::join!(tick(&sh), full);
+            assert!(sent_cmds(t).is_empty() && t.car.ops().contains(&"drive"), "{what}: {:?}", t.car.ops());
+            assert_eq!(control().maybe, [None; 3], "{what}");
+            let contact = t.car.ops().len();
+            for _ in 0..3 {
+                lock(runtime()).control.unsaved_until = None;
+                tick(&sh).await;
+            }
+            assert_eq!(t.car.ops().len(), contact, "{what}");
+            test_disk_full(false);
+            assert!(control().unsaved_until.is_some_and(|u| u <= mono_now() + RETRY_SECS), "{what}");
+            lock(runtime()).control.unsaved_until = None;
+            tick(&sh).await;
+            assert_eq!(sent_cmds(t), [command(How::Climate, true)], "{what}");
         }
     }
 
@@ -6899,7 +7062,103 @@ mod tests {
         let mut rt = lock(runtime());
         let saved = save_control(&rt.control, mono_now(), unix_now());
         rt.control = restore_control(&saved, mono_now(), unix_now());
-        rt.control.hold_until = None;
+    }
+
+    /// The last restart is [`LOADED_TRY_SECS`] ago.
+    fn loaded_long_ago() {
+        let now = mono_now();
+        lock(runtime()).control.loaded.as_mut().unwrap().at = now - LOADED_TRY_SECS;
+    }
+
+    /// The clock jumped 3 h ahead while heating ran for minutes, then the
+    /// service restarted: the stop is tried for 30 min before it is given up
+    /// (the gear can't be read), and a refused off does not end "may be heating"
+    /// at once. Restarts begin those 30 min again, but not for ever.
+    #[tokio::test(start_paused = true)]
+    async fn heating_that_looks_hours_old_after_a_restart_is_not_given_up_at_once() {
+        for on_record in [true, false] {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            lock(runtime()).control = ending_test(on_record, mono_now() - 3 * 3600);
+            t.car.set(|s| s.drive_fail = 10_000);
+            let give_up_tries = |restart_every: usize| {
+                let sh = &sh;
+                async move {
+                    for n in 1..=1000 {
+                        tick(sh).await;
+                        if !control().on_record() {
+                            return n;
+                        }
+                        a_minute_later();
+                        lock(runtime()).control.loaded.as_mut().unwrap().at -= RETRY_SECS;
+                        if n % restart_every == 0 {
+                            restart_service();
+                        }
+                    }
+                    panic!("never given up");
+                }
+            };
+            restart_service();
+            assert_eq!(give_up_tries(usize::MAX).await, 31, "{on_record}: at 0, 1, ... 30 min");
+            assert!(lock(runtime()).last_error.as_deref().is_some_and(|e| e.ends_with("Check the car.")));
+            assert!(sent_cmds(t).is_empty() && control().loaded.is_none());
+            // A restart every 10 min.
+            lock(runtime()).control = ending_test(on_record, mono_now() - 3 * 3600);
+            restart_service();
+            assert_eq!(give_up_tries(10).await, LOADED_OFFS_MAX as usize, "{on_record}");
+        }
+        // The car refuses the off of a start with no answer.
+        let now = 1_000_000;
+        let cap = Action::Stop { method: Method::Climate, why: StopWhy::Cap };
+        let mut c = may_heat(Method::Climate, now - 3 * 3600, None);
+        c.loaded = Some(Loaded { at: now, offs: 1 });
+        for (at, kept) in [(now, true), (now + LOADED_TRY_SECS - 1, true), (now + LOADED_TRY_SECS, false)] {
+            after_action(&mut c, cap, Outcome::Refused, at);
+            assert_eq!(c.on_record(), kept, "{at}");
+        }
+        assert!(c.cooldown_until.is_some() && c.loaded.is_none());
+    }
+
+    /// A start the Pi can't save delays no stop: neither the heating on record
+    /// nor the off for a start with no answer waits for the next try.
+    #[test]
+    fn a_start_that_cannot_be_saved_delays_no_stop() {
+        let now = 1_000_000;
+        let held = |c: Control| Control { unsaved_until: Some(now + RETRY_SECS), ..c };
+        let i = Inputs { min_c: Some(-5.0), ..inputs(now) };
+        assert!(matches!(decide(&i, &Control::default()).1, Some(Action::Start(_))));
+        assert_eq!(decide(&i, &held(Control::default())).1, None);
+        assert!(matches!(decide(&Inputs { now: now + RETRY_SECS, ..i }, &held(Control::default())).1, Some(Action::Start(_))));
+        let running = held(heating(i.method, now - 60, now - 60));
+        assert!(matches!(decide(&Inputs { enabled: false, ..i }, &running).1, Some(Action::Stop { why: StopWhy::Off, .. })));
+        let maybe = may_heat(i.method, now - 60, None);
+        assert!(matches!(decide(&i, &maybe).1, Some(Action::Start(_))), "the next start resolves it");
+        assert!(matches!(decide(&i, &held(maybe)).1, Some(Action::Stop { why: StopWhy::NoAnswer, .. })));
+    }
+
+    /// A save that worked lately is enough; after a failed one every start
+    /// tries again.
+    #[tokio::test]
+    async fn the_storage_is_tested_before_a_start_but_not_every_time() {
+        let _g = test_runtime().await;
+        let tries = std::cell::Cell::new(0);
+        let ask = || {
+            savable("a-file-of-this-test", || {
+                tries.set(tries.get() + 1);
+                write_state("a-file-of-this-test", b"x").is_ok()
+            })
+        };
+        assert!(ask() && ask());
+        assert_eq!(tries.get(), 1);
+        *lock(&WRITTEN_AT).get_mut("a-file-of-this-test").unwrap() -= SAVE_TRUSTED_SECS;
+        assert!(ask());
+        assert_eq!(tries.get(), 2, "long ago");
+        test_disk_fills_up();
+        assert!(write_state("a-file-of-this-test", b"x").is_err());
+        assert!(!ask() && !ask());
+        assert_eq!(tries.get(), 4);
+        test_disk_full(false);
+        assert!(ask());
     }
 
     /// The runner's next try is due: the pause after the last one is over.
@@ -6970,6 +7229,7 @@ mod tests {
             // counted again, with a pause in between.
             lock(runtime()).control = ending_test(on_record, mono_now() - MAX_HEAT_SECS);
             restart_service();
+            loaded_long_ago();
             for _ in 0..2 {
                 tick(&sh).await;
                 assert!(control().on_record() && control().hold_until.is_some(), "{on_record}");

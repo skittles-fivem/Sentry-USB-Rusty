@@ -83,7 +83,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::carlink::heat::{self, HeatKey, StartOutcome, StopOutcome};
-use crate::winter_precondition::{self as winter, LiveCar, LocalTime, Outcome, Plug};
+use crate::winter_precondition::{self as winter, LiveCar, Loaded, LocalTime, Outcome, Plug};
 use sentryusb_carlink::encoding::ItemId;
 use sentryusb_carlink::payload::{How, ItemBody, Origin};
 
@@ -526,6 +526,8 @@ pub(crate) struct Run {
     /// An off did not get through (not saved, so a restart tries once more; a
     /// Stop clears it): only then may the run end at [`GIVE_UP_SECS`].
     off_failed: bool,
+    /// The run was read from the file ([`Loaded`]).
+    loaded: Option<Loaded>,
     /// The owner ended the run: Stop, an edit, turned off or deleted.
     cancel: bool,
     /// No command before this, after one failed.
@@ -553,12 +555,14 @@ pub(crate) struct Last {
 /// since, so the car may still be heating. Kept apart from the run: the
 /// schedule's next run (Run now, or one that is due) begins as usual. The off is
 /// sent again every REFUSED_RETRY_SECS until the car accepts it, a later start
-/// is answered OK, the car is asleep, or `until`.
+/// is answered OK, the car is asleep, or `until`: then it ends as an error.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Left {
     /// GIVE_UP_SECS after the start of the run that left it: it ends with
-    /// nothing sent, unless an off is `owed`.
+    /// nothing sent, unless an off is `owed` or it was `loaded` just now.
     until: u64,
+    /// It (or its run) was read from the file ([`Loaded`]).
+    loaded: Option<Loaded>,
     /// One off goes out before it ends, even after `until`: it was read from
     /// the file (whose time can be wrong, the clock may have jumped), or the
     /// owner asked for a Stop.
@@ -669,8 +673,10 @@ fn waiting_for(s: &Schedule, run: &Run, car: &Car, now: u64) -> Option<&'static 
 pub(crate) fn decide(s: &Schedule, deleted: bool, t: &Track, car: &Car, now: u64, local: LocalTime) -> Option<Step> {
     decide_run(s, deleted, t, car, now, local).or_else(|| {
         let left = t.left?;
-        if now >= left.until && !left.owed {
-            return Some(Step::Forget);
+        if left.over(now) {
+            // Not under another run, whose end would hide the error (or whose
+            // start, once accepted, settles it).
+            return t.run.is_none().then_some(Step::Forget);
         }
         (now >= left.off_after).then_some(Step::Stop(StopWhy::Earlier))
     })
@@ -749,7 +755,9 @@ fn decide_run(s: &Schedule, deleted: bool, t: &Track, car: &Car, now: u64, local
 }
 
 /// How a run ends whose off never got through (see [`GIVE_UP_SECS`]).
-const STOP_FAILED: Step = Step::End { reason: "stop-failed", error: true };
+const STOP_FAILED: Step = Step::End { reason: STOP_FAILED_REASON, error: true };
+/// "The Pi could not confirm that the heating stopped, check the car."
+const STOP_FAILED_REASON: &str = "stop-failed";
 
 /// The rules of a run that has no heating on record yet. `unsaved`: its last
 /// start was not sent because the Pi could not save its state.
@@ -795,13 +803,30 @@ impl Run {
         self.cancel = true;
         self.off_after = None;
         self.off_failed = false;
+        count_again(&mut self.loaded);
     }
 
     /// The heating began (or may have) at `since`, long ago, and an off was
     /// tried in vain. A time from before a clock jump and a restart can look
-    /// that old too, so one off always goes out first.
+    /// that old too, so a run read from the file has its offs first ([`Loaded`]).
     fn given_up(&self, since: u64, now: u64) -> bool {
-        self.off_failed && now >= since + GIVE_UP_SECS
+        self.loaded.is_some_and(Loaded::worn_out)
+            || (self.off_failed && now >= since + GIVE_UP_SECS && !self.loaded.is_some_and(|l| l.waits(now)))
+    }
+}
+
+impl Left {
+    /// The Pi gives up on it: as [`Run::given_up`].
+    fn over(&self, now: u64) -> bool {
+        self.loaded.is_some_and(Loaded::worn_out)
+            || (now >= self.until && !self.owed && !self.loaded.is_some_and(|l| l.waits(now)))
+    }
+}
+
+/// The owner asked for a Stop: its offs are counted from the start.
+fn count_again(loaded: &mut Option<Loaded>) {
+    if let Some(l) = loaded {
+        l.offs = 0;
     }
 }
 
@@ -812,11 +837,23 @@ impl Track {
         if let Some(left) = self.left.as_mut() {
             left.off_after = 0;
             left.owed = true;
+            count_again(&mut left.loaded);
         }
         if let Some(run) = self.run.as_mut() {
             run.end();
         }
         self.run.is_some() || self.left.is_some()
+    }
+
+    /// The off `step` goes out next: counted for what was read from the file
+    /// ([`Loaded::offs`]). Returns whether it was.
+    fn count_off(&mut self, step: Step) -> bool {
+        let loaded = match step {
+            Step::Stop(StopWhy::Earlier) => self.left.as_mut().and_then(|l| l.loaded.as_mut()),
+            Step::Stop(_) => self.run.as_mut().and_then(|r| r.loaded.as_mut()),
+            _ => None,
+        };
+        loaded.map(|l| l.offs = l.offs.saturating_add(1)).is_some()
     }
 }
 
@@ -862,6 +899,8 @@ pub(crate) fn apply(s: &Schedule, t: &mut Track, step: Step, sent: Sent, detail:
         }
         Step::Forget => {
             t.left = None;
+            // Nothing else tells the owner that the car may still be heating.
+            t.last = Some(Last { error: true, reason: STOP_FAILED_REASON, detail: None, at: now_unix });
             false
         }
         Step::Stop(StopWhy::Earlier) => {
@@ -938,7 +977,7 @@ pub(crate) fn apply(s: &Schedule, t: &mut Track, step: Step, sent: Sent, detail:
                 let off_after = now + REFUSED_RETRY_SECS;
                 if run.cancel || now >= run.start_by || matches!(why, StopWhy::Limit | StopWhy::Unanswered(Some(_))) {
                     let since = run.maybe_since.unwrap_or(now);
-                    t.left = Some(Left { until: since + GIVE_UP_SECS, owed: false, off_after });
+                    t.left = Some(Left { until: since + GIVE_UP_SECS, loaded: run.loaded, owed: false, off_after });
                     t.error = None;
                     return end(t, why.reason(s), true, detail);
                 }
@@ -985,6 +1024,9 @@ struct SavedRun {
     maybe_since: Option<i64>,
     #[serde(default)]
     cancel: bool,
+    /// The offs tried after a restart ([`Loaded::offs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loaded_offs: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1004,6 +1046,9 @@ struct SavedEntry {
     /// counted the schedule's own limit and 30 min, has no such word.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     maybe_full: bool,
+    /// The offs tried for it after a restart ([`Loaded::offs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    maybe_offs: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1022,6 +1067,7 @@ pub(crate) struct Entry {
 
 fn to_saved(entries: &[Entry], now: u64, now_unix: i64) -> Saved {
     let unix = |t: u64| now_unix - (now as i64 - t as i64);
+    let offs = |l: Option<Loaded>| l.map(|l| l.offs).filter(|n| *n > 0);
     Saved {
         entries: entries
             .iter()
@@ -1035,9 +1081,11 @@ fn to_saved(entries: &[Entry], now: u64, now_unix: i64) -> Saved {
                     heating_since: r.heating_since.map(unix),
                     maybe_since: r.maybe_since.map(unix),
                     cancel: r.cancel,
+                    loaded_offs: offs(r.loaded),
                 }),
                 maybe_until: e.track.left.map(|l| unix(l.until)),
                 maybe_full: e.track.left.is_some(),
+                maybe_offs: offs(e.track.left.and_then(|l| l.loaded)),
             })
             .collect(),
     }
@@ -1048,6 +1096,7 @@ fn to_saved(entries: &[Entry], now: u64, now_unix: i64) -> Saved {
 fn from_saved(saved: Saved, now: u64, now_unix: i64) -> Vec<Entry> {
     let past = |t: i64| now.saturating_sub(now_unix.saturating_sub(t).max(0) as u64);
     let future = |t: i64| (now as i64 + t.saturating_sub(now_unix)).max(0) as u64;
+    let loaded = |offs: Option<u32>| Some(Loaded { at: now, offs: offs.unwrap_or(0) });
     saved
         .entries
         .into_iter()
@@ -1061,12 +1110,14 @@ fn from_saved(saved: Saved, now: u64, now_unix: i64) -> Vec<Entry> {
                     heating_since: r.heating_since.map(past),
                     maybe_since: r.maybe_since.map(past),
                     cancel: r.cancel,
+                    loaded: loaded(r.loaded_offs),
                     ..Run::default()
                 }),
                 // Never longer than a run could leave it (a clock set back).
                 left: e.maybe_until.map(|t| {
                     let more = if e.maybe_full { 0 } else { SAFETY_CAP_MINUTES - e.schedule.limit_minutes() };
-                    Left { until: future(t + i64::from(more) * 60).min(now + GIVE_UP_SECS), owed: true, off_after: 0 }
+                    let until = future(t + i64::from(more) * 60).min(now + GIVE_UP_SECS);
+                    Left { until, loaded: loaded(e.maybe_offs), owed: true, off_after: 0 }
                 }),
                 ..Track::default()
             },
@@ -1351,6 +1402,8 @@ async fn tick(shared: &Shared) {
                 if !needed {
                     if command.is_some() {
                         tracing::info!("[battery-heat] schedule {id}: {step:?} not sent, manual battery preconditioning is shared");
+                    } else if step == Step::Forget {
+                        tracing::warn!("[battery-heat] schedule {id}: could not confirm that the heating stopped, giving up");
                     } else {
                         tracing::info!("[battery-heat] schedule {id}: {step:?}");
                     }
@@ -1365,7 +1418,12 @@ async fn tick(shared: &Shared) {
                     save(&entries);
                     continue;
                 }
-                (step, e.schedule.clone(), needed)
+                let schedule = e.schedule.clone();
+                // On disk before the off goes out, which goes out in any case.
+                if entries[index].track.count_off(step) {
+                    save(&entries);
+                }
+                (step, schedule, needed)
             };
             debug_assert!(needed);
             let verb = if step == Step::Start { START_VERB } else { STOP_VERB };
@@ -1385,7 +1443,9 @@ async fn tick(shared: &Shared) {
                     ready_to_start(&mut lock(&shared.entries), id, &run, winter::mono_now(), &marked, save)
                 };
                 let key = HeatKey::BatteryHeat { id, occurrence: run.occurrence };
-                let r = heat::start(How::Manual, key, heat::StartKind::First, &before_send).await;
+                // A mark an earlier start left is on disk already.
+                let can_save = || run.maybe_since.is_some() || winter::savable(STORE_PATH, || save(&lock(&shared.entries)));
+                let r = heat::start(How::Manual, key, heat::StartKind::First, &can_save, &before_send).await;
                 // Saved below, with the outcome.
                 if marked.load(Ordering::SeqCst) && !matches!(r, StartOutcome::Sent(Outcome::Ok | Outcome::Unknown, _)) {
                     start_not_run(&mut lock(&shared.entries), id);
@@ -2501,10 +2561,11 @@ mod tests {
         }
     }
 
-    /// The clock jumped forward, then a restart: what looks hours old gets one
-    /// off before it is forgotten.
+    /// The clock jumped forward, then a restart: what looks hours old has its
+    /// off tried every minute for 30 min before it ends, as an error. Restarts
+    /// begin those 30 min again, but not for ever.
     #[test]
-    fn heating_that_looks_hours_old_after_a_restart_gets_one_off_first() {
+    fn heating_that_looks_hours_old_after_a_restart_is_tried_for_half_an_hour() {
         let s = sched();
         let t = at(1, 11, 0);
         let jumped = |track: Track| {
@@ -2512,8 +2573,36 @@ mod tests {
             from_saved(saved, 1_000_000_000, 2_000_000 + 5 * 3600).remove(0).track
         };
         let now = 1_000_000_000;
-        for confirmed in [true, false] {
+        let restart = |track: Track, now: u64| {
+            let saved = to_saved(&[Entry { schedule: sched(), deleted: false, track }], now, 3_000_000);
+            from_saved(serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap(), now, 3_000_000).remove(0).track
+        };
+        // The offs (none gets through) until it is over, a restart every so often.
+        let offs = |mut track: Track, every: u64| {
+            let (mut at, mut offs) = (now, 0);
+            loop {
+                let step = decide(&s, false, &track, &car(), at, t).unwrap();
+                if !matches!(step, Step::Stop(_)) {
+                    apply(&s, &mut track, step, Sent::Nothing, None, at, 7);
+                    assert!(track.run.is_none() && track.left.is_none());
+                    let last = track.last.unwrap();
+                    assert_eq!((last.error, last.reason, last.at), (true, "stop-failed", 7), "the owner is told");
+                    return (offs, at - now);
+                }
+                assert!(track.count_off(step));
+                apply(&s, &mut track, step, Sent::Command(Outcome::Failed), Some("out of range".into()), at, 0);
+                offs += 1;
+                assert!(offs < 1000, "for ever");
+                assert_eq!(decide(&s, false, &track, &car(), at + RETRY_SECS - 1, t).filter(|s| matches!(s, Step::Stop(_))), None);
+                at += RETRY_SECS;
+                if (at - now).is_multiple_of(every) {
+                    track = restart(track, at);
+                }
+            }
+        };
+        for (confirmed, cancel) in [(true, false), (true, true), (false, false), (false, true)] {
             let mut track = heating_track(NOW);
+            track.run.as_mut().unwrap().cancel = cancel;
             if !confirmed {
                 let run = track.run.as_mut().unwrap();
                 run.maybe_since = run.heating_since.take();
@@ -2524,23 +2613,45 @@ mod tests {
             let mut done = track.clone();
             assert!(apply(&s, &mut done, step, Sent::Command(Outcome::Ok), None, now, 0));
             assert!(!done.last.unwrap().error);
-            let mut failed = track;
-            assert!(!apply(&s, &mut failed, step, Sent::Command(Outcome::Failed), Some("out of range".into()), now, 0));
-            assert_eq!(decide(&s, false, &failed, &car(), now + RETRY_SECS, t), Some(STOP_FAILED));
+            assert_eq!(offs(track.clone(), u64::MAX), (30, 30 * 60), "{confirmed} {cancel}");
+            assert_eq!(offs(track.clone(), 10 * 60).0, winter::LOADED_OFFS_MAX, "{confirmed} {cancel}");
+            // A Stop of the owner then counts from the start.
+            let mut worn = track;
+            worn.run.as_mut().unwrap().loaded.as_mut().unwrap().offs = winter::LOADED_OFFS_MAX;
+            assert_eq!(decide(&s, false, &worn, &car(), now, t), Some(STOP_FAILED));
+            worn.end();
+            assert!(matches!(decide(&s, false, &worn, &car(), now, t), Some(Step::Stop(_))));
+            // Refused: what a start with no answer leaves keeps those 30 min.
+            if !confirmed {
+                let mut refused = worn;
+                let step = decide(&s, false, &refused, &car(), now, t).unwrap();
+                assert!(apply(&s, &mut refused, step, Sent::Command(Outcome::Refused), None, now, 0));
+                assert_eq!(decide(&s, true, &refused, &car(), now + 1, t), None);
+                assert_eq!(decide(&s, true, &refused, &car(), now + REFUSED_RETRY_SECS, t), Some(Step::Stop(StopWhy::Earlier)));
+                assert_eq!(decide(&s, true, &refused, &car(), now + 30 * 60, t), Some(Step::Forget));
+            }
         }
         // What an earlier run left.
         let off = Step::Stop(StopWhy::Earlier);
-        let mut track = jumped(Track { left: Some(Left { until: NOW + 900, owed: false, off_after: 0 }), ..Track::default() });
+        let mut track = jumped(Track { left: Some(Left { until: NOW + 900, loaded: None, owed: false, off_after: 0 }), ..Track::default() });
         assert_eq!(decide(&s, true, &track, &car(), now, t), Some(off));
+        assert_eq!(offs(track.clone(), u64::MAX), (30, 30 * 60));
+        assert_eq!(offs(track.clone(), 10 * 60).0, winter::LOADED_OFFS_MAX);
         apply(&s, &mut track, off, Sent::Command(Outcome::Refused), None, now, 0);
-        assert_eq!(decide(&s, true, &track, &car(), now + 1, t), Some(Step::Forget));
+        assert_eq!(decide(&s, true, &track, &car(), now + 1, t), None);
+        assert_eq!(decide(&s, true, &track, &car(), now + 30 * 60, t), Some(Step::Forget));
+        // Another run of the schedule is on: it ends first, so it does not
+        // hide the error.
+        track.run = Some(run_now(&s, now + 30 * 60));
+        let unplugged = Car { plug: Plug::Unplugged, ..car() };
+        assert_eq!(decide(&s, false, &track, &unplugged, now + 30 * 60, t), None);
     }
 
     /// The mark test.59 and test.60 saved counted the schedule's limit: it gets
     /// the full time too.
     #[test]
     fn a_saved_mark_of_an_older_version_gets_the_full_time() {
-        let left = Some(Left { until: NOW + 3000, owed: false, off_after: 0 });
+        let left = Some(Left { until: NOW + 3000, loaded: None, owed: false, off_after: 0 });
         let entry = Entry { schedule: sched(), deleted: false, track: Track { left, ..Track::default() } };
         let mut v = serde_json::to_value(to_saved(&[entry], NOW, 2_000_000)).unwrap();
         let until = |v: &serde_json::Value| from_saved(serde_json::from_value(v.clone()).unwrap(), NOW, 2_000_000)[0].track.left.unwrap().until;
@@ -2831,8 +2942,7 @@ mod tests {
                 now += REFUSED_RETRY_SECS;
             }
             assert_eq!(offs, 16);
-            let last = track.last.unwrap();
-            assert_eq!((last.error, last.detail.as_deref()), (true, Some("no")));
+            assert_eq!(track.last, Some(Last { error: true, reason: "stop-failed", detail: None, at: 0 }));
         }
         // A refused off in the middle of the run holds back no start of it.
         let mut track = refused.clone();
@@ -2925,7 +3035,7 @@ mod tests {
         let entries = stopped();
         let text = serde_json::to_string(&to_saved(&entries, NOW, 1_700_000_000)).unwrap();
         let mut back = from_saved(serde_json::from_str(&text).unwrap(), 5_000_000, 1_700_000_060);
-        assert_eq!(back[0].track.left, Some(Left { until: 5_000_000 - 120 + GIVE_UP_SECS, owed: true, off_after: 0 }));
+        assert_eq!(back[0].track.left, Some(Left { until: 5_000_000 - 120 + GIVE_UP_SECS, loaded: Some(Loaded { at: 5_000_000, offs: 0 }), owed: true, off_after: 0 }));
         assert!(end_heating_runs(&mut back, NOW, 0, early));
         assert_eq!(back[0].track.left, None);
         assert!(!serde_json::to_string(&to_saved(&back, NOW, 0)).unwrap().contains("maybeUntil"));
@@ -3011,12 +3121,23 @@ mod tests {
         env.follow_tokio();
         let t = set_test_car(crate::carlink::sim::SimCar::new(env.clone()), env);
         let sent = || -> Vec<_> { t.car.sends().into_iter().filter_map(|e| e.cmd).collect() };
-        winter::test_disk_full(true);
         let now = winter::mono_now();
         let track = Track { run: Some(run_now(&sched(), now)), ..Track::default() };
-        let sh = Shared { entries: Mutex::new(vec![Entry { schedule: sched(), deleted: false, track }]), wake: Notify::new() };
-        tick(&sh).await;
+        let sh = Shared { entries: Mutex::new(vec![Entry { schedule: sched(), deleted: false, track: track.clone() }]), wake: Notify::new() };
+        // Full only once the gate reads: nothing is sent either.
+        *t.car.0.read_ms.lock().unwrap() = 1000;
+        let fills_up = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            winter::test_disk_fills_up();
+        };
+        tokio::join!(tick(&sh), fills_up);
         assert!(sent().is_empty() && t.car.ops().contains(&"drive"), "{:?}", t.car.ops());
+        assert!(lock(&sh.entries)[0].track.run.unwrap().maybe_since.is_none());
+        // Full before that: the car is not contacted at all.
+        lock(&sh.entries)[0].track = track;
+        let contact = t.car.ops().len();
+        tick(&sh).await;
+        assert_eq!(t.car.ops().len(), contact);
         {
             let entries = lock(&sh.entries);
             let run = entries[0].track.run.unwrap();

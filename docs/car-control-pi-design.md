@@ -3189,12 +3189,12 @@ differ, this one is right. Nothing on the wire changed.
   schedule's limit: a limit made shorter while heating used to look long over, and the run ended with no off. The run
   ends at the bound only once an off was tried and did not get through (`Run::off_failed`, not saved; a Stop, an edit
   or a delete clears it, so each still gets its own off), as an error with the reason `stop-failed`. A run, or what one
-  left (`Left::owed`), that looks hours old right after a restart therefore gets one off first: the clock may have
+  left (`Left::owed`), that looks hours old right after a restart therefore has its off tried first (30 min, see "Review of 4cff6b2"): the clock may have
   jumped since it was saved. `maybeUntil` in the file now counts the full bound and says so (`maybeFull`); one that
   test.59 or test.60 saved is lengthened at load
   [`shortening_the_limit_while_heating_still_sends_the_off`,
   `an_off_that_never_gets_through_ends_in_an_error_after_two_and_a_half_hours`,
-  `heating_that_looks_hours_old_after_a_restart_gets_one_off_first`,
+  `heating_that_looks_hours_old_after_a_restart_is_tried_for_half_an_hour`,
   `a_saved_mark_of_an_older_version_gets_the_full_time`].
 - **No start without its saved mark.** The owner's last word before a start's frame is `heat::Ready`: go, no longer
   wanted, or "may be heating" could not be saved. In the last case the mark is taken back, nothing is sent, and the
@@ -3270,3 +3270,24 @@ Tests: `an_unknown_gear_releases_climate_and_a_failed_read_does_not`,
 `a_stop_that_cannot_read_the_gear_is_sent_again_a_minute_later`,
 `a_gear_that_cannot_be_read_until_the_cap_ends_in_an_error`, `after_a_failed_read_the_next_look_decides`,
 `the_page_stop_says_that_the_gear_could_not_be_read`, `a_test_stop_that_cannot_read_the_gear_keeps_the_heating`.
+
+## Review of 4cff6b2 (heating)
+
+- **Heating read from the file is not given up at once.** Its times can look hours old only because the clock jumped.
+  A battery heat run or mark, and the warm-up's heating or mark, is therefore not given up before 30 min after the
+  start of the service that read it (`Loaded`, `LOADED_TRY_SECS`); until then the off is tried every 60 s, or every
+  10 min when the car refuses it. For the warm-up this concerns a Climate or Max stop that can't read the gear and a
+  refused off of "may be heating"; a failed `manual` off was never given up there. Restarts do not go on for ever:
+  every off of such heating is counted on disk before it goes out (`loadedOffs`, `maybeOffs`), and after 180 of them in
+  all, whatever the clock says, the Pi gives up. A Stop of the owner starts battery heat's count again. While the
+  storage can't be written the count can't be saved either, so then each restart has its own 30 min
+  [`heating_that_looks_hours_old_after_a_restart_is_tried_for_half_an_hour`,
+  `heating_that_looks_hours_old_after_a_restart_is_not_given_up_at_once`].
+- **What a battery heat run left ends as an error** (`stop-failed`, "check the car"), after another run that is on.
+- **No contact with the car for a start that can't be saved.** Every heating start asks `can_save` before its lease is
+  opened: the state file is really written, unless that worked in the last 5 min (`savable`). After a failed write
+  every try writes again, so starts come back within about a minute and a half of the storage. The check right before
+  the frame stays. In the warm-up such a start holds back starts only (`unsaved_until`), no stop
+  [`a_start_that_cannot_be_saved_never_contacts_the_car`, `a_start_that_cannot_be_saved_delays_no_stop`,
+  `a_disk_that_fills_up_during_the_reads_holds_the_frame_back`,
+  `the_storage_is_tested_before_a_start_but_not_every_time`].

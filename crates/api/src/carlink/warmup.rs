@@ -114,6 +114,9 @@ pub(crate) trait WarmupCtl: Send + Sync {
     /// [`TestPlan::AdoptedHeld`] has already made the heating on record `id`'s
     /// test run. `cancelled` is asked under the lock that decides.
     fn plan_test_start(&self, id: Ulid, seq: u64, cancelled: &dyn Fn() -> bool) -> TestPlan;
+    /// Whether the warm-up's state can be saved now: asked before the car is
+    /// contacted for a start.
+    fn can_save(&self) -> bool;
     /// The gate passed and the start's frame goes out next: "may be heating" is
     /// saved now. Otherwise: no longer wanted (a cancel or an off switch came, other
     /// heating went on record since the plan, or starts are blocked), or the
@@ -218,6 +221,9 @@ impl WarmupCtl for ProdWarm {
             P::Wait => TestPlan::Wait,
             P::Cancelled => TestPlan::Cancelled,
         }
+    }
+    fn can_save(&self) -> bool {
+        crate::winter_precondition::can_save()
     }
     fn before_start(&self, seq: u64, how: How) -> Ready {
         if crate::carlink::heat::starts_blocked() {
@@ -335,6 +341,8 @@ pub(crate) struct FakeWarmState {
     pub blocked: bool,
     /// "May be heating" cannot be saved.
     pub disk_full: bool,
+    /// The same, from after the check before the car is contacted.
+    pub disk_fills_up: bool,
     /// How often SM tests were ended (a cancel of everything included).
     pub end_calls: u32,
 }
@@ -504,12 +512,15 @@ impl WarmupCtl for FakeWarm {
             (None, _) => TestPlan::Start(how),
         }
     }
+    fn can_save(&self) -> bool {
+        !self.st.lock().unwrap().disk_full
+    }
     fn before_start(&self, seq: u64, how: How) -> Ready {
         let mut s = self.st.lock().unwrap();
         if s.blocked || s.heating.is_some() {
             return Ready::NotWanted;
         }
-        if s.disk_full {
+        if s.disk_full || s.disk_fills_up {
             return Ready::NotSaved;
         }
         let before = s.maybe;

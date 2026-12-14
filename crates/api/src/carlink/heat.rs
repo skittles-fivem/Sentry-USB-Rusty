@@ -98,6 +98,10 @@ pub(crate) struct StartReq<'a> {
     pub how: How,
     pub key: HeatKey,
     pub kind: StartKind,
+    /// Asked before the car is contacted at all: whether the owner's state can
+    /// be saved now. "No" ends the start like [`Ready::NotSaved`], so a Pi whose
+    /// storage is full does not read (or wake) the car at every try.
+    pub can_save: &'a (dyn Fn() -> bool + Send + Sync),
     /// Asked right before each write, after the gate passed: whether the start
     /// is still wanted (no Stop since it was decided, the run it repeats still
     /// on record). It also saves "may be heating" before the frame goes out,
@@ -446,12 +450,18 @@ fn prod_ctx(ble: &tokio::sync::Mutex<()>) -> Ctx<'_> {
 }
 
 /// Start heating with `how` for `key` (production context); see [`StartReq`]
-/// for `kind` and `before_send`. After a start the car accepted, the warm-up
+/// for `kind`, `can_save` and `before_send`. After a start the car accepted, the warm-up
 /// page is told (a manual start shows the car's preconditioning status from the
 /// telemetry read `after_send` asks for: no extra read here).
-pub(crate) async fn start(how: How, key: HeatKey, kind: StartKind, before_send: &(dyn Fn() -> Ready + Send + Sync)) -> StartOutcome {
+pub(crate) async fn start(
+    how: How,
+    key: HeatKey,
+    kind: StartKind,
+    can_save: &(dyn Fn() -> bool + Send + Sync),
+    before_send: &(dyn Fn() -> Ready + Send + Sync),
+) -> StartOutcome {
     let ble = ble();
-    let req = StartReq { how, key, kind, before_send, asleep: &|| {
+    let req = StartReq { how, key, kind, can_save, before_send, asleep: &|| {
         asleep_ends_all_heating();
     } };
     let r = start_with(&prod_ctx(&ble), &req).await;
@@ -639,6 +649,9 @@ pub(crate) async fn start_with(ctx: &Ctx<'_>, req: &StartReq<'_>) -> StartOutcom
     // D.3: no contact with the car at all for a start that may not go out.
     if ctx.blocked.load(Ordering::SeqCst) {
         return StartOutcome::Blocked;
+    }
+    if !(req.can_save)() {
+        return StartOutcome::Sent(Outcome::Failed, Some(ask.failed(NOT_SAVED)));
     }
     let Ok(_slot) = tokio::time::timeout(START_SLOT_WAIT, ctx.ble.lock()).await else { return StartOutcome::Busy };
     let mut s = match open(ctx, ask).await {
@@ -862,7 +875,7 @@ mod tests {
             asleep: &(dyn Fn() + Send + Sync),
         ) -> StartOutcome {
             let before_send = || if before_send() { Ready::Go } else { Ready::NotWanted };
-            start_with(&self.ctx(), &StartReq { how, key, kind, before_send: &before_send, asleep }).await
+            start_with(&self.ctx(), &StartReq { how, key, kind, can_save: &|| true, before_send: &before_send, asleep }).await
         }
         async fn stop(&self, how: How) -> StopOutcome {
             self.stop_last(how, false).await
@@ -1240,6 +1253,30 @@ mod tests {
         let t = t();
         t.car.break_next_send(Some(Reply::Err { kind: ErrKind::Invalid, msg: "?".into() }));
         assert!(matches!(t.start(How::Climate, W).await, StartOutcome::Sent(Outcome::Failed, _)), "never built, never written");
+    }
+
+    /// A state that can't be saved: no start of any kind touches the car (no
+    /// read, no wake, not even the BLE is waited for). It starts once it can be.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_cannot_be_saved_never_contacts_the_car() {
+        for how in [How::Manual, How::Climate, How::Max] {
+            for kind in [StartKind::First, StartKind::Resend] {
+                let t = t();
+                let ok = AtomicBool::new(false);
+                let can_save = || ok.load(Ordering::SeqCst);
+                let go = || Ready::Go;
+                let req = StartReq { how, key: W, kind, can_save: &can_save, before_send: &go, asleep: &|| {} };
+                {
+                    let _busy = t.ble.lock().await;
+                    let r = start_with(&t.ctx(), &req).await;
+                    assert!(matches!(&r, StartOutcome::Sent(Outcome::Failed, Some(m)) if m.ends_with(NOT_SAVED)), "{r:?}");
+                }
+                assert!(t.car.events().is_empty(), "{:?}", t.car.ops());
+                assert_eq!(t.stop(how).await, StopOutcome::Sent(Outcome::Ok, None), "a stop goes out");
+                ok.store(true, Ordering::SeqCst);
+                assert_eq!(start_with(&t.ctx(), &req).await, StartOutcome::Sent(Outcome::Ok, None));
+            }
+        }
     }
 
     /// The hook runs after the gate passed and before the write; its "no"
