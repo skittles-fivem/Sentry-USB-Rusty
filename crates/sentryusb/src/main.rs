@@ -195,6 +195,8 @@ async fn main() {
 
     info!("SentryUSB server starting on port {}", args.port);
 
+    sentryusb_api::update::note_running_version();
+
     // Guards are dropped on worker threads here; a stalled card must not keep
     // one, and the restore goes on behind it.
     sentryusb_config::rootfs::set_release_wait(std::time::Duration::from_secs(5));

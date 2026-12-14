@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { readVersion } from "@/lib/update/pageVersion"
 
 /** Installed version; null while loading and "unknown" after failure. */
 export function useVersion(): string | null {
@@ -6,8 +7,7 @@ export function useVersion(): string | null {
 
   useEffect(() => {
     let cancelled = false
-    fetch("/api/system/version")
-      .then((r) => r.json())
+    readVersion()
       .then((data) => {
         if (!cancelled) setVersion(data.version || "unknown")
       })

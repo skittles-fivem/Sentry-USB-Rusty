@@ -5,6 +5,7 @@ import { MemoryRouter, useLocation } from "react-router-dom"
 import { Window } from "happy-dom"
 import { AreaScopeContext, type AreaScope } from "../components/settings/rows/rowContext.ts"
 import { AdvancedGroup, SettingRow, SettingsBlock, SettingsGroup } from "../components/settings/rows/SettingsRows.tsx"
+import { reloadHeld } from "../lib/holdReload.ts"
 import { configDraft, resetConfigDraftForTests } from "../lib/settings/configDraft.ts"
 import Settings from "./Settings.tsx"
 
@@ -307,6 +308,15 @@ test("applying saves the whole draft, starts setup, and leaves nothing pending",
   assert.ok(dom.document.querySelector("[role=dialog][aria-label='Setup progress']"), "the setup progress takes over")
   assert.deepEqual(configDraft.pending(), [])
   assert.equal(configDraft.getState().original.TIME_ZONE, "auto")
+}))
+
+test("staged changes keep an updated page from reloading itself, also away from Settings", async () => page(1400, async (dom) => {
+  await dom.render(settings("/settings?area=integrations"))
+  await act(async () => configDraft.stage("TIME_ZONE", "auto"))
+  await dom.render(createElement("p"))
+  assert.equal(reloadHeld(), true)
+  await act(async () => configDraft.discard())
+  assert.equal(reloadHeld(), false)
 }))
 
 test("changes can be left for the next restart, which the page then shows until it happens", async () => page(1400, async (dom) => {

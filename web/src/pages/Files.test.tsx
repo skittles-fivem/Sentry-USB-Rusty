@@ -2,9 +2,11 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act, createElement } from "react"
 import { Window } from "happy-dom"
+import MultiFileUploader from "../components/upload/MultiFileUploader.tsx"
+import { reloadHeld } from "../lib/holdReload.ts"
 import Files from "./Files.tsx"
 
-async function mount(run: (container: HTMLElement, win: Window) => Promise<void>) {
+async function mount(run: (container: HTMLElement, win: Window) => Promise<void>, page = createElement(Files)) {
   const win = new Window({ url: "http://localhost/files" })
   const values = {
     window: win,
@@ -23,7 +25,7 @@ async function mount(run: (container: HTMLElement, win: Window) => Promise<void>
   win.document.body.append(container)
   const root = createRoot(container)
   try {
-    await act(async () => root.render(createElement(Files)))
+    await act(async () => root.render(page))
     await act(async () => new Promise((resolve) => setTimeout(resolve, 20)))
     await run(container as unknown as HTMLElement, win)
   } finally {
@@ -173,4 +175,57 @@ test("missing Wraps subfolders retain the folder error", async () => {
   } finally {
     globalThis.fetch = previous
   }
+})
+
+/** Drops a file on `target`, as from another window: no input or change event comes with it. */
+async function drop(target: Element, win: Window) {
+  const event = new win.Event("drop", { bubbles: true, cancelable: true })
+  Object.defineProperty(event, "dataTransfer", { value: { items: [], files: [new File(["x"], "a.wav")] } })
+  await act(async () => {
+    target.dispatchEvent(event as unknown as Event)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  })
+}
+
+test("dropped files that still need a retry hold back the reload of an updated page", async () => {
+  const previous = { fetch: globalThis.fetch, xhr: globalThis.XMLHttpRequest }
+  globalThis.fetch = async (input) =>
+    Response.json(String(input) === "/api/config" ? { has_cam: "yes" } : { entries: [] })
+  // The Pi restarts during the upload.
+  globalThis.XMLHttpRequest = class {
+    upload = {}
+    onerror: (() => void) | null = null
+    open() {}
+    send() { this.onerror?.() }
+  } as unknown as typeof XMLHttpRequest
+  try {
+    await mount(async (container, win) => {
+      assert.equal(reloadHeld(), false)
+      await drop(container.querySelector(".glass-card > nav")!, win)
+      assert.match(container.textContent!, /Connection lost/)
+      assert.equal(reloadHeld(), true)
+      await act(async () => container.querySelector<HTMLElement>('[aria-label="Dismiss upload results"]')!.click())
+      assert.equal(reloadHeld(), false)
+    })
+  } finally {
+    globalThis.fetch = previous.fetch
+    globalThis.XMLHttpRequest = previous.xhr
+  }
+})
+
+test("files waiting to be shared hold back the reload until they are sent", async () => {
+  const button = (container: HTMLElement) =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent === "Upload")!
+  await mount(async (container, win) => {
+    assert.equal(reloadHeld(), false)
+    await drop(container.querySelector(".border-dashed")!, win)
+    assert.equal(reloadHeld(), true)
+    await act(async () => button(container).click())
+    assert.match(container.textContent!, /Uploaded successfully|uploaded!/)
+    assert.equal(reloadHeld(), false)
+  }, createElement(MultiFileUploader, {
+    accept: "audio/*", maxFiles: 5, rateLimitText: "", accentColor: "violet",
+    validateFile: async () => ({ ok: true }), renderPreview: () => null, renderFields: () => null,
+    isEntryReady: () => true, onUpload: async () => ({ success: true, message: "" }),
+  }))
 })

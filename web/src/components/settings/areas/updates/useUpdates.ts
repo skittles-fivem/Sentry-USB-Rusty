@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { wsClient } from "@/lib/ws"
+import { readVersion } from "@/lib/update/pageVersion"
 import { pollRestart, probeRestart } from "@/lib/update/restartWatch"
 import { replyError } from "./useFileInstall"
 
@@ -81,9 +82,8 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
 
   useEffect(() => {
     let cancelled = false
-    fetch("/api/system/version")
-      .then((response) => response.json())
-      .then((data: { version?: string; developer_build?: boolean; install_again?: boolean }) => {
+    readVersion<{ version?: string; developer_build?: boolean; install_again?: boolean }>()
+      .then((data) => {
         if (cancelled) return
         const installed = data.version || "unknown"
         setVersion(installed)

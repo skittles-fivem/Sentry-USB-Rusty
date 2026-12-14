@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type DragEvent } from "react"
 import { UploadFileIcon } from "@/components/icons"
 import { Callout, RowButton, RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { Facts } from "@/components/settings/areas/system/parts"
+import { useHoldReload } from "@/lib/holdReload"
 import { cn } from "@/lib/utils"
 import { UpdateProgressModal } from "./UpdateProgressModal"
 import { replyError, useFileInstall } from "./useFileInstall"
@@ -33,6 +34,7 @@ function Mono({ children, title }: { children: string; title?: string }) {
 export function InstallFromFile() {
   const [staged, setStaged] = useState<StagedFile | null>(null)
   const [upload, setUpload] = useState<{ loaded: number; total: number } | null>(null)
+  useHoldReload(upload !== null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
