@@ -520,6 +520,21 @@ test("an unsynced clock kept by another time service names that service's file, 
   })
 })
 
+test("an unsynced clock without a time service says so, not that it clears by itself", async () => {
+  await render((method, url) => {
+    if (url === "/api/carlink" && method === "GET") return { body: pairedView({ clock_synced: false }) }
+    if (url === "/api/system/time-sync") {
+      return { body: { synced: false, setting: "", setting_used: true, service: null, problem: "no_service", show_warning: true } }
+    }
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    assert.match(dom.text(), /No time service is running on this Pi\. Restart the Pi/)
+    assert.doesNotMatch(dom.text(), /clears once NTP/)
+    assert.doesNotMatch(dom.text(), /Set one under Time server/)
+  })
+})
+
 test("relock seconds are saved in range, and the Sentry hold can be released", async () => {
   let view = pairedView({ control_on: true, sentry_hold: { since_ms: 1_765_390_000_000 } })
   await render((method, url, body) => {

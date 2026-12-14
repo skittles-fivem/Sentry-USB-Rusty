@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { wsClient } from "@/lib/ws"
 import { pollRestart, probeRestart } from "@/lib/update/restartWatch"
+import { replyError } from "./useFileInstall"
 
 // Checking for and installing updates.
 
@@ -73,6 +74,9 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
   const [showModal, setShowModal] = useState(false)
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null)
   const initialRequest = useRef<AbortController | null>(null)
+  const stopListening = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => stopListening.current?.(), [])
 
   useEffect(() => {
     let cancelled = false
@@ -154,6 +158,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
 
   async function install(targetVersion?: string) {
     initialRequest.current?.abort()
+    stopListening.current?.()
     setUpdateStatus("checking_internet")
     setUpdateError(null)
     setUpdateMessage("Checking internet connection...")
@@ -177,7 +182,10 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     let sawRestartPending = false
     let enteredReconnect = false
     let reconnected = false
+    let stopPoll: (() => void) | null = null
     let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+    let restartTimer: ReturnType<typeof setTimeout> | null = null
+    let giveUpTimer: ReturnType<typeof setTimeout> | null = null
 
     const unsubscribe = wsClient.subscribe("update_status", (data: unknown) => {
       const message = data as { status?: string; message?: string; error?: string; output?: string; percent?: number | null }
@@ -189,6 +197,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         setUpdateMessage(null)
         return
       }
+      if (enteredReconnect) return
       if (message.status) {
         const statusMap: Record<string, UpdateStatus> = {
           checking_internet: "checking_internet",
@@ -213,7 +222,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
       if (message.status === "restarting") {
         sawRestartPending = true
         // The boot-id gate rejects polls that arrive before reboot.
-        setTimeout(enterReconnect, 3000)
+        restartTimer = setTimeout(enterReconnect, 3000)
       }
       if (message.message) setUpdateMessage(message.message)
     })
@@ -226,18 +235,22 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     function cleanup() {
       unsubscribe()
       unsubscribeStatus()
-      if (fallbackTimer) clearTimeout(fallbackTimer)
+      stopPoll?.()
+      for (const timer of [fallbackTimer, restartTimer, giveUpTimer]) if (timer) clearTimeout(timer)
     }
 
     function enterReconnect() {
       if (enteredReconnect) return
       enteredReconnect = true
-      cleanup()
+      unsubscribeStatus()
+      // Still listening: that the Pi did not restart is only known after
+      // minutes, and can come later than the limit below.
+      stopListening.current = unsubscribe
       setUpdateStatus("reconnecting")
       setUpdateMessage("Waiting for device to come back online...")
 
       const norm = (value: string) => value.replace(/^v/, "")
-      const stopPoll = pollRestart(() => probeRestart(preBootId), (result) => {
+      stopPoll = pollRestart(() => probeRestart(preBootId), (result) => {
         if (!result.back) return false
         if (result.signedOut) {
           // Back, but this browser has to sign in again.
@@ -250,6 +263,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         const versionOk = newVersion ? norm(polled) === norm(newVersion) : Boolean(polled) && polled !== preUpdateVersion
         if (!versionOk) return false
         reconnected = true
+        unsubscribe()
         setStable(null)
         setPrerelease(null)
         setRevert(null)
@@ -266,9 +280,9 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         }, 1500)
         return true
       })
-      setTimeout(() => {
+      giveUpTimer = setTimeout(() => {
         if (!reconnected) {
-          stopPoll()
+          stopPoll?.()
           setShowModal(false)
           setUpdateStatus("idle")
           setUpdateMessage(null)
@@ -295,7 +309,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         headers: targetVersion ? { "Content-Type": "application/json" } : {},
         body: targetVersion ? JSON.stringify({ version: targetVersion }) : undefined,
       })
-      if (!response.ok) throw new Error("Failed to start update")
+      if (!response.ok) throw new Error(await replyError(response, "Failed to start update"))
 
       // Fallback when no progress or restart event arrives over WebSocket.
       fallbackTimer = setTimeout(enterReconnect, 120000)

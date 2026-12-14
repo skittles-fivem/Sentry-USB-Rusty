@@ -119,3 +119,15 @@ test("another time service without an answer: the advice is one that can be foll
     assert.doesNotMatch(dom.text(), /try your router's address/)
   })
 })
+
+test("no time service: that is the reason, and a saved server is not confirmed", async () => {
+  const off = { ...base, synced: false, server_synced: false, service: null, server: null, source: null, reachable: null, problem: "no_service", show_warning: true }
+  await draw((method) => Response.json(method === "PUT" ? { ...off, setting: "192.0.2.7", test: "answered" } : off), async (dom) => {
+    assert.match(dom.text(), /No time service is running on this Pi/)
+    assert.doesNotMatch(dom.text(), /try your router's address/)
+    await dom.type("192.0.2.7")
+    await dom.click(dom.save()!)
+    assert.match(dom.text(), /Saved, but no time service is running on this Pi\./)
+    assert.doesNotMatch(dom.text(), /This time server answers/)
+  })
+})

@@ -2,7 +2,7 @@ import { useState } from "react"
 import { Callout, RowButton, RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { RowInput } from "@/components/settings/rows/RowControls"
 import { agoText } from "@/lib/schedules"
-import { otherServiceAdvice, saveTimeServer, timeWarning, useTimeSync, type TimeAnswer, type TimeSync } from "@/lib/timeSync"
+import { serviceAdvice, saveTimeServer, timeWarning, useTimeSync, type TimeAnswer, type TimeSync } from "@/lib/timeSync"
 
 /** "Clock synced 5 min ago · 192.0.2.1, from your router"; a server that has not synced it is only "trying". */
 function clockLine(sync: TimeSync): string {
@@ -23,8 +23,14 @@ const SAVED: Record<TimeAnswer, string> = {
   name_lookup: "Saved, but this name was not found.",
 }
 
+/** The result of a save: that the server answers is no use while nothing asks it. */
+function savedNote(test: TimeAnswer, sync: TimeSync | null) {
+  if (sync?.service === null) return <Callout tone="amber">Saved, but no time service is running on this Pi.</Callout>
+  return <Callout tone={test === "answered" ? "green" : "amber"}>{SAVED[test]}</Callout>
+}
+
 function advice(sync: TimeSync | null): string {
-  return otherServiceAdvice(sync) ?? (sync?.problem === "not_set"
+  return serviceAdvice(sync) ?? (sync?.problem === "not_set"
     ? "Set the time on that device, or enter another time server."
     : "Many routers are a time server themselves: try your router's address.")
 }
@@ -60,7 +66,7 @@ export function TimeServerRow() {
   const below = (error || test || ownFile || warning) && (
     <div className="space-y-2">
       {error && <RowError>{error}</RowError>}
-      {test && <Callout tone={test === "answered" ? "green" : "amber"}>{SAVED[test]}</Callout>}
+      {test && savedNote(test, sync)}
       {ownFile && <p className="t-xs">{ownFile}, set in a file on the Pi, stays in use too.</p>}
       {warning && (
         <Callout tone="amber" title={warning}>

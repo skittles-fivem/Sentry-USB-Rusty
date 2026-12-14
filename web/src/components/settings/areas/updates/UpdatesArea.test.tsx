@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import { act, createElement, StrictMode } from 'react'
 import { Window } from 'happy-dom'
 import { resetConfigDraftForTests } from '../../../../lib/settings/configDraft.ts'
@@ -99,6 +99,74 @@ test('a developer build offers the way back to the latest pre-release as well as
     await act(async () => one.root.unmount())
   } finally {
     const { wsClient } = await import('../../../../lib/ws.ts')
+    wsClient.disconnect()
+    resetConfigDraftForTests()
+    globalThis.fetch = oldFetch
+    for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
+    win.close()
+  }
+})
+
+test('a release install shows why it was refused, and a Pi that did not restart', async () => {
+  const NOT_RESTARTED = "The update is installed, but the Pi didn't restart. Restart it to finish the update."
+  const win = new Window({ url: 'http://localhost/settings?area=updates' })
+  const sockets: { onmessage: ((event: { data: string }) => void) | null }[] = []
+  class TestSocket { static OPEN = 1; readyState = 1; onmessage = null; onclose = null; constructor() { sockets.push(this) } close() {} send() {} }
+  const values = { window: win, document: win.document, navigator: win.navigator, localStorage: win.localStorage, WebSocket: TestSocket, IS_REACT_ACT_ENVIRONMENT: true }
+  const descriptors = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
+  const oldFetch = globalThis.fetch
+  let refuse = true
+  globalThis.fetch = async (input) => {
+    const url = String(input)
+    if (url === '/api/system/update-status') return Response.json({ stable: { available: true, version: 'v3.23.0', release_url: '', release_notes: '' } })
+    if (url === '/api/system/check-internet') return Response.json({ connected: true })
+    if (url === '/api/system/version') return Response.json({ version: 'v3.22.7', boot_id: 'boot-before' })
+    if (url === '/api/setup/status') return Response.json({ boot_id: 'boot-before' })
+    if (url === '/api/system/update') return refuse ? Response.json({ error: NOT_RESTARTED }, { status: 409 }) : Response.json({ status: 'started' })
+    return Response.json({})
+  }
+  const { createRoot } = await import('react-dom/client')
+  const { default: UpdatesArea } = await import('../../../../pages/settings/areas/UpdatesArea.tsx')
+  const { wsClient } = await import('../../../../lib/ws.ts')
+  wsClient.disconnect()
+  wsClient.connect()
+  const settle = async () => { for (let i = 0; i < 10; i++) await act(async () => { await new Promise((resolve) => setImmediate(resolve)) }) }
+  const statusMessage = (data: unknown) => act(async () => { for (const socket of sockets) socket.onmessage?.({ data: JSON.stringify({ type: 'update_status', data }) }) })
+  const waiting = () => /Waiting for Pi/.test(win.document.querySelector('[role="dialog"]')?.textContent ?? '')
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  try {
+    for (const round of ['refused', 'told while waiting', 'told after waiting']) {
+      refuse = round === 'refused'
+      resetConfigDraftForTests()
+      const container = win.document.createElement('div')
+      win.document.body.append(container)
+      const root = createRoot(container)
+      await act(async () => root.render(createElement(UpdatesArea)))
+      await settle()
+      await act(async () => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install')!.click())
+      await settle()
+      if (!refuse) {
+        await statusMessage({ status: 'restarting' })
+        await act(async () => mock.timers.tick(3000))
+        await settle()
+        assert.ok(waiting(), round)
+        if (round === 'told after waiting') {
+          await act(async () => mock.timers.tick(180000))
+          await settle()
+          assert.match(container.textContent, /may still be in progress/)
+        }
+        await statusMessage({ status: 'error', error: NOT_RESTARTED })
+        // The waiting is over: nothing replaces the message.
+        await act(async () => mock.timers.tick(200000))
+        await settle()
+      }
+      assert.equal(win.document.querySelector('[role="dialog"]'), null, round)
+      assert.ok(container.textContent.includes(NOT_RESTARTED), round)
+      await act(async () => root.unmount())
+    }
+  } finally {
+    mock.timers.reset()
     wsClient.disconnect()
     resetConfigDraftForTests()
     globalThis.fetch = oldFetch

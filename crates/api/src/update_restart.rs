@@ -13,6 +13,12 @@ use tracing::{info, warn};
 /// What the owner is told when every way to restart failed.
 pub(crate) const NOT_RESTARTED: &str = "The update is installed, but the Pi didn't restart. Restart it to finish the update.";
 
+/// Tells the owner, whose page may have stopped waiting by now.
+pub(crate) async fn notify_not_restarted() {
+    let _ = crate::notifications::dispatch_and_record("SentryUSB:", NOT_RESTARTED,
+        Some("update"), Some("error"), None, Some(NOT_RESTARTED)).await;
+}
+
 type Command = (&'static str, &'static [&'static str]);
 
 /// In this order: the normal restart, the same without waiting for an answer,

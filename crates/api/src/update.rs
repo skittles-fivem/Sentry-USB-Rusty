@@ -151,14 +151,16 @@ pub(crate) async fn start_install(
         Err(e) => return crate::json_error(StatusCode::CONFLICT, &e.to_string()),
     };
     match crate::update_attempt::load(&crate::update_attempt::current_path()) {
-        Ok(Some(a)) if !a.terminal() => return crate::json_error(StatusCode::CONFLICT, "Previous automatic update is being verified at startup"),
+        Ok(Some(a)) => if let Some(why) = a.blocks_update(read_boot_id().as_deref()) {
+            return crate::json_error(StatusCode::CONFLICT, why);
+        },
         Err(_) => {
             if let Err(e) = crate::update_attempt::preserve_before_manual_repair(&crate::update_attempt::current_path()) {
                 return crate::json_error(StatusCode::CONFLICT, &format!("Cannot preserve update recovery record before manual repair: {e}"));
             }
             tracing::warn!("Preserved unreadable automatic-update receipt; explicit manual repair may proceed");
         },
-        _ => {},
+        Ok(None) => {},
     }
 
     let hub = hub.clone();
@@ -199,8 +201,8 @@ pub(crate) async fn start_install(
                 }));
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-                let e = crate::update_restart::restart(async {}).await;
-                crate::update_log::status(&hub, serde_json::json!({"status":"error", "error":e.to_string()}));
+                after_failed_restart(&hub, crate::update_restart::restart(async {}).await,
+                    crate::update_restart::notify_not_restarted()).await;
             }
             Err(e) => crate::update_log::status(&hub, serde_json::json!({
                 "status": "error",
@@ -210,6 +212,13 @@ pub(crate) async fn start_install(
     });
 
     (StatusCode::OK, Json(serde_json::json!({"status": "started"})))
+}
+
+/// A restart that did not happen: on the page if it still listens, and as a
+/// notification, as that takes minutes to find out.
+async fn after_failed_restart(hub: &sentryusb_ws::Hub, e: anyhow::Error, notify: impl std::future::Future<Output = ()>) {
+    crate::update_log::status(hub, serde_json::json!({"status":"error", "error":e.to_string()}));
+    notify.await;
 }
 
 /// Returns only if a requested reboot never got under way within `deadline`.
@@ -1543,6 +1552,18 @@ fn cached_update_in(cache: &serde_json::Value, current: &str, prerelease_channel
 #[cfg(test)]
 mod developer_build_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_restart_that_did_not_happen_is_told_on_the_page_and_as_a_notification() {
+        let hub = sentryusb_ws::Hub::new();
+        let mut page = hub.subscribe();
+        let notified = std::cell::Cell::new(false);
+        after_failed_restart(&hub, anyhow::anyhow!(crate::update_restart::NOT_RESTARTED), async { notified.set(true) }).await;
+        assert!(notified.get());
+        let message: serde_json::Value = serde_json::from_slice(&page.try_recv().unwrap()).unwrap();
+        assert_eq!((&message["type"], &message["data"]["error"]),
+            (&serde_json::json!("update_status"), &serde_json::json!(crate::update_restart::NOT_RESTARTED)));
+    }
 
     #[test]
     fn a_d_after_the_patch_number_marks_a_developer_build() {

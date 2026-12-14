@@ -227,6 +227,9 @@ enum Answer {
     Silent,
     /// The name has no address.
     NameLookup,
+    /// Not an answer: no time service runs, so nothing sets the clock.
+    /// Only ever [`Status::problem`].
+    NoService,
 }
 
 /// A client request (SNTP, RFC 4330) carrying `nonce` as its send time, which
@@ -498,7 +501,8 @@ struct Status {
     reachable: Option<bool>,
     /// Why not, or null.
     problem: Option<Answer>,
-    /// Online, unsynced for minutes and no time server answers.
+    /// Online, unsynced for minutes, and no time server answers or no time
+    /// service runs.
     show_warning: bool,
 }
 
@@ -513,6 +517,8 @@ impl Status {
             source_file = named.filter(|s| s.source == Source::File).map(|s| s.file.display().to_string());
         }
         let answer = read.check.filter(|c| c.online).and_then(|c| c.answer);
+        // Not at once: a service that is just restarting is not active either.
+        let no_service = read.service.is_none() && !read.synced && read.long_enough;
         let reachable = if read.server_synced { Some(true) } else { answer.map(|a| a == Answer::Answered) };
         Status {
             synced: read.synced,
@@ -528,8 +534,8 @@ impl Status {
             server_synced: read.server_synced,
             last_sync_ms: read.last_sync_ms,
             reachable,
-            problem: answer.filter(|a| *a != Answer::Answered),
-            show_warning: !read.synced && read.long_enough && reachable == Some(false),
+            problem: if no_service { Some(Answer::NoService) } else { answer.filter(|a| *a != Answer::Answered) },
+            show_warning: no_service || (!read.synced && read.long_enough && reachable == Some(false)),
         }
     }
 }
@@ -802,6 +808,20 @@ mod tests {
         // Synced, nobody asked: not known.
         let s = view(true, None, true);
         assert!(!s.show_warning && s.reachable.is_none());
+    }
+
+    #[test]
+    fn an_unsynced_clock_without_a_time_service_says_so() {
+        let view = |synced, long_enough| Status::of(Read {
+            synced, service: None, setting: String::new(), servers: &[], timesyncd: Timesyncd::default(),
+            last_sync_ms: None, server_synced: false, check: check(true, None), long_enough,
+        });
+        let s = view(false, true);
+        assert!(s.show_warning && s.problem == Some(Answer::NoService) && s.service.is_none() && s.reachable.is_none());
+        assert_eq!(serde_json::to_value(&s).unwrap()["problem"], "no_service");
+        for s in [view(false, false), view(true, true)] {
+            assert!(!s.show_warning && s.problem.is_none());
+        }
     }
 
     /// The kernel's "synced" outlives the last sync by hours, so it says

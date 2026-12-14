@@ -12,7 +12,7 @@ python3 - "$root/setup/pi/apply-runtime-patches.sh" "$scratch/patch.sh" <<'PY'
 import re, sys
 source = open(sys.argv[1]).read()
 out = []
-for name in ['with_root_rw', 'write_text_file', 'apply_hardware_watchdog', '_hardware_watchdog_write', 'apply_server_stop_timeout']:
+for name in ['with_root_rw', 'write_text_file', 'apply_hardware_watchdog', '_hardware_watchdog_write', 'apply_server_stop_timeout', '_server_unit_restore']:
     match = re.search(r'^' + name + r'\(\) \{.*?^\}', source, re.M | re.S)
     assert match, name + ' is missing'
     out.append(match[0])
@@ -150,6 +150,48 @@ apply_server_stop_timeout | grep -q 'already set'
 sed -i 's/^TimeoutStopSec=.*/TimeoutStopSec=45/' "$unit"
 apply_server_stop_timeout | grep -q 'already set'
 grep -qx 'TimeoutStopSec=45' "$unit"
+no_staged
+
+# A sed that fails, and one that says it worked but gives nothing or half the
+# unit, never replace it.
+for answer in 'exit 1' 'exit 137' 'exit 0' "printf '[Unit]\\n\\n[Service]\\n'"; do
+    cp "$scratch/unit-before" "$unit"
+    printf '#!/bin/sh\n%s\n' "$answer" > "$bin/sed"; chmod +x "$bin/sed"; hash -r
+    rc=0; apply_server_stop_timeout > "$scratch/out" 2> "$scratch/err" || rc=$?
+    rm "$bin/sed"; hash -r
+    [ "$rc" = 1 ] || fail "sed '$answer': reported as done"
+    cmp -s "$unit" "$scratch/unit-before" || fail "sed '$answer': the unit changed"
+    grep -q 'left alone' "$scratch/err"
+    no_staged
+done
+
+# No patch writes an empty file.
+if write_text_file "$unit" ''; then fail 'an empty text was written'; fi
+cmp -s "$unit" "$scratch/unit-before" || fail 'an empty text replaced a file'
+
+# The single newline an earlier version left is the standard unit again: the
+# one setup-sentryusb writes, with the program picker where there is one.
+export SENTRYUSB_PROGRAM=$scratch/program SENTRYUSB_PICKER=$scratch/picker
+echo > "$unit"
+if apply_server_stop_timeout > /dev/null 2> "$scratch/err"; then fail 'restored without a program to run'; fi
+[ "$(stat -c %s "$unit")" = 1 ]
+printf '#!/bin/sh\n' > "$SENTRYUSB_PROGRAM"; chmod +x "$SENTRYUSB_PROGRAM"; cp -p "$SENTRYUSB_PROGRAM" "$SENTRYUSB_PICKER"
+awk "/sentryusb.service << 'EOF'/{s=1;next} s && /^EOF\$/{exit} s && !/^#/" "$root/setup/pi/setup-sentryusb" > "$scratch/standard"
+grep -q '^ExecStart=' "$scratch/standard"
+: > "$calls"
+apply_server_stop_timeout | grep -q 'the standard one is back'
+grep -vx 'ExecStartPre=/usr/local/bin/sentryusb-pick-binary' "$unit" | cmp -s - "$scratch/standard" || fail 'not the standard unit'
+grep -qx 'ExecStartPre=/usr/local/bin/sentryusb-pick-binary' "$unit" || fail 'the program picker is missing'
+grep -qx 'systemctl daemon-reload' "$calls"
+[ "$(cat "$state")" = ro ]
+rm "$SENTRYUSB_PICKER"; echo > "$unit"
+apply_server_stop_timeout > /dev/null
+cmp -s "$unit" "$scratch/standard" || fail 'picker line without a picker'
+apply_server_stop_timeout | grep -q 'already set'
+# An empty file is how systemd masks a unit.
+: > "$unit"
+if apply_server_stop_timeout > /dev/null 2>&1; then fail 'an empty unit passed'; fi
+[ ! -s "$unit" ] || fail 'a masked unit was replaced'
 no_staged
 
 echo "hardware watchdog: ok"

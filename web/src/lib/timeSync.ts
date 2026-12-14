@@ -21,7 +21,8 @@ export interface TimeSync {
   server_synced: boolean
   last_sync_ms: number | null
   reachable: boolean | null
-  problem: TimeAnswer | null
+  /** Why no time server answers; `no_service`: no time service runs, so nothing sets the clock. */
+  problem: TimeAnswer | "no_service" | null
   show_warning: boolean
   /** Only after a save: whether the new server answers. */
   test?: TimeAnswer | null
@@ -72,13 +73,15 @@ export function useTimeSync(): { sync: TimeSync | null; setSync: (next: TimeSync
 /** Why the clock cannot be set, when that is what the Pi found. */
 export function timeWarning(sync: TimeSync | null): string | null {
   if (!sync?.show_warning) return null
+  if (sync.problem === "no_service") return "No time service is running on this Pi"
   if (sync.problem === "name_lookup") return "Time server name not found (check the name, or the DNS server of your network)"
   if (sync.problem === "not_set") return "Time server has no time itself (it answers, but its own clock is not set)"
   return "Time server not reachable (UDP port 123 may be blocked by your router)"
 }
 
-/** What to do about the warning when another time service runs, where the Time server setting is off. */
-export function otherServiceAdvice(sync: TimeSync | null): string | null {
+/** What to do about the warning when the Time server setting is no help: no time service runs, or another one with its own settings. */
+export function serviceAdvice(sync: TimeSync | null): string | null {
+  if (sync?.problem === "no_service") return "Restart the Pi. If that does not help, turn systemd-timesyncd on again on the Pi."
   if (!sync || sync.setting_used !== false) return null
   const file = sync.service_file ?? "its configuration file"
   return sync.problem === "no_answer"
