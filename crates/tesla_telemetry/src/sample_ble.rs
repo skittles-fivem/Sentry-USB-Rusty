@@ -11,11 +11,11 @@ use std::time::Instant;
 
 use anyhow::Result;
 use sentryusb_tesla_ble::{
-    carlink::readings::{READINGS_PATH, Readings}, keys::KeyPair, manager::PersistentSession, proto::car_server,
+    carlink::lease::mono_ms, carlink::readings::{READINGS_PATH, Readings}, keys::KeyPair, manager::PersistentSession, proto::car_server,
 };
 use tracing::{info, warn};
 
-use crate::car_readings::{self, ExtraReads, Writer};
+use crate::car_readings::{self, Extra, ExtraReads, Writer};
 use crate::sample::{
     BodyControllerSample, ChargeDetail, ChargeResult, ChargingState, ClimateDetail, ClimateResult,
     ClosuresDetail, ClosuresResult, DriveDetail, DriveResult, ResponseMeta, Sample, SentryMode,
@@ -673,6 +673,15 @@ pub struct SessionHandle {
     /// Hands the session's readings to the API. `None` for a VIN that has no
     /// hash: no status could use the readings.
     pub writer: Option<Writer>,
+}
+
+impl SessionHandle {
+    /// The read no poll makes that is due now, if any.
+    pub fn next_extra(&mut self) -> Option<Extra> {
+        self.writer.as_ref()?;
+        let (readings, asleep_at) = (self.session.readings(), self.session.asleep_at());
+        self.extras.next(mono_ms(), &readings, asleep_at)
+    }
 }
 
 /// Ensure `handle` is a `PersistentSession` for the given VIN +

@@ -504,10 +504,7 @@ async fn main() -> Result<()> {
         // the radio held, and only when no lease and no action waits. A poll
         // that comes due in the pause before it goes first.
         let extra = if held_radio && car_readings::nobody_waits(&action_rx, &lease_rx) {
-            ble_session
-                .as_mut()
-                .filter(|h| h.writer.is_some())
-                .and_then(|h| h.extras.next(mono_ms(), &h.session.readings()))
+            ble_session.as_mut().and_then(|h| h.next_extra())
         } else {
             None
         };
@@ -569,7 +566,8 @@ async fn main() -> Result<()> {
                 if let (Some(what), Some(h)) = (extra, ble_session.as_mut()) {
                     if !h.session.is_connected().await {
                         h.extras.link_down(mono_ms());
-                    } else if car_readings::nobody_waits(&action_rx, &lease_rx) {
+                    } else if car_readings::nobody_waits(&action_rx, &lease_rx) && h.next_extra() == Some(what) {
+                        // Still due: the keepalive can have read ASLEEP in the pause.
                         // One read, then back to the top: whatever came in
                         // while it was out goes before the next one.
                         car_readings::read_one(&h.session, what, &mut h.extras).await;

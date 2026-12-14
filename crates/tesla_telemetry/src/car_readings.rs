@@ -67,10 +67,13 @@ pub struct ExtraReads {
 }
 
 impl ExtraReads {
-    /// The read to make now, if any. Call it after every turn of the main
-    /// loop: a reading that says ASLEEP is what allows the next round.
-    pub fn next(&mut self, now: u64, r: &Readings) -> Option<Extra> {
-        if r.bcs.is_some_and(|b| b.s.sleep == Sleep::Asleep) {
+    /// The read to make now, if any. `asleep_at` is when the car last said
+    /// ASLEEP (`PersistentSession::asleep_at`): a sleep since the last round
+    /// allows the next one. It is a time, not the newest reading, because
+    /// nobody asks here while the car sleeps: the poll that reads ASLEEP
+    /// releases the radio, and the next one that keeps it has read AWAKE.
+    pub fn next(&mut self, now: u64, r: &Readings, asleep_at: Option<u64>) -> Option<Extra> {
+        if self.round_at.is_some_and(|round| asleep_at.is_some_and(|slept| slept > round)) {
             self.round_at = None;
             self.second_left = false;
         }
@@ -279,31 +282,53 @@ mod tests {
         /// How often something else reads the body controller; `None` while
         /// driving, when the link is never idle.
         bcs_every: Option<u64>,
+        /// Clips were written in the last minutes: the radio is then held even
+        /// when the body controller does not say AWAKE.
+        clips: bool,
     }
 
-    const EMPTY: Car =
-        Car { sleep: Sleep::Awake, present: false, charging: false, climate: false, bcs_every: Some(30 * SEC) };
+    const EMPTY: Car = Car {
+        sleep: Sleep::Awake,
+        present: false,
+        charging: false,
+        climate: false,
+        bcs_every: Some(30 * SEC),
+        clips: false,
+    };
 
     /// Run the clock for `hours` in 1 s steps: the daemon's own polls as they
     /// are (body controller, and climate + charge every 3 min of an awake
-    /// car), every due read made at once. Returns each read and its time.
+    /// car), every due read made at once. As in the main loop, a poll that does
+    /// not read AWAKE releases the radio when no clips are written, and nothing
+    /// is asked or read without it. Returns each read and its time.
     fn simulate(hours: u64, car: impl Fn(u64) -> Car) -> Vec<(u64, Extra)> {
         let mut x = ExtraReads::default();
         let mut r = Readings::new("ab".into());
         let mut made = Vec::new();
+        let (mut held_radio, mut asleep_at) = (true, None);
         for now in (0..hours * HOUR).step_by(SEC as usize) {
             let c = car(now);
             if c.bcs_every.is_some_and(|every| now % every == 0) {
                 r.bcs = Some(At { at_mono: now, s: bcs(c.sleep, c.present) });
+                held_radio = c.clips || c.sleep == Sleep::Awake;
+                if c.sleep == Sleep::Asleep {
+                    asleep_at = Some(now);
+                }
             }
             if c.sleep == Sleep::Awake && now % (3 * MIN) == 0 {
                 let state = if c.charging { ChargingState::Charging } else { ChargingState::Complete };
                 r.charge = Some(At { at_mono: now, s: charge(state) });
                 r.climate = Some(At { at_mono: now, s: climate(c.climate) });
             }
-            if let Some(what) = x.next(now, &r) {
+            if !held_radio {
+                continue;
+            }
+            if let Some(what) = x.next(now, &r, asleep_at) {
                 x.started(what, now);
                 if what == Extra::BodyController {
+                    if c.sleep == Sleep::Asleep {
+                        asleep_at = Some(now);
+                    }
                     r.bcs = Some(At { at_mono: now, s: bcs(c.sleep, c.present) });
                 } else {
                     let seen = r.bcs.expect("a body controller reading");
@@ -323,7 +348,10 @@ mod tests {
     fn a_sleeping_or_unknown_car_gets_no_infotainment_read_all_night() {
         for sleep in [Sleep::Asleep, Sleep::Unknown] {
             // Even when an old reading said someone was in it or it charged.
-            assert_eq!(simulate(10, |_| Car { sleep, present: true, charging: true, climate: true, ..EMPTY }), []);
+            for clips in [false, true] {
+                let car = Car { sleep, present: true, charging: true, climate: true, clips, ..EMPTY };
+                assert_eq!(simulate(10, |_| car), []);
+            }
             // With no other body controller read, that one is made, once a minute.
             let made = simulate(10, |_| Car { sleep, bcs_every: None, ..EMPTY });
             assert!(made.iter().all(|(_, w)| *w == Extra::BodyController));
@@ -336,20 +364,46 @@ mod tests {
         let made = simulate(10, |_| EMPTY);
         assert_eq!(made, [(0, Extra::Media), (SEC, Extra::SoftwareUpdate)]);
         // Asleep from 2 h to 5 h and from 6 h to 7 h; "unknown" in between is
-        // neither a sleep nor a wake.
-        let made = simulate(10, |t| Car {
-            sleep: match t / HOUR {
-                2..=4 | 6 => Sleep::Asleep,
-                8 => Sleep::Unknown,
-                _ => Sleep::Awake,
-            },
-            ..EMPTY
-        });
-        for what in [Extra::Media, Extra::SoftwareUpdate] {
-            let hours: Vec<u64> = times(&made, what).iter().map(|t| t / HOUR).collect();
-            assert_eq!(hours, [0, 5, 7], "{what:?}");
+        // neither a sleep nor a wake. The radio is released in the sleep, or
+        // kept because clips are still written.
+        for clips in [false, true] {
+            let made = simulate(10, |t| Car {
+                sleep: match t / HOUR {
+                    2..=4 | 6 => Sleep::Asleep,
+                    8 => Sleep::Unknown,
+                    _ => Sleep::Awake,
+                },
+                clips,
+                ..EMPTY
+            });
+            for what in [Extra::Media, Extra::SoftwareUpdate] {
+                let hours: Vec<u64> = times(&made, what).iter().map(|t| t / HOUR).collect();
+                assert_eq!(hours, [0, 5, 7], "{what:?}, clips: {clips}");
+            }
+            assert_eq!(made.len(), 6);
         }
-        assert_eq!(made.len(), 6);
+    }
+
+    /// A sleep that ended before anyone looked again counts, once; one from
+    /// before the round does not.
+    #[test]
+    fn a_sleep_between_two_looks_allows_one_round() {
+        let mut x = ExtraReads::default();
+        let mut r = Readings::new("ab".into());
+        let mut round = |now, asleep_at| {
+            r.bcs = Some(At { at_mono: now, s: bcs(Sleep::Awake, false) });
+            let mut made = Vec::new();
+            while let Some(what) = x.next(now, &r, asleep_at) {
+                x.started(what, now);
+                made.push(what);
+            }
+            made
+        };
+        let both = [Extra::Media, Extra::SoftwareUpdate];
+        assert_eq!(round(HOUR, Some(MIN)), both);
+        assert_eq!(round(2 * HOUR, Some(MIN)), []);
+        assert_eq!(round(3 * HOUR, Some(2 * HOUR + MIN)), both);
+        assert_eq!(round(4 * HOUR, Some(2 * HOUR + MIN)), []);
     }
 
     #[test]
@@ -399,9 +453,9 @@ mod tests {
         let mut r = Readings::new("ab".into());
         let mut x = ExtraReads::default();
         r.bcs = Some(At { at_mono: 100 * SEC, s: bcs(Sleep::Awake, true) });
-        assert_eq!(x.next(99 * SEC, &r), Some(Extra::BodyController));
-        assert_eq!(x.next(160 * SEC, &r), Some(Extra::Media));
-        assert_eq!(x.next(161 * SEC, &r), Some(Extra::BodyController));
+        assert_eq!(x.next(99 * SEC, &r, None), Some(Extra::BodyController));
+        assert_eq!(x.next(160 * SEC, &r, None), Some(Extra::Media));
+        assert_eq!(x.next(161 * SEC, &r, None), Some(Extra::BodyController));
     }
 
     /// A car that answers (or fails) each read and can let a command arrive
@@ -462,7 +516,7 @@ mod tests {
             let mut x = ExtraReads::default();
             let r = awake_now(true);
             assert!(nobody_waits(&actions, &leases));
-            let what = x.next(mono_ms(), &r).unwrap();
+            let what = x.next(mono_ms(), &r, None).unwrap();
             read_one(&car, what, &mut x).await;
             // The command is there: the main loop makes no second read.
             assert!(!nobody_waits(&actions, &leases));
@@ -471,8 +525,8 @@ mod tests {
             x.after_command(done);
             assert_eq!(*car.log.lock().unwrap(), [ReadWhat::Media]);
             // Nor right behind the command; the other read comes later.
-            assert_eq!(x.next(done + 29 * SEC, &r), None);
-            assert_eq!(x.next(done + 30 * SEC, &r), Some(Extra::SoftwareUpdate));
+            assert_eq!(x.next(done + 29 * SEC, &r, None), None);
+            assert_eq!(x.next(done + 30 * SEC, &r, None), Some(Extra::SoftwareUpdate));
         }
     }
 
@@ -482,7 +536,7 @@ mod tests {
         let mut x = ExtraReads::default();
         let r = awake_now(false);
         let before = r.clone();
-        while let Some(what) = x.next(mono_ms(), &r) {
+        while let Some(what) = x.next(mono_ms(), &r, None) {
             read_one(&car, what, &mut x).await;
         }
         assert_eq!(*car.log.lock().unwrap(), [ReadWhat::Media, ReadWhat::SwUpdate], "each once");
@@ -492,7 +546,7 @@ mod tests {
         for m in 1..600 {
             let now = r.bcs.unwrap().at_mono + m * MIN;
             later.bcs = Some(At { at_mono: now, s: bcs(Sleep::Awake, false) });
-            assert_eq!(x.next(now, &later), None);
+            assert_eq!(x.next(now, &later, None), None);
         }
     }
 
@@ -501,15 +555,15 @@ mod tests {
         let car = FakeCar { fail: Some(ErrKind::Connect), log: Mutex::default(), during: || {} };
         let mut x = ExtraReads::default();
         let mut r = awake_now(true);
-        read_one(&car, x.next(mono_ms(), &r).unwrap(), &mut x).await;
-        assert_eq!(x.next(mono_ms(), &r), None);
+        read_one(&car, x.next(mono_ms(), &r, None).unwrap(), &mut x).await;
+        assert_eq!(x.next(mono_ms(), &r, None), None);
         let next = mono_ms() + ROUND_EVERY_MS;
         r.bcs = Some(At { at_mono: next, s: bcs(Sleep::Awake, true) });
-        assert_eq!(x.next(next, &r), Some(Extra::Media), "a new round from its start");
+        assert_eq!(x.next(next, &r, None), Some(Extra::Media), "a new round from its start");
         // A link that is down spends nothing: the same read a little later.
         x.link_down(next);
-        assert_eq!(x.next(next + 14 * SEC, &r), None);
-        assert_eq!(x.next(next + 15 * SEC, &r), Some(Extra::Media));
+        assert_eq!(x.next(next + 14 * SEC, &r, None), None);
+        assert_eq!(x.next(next + 15 * SEC, &r, None), Some(Extra::Media));
     }
 
     #[test]

@@ -28,6 +28,7 @@
 //! * Other faults → returned to the caller.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -42,7 +43,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth;
 use crate::carlink::lease::{NotSent, SendOutcome, mono_ms};
-use crate::carlink::read::{Bcs, ChargeSnap, ClimateSnap, ClosuresSnap, MediaSnap, SwUpdateSnap};
+use crate::carlink::read::{Bcs, ChargeSnap, ClimateSnap, ClosuresSnap, MediaSnap, Sleep, SwUpdateSnap};
 use crate::carlink::readings::{At, Readings};
 use crate::crypto::{SessionKey, derive_session_key};
 use crate::gatt::Connection;
@@ -207,6 +208,8 @@ pub struct PersistentSession {
     own_pub: std::sync::Arc<Vec<u8>>,
     /// The newest reading of each kind this session made, see [`Self::readings`].
     readings: std::sync::Arc<watch::Sender<Readings>>,
+    /// See [`Self::asleep_at`]; 0 = never.
+    asleep_at: std::sync::Arc<AtomicU64>,
 }
 
 /// Keep `s`, read at `at_mono`, as the newest reading of its kind (`slot`)
@@ -225,6 +228,16 @@ fn keep_reading<T>(
         }
         newer
     });
+}
+
+/// Keep a body controller reading. One that says ASLEEP also leaves its time in
+/// `asleep_at`: the next reading replaces it, and then only this time still
+/// tells that the car slept. Noted first, so whoever sees the reading sees it.
+fn keep_bcs(readings: &watch::Sender<Readings>, asleep_at: &AtomicU64, at_mono: u64, s: Bcs) {
+    if s.sleep == Sleep::Asleep {
+        asleep_at.fetch_max(at_mono, Ordering::SeqCst);
+    }
+    keep_reading(readings, at_mono, s, |r| &mut r.bcs);
 }
 
 /// Fill the kinds `readings` does not have from an earlier session's `old`.
@@ -679,6 +692,8 @@ struct SessionState {
     /// Shared with the handles: every body controller reading goes in here,
     /// the keepalive's too.
     readings: std::sync::Arc<watch::Sender<Readings>>,
+    /// Shared with the handles, see [`PersistentSession::asleep_at`].
+    asleep_at: std::sync::Arc<AtomicU64>,
 }
 
 /// Timing-sample window for the percentiles. 100 ≈ 5-10 min of
@@ -761,6 +776,7 @@ impl PersistentSession {
         // under an empty name that matches no car.
         let vin_h = sentryusb_carlink::keys::vin_h(&vin).unwrap_or_default();
         let readings = std::sync::Arc::new(watch::Sender::new(Readings::new(vin_h)));
+        let asleep_at = std::sync::Arc::new(AtomicU64::new(0));
         let state = SessionState {
             keypair,
             vin,
@@ -784,9 +800,10 @@ impl PersistentSession {
             query_timeout_retries: 0,
             last_force_reconnect_at: None,
             readings: std::sync::Arc::clone(&readings),
+            asleep_at: std::sync::Arc::clone(&asleep_at),
         };
         tokio::spawn(run_session_task(state, cmd_rx));
-        Self { cmd_tx, own_pub, readings }
+        Self { cmd_tx, own_pub, readings, asleep_at }
     }
 
     /// The newest reading of each kind that worked, whoever asked for it (a
@@ -795,6 +812,13 @@ impl PersistentSession {
     /// changes nothing.
     pub fn readings(&self) -> Readings {
         self.readings.borrow().clone()
+    }
+
+    /// When the body controller last said ASLEEP to this session (`mono_ms`),
+    /// whoever asked. It stays after the car woke, so a sleep is seen even by a
+    /// caller that did not look while it lasted.
+    pub fn asleep_at(&self) -> Option<u64> {
+        Some(self.asleep_at.load(Ordering::SeqCst)).filter(|t| *t != 0)
     }
 
     /// Wakes the receiver on every new reading. It ends with the session.
@@ -2371,7 +2395,7 @@ async fn handle_body_controller(
         .context("ensure_connected returned without a connection")?;
     // Success-bookkeeping is done by the caller (run_session_task).
     let status = crate::body_controller::query(conn).await?;
-    keep_reading(&state.readings, mono_ms(), Bcs::from_proto(&status), |r| &mut r.bcs);
+    keep_bcs(&state.readings, &state.asleep_at, mono_ms(), Bcs::from_proto(&status));
     Ok(status)
 }
 
@@ -3591,6 +3615,18 @@ mod readings_tests {
         keep_reading(&tx, 130, vol(3.0), |r| &mut r.media);
         assert_eq!(tx.borrow().media, Some(At { at_mono: 130, s: vol(3.0) }));
         assert_eq!(tx.borrow().software_update.map(|u| u.at_mono), Some(120));
+    }
+
+    /// The keepalive can read ASLEEP and then AWAKE while nobody looks.
+    #[test]
+    fn a_sleep_is_still_known_after_the_car_woke() {
+        let bcs = |sleep| Bcs::from_proto(&crate::proto::vcsec::VehicleStatus { vehicle_sleep_status: sleep, ..Default::default() });
+        let (tx, asleep_at) = (watch::Sender::new(Readings::new("ab".into())), AtomicU64::new(0));
+        for (at, sleep, want) in [(100, 1, 0), (200, 0, 0), (300, 2, 300), (400, 2, 400), (500, 1, 400)] {
+            keep_bcs(&tx, &asleep_at, at, bcs(sleep));
+            assert_eq!(asleep_at.load(Ordering::SeqCst), want, "at {at}");
+            assert_eq!(tx.borrow().bcs, Some(At { at_mono: at, s: bcs(sleep) }));
+        }
     }
 
     #[test]
