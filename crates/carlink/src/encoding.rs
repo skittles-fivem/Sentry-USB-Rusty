@@ -74,8 +74,10 @@ pub fn parse_hex_lower(s: &str, len: usize) -> Result<Vec<u8>, EncodingError> {
     if b.len() != len * 2 {
         return Err(EncodingError::Hex);
     }
-    b.chunks_exact(2)
-        .map(|p| match (hex_val(p[0]), hex_val(p[1])) {
+    b.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[hi, lo]| match (hex_val(hi), hex_val(lo)) {
             (Some(h), Some(l)) => Ok((h << 4) | l),
             _ => Err(EncodingError::Hex),
         })
