@@ -107,6 +107,8 @@ pub(crate) struct CarResult {
 pub(crate) enum Observed<'a> {
     Bcs { bcs: &'a Bcs, at_mono: u64 },
     Drive { drive: &'a DriveSnap, at_mono: u64 },
+    /// Any other infotainment reading.
+    Snap { snap: &'a Snap, at_mono: u64 },
     Hello { vcsec: bool, infotainment: bool, at_mono: u64 },
 }
 
@@ -350,9 +352,10 @@ impl Exec<'_> {
     async fn read(&mut self, what: ReadWhat) -> Result<Timed<Snap>, Option<ErrKind>> {
         match self.op(Op::Read { what }).await {
             Ok(OpReply { t0, t1, r: Reply::Read(s), .. }) if s.what() == what => {
-                if let Snap::Drive(d) = &s {
-                    self.fx.observed(&Observed::Drive { drive: d, at_mono: t1 });
-                }
+                self.fx.observed(&match &s {
+                    Snap::Drive(d) => Observed::Drive { drive: d, at_mono: t1 },
+                    _ => Observed::Snap { snap: &s, at_mono: t1 },
+                });
                 Ok(Timed { v: s, t0, t1 })
             }
             Ok(OpReply { r: Reply::Err { kind, .. }, .. }) => Err(Some(kind)),

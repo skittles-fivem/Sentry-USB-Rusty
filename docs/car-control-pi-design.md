@@ -597,7 +597,7 @@ version               Env::version
 log_n                 log.head().n
 ```
 
-`status_fingerprint` is the payload with `n`, `pi_ms` and `gear_age_ms` left out; the service publishes when it
+`status_fingerprint` is the payload with `n`, `pi_ms` and the readings' ages left out; the service publishes when it
 differs from the last one sent on this connection (at most one per 2 s) and every 30 s regardless (C.1).
 
 ### Failures after the receipt and restarts (review fixes)
@@ -1517,6 +1517,14 @@ answers asleep; GVD reads are made only when the last BCS said awake.
   `user_present`, `bcs {locked, doors_open, frunk_open, trunk_open, charge_port_open, age_ms}` from `CarCache` (the
   newest BCS any lease made, kept 10 min), `gear`/`gear_age_ms` from the newer of the cache's drive reading and the
   gate file; `session {vcsec, infotainment}` from the last lease's `hello` (false when older than 5 min). Fills SPEC-Q49.
+- **`vehicle.state`** (optional, for D.7): `{"<key>":{"v":…,"age_ms":…}}`, one member per key some read gave.
+  `CarCache` keeps the newest reading of each kind, from a lease (`Observed`) or from the telemetry daemon's file
+  (`tesla_ble::carlink::readings`, loaded before each status check, without the core's lock); an older one never
+  replaces a newer one and a time later than now is ignored. The values are `verbs::state`'s, every `null` left out;
+  `tonneau_open` only for a Cybertruck (VIN position 4 is `C`). Ages are true ones from `Env::mono_ms`, with no
+  10 minute cut. Unpair and another VIN on the BLE key empty the cache, and no `state` goes out while that VIN is not
+  the paired car's. A status over the 6 KB cap is sealed again without `state` (logged once); the largest one, with
+  every key, is 5959 bytes.
 - **Settings page:** "Lock again after unlock if no door opens within [60] s" (30..=300), and the Sentry hold line
   with its Release button.
 

@@ -34,6 +34,8 @@ mod tests_exec;
 mod tests_sched;
 #[cfg(test)]
 mod tests_v12;
+#[cfg(test)]
+mod tests_state;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -432,7 +434,7 @@ impl Service {
     }
 
     async fn run_job(&'static self, job: Job) {
-        let fx = ServiceFx(self);
+        let fx = ServiceFx(self, self.cache());
         // S.3 (v1.3.2): a Stop's hold is taken right after `accepted`, and a
         // heating start being sent is waited for, both before the BLE is
         // waited for: that start may need the BLE itself, so the Stop must
@@ -543,7 +545,7 @@ impl Service {
             env: Arc::clone(&self.env),
             ble: Arc::clone(&self.ble),
             stop: Arc::clone(&stop),
-            fx: Arc::new(ServiceFx(me)),
+            fx: Arc::new(ServiceFx(me, me.cache())),
             progress,
         };
         h.spawn(async move {
@@ -848,7 +850,26 @@ impl Service {
 
     // ------------------------------------------------------------ periodic work
 
+    /// The status cache of the pairing (None when the service is stopped).
+    fn cache(&self) -> Option<Arc<Mutex<sidefx::CarCache>>> {
+        lock(&self.core).as_ref().ok().map(|c| c.cache())
+    }
+
+    /// Before a status is built: take the telemetry daemon's readings. Its
+    /// file and the BLE key's VIN are read without the core's lock.
+    fn refresh_readings(&self) {
+        if !self.with_core(|c, _| Ok(c.is_paired())).unwrap_or(false) {
+            return;
+        }
+        let (readings, vin, mono) = (self.env.readings(), self.env.vin(), self.env.mono_ms());
+        let _ = self.with_core(|c, _| {
+            c.take_readings(readings.as_ref(), vin.as_deref(), mono);
+            Ok(())
+        });
+    }
+
     fn status_tick(&self) {
+        self.refresh_readings();
         if let Ok(o) = self.with_core(|c, e| c.status_if_due(e)) {
             self.dispatch(o.into_iter().collect());
         }
@@ -1230,6 +1251,7 @@ impl Host for HostRef {
     }
 
     fn subscribed(&self, epoch: u64) -> Result<Option<Vec<u8>>, String> {
+        self.0.refresh_readings();
         let first = self.0.with_core(|c, e| c.subscribed(epoch, e))?;
         // I.2, answers Q46/Q59: every new connection re-publishes the results
         // the broker never acknowledged (after the first status).
@@ -1308,8 +1330,10 @@ async fn service_loop(svc: &'static Service, mut events: mpsc::UnboundedReceiver
     }
 }
 
-/// The executor's side effects, on the service.
-struct ServiceFx(&'static Service);
+/// The executor's side effects, on the service, and the status cache as it was
+/// when the command or watch began: after an unpair or a VIN change the core has
+/// a new one, so a read still out cannot put the old car's values into it.
+struct ServiceFx(&'static Service, Option<Arc<Mutex<sidefx::CarCache>>>);
 
 impl SideFx for ServiceFx {
     fn sched(&self) -> Option<&sched::SchedStore> {
@@ -1341,9 +1365,9 @@ impl SideFx for ServiceFx {
     }
 
     fn observed(&self, r: &Observed<'_>) {
-        let cache = lock(&self.0.core).as_ref().ok().map(|c| c.cache());
-        if let Some(cache) = cache {
-            cache.lock().unwrap_or_else(|e| e.into_inner()).observe(r);
+        if let Some(cache) = &self.1 {
+            let now = self.0.env.mono_ms();
+            lock(cache).observe(r, now);
         }
         if let Observed::Drive { drive, .. } = r
             && sidefx::left_park(drive.shift)

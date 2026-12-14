@@ -29,12 +29,16 @@ pub(crate) const UNSUPPORTED_THIS_BUILD: &[&str] = &["key-add", "key-temporary"]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CarFacts {
     pub model_x: bool,
+    /// The only car with a powered tonneau.
+    pub cybertruck: bool,
 }
 
 impl CarFacts {
-    /// SPEC-Q77: the VIN's 4th character is the model (`X` = Model X).
+    /// SPEC-Q77: the VIN's 4th character is the model (`X` = Model X, `C` =
+    /// Cybertruck).
     pub(crate) fn from_vin(vin: Option<&str>) -> CarFacts {
-        CarFacts { model_x: vin.is_some_and(|v| v.trim().as_bytes().get(3).map(u8::to_ascii_uppercase) == Some(b'X')) }
+        let model = vin.and_then(|v| v.trim().as_bytes().get(3).map(u8::to_ascii_uppercase));
+        CarFacts { model_x: model == Some(b'X'), cybertruck: model == Some(b'C') }
     }
 }
 
@@ -531,6 +535,22 @@ pub(crate) fn state(keys: &[&str], reading: &Reading<'_>, args: &Obj) -> Obj {
     o
 }
 
+/// The `vehicle.state` keys each reading gives (the seat keys need a seat and
+/// are not part of it). Their values are [`state`]'s.
+pub(crate) const BCS_KEYS: &[&str] = &["locked", "doors_open", "frunk_open", "trunk_open", "charge_port_open", "tonneau_open"];
+pub(crate) fn status_keys(s: &Snap) -> &'static [&'static str] {
+    match s {
+        Snap::Charge(_) => &["cable_latched", "charging", "limit_pct", "amps", "precond_on"],
+        Snap::Climate(_) => &["hvac_on", "defrost_on", "wheel_heat", "bioweapon", "set_dc", "keeper", "cop", "cop_level"],
+        Snap::Closures(_) => {
+            &["windows_open", "sunroof_pct", "sentry_on", "valet_on", "limit_on", "limit_mph", "drive_enabled"]
+        }
+        Snap::Media(_) => &["volume"],
+        Snap::SwUpdate(_) => &["update_state"],
+        _ => &[],
+    }
+}
+
 /// D.6 "before was the target": every target key present, non-null and equal.
 pub(crate) fn at_target(before: &Obj, target: &Obj) -> bool {
     !target.is_empty() && target.iter().all(|(k, v)| before.get_opt(k) == Some(v))
@@ -543,8 +563,8 @@ mod tests {
 
     #[test]
     fn every_supported_verb_has_a_command_and_the_rest_are_refused() {
-        let x = CarFacts { model_x: true };
-        let not_x = CarFacts { model_x: false };
+        let x = CarFacts { model_x: true, ..Default::default() };
+        let not_x = CarFacts::default();
         for row in registry::wire_verbs() {
             let sup = supported_this_build(row, &x);
             if row.is_system() {
@@ -571,6 +591,8 @@ mod tests {
         assert!(!CarFacts::from_vin(Some("5YJ3E1EA4JF000001")).model_x);
         assert!(!CarFacts::from_vin(None).model_x);
         assert!(CarFacts::from_vin(Some(" 5yjxcae20lf000001 ")).model_x, "trimmed and upper-cased (E.3)");
+        assert_eq!(CarFacts::from_vin(Some("7G2CEHED0RA000001")), CarFacts { model_x: false, cybertruck: true });
+        assert!(!CarFacts::from_vin(Some("5YJXCAE20LF000001")).cybertruck, "a C further on is not the model");
     }
 
     #[test]

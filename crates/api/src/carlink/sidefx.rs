@@ -8,15 +8,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sentryusb_carlink::fsutil;
-use sentryusb_carlink::payload::{self, Gear, ResStatus, Vehicle};
+use sentryusb_carlink::json::Obj;
+use sentryusb_carlink::payload::{self, Gear, ResStatus, StateItem, Vehicle};
 use sentryusb_tesla_ble::carlink::SENTRY_HOLD_FILE;
 use sentryusb_tesla_ble::carlink::cmd::CarCmd;
 use sentryusb_tesla_ble::carlink::lease::{CarReply, NotSent, Op, OpReply, Reply, SendOutcome, UnknownWhy};
-use sentryusb_tesla_ble::carlink::read::{Bcs, DriveSnap, ReadWhat, ShiftFull, Sleep, Snap};
+use sentryusb_tesla_ble::carlink::read::{
+    Bcs, ChargeSnap, ClimateSnap, ClosuresSnap, DriveSnap, MediaSnap, ReadWhat, ShiftFull, Sleep, Snap, SwUpdateSnap,
+};
+use sentryusb_tesla_ble::carlink::readings::Readings;
 
 use super::env::Env;
 use super::exec::{Observed, SideFx};
 use super::port::{CarPort, Cancel};
+use super::verbs::{self, CarFacts, Reading};
 
 // ---------------------------------------------------------------- Sentry hold
 
@@ -99,24 +104,93 @@ pub(crate) fn gate_file_gear(env: &dyn Env, max_age_ms: u64, after_wall_ms: Opti
 
 // ---------------------------------------------------------------- the status cache
 
-/// The newest readings any lease made (P3.6), on `Env::mono_ms`.
+/// The newest reading of each kind, from a lease (P3.6) or the telemetry
+/// daemon's file, with when it was made on `Env::mono_ms`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CarCache {
     pub bcs: Option<(Bcs, u64)>,
     pub drive: Option<(DriveSnap, u64)>,
     pub hello: Option<(bool, bool, u64)>,
+    pub charge: Option<(ChargeSnap, u64)>,
+    pub climate: Option<(ClimateSnap, u64)>,
+    pub closures: Option<(ClosuresSnap, u64)>,
+    pub media: Option<(MediaSnap, u64)>,
+    pub sw_update: Option<(SwUpdateSnap, u64)>,
+}
+
+/// Keep `s` unless the slot has a newer reading. A time later than `now` is
+/// wrong (the clock never steps) and would hide every real reading: ignored.
+fn keep<T: Copy>(slot: &mut Option<(T, u64)>, s: &T, at: u64, now: u64) {
+    if at <= now && slot.is_none_or(|(_, old)| at >= old) {
+        *slot = Some((*s, at));
+    }
 }
 
 const CACHE_BCS_MS: u64 = 10 * 60_000;
 const CACHE_SESSION_MS: u64 = 5 * 60_000;
 
 impl CarCache {
-    pub(crate) fn observe(&mut self, r: &Observed<'_>) {
+    pub(crate) fn observe(&mut self, r: &Observed<'_>, now: u64) {
         match *r {
-            Observed::Bcs { bcs, at_mono } => self.bcs = Some((*bcs, at_mono)),
-            Observed::Drive { drive, at_mono } => self.drive = Some((*drive, at_mono)),
+            Observed::Bcs { bcs, at_mono } => keep(&mut self.bcs, bcs, at_mono, now),
+            Observed::Drive { drive, at_mono } => keep(&mut self.drive, drive, at_mono, now),
             Observed::Hello { vcsec, infotainment, at_mono } => self.hello = Some((vcsec, infotainment, at_mono)),
+            Observed::Snap { snap, at_mono } => match snap {
+                Snap::Charge(s) => keep(&mut self.charge, s, at_mono, now),
+                Snap::Climate(s) => keep(&mut self.climate, s, at_mono, now),
+                Snap::Closures(s) => keep(&mut self.closures, s, at_mono, now),
+                Snap::Media(s) => keep(&mut self.media, s, at_mono, now),
+                Snap::SwUpdate(s) => keep(&mut self.sw_update, s, at_mono, now),
+                Snap::Drive(s) => keep(&mut self.drive, s, at_mono, now),
+                Snap::Location(_) | Snap::ChargeSched(_) | Snap::PrecondSched(_) => {}
+            },
         }
+    }
+
+    /// Take the daemon's readings that are newer than ours. The caller checked
+    /// that they are of the paired car.
+    pub(crate) fn merge(&mut self, r: &Readings, now: u64) {
+        fn take<T: Copy>(slot: &mut Option<(T, u64)>, r: &Option<sentryusb_tesla_ble::carlink::readings::At<T>>, now: u64) {
+            if let Some(a) = r {
+                keep(slot, &a.s, a.at_mono, now);
+            }
+        }
+        take(&mut self.bcs, &r.bcs, now);
+        take(&mut self.charge, &r.charge, now);
+        take(&mut self.climate, &r.climate, now);
+        take(&mut self.closures, &r.closures, now);
+        take(&mut self.media, &r.media, now);
+        take(&mut self.sw_update, &r.software_update, now);
+    }
+
+    /// `vehicle.state`: every key the newest reading of its kind gives, with
+    /// that reading's true age, however old. A key the reading does not give
+    /// is left out, never filled from an older one.
+    pub(crate) fn state(&self, car: &CarFacts, mono_now: u64) -> Vec<StateItem> {
+        let mut out = Vec::new();
+        let mut add = |keys: &[&str], r: &Reading<'_>, at: u64| {
+            for (k, v) in verbs::state(keys, r, &Obj::new()).iter() {
+                // A car without a tonneau leaves its field out, which decodes
+                // as closed.
+                if k != "tonneau_open" || car.cybertruck {
+                    out.extend(StateItem::new(k, v, mono_now.saturating_sub(at)));
+                }
+            }
+        };
+        if let Some((b, at)) = &self.bcs {
+            add(verbs::BCS_KEYS, &Reading::Bcs(b), *at);
+        }
+        let snaps = [
+            self.charge.map(|(s, at)| (Snap::Charge(s), at)),
+            self.climate.map(|(s, at)| (Snap::Climate(s), at)),
+            self.closures.map(|(s, at)| (Snap::Closures(s), at)),
+            self.media.map(|(s, at)| (Snap::Media(s), at)),
+            self.sw_update.map(|(s, at)| (Snap::SwUpdate(s), at)),
+        ];
+        for (s, at) in snaps.iter().flatten() {
+            add(verbs::status_keys(s), &Reading::Snap(s), *at);
+        }
+        out
     }
 
     /// The D.7 `session` flags (false once older than 5 min).

@@ -223,6 +223,11 @@ pub fn check_status(m: &Obj) -> Result<(), SchemaError> {
         }
         need_uint(bcs, "age_ms", 0)?;
     }
+    if let Some(state) = get(veh, "state") {
+        // SM skips a member it does not know or cannot read and keeps the rest,
+        // so a member never fails the status (the writer's type is strict).
+        state.as_obj().ok_or_else(|| err("vehicle.state", "not_an_object"))?;
+    }
     if let Some(b) = get(m, "busy") {
         let b = b.as_obj().ok_or_else(|| err("busy", "not_an_object"))?;
         if !is_ulid(need_str(b, "id")?) {
