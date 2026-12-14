@@ -1257,6 +1257,9 @@ async fn run_repair(
 ) {
     let mut log = RepairLog { hub: hub.clone(), buf: String::new() };
     let t = CMD_TIMEOUT;
+    // The repair stops the archive loop and may keep the drive busy for a
+    // long time: no stuck-Pi restart meanwhile.
+    let _hold = sentryusb_config::health_hold::take("storage-repair", Duration::from_secs(3600));
     let (auto, force_allowed) = match mode {
         RepairMode::Interactive { confirm_destructive } => (false, confirm_destructive),
         RepairMode::AutoBoot { force_allowed } => (true, force_allowed),

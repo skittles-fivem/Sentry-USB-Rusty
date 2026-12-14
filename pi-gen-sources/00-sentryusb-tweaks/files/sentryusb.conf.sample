@@ -619,6 +619,19 @@ export TEMPERATURE_POSTARCHIVE=true
 # in /mutable/wifi-health-latest.txt. Uncomment to turn it off.
 # export WIFI_LINK_WATCHDOG=no
 
+# Stuck-Pi recovery. A Pi can have power and still be dead: the card or drive
+# stopped answering, or everything on it hangs, so the car has no USB drive
+# and the web page doesn't open. SentryUSB restarts the Pi when that has
+# lasted STUCK_RECOVERY_MINUTES (3 to 60). Slow work such as a long archive, a
+# lost network or a sleeping car doesn't count, and nothing happens in the
+# first 10 minutes after boot or during setup, an update or a storage repair.
+# STUCK_RECOVERY_MAX_PER_HOUR limits the restarts; 0 only writes down when it
+# would have restarted. Each one is noted in /mutable/sentryusb-recovery.log
+# if the drive still takes it. Changes apply from the next restart.
+#export STUCK_RECOVERY_ENABLED=true
+#export STUCK_RECOVERY_MINUTES=5
+#export STUCK_RECOVERY_MAX_PER_HOUR=2
+
 # Uncomment if you want to use different vm/cpu parameters.
 # Leave commented to use SentryUSB's defaults, or set to 'default'
 # to use the system defaults.

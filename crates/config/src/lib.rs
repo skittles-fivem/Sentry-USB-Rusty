@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 
+pub mod health_hold;
 pub mod rootfs;
 
 /// Configuration variables as key-value pairs.

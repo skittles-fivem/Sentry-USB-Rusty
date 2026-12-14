@@ -18,6 +18,7 @@ use tracing::info;
 mod embed;
 mod https;
 mod migrate;
+mod stuck_guard;
 
 #[derive(Parser)]
 #[command(name = "sentryusb", about = "SentryUSB server")]
@@ -59,6 +60,9 @@ enum Command {
     },
     /// Restore LED triggers after an abnormal server exit (systemd cleanup).
     StatusLedRestore,
+    /// Restart the Pi when it is powered but has stopped working (a dead
+    /// card, hung services). Runs as sentryusb-stuck-guard.service.
+    StuckGuard,
     /// Run one command with root and boot writable, then put back whichever
     /// was read-only, coordinated with every other writer on the Pi.
     WritableRoot {
@@ -674,6 +678,7 @@ async fn run_subcommand(cmd: Command) -> i32 {
             }
         }
         Command::StatusLedRestore => { sentryusb_status_led::restore(); 0 }
+        Command::StuckGuard => stuck_guard::run(),
         Command::WritableRoot { command } => {
             let rw = sentryusb_config::rootfs::WritableRoot::acquire();
             if !rw.is_held() {

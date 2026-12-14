@@ -18,6 +18,9 @@ static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct UpdateGuard {
     _lock: sentryusb_drives::archive_mount_lock::ArchiveMountGuard,
+    /// No stuck-Pi restart halfway through an install. Short, so an update
+    /// that hangs the Pi still gets recovered.
+    _hold: sentryusb_config::health_hold::Hold,
 }
 impl Drop for UpdateGuard {
     fn drop(&mut self) { UPDATE_RUNNING.store(false, Ordering::SeqCst); }
@@ -27,7 +30,10 @@ pub(crate) async fn acquire_update() -> anyhow::Result<UpdateGuard> {
     let result = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
         std::path::Path::new("/tmp/sentryusb-update.lock"), std::time::Duration::ZERO)).await;
     match result {
-        Ok(Ok(lock)) => Ok(UpdateGuard { _lock: lock }),
+        Ok(Ok(lock)) => Ok(UpdateGuard {
+            _lock: lock,
+            _hold: sentryusb_config::health_hold::take("update", std::time::Duration::from_secs(30 * 60)),
+        }),
         _ => { UPDATE_RUNNING.store(false, Ordering::SeqCst); anyhow::bail!("Update already in progress or lock unavailable") }
     }
 }

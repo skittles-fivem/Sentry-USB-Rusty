@@ -496,6 +496,41 @@ pub fn install_archive_service() -> Result<()> {
     Ok(())
 }
 
+/// The stuck-Pi recovery (`sentryusb stuck-guard`, crates/sentryusb).
+///
+/// It restarts a Pi that stopped working while systemd still runs. Ordinary
+/// dependencies: systemd stops it early in a shutdown, so it never acts
+/// during one. Nothing follows from the guard itself failing. Exit 0 means it
+/// is switched off in sentryusb.conf, 2 that an older program without it was
+/// installed: neither is started again.
+/// apply_stuck_guard in setup/pi/apply-runtime-patches.sh and
+/// setup/pi/setup-sentryusb write the same text.
+pub(crate) const STUCK_GUARD_SERVICE: &str = r#"[Unit]
+Description=Sentry USB recovery (restarts a Pi that stopped working)
+
+[Service]
+Type=simple
+Environment=MALLOC_ARENA_MAX=1 TOKIO_WORKER_THREADS=1
+ExecStart=/opt/sentryusb/sentryusb stuck-guard
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=0 2
+TimeoutStopSec=5
+Nice=-5
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target
+"#;
+
+/// Installs and enables the stuck-Pi recovery; it starts with the next boot.
+pub async fn install_stuck_guard() -> Result<()> {
+    std::fs::write("/etc/systemd/system/sentryusb-stuck-guard.service", STUCK_GUARD_SERVICE)?;
+    let _ = sentryusb_shell::run("systemctl", &["daemon-reload"]).await;
+    let _ = sentryusb_shell::run("systemctl", &["enable", "sentryusb-stuck-guard.service"]).await;
+    Ok(())
+}
+
 /// Installs missing tools, checking binaries because Debian package ownership varies.
 pub async fn install_required_packages(emitter: &SetupEmitter) -> Result<bool> {
     // Map runtime binaries to packages; ntpdig sets time and nc probes archives.
@@ -1131,5 +1166,24 @@ mod archive_service_tests {
         let legacy = include_str!("../../../setup/pi/configure.sh");
         assert!(patch.contains(ARCHIVE_SERVICE.trim_end()), "apply-runtime-patches.sh has another unit text");
         assert!(legacy.contains(ARCHIVE_SERVICE), "configure.sh has another unit text");
+    }
+}
+
+#[cfg(test)]
+mod stuck_guard_service_tests {
+    use super::STUCK_GUARD_SERVICE;
+
+    #[test]
+    fn the_stuck_guard_service_is_the_same_everywhere_and_never_restarts_the_pi_by_failing() {
+        let has = |line: &str| STUCK_GUARD_SERVICE.lines().any(|l| l == line);
+        assert!(has("ExecStart=/opt/sentryusb/sentryusb stuck-guard") && has("Restart=always") && has("RestartSec=10"));
+        assert!(has("OOMScoreAdjust=-900") && has("Nice=-5"));
+        assert!(!STUCK_GUARD_SERVICE.contains("FailureAction") && !STUCK_GUARD_SERVICE.contains("StartLimitAction"));
+        // Stopped early in a shutdown, like any service.
+        assert!(!STUCK_GUARD_SERVICE.contains("DefaultDependencies"));
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        let shell_setup = include_str!("../../../setup/pi/setup-sentryusb");
+        assert!(patch.contains(STUCK_GUARD_SERVICE.trim_end()), "apply-runtime-patches.sh has another unit text");
+        assert!(shell_setup.contains(STUCK_GUARD_SERVICE), "setup-sentryusb has another unit text");
     }
 }
