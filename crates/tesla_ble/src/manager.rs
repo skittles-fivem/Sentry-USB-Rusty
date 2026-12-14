@@ -744,12 +744,25 @@ fn health_now_ts() -> i64 {
 }
 
 fn record_health_fault(fault: FaultKind) {
-    if let Err(e) = record_fault_at(
-        std::path::Path::new(DEFAULT_HEALTH_PATH),
-        fault,
-        health_now_ts(),
-    ) {
+    record_health_fault_at(std::path::Path::new(DEFAULT_HEALTH_PATH), fault, health_now_ts());
+}
+
+fn record_health_fault_at(path: &std::path::Path, fault: FaultKind, now_ts: i64) {
+    if let Err(e) = record_fault_at(path, fault, now_ts) {
         warn!("PersistentSession: could not persist BLE health fault: {e}");
+    }
+}
+
+/// Record what a failed state query says about Bluetooth's health, if
+/// anything. While a fault stands, car commands are refused.
+fn record_failed_query_at(
+    path: &std::path::Path,
+    what: VehicleDataState,
+    error: &anyhow::Error,
+    now_ts: i64,
+) {
+    if let Some(fault) = fault_for_failed_query(what, error) {
+        record_health_fault_at(path, fault, now_ts);
     }
 }
 
@@ -1416,7 +1429,15 @@ async fn run_session_task(
                     signed_request_with_refresh_retry(&mut state, domain, inner, COMMAND_FLAGS)
                         .await
                 };
-                handle_transport_error_if_any(&mut state, &result).await;
+                if let Err(e) = &result {
+                    record_failed_query_at(
+                        std::path::Path::new(DEFAULT_HEALTH_PATH),
+                        vds,
+                        e,
+                        health_now_ts(),
+                    );
+                    drop_link_if_dead(&mut state, e).await;
+                }
                 if result.is_ok() {
                     clear_authenticated_health_fault();
                     note_successful_query(&mut state, started.elapsed().as_millis());
@@ -2146,138 +2167,142 @@ async fn handle_transport_error_if_any<T>(
         if is_response_too_large(e) {
             return;
         }
-        let fault = fault_for_anyhow_error(e);
-        record_health_fault(fault);
+        record_health_fault(fault_for_anyhow_error(e));
+        drop_link_if_dead(state, e).await;
+    }
+}
 
-        if state.conn.is_none() {
-            return;
-        }
+/// The link half of [`handle_transport_error_if_any`]: drop the connection
+/// after `e` if it looks dead. Records no health fault.
+async fn drop_link_if_dead(state: &mut SessionState, e: &anyhow::Error) {
+    if state.conn.is_none() {
+        return;
+    }
 
-        // Query-response timeout fast-path: absorb up to
-        // MAX_QUERY_TIMEOUT_RETRIES on a proven-working link instead of
-        // tearing down the GATT. Matches Tesla's `vehicle-command`
-        // reference, which keeps the connection across response-side
-        // timeouts and only the caller-supplied context bounds the wait.
-        //
-        // Guards (all required):
-        //   * queries_since_connect >= 1 — proves the link has worked
-        //     at least once on this session (don't loop on a session
-        //     that never completed a handshake — the `held=15s queries=0`
-        //     pattern observed in /mutable/sentryusb-ble-disconnects.log
-        //     for fresh connects that never produced a successful query)
-        //   * query_timeout_retries < MAX_QUERY_TIMEOUT_RETRIES — cap
-        //     the absorbed-timeout count per session; after the cap the
-        //     next timeout falls through to the normal teardown path
-        //
-        // On fall-through, query_timeout_retries is NOT incremented past
-        // the cap — the existing teardown logs the drop with the same
-        // "waiting for response" reason and resets state on reconnect.
-        if is_query_response_timeout(e)
-            && state.queries_since_connect >= 1
-            && state.query_timeout_retries < MAX_QUERY_TIMEOUT_RETRIES
-        {
-            state.query_timeout_retries = state.query_timeout_retries.saturating_add(1);
-            let last_ok_secs = state
-                .last_successful_query_at
-                .map(|t| t.elapsed().as_secs() as i64)
-                .unwrap_or(-1);
-            warn!(
-                "PersistentSession: query response timeout (attempt {}/{}) — \
-                 keeping link open, retry on next query (held={}s, last_ok={}s_ago): {:#}",
-                state.query_timeout_retries,
-                MAX_QUERY_TIMEOUT_RETRIES,
-                state
-                    .connected_at
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0),
-                last_ok_secs,
-                e,
-            );
-            return;
-        }
-
-        if is_transport_error(e) || is_query_response_timeout(e) {
-            state.lifetime_drops = state.lifetime_drops.saturating_add(1);
-            let held_secs = state
+    // Query-response timeout fast-path: absorb up to
+    // MAX_QUERY_TIMEOUT_RETRIES on a proven-working link instead of
+    // tearing down the GATT. Matches Tesla's `vehicle-command`
+    // reference, which keeps the connection across response-side
+    // timeouts and only the caller-supplied context bounds the wait.
+    //
+    // Guards (all required):
+    //   * queries_since_connect >= 1 — proves the link has worked
+    //     at least once on this session (don't loop on a session
+    //     that never completed a handshake — the `held=15s queries=0`
+    //     pattern observed in /mutable/sentryusb-ble-disconnects.log
+    //     for fresh connects that never produced a successful query)
+    //   * query_timeout_retries < MAX_QUERY_TIMEOUT_RETRIES — cap
+    //     the absorbed-timeout count per session; after the cap the
+    //     next timeout falls through to the normal teardown path
+    //
+    // On fall-through, query_timeout_retries is NOT incremented past
+    // the cap — the existing teardown logs the drop with the same
+    // "waiting for response" reason and resets state on reconnect.
+    if is_query_response_timeout(e)
+        && state.queries_since_connect >= 1
+        && state.query_timeout_retries < MAX_QUERY_TIMEOUT_RETRIES
+    {
+        state.query_timeout_retries = state.query_timeout_retries.saturating_add(1);
+        let last_ok_secs = state
+            .last_successful_query_at
+            .map(|t| t.elapsed().as_secs() as i64)
+            .unwrap_or(-1);
+        warn!(
+            "PersistentSession: query response timeout (attempt {}/{}) — \
+             keeping link open, retry on next query (held={}s, last_ok={}s_ago): {:#}",
+            state.query_timeout_retries,
+            MAX_QUERY_TIMEOUT_RETRIES,
+            state
                 .connected_at
                 .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0);
-            let last_ok_secs = state
-                .last_successful_query_at
-                .map(|t| t.elapsed().as_secs() as i64)
-                .unwrap_or(-1);
-            let last_ok_str = if last_ok_secs >= 0 {
-                format!("{}s", last_ok_secs)
-            } else {
-                "<never>".into()
-            };
-            // Compute final percentiles for this connection's window
-            // so the journal line + persistent log both show what
-            // the link latency looked like right before the drop.
-            let (p50, p95, p99) = compute_percentiles(&state.recent_latencies_ms);
-            let scan_rssi_str = state
-                .last_scan_rssi
-                .map(|r| r.to_string())
-                .unwrap_or_else(|| "?".into());
-            warn!(
-                "PersistentSession: connection lost — \
-                 held={}m{}s queries={} last_ok={}_ago drops_total={} \
-                 p50/p95/p99={}/{}/{}ms scan_rssi={} desync_recoveries={} reason={:#}",
-                held_secs / 60,
-                held_secs % 60,
-                state.queries_since_connect,
-                last_ok_str,
-                state.lifetime_drops,
-                p50,
-                p95,
-                p99,
-                scan_rssi_str,
-                state.framing_desync_recoveries,
-                e,
-            );
-            // Only for short-held drops (held < 5s): grab the kernel's
-            // view, which usually has the HCI disconnect reason (0x05
-            // auth failure, 0x13 remote terminated, 0x22 LL timeout,
-            // 0x3D/0x3E conn failed). Long-held drops have obvious
-            // causes (supervision timeout, range) and don't need it.
-            if held_secs < 5 {
-                if let Some(snippet) = capture_recent_bluetooth_dmesg().await {
-                    warn!(
-                        "PersistentSession: kernel/dmesg events around the drop:\n{}",
-                        snippet
-                    );
-                }
-            }
-            // Persist the same data to /mutable/sentryusb-ble-disconnects.log
-            // so the bundle download includes drops from before the
-            // current journalctl rotation. Best-effort — if the
-            // write fails (filesystem RO, /mutable unmounted, etc.)
-            // we just keep going.
-            append_disconnect_log(
-                held_secs,
-                state.queries_since_connect,
-                last_ok_secs,
-                state.lifetime_drops,
-                p50,
-                p95,
-                p99,
-                state.last_scan_rssi,
-                state.framing_desync_recoveries,
-                &format!("{:#}", e),
-            );
+                .unwrap_or(0),
+            last_ok_secs,
+            e,
+        );
+        return;
+    }
 
-            if let Some(conn) = state.conn.take() {
-                conn.close().await;
+    if is_transport_error(e) || is_query_response_timeout(e) {
+        state.lifetime_drops = state.lifetime_drops.saturating_add(1);
+        let held_secs = state
+            .connected_at
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        let last_ok_secs = state
+            .last_successful_query_at
+            .map(|t| t.elapsed().as_secs() as i64)
+            .unwrap_or(-1);
+        let last_ok_str = if last_ok_secs >= 0 {
+            format!("{}s", last_ok_secs)
+        } else {
+            "<never>".into()
+        };
+        // Compute final percentiles for this connection's window
+        // so the journal line + persistent log both show what
+        // the link latency looked like right before the drop.
+        let (p50, p95, p99) = compute_percentiles(&state.recent_latencies_ms);
+        let scan_rssi_str = state
+            .last_scan_rssi
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "?".into());
+        warn!(
+            "PersistentSession: connection lost — \
+             held={}m{}s queries={} last_ok={}_ago drops_total={} \
+             p50/p95/p99={}/{}/{}ms scan_rssi={} desync_recoveries={} reason={:#}",
+            held_secs / 60,
+            held_secs % 60,
+            state.queries_since_connect,
+            last_ok_str,
+            state.lifetime_drops,
+            p50,
+            p95,
+            p99,
+            scan_rssi_str,
+            state.framing_desync_recoveries,
+            e,
+        );
+        // Only for short-held drops (held < 5s): grab the kernel's
+        // view, which usually has the HCI disconnect reason (0x05
+        // auth failure, 0x13 remote terminated, 0x22 LL timeout,
+        // 0x3D/0x3E conn failed). Long-held drops have obvious
+        // causes (supervision timeout, range) and don't need it.
+        if held_secs < 5 {
+            if let Some(snippet) = capture_recent_bluetooth_dmesg().await {
+                warn!(
+                    "PersistentSession: kernel/dmesg events around the drop:\n{}",
+                    snippet
+                );
             }
-            state.domains.clear();
-            state.connected_at = None;
-            state.queries_since_connect = 0;
-            // Leave last_scan_rssi / last_peer_mac populated so the
-            // status file can still show the connection we just lost.
-            write_status_file(state, ConnectionEvent::Disconnected);
-            // Keep last_successful_query_at across the drop — the next
-            // reconnect diagnostic reports the gap since the last query.
         }
+        // Persist the same data to /mutable/sentryusb-ble-disconnects.log
+        // so the bundle download includes drops from before the
+        // current journalctl rotation. Best-effort — if the
+        // write fails (filesystem RO, /mutable unmounted, etc.)
+        // we just keep going.
+        append_disconnect_log(
+            held_secs,
+            state.queries_since_connect,
+            last_ok_secs,
+            state.lifetime_drops,
+            p50,
+            p95,
+            p99,
+            state.last_scan_rssi,
+            state.framing_desync_recoveries,
+            &format!("{:#}", e),
+        );
+
+        if let Some(conn) = state.conn.take() {
+            conn.close().await;
+        }
+        state.domains.clear();
+        state.connected_at = None;
+        state.queries_since_connect = 0;
+        // Leave last_scan_rssi / last_peer_mac populated so the
+        // status file can still show the connection we just lost.
+        write_status_file(state, ConnectionEvent::Disconnected);
+        // Keep last_successful_query_at across the drop — the next
+        // reconnect diagnostic reports the gap since the last query.
     }
 }
 
@@ -2662,6 +2687,27 @@ fn fault_for_anyhow_error(error: &anyhow::Error) -> FaultKind {
     } else {
         FaultKind::ProtocolError
     }
+}
+
+/// The health fault a failed state query stands for. The media volume and
+/// the software update are extras: that the car did not answer one of them,
+/// refused it or sent something unreadable says nothing about the commands and
+/// the other reads. Only a lost or failed connection, the Pi's own adapter or
+/// a missing pairing counts then; anything else that is really wrong shows in
+/// the next ordinary read.
+fn fault_for_failed_query(what: VehicleDataState, error: &anyhow::Error) -> Option<FaultKind> {
+    // An answer from a healthy link, not a fault.
+    if is_response_too_large(error) {
+        return None;
+    }
+    let fault = fault_for_anyhow_error(error);
+    let extra = matches!(what, VehicleDataState::Media | VehicleDataState::SoftwareUpdate);
+    let counts = !extra
+        || fault == FaultKind::RepairRequired
+        || is_connect_failure(error)
+        || is_transport_error(error)
+        || error.downcast_ref::<scan::AdapterFailure>().is_some();
+    counts.then_some(fault)
 }
 
 /// session-info handshake over the held connection for the
@@ -3474,6 +3520,75 @@ mod tests {
         assert!(!is_transport_error(&e));
         assert!(!is_query_response_timeout(&e));
         assert!(!is_response_too_large(&anyhow::anyhow!("car responded with fault code 24")));
+    }
+
+    /// The health file after the failed query `what`, and what the health
+    /// model (the gate for car commands) says with an answer at 100.
+    fn after_failed_query(
+        what: super::VehicleDataState,
+        e: &anyhow::Error,
+    ) -> (Option<FaultKind>, &'static str) {
+        use sentryusb_ble_health::{classify_health, read_at, HealthInput};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("health.json");
+        super::record_failed_query_at(&path, what, e, 110);
+        let record = read_at(&path).unwrap();
+        let health = classify_health(&HealthInput {
+            record,
+            last_authenticated_success_ts: 100,
+            radio_owner: None,
+            archiving: false,
+            now_ts: 120,
+        });
+        (record.map(|r| r.fault), health.code)
+    }
+
+    #[test]
+    fn a_failed_media_or_update_read_is_no_bluetooth_fault() {
+        use super::{StatusOnlyError, VehicleDataState as V, VehicleFault};
+        let failures = [
+            (anyhow::anyhow!("waiting for response: deadline has elapsed"), FaultKind::TransportError),
+            (anyhow::Error::new(VehicleFault(1)), FaultKind::ProtocolError),
+            (anyhow::Error::new(StatusOnlyError("refused".into())), FaultKind::ProtocolError),
+            (anyhow::anyhow!("AES-GCM response decrypt: aead::Error"), FaultKind::ProtocolError),
+            (anyhow::Error::new(ReplyDecodeError::InflatedReplyTooLarge), FaultKind::ProtocolError),
+        ];
+        for (e, fault) in &failures {
+            for what in [V::Media, V::SoftwareUpdate] {
+                assert_eq!(after_failed_query(what, e), (None, "connected"), "{what:?}: {e:#}");
+            }
+            // The reads the daemon lives on still report it.
+            for what in [V::Climate, V::Charge, V::Drive] {
+                assert_eq!(after_failed_query(what, e), (Some(*fault), "reconnecting"), "{what:?}: {e:#}");
+            }
+        }
+        let too_large = anyhow::Error::new(ResponseTooLarge);
+        assert_eq!(after_failed_query(V::Drive, &too_large), (None, "connected"));
+    }
+
+    #[test]
+    fn a_lost_link_or_pairing_counts_on_every_read() {
+        use super::{scan::AdapterFailure, ConnectFailure, VehicleDataState as V};
+        let failures = [
+            (anyhow::anyhow!("scan timed out").context(ConnectFailure), FaultKind::TransportError, "reconnecting"),
+            (anyhow::anyhow!("BLE write: not permitted"), FaultKind::TransportError, "reconnecting"),
+            (anyhow::anyhow!("notification stream ended"), FaultKind::TransportError, "reconnecting"),
+            (
+                anyhow::anyhow!("no adapter").context(AdapterFailure).context(ConnectFailure),
+                FaultKind::ProtocolError,
+                "reconnecting",
+            ),
+            (
+                anyhow::Error::new(crate::session::SessionError::KeyNotPaired),
+                FaultKind::RepairRequired,
+                "repair_required",
+            ),
+        ];
+        for (e, fault, code) in &failures {
+            for what in [V::Media, V::SoftwareUpdate, V::Climate] {
+                assert_eq!(after_failed_query(what, e), (Some(*fault), *code), "{what:?}: {e:#}");
+            }
+        }
     }
 
     #[test]
