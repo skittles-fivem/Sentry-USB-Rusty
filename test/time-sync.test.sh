@@ -45,7 +45,8 @@ cat > "$bin/ip" <<STUB
 cat "$scratch/routes"
 STUB
 # Sentry USB's program: answers for the servers named in the file "answers"
-# (those in "wrong" have another time than the others),
+# (those in "wrong" have another time than the others, those in "doubtful" and
+# "behind" are behind what the Pi knows), says what "clock" holds,
 # and syncs the clock like another caller would when "sync-meanwhile" is there.
 cat > "$bin/program" <<STUB
 #!/bin/sh
@@ -55,6 +56,9 @@ echo "asked \$*" >> "$calls"
 echo "INFO some log line"
 for server; do grep -qxF -- "\$server" "$scratch/answers" && echo "answered \$server"; done
 for server; do grep -qxF -- "\$server" "$scratch/wrong" && echo "wrong \$server"; done
+for server; do grep -qxF -- "\$server" "$scratch/doubtful" && echo "doubtful \$server"; done
+for server; do grep -qxF -- "\$server" "$scratch/behind" && echo "behind \$server"; done
+cat "$scratch/clock"
 [ ! -e "$scratch/sync-meanwhile" ] || echo yes > "$scratch/synced"
 [ ! -e "$scratch/hang" ] || exec sleep 60
 exit 0
@@ -72,6 +76,7 @@ mkdir -p "$scratch/etc/timesyncd.conf.d"
 printf '[Time]\n#NTP=\n#FallbackNTP=pool-a.example\n' > "$SENTRYUSB_TIMESYNCD_CONF"
 export SENTRYUSB_PROGRAM=$bin/program
 : > "$scratch/routes"; : > "$scratch/answers"; : > "$scratch/wrong"
+: > "$scratch/doubtful"; : > "$scratch/behind"; : > "$scratch/clock"
 dropin=$scratch/run/90-sentryusb-dhcp.conf
 internet="pool-a.example pool-b.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28"
 # The runtime file holds exactly these servers, after the line that clears
@@ -98,11 +103,11 @@ holds "198.51.100.7 $internet" "changed offer"
 for state in yes ''; do
   echo "$state" > "$scratch/synced"
   DHCP4_NTP_SERVERS=192.0.2.9 hook wlan0 up
+  [ ! -s "$calls" ] || fail "a synced clock: nobody is asked"
   CONNECTIVITY_STATE=FULL hook '' connectivity-change
   [ "$(restarts)" = 0 ] || fail "restarted with synced='$state'"
 done
 holds "192.0.2.9 $internet" "the file is still refreshed"
-if grep -q asked "$calls"; then fail "a synced clock: nobody is asked"; fi
 echo no > "$scratch/synced"
 
 # 4. Two connections: both count, and each goes with its own connection.
@@ -239,6 +244,88 @@ mv "$dropin" "$scratch/kept"
 mv "$scratch/kept" "$dropin"
 echo no > "$scratch/synced"
 : > "$scratch/routes"
+
+# 5c. The gateway alone answers, with a time behind what the Pi knows: it is
+#     left out, so timesyncd never comes to it while the others are silent.
+printf 'default via 192.0.2.1 dev wlan0\n' > "$scratch/routes"
+for why in doubtful behind; do
+  rm -f "$dropin"
+  hook none sentryusb-rebuild
+  holds "192.0.2.1 $internet" "before it answers"
+  echo 192.0.2.1 > "$scratch/$why"
+  hook none sentryusb-retry
+  holds "$internet" "$why: left out"
+  [ "$(restarts)" = 1 ] || fail "$why: timesyncd drops it"
+  hook none sentryusb-retry
+  grep -q '^asked 192.0.2.1 ' "$calls" || fail "$why: asked again, its clock may be set by now"
+  [ "$(restarts)" = 0 ] || fail "$why: nothing new, nothing to restart"
+  : > "$scratch/$why"
+  hook wlan0 up
+  holds "$internet" "$why: a round without an answer"
+  echo pool-b.example > "$scratch/answers"; echo 192.0.2.1 > "$scratch/$why"
+  hook none sentryusb-retry
+  holds "pool-b.example pool-a.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28" "$why: another one answers"
+  : > "$scratch/answers"
+  # Online for minutes and nobody else answers: the saved time may be wrong,
+  # the day the program was built is not.
+  hook none sentryusb-retry long
+  if [ "$why" = doubtful ]; then
+    holds "192.0.2.1 $internet" "the only one is used in the end"
+    [ "$(restarts)" = 1 ] || fail "the only one is loaded"
+  else
+    [ "$(restarts)" = 0 ] && ! grep '^NTP=' "$dropin" | grep -qw 192.0.2.1 || fail "older than the program: never"
+  fi
+  # It has the time of the others now: back in front.
+  : > "$scratch/$why"; printf '%s\n' 192.0.2.1 pool-b.example > "$scratch/answers"
+  hook none sentryusb-retry
+  holds "192.0.2.1 pool-b.example pool-a.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28" "$why: back"
+  grep -qx '# left-out=' "$dropin" || fail "$why: nothing is left out"
+  : > "$scratch/answers"
+done
+
+# 5d. A synced clock is compared once for each connection.
+pending=$scratch/state/compare
+compare() { hook none sentryusb-compare; }
+asked() { grep -c '^asked' "$calls" || true; }
+echo 192.0.2.1 > "$scratch/answers"
+hook wlan0 up
+[ -e "$pending" ] || fail "a new connection: to be compared"
+# The router alone set it, wrong. Nobody to compare with yet: nothing happens.
+echo yes > "$scratch/synced"
+compare
+[ "$(asked) $(restarts)" = "1 0" ] && [ -e "$pending" ] || fail "nobody to compare with"
+# The internet is there.
+printf '%s\n' pool-a.example pool-b.example > "$scratch/answers"
+echo 192.0.2.1 > "$scratch/wrong"; echo 'clock off' > "$scratch/clock"
+CONNECTIVITY_STATE=FULL hook '' connectivity-change
+[ "$(restarts)" = 1 ] || fail "a clock that is off: restarted although synced"
+holds "pool-a.example pool-b.example time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28 192.0.2.1" "the wrong one is last"
+# Right now: looked at once more, then never again for this connection.
+echo 'clock right' > "$scratch/clock"
+compare
+[ "$(asked) $(restarts)" = "1 0" ] && [ ! -e "$pending" ] || fail "a clock that agrees is left alone"
+compare; [ ! -s "$calls" ] || fail "only once"
+CONNECTIVITY_STATE=FULL hook '' connectivity-change; [ ! -s "$calls" ] || fail "only once, by event"
+hook wlan0 dhcp4-change
+[ ! -e "$pending" ] || fail "a renewed address is no new connection"
+# No two servers ever answer: five rounds, not for ever.
+: > "$scratch/clock"
+hook wlan0 up
+for _ in 1 2 3 4 5; do compare; [ "$(asked) $(restarts)" = "1 0" ] || fail "a round"; done
+compare; [ ! -s "$calls" ] || fail "given up"
+# Nor does a restart that does not help go on for ever.
+echo 'clock off' > "$scratch/clock"
+hook wlan0 up
+for _ in 1 2 3 4 5; do compare; [ "$(restarts)" = 1 ] || fail "still off"; done
+compare; [ ! -s "$calls" ] || fail "restarted for ever"
+# Not while unsynced (sentryusb-retry does it then), nor for another service.
+hook wlan0 up; echo no > "$scratch/synced"
+compare; [ ! -s "$calls" ] && [ -e "$pending" ] || fail "compared while unsynced"
+echo yes > "$scratch/synced"; echo chrony > "$scratch/active"
+compare; [ ! -s "$calls" ] || fail "compared for another service"
+echo systemd-timesyncd > "$scratch/active"; echo no > "$scratch/synced"
+: > "$scratch/clock"; : > "$scratch/answers"; : > "$scratch/wrong"; : > "$scratch/routes"
+rm "$dropin"
 
 # 6. Sentry USB's own call reads what is connected now, and restarts nothing.
 printf 'GENERAL.DEVICE:wlan0\nDHCP4.OPTION[1]:requested_ntp_servers = 1\nDHCP4.OPTION[2]:ntp_servers = 192.0.2.44\n\nGENERAL.DEVICE:lo\n' > "$scratch/nmcli"

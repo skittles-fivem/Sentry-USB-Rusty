@@ -61,6 +61,13 @@ const ASK_AT_MOST: usize = 24;
 const SAME_TIME: f64 = 5.0;
 /// The Pi's clock may be behind after a start, but not by years.
 const TOO_FAR_AHEAD: f64 = 5.0 * 365.0 * 86_400.0;
+/// How far an unsynced Pi's own clock, and so the time it saved, may run ahead.
+const FLOOR_SLACK: f64 = 120.0;
+/// Unix seconds, saved every hour by run/archiveloop.
+const CLOCK_CHECKPOINT: &str = "/mutable/clock_checkpoint";
+/// The network script keeps this while the synced clock is still to be compared
+/// with several time servers, once for each connection.
+const COMPARE_PENDING: &str = "/run/sentryusb-timesync/compare";
 /// From 1900, where the time of an answer starts, to 1970.
 const NTP_1970: u64 = 2_208_988_800;
 /// One check of the servers serves every page open meanwhile.
@@ -333,8 +340,8 @@ fn ntp_time(packet: &[u8]) -> f64 {
     era + f64::from(sent) + f64::from(word(44)) / (1u64 << 32) as f64
 }
 
-/// An answer, and what the server's clock said at `start`.
-type Heard = (Answer, Option<f64>);
+/// An answer, and what the clock of the server at that address said at `start`.
+type Heard = (Answer, Option<(IpAddr, f64)>);
 
 /// Asks one address twice, a second apart, for at most two and a half seconds.
 async fn ask(addr: SocketAddr, start: Instant) -> Heard {
@@ -355,7 +362,7 @@ async fn ask(addr: SocketAddr, start: Instant) -> Heard {
                     Ok(n) => {
                         if let Some(answer) = read_ntp_answer(&buf[..n], nonce) {
                             // Not the Pi's own clock: that may be set just now.
-                            return (answer, Some(ntp_time(&buf) - start.elapsed().as_secs_f64()));
+                            return (answer, Some((addr.ip(), ntp_time(&buf) - start.elapsed().as_secs_f64())));
                         }
                     }
                     Err(_) => return (Answer::Silent, None), // refused: no time server there
@@ -413,47 +420,106 @@ fn agreed_time(clocks: &[f64], own: f64) -> Option<(usize, f64)> {
         .max_by(|a, b| a.0.cmp(&b.0).then(likely(a.1).cmp(&likely(b.1))).then(a.1.total_cmp(&b.1)))
 }
 
-/// What asking all servers at once found, both in the order given.
+/// Times that have surely passed, in unix seconds: a time server behind them is
+/// wrong. The day this program was built is certain. The saved time can be wrong
+/// itself (saved while the clock was ahead, damaged), so it counts for less.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Floor {
+    built: u64,
+    saved: Option<u64>,
+}
+
+impl Floor {
+    pub fn read(built: u64) -> Floor {
+        Floor::from_file(built, Path::new(CLOCK_CHECKPOINT))
+    }
+
+    fn from_file(built: u64, saved: &Path) -> Floor {
+        Floor { built, saved: std::fs::read_to_string(saved).ok().and_then(|text| text.trim().parse().ok()) }
+    }
+}
+
+/// What asking all servers at once found, each list in the order given.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Round {
     /// They have the time.
     pub answered: Vec<String>,
     /// They answered too, but their time is not that of the others.
     pub wrong: Vec<String>,
+    /// No two servers agree, and these are behind the time the Pi saved, or
+    /// years ahead.
+    pub doubtful: Vec<String>,
+    /// No two servers agree, and these are older than this program.
+    pub behind: Vec<String>,
+    /// Is the Pi's clock off? None when no two servers agree.
+    pub clock_off: Option<bool>,
+}
+
+/// What the answers say about each server. `clocks` are the servers' addresses
+/// and times, `own` the Pi's clock; all in seconds since 1900.
+fn judge(servers: &[String], clocks: &[Option<(IpAddr, f64)>], own: f64, floor: Floor) -> Round {
+    let built = (floor.built + NTP_1970) as f64;
+    let newest = own.max(built);
+    // Years ahead: damaged.
+    let saved = floor.saved.map(|at| at as f64 + NTP_1970 as f64).filter(|at| *at < newest + TOO_FAR_AHEAD);
+    let newest = newest.max(saved.unwrap_or(0.0));
+    let mut round = Round::default();
+    let Some((agree, time)) = agreed_time(&witnesses(clocks), newest) else { return round };
+    for (server, clock) in servers.iter().zip(clocks) {
+        let Some((_, clock)) = clock else { continue };
+        // What several servers say counts, whatever the Pi believes.
+        let list = if agree < 2 && *clock < built - FLOOR_SLACK {
+            &mut round.behind
+        } else if agree < 2 && (saved.is_some_and(|at| *clock < at - FLOOR_SLACK) || *clock > newest + TOO_FAR_AHEAD) {
+            &mut round.doubtful
+        } else if (clock - time).abs() <= SAME_TIME {
+            &mut round.answered
+        } else {
+            &mut round.wrong
+        };
+        list.push(server.clone());
+    }
+    round.clock_off = (agree >= 2).then(|| (own - time).abs() > SAME_TIME);
+    round
+}
+
+/// One time for each address: a server listed by name and by address, such as
+/// the router, must not vouch for itself.
+fn witnesses(clocks: &[Option<(IpAddr, f64)>]) -> Vec<f64> {
+    let mut seen = std::collections::HashSet::new();
+    clocks.iter().flatten().filter(|(ip, _)| seen.insert(*ip)).map(|(_, at)| *at).collect()
 }
 
 /// Asks all of `servers` at once and tells which ones have the time.
 /// timesyncd asks one at a time and waits ten seconds for each silent one; this
 /// takes 2.5 s at most, and less once two agree. One alone may be a router
-/// whose own clock is wrong, so the others get all the time then. For
+/// whose own clock is wrong, so the others get all the time then, and what the
+/// Pi knows has passed (`floor`) may speak against it. For
 /// `sentryusb ask-time-servers`, which setup/pi/nm-timesync.sh calls.
-pub async fn ask_all(servers: &[String], port: u16) -> Round {
+pub async fn ask_all(servers: &[String], port: u16, floor: Floor) -> Round {
     use futures_util::StreamExt;
 
     let servers = &servers[..servers.len().min(ASK_AT_MOST)];
     let start = Instant::now();
-    let own = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) + NTP_1970 as f64;
+    // The Pi's clock at `start`; read again at the end, as timesyncd may set it
+    // right meanwhile.
+    let own = || {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        now - start.elapsed().as_secs_f64() + NTP_1970 as f64
+    };
     let mut asked: futures_util::stream::FuturesUnordered<_> =
         servers.iter().enumerate().map(|(n, server)| async move { (n, ask_for_time(server, port, start).await) }).collect();
     let mut clocks = vec![None; servers.len()];
     let mut until = tokio::time::Instant::now() + ASK_ALL_FOR;
-    let agreed = |clocks: &[Option<f64>]| agreed_time(&clocks.iter().flatten().copied().collect::<Vec<_>>(), own);
     while let Ok(Some((n, (answer, clock)))) = tokio::time::timeout_at(until, asked.next()).await {
         if answer == Answer::Answered {
             clocks[n] = clock;
-            if agreed(&clocks).is_some_and(|(servers, _)| servers >= 2) {
+            if agreed_time(&witnesses(&clocks), own()).is_some_and(|(servers, _)| servers >= 2) {
                 until = until.min(tokio::time::Instant::now() + ASK_OTHERS_FOR);
             }
         }
     }
-    let mut round = Round::default();
-    let Some((_, time)) = agreed(&clocks) else { return round };
-    for (server, clock) in servers.iter().zip(clocks) {
-        let Some(clock) = clock else { continue };
-        let list = if (clock - time).abs() <= SAME_TIME { &mut round.answered } else { &mut round.wrong };
-        list.push(server.clone());
-    }
-    round
+    judge(servers, &clocks, own(), floor)
 }
 
 // ── The running state ───────────────────────────────────────────────────
@@ -551,23 +617,49 @@ impl Retry {
     }
 }
 
+/// What to call the network script with, if anything. A synced clock is only
+/// compared, while that is `pending`. `long`: unsynced for minutes although
+/// online, so a server that answers alone is used even when it is behind the
+/// time the Pi saved, as that may be the wrong one.
+fn script_call(synced: bool, online: bool, pending: bool, ask_again: bool, long: bool) -> Option<&'static [&'static str]> {
+    match (synced, online) {
+        (_, false) => None,
+        (true, _) => pending.then_some(&["none", "sentryusb-compare"]),
+        (false, _) if !ask_again => None,
+        (false, _) if long => Some(&["none", "sentryusb-retry", "long"]),
+        (false, _) => Some(&["none", "sentryusb-retry"]),
+    }
+}
+
 /// Notes whether the clock is synced, so the page can tell a clock that just
 /// needs a moment from one that stays unsynced. While it is not, asks all time
 /// servers again with growing waits, and restarts a timesyncd that does not
 /// know the servers set by now. While the clock is synced this reads one kernel
-/// value and timesyncd's files once a minute and sends nothing.
+/// value and timesyncd's files once a minute and sends nothing, except to compare
+/// the clock with several servers after a new connection.
 pub fn spawn() {
     tokio::spawn(async {
         let (mut reload, mut retry) = (Reload::default(), Retry::default());
         loop {
             follow_own_files().await;
             let synced = kernel_clock_synced();
-            let online = !synced && crate::update::internet_reachable().await;
+            let pending = Path::new(COMPARE_PENDING).exists();
+            let online = (!synced || pending) && crate::update::internet_reachable().await;
             let now = Instant::now();
-            WATCH.lock().unwrap_or_else(|e| e.into_inner()).note(now, synced, online);
-            let ask_again = retry.due(now, synced, online);
-            if online && active_service().await == Some(TIMESYNCD) && !(ask_again && asked_again().await) {
-                reload_if_due(&mut reload).await;
+            let long = {
+                let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+                watch.note(now, synced, online);
+                watch.long_enough(now)
+            };
+            let call = script_call(synced, online, pending, retry.due(now, synced, online), long);
+            if online && active_service().await == Some(TIMESYNCD) {
+                let restarted = match call {
+                    Some(args) => call_script(args).await,
+                    None => false,
+                };
+                if !synced && !restarted {
+                    reload_if_due(&mut reload).await;
+                }
             }
             tokio::time::sleep(retry.wait(Instant::now(), synced)).await;
         }
@@ -576,13 +668,13 @@ pub fn spawn() {
 
 /// The network script asks all servers, puts those that answer first and
 /// restarts timesyncd when that helps. True when it did.
-async fn asked_again() -> bool {
+async fn call_script(args: &[&str]) -> bool {
     if !Path::new(DISPATCHER).exists() {
         return false;
     }
-    match sentryusb_shell::run_with_timeout(DISPATCHER_FOR, DISPATCHER, &["none", "sentryusb-retry"]).await {
+    match sentryusb_shell::run_with_timeout(DISPATCHER_FOR, DISPATCHER, args).await {
         Ok(said) if said.contains("restarted") => {
-            tracing::info!("time server: the clock is not synced, asked all time servers and restarted {TIMESYNCD}");
+            tracing::info!("time server: the clock was not synced or off, asked all time servers and restarted {TIMESYNCD}");
             true
         }
         _ => false,
@@ -1021,10 +1113,13 @@ mod tests {
     fn file_names_match_the_network_script() {
         let script = include_str!("../../../setup/pi/nm-timesync.sh");
         assert!(script.contains(&format!("$runtime/{ROUTER_FILE}")));
-        for call in ["sentryusb-rebuild)", "sentryusb-retry)", "sentryusb-check)", "then echo changed; fi"] {
+        for call in ["sentryusb-rebuild)", "sentryusb-retry)", "sentryusb-check)", "sentryusb-compare)", "then echo changed; fi"] {
             assert!(script.contains(call), "{call}");
         }
         assert!(script.contains("echo \"restarted $unit\""));
+        assert!(script.contains("state=${SENTRYUSB_TIMESYNC_STATE:-/run/sentryusb-timesync}\n"));
+        assert!(script.contains("pending=$state/compare\n") && COMPARE_PENDING == "/run/sentryusb-timesync/compare");
+        assert!(include_str!("../../../run/archiveloop").contains(&format!("CLOCK_CHECKPOINT_FILE={CLOCK_CHECKPOINT}\n")));
         assert!(script.contains("# gateway=$router\n# router=$("));
         assert!("50-local.conf" < SETTING_FILE && SETTING_FILE < ROUTER_FILE);
         assert!(script.contains(&format!("for unit in {}; do", TIME_SERVICES.join(" "))));
@@ -1382,13 +1477,13 @@ mod tests {
 
         let start = Instant::now();
         let all = list(&["127.0.0.1", "no-such-host.invalid", "127.0.0.2", "127.0.0.3", "127.0.0.4"]);
-        assert_eq!(ask_all(&all, port).await.answered, list(&["127.0.0.2", "127.0.0.4"]), "in the order of the list");
+        assert_eq!(ask_all(&all, port, Floor::default()).await.answered, list(&["127.0.0.2", "127.0.0.4"]), "in the order of the list");
         assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
 
         let start = Instant::now();
-        assert_eq!(ask_all(&list(&["127.0.0.1"; 10]), port).await, Round::default());
+        assert_eq!(ask_all(&list(&["127.0.0.1"; 10]), port, Floor::default()).await, Round::default());
         assert!(start.elapsed() < Duration::from_millis(3000), "{:?}", start.elapsed());
-        assert_eq!(ask_all(&[], port).await, Round::default());
+        assert_eq!(ask_all(&[], port, Floor::default()).await, Round::default());
     }
 
     /// The gateway is asked without anyone having chosen it, and its clock may
@@ -1401,13 +1496,88 @@ mod tests {
         serve("127.0.1.2", port, Some(900), 0).await;
         let list = |ips: &[&str]| ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>();
         let wrong = list(&["127.0.1.1"]);
-        assert_eq!(ask_all(&list(&["127.0.1.1", "127.0.1.2"]), port).await,
-            Round { answered: list(&["127.0.1.2"]), wrong: wrong.clone() });
+        assert_eq!(ask_all(&list(&["127.0.1.1", "127.0.1.2"]), port, Floor::default()).await,
+            Round { answered: list(&["127.0.1.2"]), wrong: wrong.clone(), ..Round::default() });
         serve("127.0.1.3", port, Some(0), 0).await;
         serve("127.0.1.4", port, Some(100), 0).await;
-        assert_eq!(ask_all(&list(&["127.0.1.1", "127.0.1.3", "127.0.1.4"]), port).await,
-            Round { answered: list(&["127.0.1.3", "127.0.1.4"]), wrong: wrong.clone() });
+        assert_eq!(ask_all(&list(&["127.0.1.1", "127.0.1.3", "127.0.1.4"]), port, Floor::default()).await,
+            Round { answered: list(&["127.0.1.3", "127.0.1.4"]), wrong: wrong.clone(), clock_off: Some(true), ..Round::default() });
         // The only one there is: nothing speaks against it.
-        assert_eq!(ask_all(&wrong, port).await.answered, wrong);
+        assert_eq!(ask_all(&wrong, port, Floor::default()).await.answered, wrong);
+    }
+
+    const DAY: u64 = 86_400;
+    /// A made-up day the program was built, in unix seconds.
+    const BUILT: u64 = 1_790_000_000;
+
+    /// Judges servers "0", "1", ... at 192.0.2.x, given as (x, unix seconds).
+    fn judged(clocks: &[(u8, u64)], own: u64, saved: Option<u64>) -> Round {
+        let names: Vec<String> = (0..clocks.len()).map(|n| n.to_string()).collect();
+        let at = |unix: u64| (unix + NTP_1970) as f64;
+        let clocks: Vec<_> = clocks.iter().map(|(x, unix)| Some(([192, 0, 2, *x].into(), at(*unix)))).collect();
+        judge(&names, &clocks, at(own), Floor { built: BUILT, saved })
+    }
+
+    fn round(answered: &[&str], wrong: &[&str], doubtful: &[&str], behind: &[&str], clock_off: Option<bool>) -> Round {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        Round { answered: list(answered), wrong: list(wrong), doubtful: list(doubtful), behind: list(behind), clock_off }
+    }
+
+    #[test]
+    fn a_lone_server_behind_the_known_time_is_not_believed() {
+        let saved = BUILT + 100 * DAY;
+        let now = saved + 3600;
+        assert_eq!(judged(&[(1, now)], saved, Some(saved)), round(&["0"], &[], &[], &[], None), "plausible: used");
+        assert_eq!(judged(&[(1, saved - 60)], saved, Some(saved)).answered, ["0"], "the Pi's clock ran ahead a little");
+        assert_eq!(judged(&[(1, saved - DAY)], saved, Some(saved)), round(&[], &[], &["0"], &[], None));
+        assert_eq!(judged(&[(1, BUILT - DAY)], saved, Some(saved)), round(&[], &[], &[], &["0"], None));
+        assert_eq!(judged(&[(1, BUILT - DAY)], 0, None).behind, ["0"], "no saved time: the build date is left");
+        assert_eq!(judged(&[(1, now + 3650 * DAY)], saved, Some(saved)).doubtful, ["0"], "years ahead");
+        // Two that do not agree: the one behind is not kept as a spare.
+        assert_eq!(judged(&[(1, saved - DAY), (2, now)], saved, Some(saved)), round(&["1"], &[], &["0"], &[], None));
+        // The router by address and by name is one server.
+        assert_eq!(judged(&[(1, saved - DAY), (1, saved - DAY)], saved, Some(saved)), round(&[], &[], &["0", "1"], &[], None));
+        assert_eq!(judged(&[(1, now), (1, now)], saved, Some(saved)), round(&["0", "1"], &[], &[], &[], None));
+    }
+
+    #[test]
+    fn several_servers_win_over_a_wrong_saved_time() {
+        let now = BUILT + 100 * DAY;
+        for saved in [None, Some(0), Some(now + DAY), Some(now + 900 * DAY), Some(u64::MAX)] {
+            assert_eq!(judged(&[(1, now), (2, now + 1)], now, saved), round(&["0", "1"], &[], &[], &[], Some(false)), "{saved:?}");
+        }
+        // Centuries ahead is damaged: it speaks against nobody.
+        assert_eq!(judged(&[(1, now)], now, Some(u64::MAX)).answered, ["0"]);
+        assert_eq!(judged(&[(1, BUILT - DAY), (2, BUILT - DAY)], now, None).answered, ["0", "1"], "even over the build date");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clock_checkpoint");
+        assert_eq!(Floor::from_file(BUILT, &file).saved, None, "missing");
+        for (text, saved) in [("1790000001\n", Some(BUILT + 1)), ("", None), ("17x\n", None), ("-5", None), ("\0\0\0", None)] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(Floor::from_file(BUILT, &file).saved, saved, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_several_servers_tell_that_the_clock_is_off() {
+        let now = BUILT + 100 * DAY;
+        let off = |own| judged(&[(1, now - 50 * DAY), (2, now), (3, now)], own, None);
+        assert_eq!(off(now + 4).clock_off, Some(false));
+        assert_eq!(off(now + 6).clock_off, Some(true));
+        assert_eq!(off(now - 50 * DAY), round(&["1", "2"], &["0"], &[], &[], Some(true)), "the router's time is in use");
+        assert_eq!(judged(&[(1, now)], now - DAY, None).clock_off, None);
+        assert_eq!(judged(&[(1, now), (2, now + DAY)], now, None).clock_off, None, "one against one");
+    }
+
+    #[test]
+    fn a_synced_clock_is_compared_only_while_that_is_pending() {
+        assert_eq!(script_call(true, true, true, false, false), Some(&["none", "sentryusb-compare"][..]));
+        assert_eq!(script_call(true, true, false, false, false), None);
+        assert_eq!(script_call(true, false, true, false, false), None, "offline");
+        assert_eq!(script_call(false, true, true, false, true), None, "not yet");
+        assert_eq!(script_call(false, true, true, true, false), Some(&["none", "sentryusb-retry"][..]));
+        assert_eq!(script_call(false, true, true, true, true), Some(&["none", "sentryusb-retry", "long"][..]));
+        assert_eq!(script_call(false, false, true, true, true), None);
     }
 }
