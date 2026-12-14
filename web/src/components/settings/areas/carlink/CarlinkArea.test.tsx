@@ -61,9 +61,10 @@ interface Dom {
   input: (label: string) => HTMLInputElement
   button: (text: string) => HTMLButtonElement
   click: (element: { click: () => void }) => Promise<void>
+  press: (from: string, target: HTMLInputElement | HTMLButtonElement) => Promise<void>
 }
 
-async function render(routes: (method: string, url: string, body: unknown) => Answer, run: (dom: Dom) => Promise<void>) {
+async function render(routes: (method: string, url: string, body: unknown) => Answer | Promise<Answer>, run: (dom: Dom) => Promise<void>) {
   const win = new Window({ url: "http://localhost/settings?area=sentry-mate-control" })
   const values = {
     window: win, document: win.document, navigator: win.navigator, Element: win.Element, HTMLElement: win.HTMLElement,
@@ -81,7 +82,7 @@ async function render(routes: (method: string, url: string, body: unknown) => An
       assert.equal((init?.headers as Record<string, string>)["Content-Type"], "application/json", "changes are sent as JSON")
     }
     sent.push({ method, url, body })
-    const answer = routes(method, url, body)
+    const answer = await routes(method, url, body)
     return Response.json(answer.body, { status: answer.status ?? 200 })
   }
   const { createRoot } = await import("react-dom/client")
@@ -115,6 +116,23 @@ async function render(routes: (method: string, url: string, body: unknown) => An
     },
     click: async (element) => {
       await act(async () => element.click())
+      await settle()
+    },
+    // A mouse press while the box `from` has the focus, as a browser does it:
+    // the press blurs the box, the page draws, then the button comes up. A
+    // control that is disabled by then gets no click.
+    press: async (from, target) => {
+      const fire = (type: string) => act(async () => {
+        target.dispatchEvent(new win.Event(type, { bubbles: true, cancelable: true }) as unknown as Event)
+      })
+      assert.equal(win.document.activeElement, input(from) as unknown, `${from} has the focus`)
+      await fire("pointerdown")
+      await fire("mousedown")
+      await act(async () => input(from).blur())
+      await settle()
+      await fire("pointerup")
+      await fire("mouseup")
+      if (!target.disabled && win.document.contains(target as never)) await act(async () => target.click())
       await settle()
     },
   }
@@ -732,3 +750,163 @@ test("no BLE car key: the page says control is off with the no-key text, never '
     assert.doesNotMatch(dom.text(), /for a different car/)
   })
 })
+
+/** A Pi whose answers to a change wait for `answer()`; it applies a change when it answers it. */
+function slowPi(first: Record<string, unknown>) {
+  const pi = { view: first, refuse: false }
+  const held: (() => void)[] = []
+  const apply = (url: string, body: unknown) => {
+    const b = body as { master_on?: boolean; groups?: Record<string, boolean>; relock_s?: number; limits?: object; on?: boolean }
+    const v = pi.view
+    if (url.endsWith("/release")) return { ...v, sentry_hold: null }
+    if (url.endsWith("/required")) return { ...v, car_codes: { ...(v.car_codes as object), required: b.on } }
+    return {
+      ...v, control_on: b.master_on ?? v.control_on, relock_s: b.relock_s ?? v.relock_s,
+      limits: { ...(v.limits as object), ...b.limits },
+      groups: (v.groups as { name: string; on: boolean }[]).map((g) => ({ ...g, on: b.groups?.[g.name] ?? g.on })),
+    }
+  }
+  const routes = (method: string, url: string, body: unknown): Answer | Promise<Answer> => {
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    if (method === "GET") return { body: pi.view }
+    return new Promise((resolve) => held.push(() => {
+      if (pi.refuse) return resolve({ status: 400, body: { error: "The Pi said no", code: "bad_request" } })
+      pi.view = apply(url, body)
+      resolve({ body: pi.view })
+    }))
+  }
+  const answer = async (dom: Dom) => {
+    assert.equal(held.length, 1, "one change at a time is on its way")
+    held.shift()!()
+    await dom.settle()
+  }
+  const changes = (dom: Dom) => dom.sent.filter((call) => call.method !== "GET").map((call) => call.body)
+  return { pi, routes, answer, changes }
+}
+
+const OPEN_LIMITS = { opening_per_h: 9, risky_per_h: 9, all_per_min: 9 }
+const MASTER = "Accept commands from Sentry Mate"
+
+test("type a number, then press a switch: the press counts, and goes to the Pi after the number", async () => {
+  const on = pairedView({ control_on: true, limits: OPEN_LIMITS })
+  on.groups = (on.groups as { name: string; on: boolean }[]).map((g) => ({ ...g, on: g.name === "access" }))
+  const boxes = [
+    ["Relock seconds", { relock_s: 50 }], ["Opening commands per hour, limit", { limits: { opening_per_h: 50 } }],
+    ["Risky commands per hour, limit", { limits: { risky_per_h: 50 } }], ["All commands per minute, limit", { limits: { all_per_min: 50 } }],
+  ] as const
+  for (const [box, number] of boxes) {
+    for (const [name, change] of [[MASTER, { master_on: false }], ["Access", { groups: { access: false } }]] as const) {
+      const { routes, answer, changes } = slowPi(on)
+      await render(routes, async (dom) => {
+        await dom.type(box, "50")
+        await dom.press(box, dom.input(name))
+        assert.equal(dom.input(name).checked, false, `${box}, ${name}: the press shows at once`)
+        assert.deepEqual(changes(dom), [number], "the switch waits for the number's answer")
+        await answer(dom)
+        assert.deepEqual(changes(dom), [number, change])
+        assert.equal(dom.input(name).checked, false, `${box}, ${name}: the number's answer does not turn it back on`)
+        assert.equal(dom.input(box).value, "50")
+        assert.equal(/Saving\.\.\./.test(dom.text()), name === MASTER, "the Pi has not turned control off yet")
+        await answer(dom)
+        assert.equal(dom.input(name).checked, false)
+        assert.equal(dom.input(box).value, "50")
+        assert.doesNotMatch(dom.text(), /Saving\.\.\./)
+      })
+    }
+  }
+})
+
+test("type a number, then press a button or a car-code switch: the press counts there too", async () => {
+  const { routes, answer, changes } = slowPi(pairedView({
+    control_on: true, limits: OPEN_LIMITS, sentry_hold: { since_ms: 1_765_390_000_000 },
+    car_codes: { required: false, slots: [{ id: "cc-1a2b3c4d", label: "Anna", locked_until_ms: null }], max: 16 },
+  }))
+  const box = "Relock seconds"
+  const required = "Require a car code for risky commands"
+  await render(routes, async (dom) => {
+    await dom.type(box, "50")
+    await dom.press(box, dom.button("Release the Sentry hold"))
+    await answer(dom)
+    await answer(dom)
+    assert.deepEqual(changes(dom), [{ relock_s: 50 }, { confirm: true }])
+    await dom.type(box, "70")
+    await dom.press(box, dom.input(required))
+    await answer(dom)
+    assert.equal(dom.input(required).checked, true, "the number's answer does not turn it back off")
+    await answer(dom)
+    assert.deepEqual(changes(dom).slice(2), [{ relock_s: 70 }, { on: true }])
+    assert.equal(dom.input(required).checked, true)
+    const noLimit = dom.container.querySelector('div[aria-label="All commands per minute"] button') as unknown as HTMLButtonElement
+    await dom.type(box, "80")
+    await dom.press(box, noLimit)
+    await answer(dom)
+    await answer(dom)
+    assert.deepEqual(changes(dom).slice(4), [{ relock_s: 80 }, { limits: { all_per_min: null } }])
+  })
+})
+
+test("a later number stays over the answer of an earlier one, and a refused number does not stop the switch", async () => {
+  const { pi, routes, answer, changes } = slowPi(pairedView({ control_on: true, limits: OPEN_LIMITS }))
+  const box = "Relock seconds"
+  const leave = async (dom: Dom) => {
+    await act(async () => dom.input(box).blur())
+    await dom.settle()
+  }
+  await render(routes, async (dom) => {
+    await dom.type(box, "50")
+    await leave(dom)
+    await dom.type(box, "70")
+    await leave(dom)
+    await answer(dom)
+    assert.equal(dom.input(box).value, "70")
+    await answer(dom)
+    assert.equal(dom.input(box).value, "70")
+    await dom.type(box, "90")
+    await dom.press(box, dom.input(MASTER))
+    pi.refuse = true
+    await answer(dom)
+    pi.refuse = false
+    assert.match(dom.text(), /The Pi said no/)
+    assert.equal(dom.input(box).value, "70", "the Pi's number is back")
+    const row = dom.input(box).closest("[role=group]")!.textContent
+    assert.match(row, /The Pi said no/, "with the number, so that it moves no switch")
+    await answer(dom)
+    assert.deepEqual(changes(dom), [{ relock_s: 50 }, { relock_s: 70 }, { relock_s: 90 }, { master_on: false }])
+    assert.equal(dom.input(MASTER).checked, false)
+    assert.match(dom.text(), /The Pi said no/, "the refusal stays to be read")
+  })
+})
+
+test("a read that started before a change was answered does not put the old state back", async () => {
+  const { pi, routes, answer } = slowPi(pairedView({ control_on: true }))
+  let poll: (() => void) | null = null
+  let finishRead: (() => void) | null = null
+  let hold = false
+  const realSetInterval = globalThis.setInterval
+  globalThis.setInterval = ((fn: () => void) => { poll = fn; return 0 }) as unknown as typeof setInterval
+  try {
+    await render((method, url, body) => {
+      if (!hold || method !== "GET" || url !== "/api/carlink") return routes(method, url, body)
+      const old = pi.view
+      return new Promise((resolve) => { finishRead = () => resolve({ body: old }) })
+    }, async (dom) => {
+      hold = true
+      await act(async () => poll!())
+      await dom.click(dom.input(MASTER))
+      await answer(dom)
+      finishRead!()
+      await dom.settle()
+      assert.equal(dom.input(MASTER).checked, false)
+    })
+  } finally {
+    globalThis.setInterval = realSetInterval
+  }
+})
+
+test("the limits name what is never limited, and charge-stop is not among it", async () => render(
+  (method, url) => method === "GET" && url === "/api/carlink" ? { body: pairedView() } : { body: emptyLog },
+  async ({ text }) => {
+    assert.match(text(), /Lock, stopping the trunk, the bed cover or the warm-up test, cancel and Sentry Mate's own connection checks always go through and are not counted\./)
+    assert.doesNotMatch(text(), /the stop commands/)
+  },
+))
