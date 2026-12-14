@@ -14,13 +14,18 @@
 //!    it is another drive, and the web server or the archive loop is silent.
 //!    While both still answer, the car still has its drive, so it stays up.
 //! 3. **The drive with the recordings only gives errors**, after it worked
-//!    earlier since the boot. This is how most drives die: the kernel waits a
-//!    few minutes, then ends every request with an error, which its counters
-//!    show as finished work. Enough by itself, for the same reason as 1. A
-//!    drive that never worked since the boot isn't helped by another restart.
-//! 4. **Storage is lost** in another way (the system card only gives errors, or
-//!    a probe hangs while the drive does nothing) and both the web server and
-//!    the archive loop are silent.
+//!    earlier since the boot: writes to /mutable fail, and so do reads of the
+//!    car's drive image on /backingfiles (or they hang while the drive does
+//!    nothing). This is how most drives die: the kernel waits a few minutes,
+//!    then ends every request with an error, which its counters show as
+//!    finished work. Enough by itself, for the same reason as 1. A drive that
+//!    never worked since the boot isn't helped by another restart. Errors on
+//!    /mutable alone (a damaged file system there) are only written down, once:
+//!    the car can still record. The same goes for a Pi where nothing can be
+//!    said about /backingfiles: not mounted, or no drive image on it.
+//! 4. **Storage is lost** in another way (the system card or /mutable only gives
+//!    errors, or a probe hangs while the drive does nothing) and both the web
+//!    server and the archive loop are silent.
 //! 5. **Both services run but are silent**, for three windows, whatever the
 //!    drive does (memory exhausted, processes stuck in the kernel). Longer,
 //!    because the drive may just be very slow. Stopped services don't count.
@@ -44,6 +49,7 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Write as _};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -55,6 +61,10 @@ use sentryusb_config::{SetupConfig, health_hold};
 
 const MUTABLE: &str = "/mutable";
 const PROBE_FILE: &str = ".sentryusb-alive";
+const BACKINGFILES: &str = "/backingfiles";
+/// The drive images the car gets, `NAME_disk.bin`. Most Pis have the first;
+/// some only have media. `wraps` is from older versions.
+const IMAGES: [&str; 5] = ["cam", "music", "lightshow", "boombox", "wraps"];
 const LOG_FILE: &str = "/mutable/sentryusb-recovery.log";
 /// The same record on the system card, for when the one on /mutable can't be
 /// written: without it the hourly limit would forget those restarts.
@@ -128,9 +138,12 @@ struct Sample {
     now: Ms,
     uptime: Duration,
     held: bool,
+    /// Writes to /mutable, reads from /backingfiles and from the system card.
     data: Probe,
+    footage: Probe,
     root: Probe,
     data_disk: Option<DiskReading>,
+    footage_disk: Option<DiskReading>,
     root_disk: Option<DiskReading>,
     /// Last answer from the web server, last heartbeat of the archive loop.
     web_ok: Ms,
@@ -149,8 +162,12 @@ struct Evidence {
     held: bool,
     data_frozen: Duration,
     root_frozen: Duration,
-    /// The drive with the recordings worked, and now only gives errors.
+    /// /mutable worked, and now only gives errors.
     data_failing: Duration,
+    /// /backingfiles worked, and now only gives errors or doesn't answer.
+    footage_failing: Duration,
+    /// The last read from /backingfiles is done and wasn't an error.
+    footage_fine: bool,
     storage_lost: Duration,
     web_silent: Duration,
     loop_silent: Duration,
@@ -192,7 +209,7 @@ fn decide(s: &Settings, e: &Evidence) -> Option<Cause> {
         Some(Cause::DataFrozen)
     } else if e.root_frozen >= s.window && (web || archive) {
         Some(Cause::RootFrozen)
-    } else if e.data_failing >= s.window {
+    } else if e.data_failing.min(e.footage_failing) >= s.window {
         Some(Cause::DataFailing)
     } else if e.storage_lost >= s.window && web && archive {
         Some(Cause::StorageLost)
@@ -201,6 +218,11 @@ fn decide(s: &Settings, e: &Evidence) -> Option<Cause> {
     } else {
         None
     }
+}
+
+/// Whether only /mutable is broken: worth a note, but the car can still record.
+fn only_mutable_fails(s: &Settings, e: &Evidence) -> bool {
+    !e.held && e.data_failing >= s.window && e.footage_fine
 }
 
 /// Restarts recorded in the last hour. One dated in the future counts too:
@@ -250,6 +272,7 @@ struct Tracker {
     /// Last look at which a service was stopped on purpose.
     by_hand: Ms,
     data: Disk,
+    footage: Disk,
     root: Disk,
 }
 
@@ -263,6 +286,7 @@ impl Tracker {
             self.by_hand = s.now;
         }
         self.data.update(s.data_disk, s.now);
+        self.footage.update(s.footage_disk, s.now);
         self.root.update(s.root_disk, s.now);
 
         // Time since `t`, counting from `self.since` at the earliest.
@@ -277,6 +301,7 @@ impl Tracker {
         // Work by hand explains these, until a full window after it.
         let hands_off = silent(self.by_hand);
         let data_failing = if s.data.worked { held_for(s.data.failing_since).min(hands_off) } else { 0 };
+        let footage_failing = if s.footage.worked { lost(&s.footage, &self.footage) } else { 0 };
         let storage_lost = lost(&s.data, &self.data).max(lost(&s.root, &self.root)).min(hands_off);
 
         let mut data_frozen = frozen(&s.data, &self.data);
@@ -297,6 +322,8 @@ impl Tracker {
             data_frozen: ms(data_frozen),
             root_frozen: ms(root_frozen),
             data_failing: ms(data_failing),
+            footage_failing: ms(footage_failing),
+            footage_fine: s.footage.started == 0 && s.footage.failing_since == 0,
             storage_lost: ms(storage_lost),
             web_silent: ms(silent(s.web_ok)),
             loop_silent: ms(silent(s.loop_beat)),
@@ -363,8 +390,10 @@ struct Shared {
     clock: Clock,
     uptime_at_start: Duration,
     data: ProbeSlot,
+    footage: ProbeSlot,
     root: ProbeSlot,
     data_dev: AtomicU64,
+    footage_dev: AtomicU64,
     root_dev: AtomicU64,
     web_ok: AtomicU64,
     loop_beat: AtomicU64,
@@ -386,8 +415,10 @@ impl Shared {
             clock: Clock(Instant::now()),
             uptime_at_start,
             data: ProbeSlot::default(),
+            footage: ProbeSlot::default(),
             root: ProbeSlot::default(),
             data_dev: AtomicU64::new(0),
+            footage_dev: AtomicU64::new(0),
             root_dev: AtomicU64::new(0),
             web_ok: AtomicU64::new(0),
             loop_beat: AtomicU64::new(0),
@@ -445,17 +476,25 @@ fn answer(result: std::io::Result<Answer>, mountinfo: &str, dir: &Path) -> Answe
     }
 }
 
+/// The answer if `dir` isn't mounted. systemd unmounts a drive that fell off
+/// the bus; someone who only unmounted it left the drive itself there.
+/// `last_dev` is the partition last seen working there (0: none yet).
+fn unmounted(sys: &Path, dir: &Path, last_dev: u64) -> std::io::Result<Option<Answer>> {
+    if is_mounted(dir)? {
+        return Ok(None);
+    }
+    let node = format!("dev/block/{}:{}", libc::major(last_dev as libc::dev_t), libc::minor(last_dev as libc::dev_t));
+    let gone = last_dev != 0 && !sys.join(node).try_exists().unwrap_or(true);
+    Ok(Some(if gone { Answer::Dead } else { Answer::Nothing }))
+}
+
 /// One small write to `dir` that must reach the drive. Only its own file is
 /// flushed, so an archive share that stopped answering can't hold it up.
 /// `last_dev` is the partition the last good write went to (0: none yet).
 fn write_probe(sys: &Path, dir: &Path, last_dev: &mut u64) -> Answer {
     let mut write = || -> std::io::Result<Answer> {
-        if !is_mounted(dir)? {
-            // systemd unmounts a drive that fell off the bus. Someone who
-            // only unmounted it left the drive itself there.
-            let node = format!("dev/block/{}:{}", libc::major(*last_dev as libc::dev_t), libc::minor(*last_dev as libc::dev_t));
-            let gone = *last_dev != 0 && !sys.join(node).try_exists().unwrap_or(true);
-            return Ok(if gone { Answer::Dead } else { Answer::Nothing });
+        if let Some(answer) = unmounted(sys, dir, *last_dev)? {
+            return Ok(answer);
         }
         // Rewritten in place: it never grows.
         let file = File::options().write(true).create(true).truncate(false).open(dir.join(PROBE_FILE))?;
@@ -469,26 +508,76 @@ fn write_probe(sys: &Path, dir: &Path, last_dev: &mut u64) -> Answer {
     answer(result, &mounts, dir)
 }
 
-/// One small read of this program that bypasses the page cache, so it must
-/// come from the system card.
-fn read_probe(round: u64) -> Answer {
-    const BLOCK: usize = 4096;
-    let read = || -> std::io::Result<()> {
-        let file = File::options().read(true).custom_flags(libc::O_DIRECT).open("/proc/self/exe")?;
-        let blocks = (file.metadata()?.len() / BLOCK as u64).max(1);
-        // Direct reads need an aligned buffer.
-        let mut buffer = vec![0u8; 2 * BLOCK];
-        let start = buffer.as_ptr().align_offset(BLOCK);
-        if let Some(block) = buffer.get_mut(start..start.saturating_add(BLOCK)) {
-            file.read_at(block, (round * 97 % blocks) * BLOCK as u64)?;
+/// One small read of `path`, at another place each `round`, that bypasses the
+/// page cache. Safe on an image the car is writing to: it changes nothing.
+fn read_block(path: &Path, round: u64) -> std::io::Result<Answer> {
+    const BLOCK: u64 = 4096;
+    let file = File::options().read(true).custom_flags(libc::O_DIRECT).open(path)?;
+    let blocks = file.metadata()?.len() / BLOCK;
+    if blocks == 0 {
+        return Ok(Answer::Nothing);
+    }
+    // Holes in a sparse image are answered without the drive: on to the next
+    // data, or else the first.
+    let data_from = |at: u64| {
+        // SAFETY: the descriptor is open, and no pointers are passed.
+        match unsafe { libc::lseek64(file.as_raw_fd(), at as libc::off64_t, libc::SEEK_DATA) } {
+            -1 => Err(std::io::Error::last_os_error()),
+            at => Ok(at as u64),
         }
-        Ok(())
     };
-    match read() {
-        Ok(()) => Answer::Worked,
+    let no_data = |e: &std::io::Error| e.raw_os_error() == Some(libc::ENXIO);
+    // A large prime step, to get around the whole image.
+    let start = round.wrapping_mul(1_000_003) % blocks * BLOCK;
+    let at = match data_from(start).or_else(|e| if no_data(&e) { data_from(0) } else { Err(e) }) {
+        Ok(at) => at / BLOCK * BLOCK,
+        // Nothing but holes.
+        Err(e) if no_data(&e) => return Ok(Answer::Nothing),
+        Err(e) => return Err(e),
+    };
+    // Direct reads need an aligned buffer.
+    let mut buffer = vec![0u8; 2 * BLOCK as usize];
+    let aligned = buffer.as_ptr().align_offset(BLOCK as usize);
+    let Some(block) = buffer.get_mut(aligned..aligned.saturating_add(BLOCK as usize)) else {
+        return Ok(Answer::Nothing);
+    };
+    let read = file.read_at(block, at)?;
+    Ok(if read == 0 { Answer::Nothing } else { Answer::Worked })
+}
+
+fn read_answer(result: std::io::Result<Answer>) -> Answer {
+    match result {
+        Ok(answer) => answer,
         Err(e) if dead_drive_error(&e) => Answer::Dead,
         Err(_) => Answer::Nothing,
     }
+}
+
+/// One small read of this program, so from the system card.
+fn read_probe(round: u64) -> Answer {
+    read_answer(read_block(Path::new("/proc/self/exe"), round))
+}
+
+/// One small read of the first drive image in `dir` (/backingfiles) that has
+/// any data. `last_dev` as for [`write_probe`].
+fn footage_probe(sys: &Path, dir: &Path, round: u64, last_dev: &mut u64) -> Answer {
+    let mut read = || -> std::io::Result<Answer> {
+        if let Some(answer) = unmounted(sys, dir, *last_dev)? {
+            return Ok(answer);
+        }
+        for image in IMAGES {
+            let answer = match read_block(&dir.join(format!("{image}_disk.bin")), round) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                answer => answer?,
+            };
+            if answer == Answer::Worked {
+                *last_dev = std::fs::metadata(dir)?.dev();
+                return Ok(answer);
+            }
+        }
+        Ok(Answer::Nothing)
+    };
+    read_answer(read())
 }
 
 /// Any HTTP answer from the web server counts, also an error page.
@@ -643,7 +732,7 @@ fn observe(shared: &Shared, last_beat: &mut Option<(i64, i64)>) {
     shared.observed.store(now, SeqCst);
 
     if let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") {
-        for (target, slot) in [(MUTABLE, &shared.data_dev), ("/", &shared.root_dev)] {
+        for (target, slot) in [(MUTABLE, &shared.data_dev), (BACKINGFILES, &shared.footage_dev), ("/", &shared.root_dev)] {
             let dev = mounted_device(&mounts, target).map(|d| dev_key(whole_disk(Path::new("/sys"), d)));
             slot.store(dev.unwrap_or(0), SeqCst);
         }
@@ -797,6 +886,9 @@ struct Guard {
     system_record: Record,
     /// The present trouble has been written down, without a restart.
     reported: bool,
+    /// Errors on /mutable alone have been written down. Once is enough: the
+    /// record on the system card makes that card writable for a moment.
+    noted_mutable: bool,
     stats: Vec<u8>,
     line: String,
 }
@@ -824,8 +916,10 @@ impl Guard {
             uptime: sh.uptime(),
             held: held_until > now,
             data: sh.data.read(),
+            footage: sh.footage.read(),
             root: sh.root.read(),
             data_disk: disk_reading(&self.stats, sh.data_dev.load(SeqCst)),
+            footage_disk: disk_reading(&self.stats, sh.footage_dev.load(SeqCst)),
             root_disk: disk_reading(&self.stats, sh.root_dev.load(SeqCst)),
             web_ok: sh.web_ok.load(SeqCst),
             loop_beat: sh.loop_beat.load(SeqCst),
@@ -841,6 +935,10 @@ impl Guard {
         let evidence = self.tracker.update(&sample, self.settings.max_gap);
         let Some(cause) = decide(&self.settings, &evidence) else {
             self.reported = false;
+            if !self.noted_mutable && only_mutable_fails(&self.settings, &evidence) {
+                self.noted_mutable = true;
+                self.write_down(unix_now(), "/mutable only gives errors", Some("/backingfiles with the recordings gives none"), &evidence);
+            }
             return None;
         };
         let unix = unix_now();
@@ -849,11 +947,11 @@ impl Guard {
         if recent >= self.settings.max_per_hour {
             if !self.reported {
                 self.reported = true;
-                self.write_down(unix, false, cause, &evidence);
+                self.write_down(unix, cause.text(), Some("STUCK_RECOVERY_MAX_PER_HOUR reached"), &evidence);
             }
             return None;
         }
-        self.write_down(unix, true, cause, &evidence);
+        self.write_down(unix, cause.text(), None, &evidence);
         // Counts as well if the kernel refuses.
         if let Ok(mut known) = self.shared.restarts.try_lock() {
             known.push(unix);
@@ -868,8 +966,8 @@ impl Guard {
     /// /mutable, which may hang and gets a few seconds. If that fails, in the
     /// one on the system card, unless that card is frozen too: then nothing
     /// can keep count, and only the wait after each boot limits the restarts.
-    fn write_down(&mut self, unix: i64, restarting: bool, cause: Cause, e: &Evidence) {
-        self.compose(unix, restarting, cause, e);
+    fn write_down(&mut self, unix: i64, trouble: &str, staying_up: Option<&str>, e: &Evidence) {
+        self.compose(unix, trouble, staying_up, e);
         if let Some(kmsg) = &mut self.outlets.kmsg {
             let _ = kmsg.write_all(self.line.as_bytes());
         }
@@ -883,16 +981,17 @@ impl Guard {
         }
     }
 
-    fn compose(&mut self, unix: i64, restarting: bool, cause: Cause, e: &Evidence) {
+    /// The line about `trouble`; `staying_up` is why there is no restart.
+    fn compose(&mut self, unix: i64, trouble: &str, staying_up: Option<&str>, e: &Evidence) {
         self.line.clear();
         let _ = writeln!(
             self.line,
-            "<2>sentryusb-stuck-guard: {} UTC unix={unix} {}: {}{} (recordings drive frozen {} s, system card frozen {} s, recordings drive failing {} s, storage lost {} s, web page silent {} s, archive loop silent {} s)",
+            "<2>sentryusb-stuck-guard: {} UTC unix={unix} {}: {trouble}{}{} (recordings drive frozen {} s, system card frozen {} s, /mutable failing {} s, /backingfiles failing {} s, storage lost {} s, web page silent {} s, archive loop silent {} s)",
             utc(unix),
-            if restarting { "restart" } else { "no restart" },
-            cause.text(),
-            if restarting { "" } else { "; staying up, STUCK_RECOVERY_MAX_PER_HOUR reached" },
-            e.data_frozen.as_secs(), e.root_frozen.as_secs(), e.data_failing.as_secs(), e.storage_lost.as_secs(),
+            if staying_up.is_none() { "restart" } else { "no restart" },
+            if staying_up.is_none() { "" } else { "; staying up, " },
+            staying_up.unwrap_or_default(),
+            e.data_frozen.as_secs(), e.root_frozen.as_secs(), e.data_failing.as_secs(), e.footage_failing.as_secs(), e.storage_lost.as_secs(),
             e.web_silent.as_secs(), e.loop_silent.as_secs(),
         );
     }
@@ -913,8 +1012,8 @@ impl Guard {
         let mut evidence = Tracker::default().update(&sample, self.settings.max_gap);
         for cause in Cause::ALL {
             evidence.data_frozen = self.settings.window;
-            std::hint::black_box((decide(&self.settings, &evidence), recent_restarts(&[0], 0)));
-            self.compose(unix_now(), true, cause, &evidence);
+            std::hint::black_box((decide(&self.settings, &evidence), only_mutable_fails(&self.settings, &evidence), recent_restarts(&[0], 0)));
+            self.compose(unix_now(), cause.text(), None, &evidence);
             if let Some(kmsg) = &mut self.outlets.kmsg {
                 let _ = kmsg.write_all(self.line.as_bytes());
             }
@@ -1018,6 +1117,16 @@ fn start(settings: Settings, port: u16) -> std::io::Result<Guard> {
         std::thread::sleep(STORAGE_PROBE_EVERY);
     })?;
     let sh = shared.clone();
+    let (mut round, mut last_dev) = (0, 0);
+    spawn("guard-footage", move || loop {
+        // Not during a hold, as above.
+        if sh.held_until.load(SeqCst) <= sh.clock.now() {
+            sh.footage.run(&sh.clock, || footage_probe(Path::new("/sys"), Path::new(BACKINGFILES), round, &mut last_dev));
+            round += 1;
+        }
+        std::thread::sleep(STORAGE_PROBE_EVERY);
+    })?;
+    let sh = shared.clone();
     spawn("guard-read", move || {
         let mut round = 0;
         loop {
@@ -1057,6 +1166,7 @@ fn start(settings: Settings, port: u16) -> std::io::Result<Guard> {
         record,
         system_record,
         reported: false,
+        noted_mutable: false,
         stats: Vec::with_capacity(32 * 1024),
         line: String::with_capacity(1024),
     };

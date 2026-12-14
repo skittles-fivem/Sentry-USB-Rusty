@@ -32,6 +32,7 @@ impl Pi {
                 data_disk: Some(DiskReading { dev: DATA, in_flight: 1, completed: 1000 }),
                 root_disk: Some(DiskReading { dev: ROOT, in_flight: 0, completed: 1000 }),
                 data: Probe { worked: true, ..Probe::default() },
+                footage: Probe { worked: true, ..Probe::default() },
                 root: Probe { worked: true, ..Probe::default() },
                 web_running: 1,
                 loop_running: 1,
@@ -60,6 +61,8 @@ impl Pi {
             if let Some(d) = &mut self.s.data_disk {
                 d.completed += u64::from(self.data_moves);
             }
+            // Both partitions are on one drive.
+            self.s.footage_disk = self.s.data_disk;
             if let Some(d) = &mut self.s.root_disk {
                 d.completed += u64::from(!self.root_frozen);
                 d.in_flight = u64::from(self.root_frozen);
@@ -88,6 +91,12 @@ impl Pi {
     fn freeze_data(&mut self) {
         self.data_moves = false;
         self.data_probe_returns = false;
+    }
+
+    /// Every probe of the drive with the recordings ends with an error now.
+    fn fail_data(&mut self) {
+        self.s.data.failing_since = self.s.now;
+        self.s.footage.failing_since = self.s.now;
     }
 }
 
@@ -197,13 +206,13 @@ fn a_drive_that_times_out_and_then_only_gives_errors_restarts_the_pi() {
     assert_eq!(pi.run(3 * MIN), None);
     pi.data_moves = true;
     pi.data_probe_returns = true;
-    pi.s.data.failing_since = pi.s.now;
+    pi.fail_data();
     assert_eq!(pi.run(5 * MIN - 10_000), None, "not before 5 minutes of errors");
     assert_eq!(pi.run(MIN), Some(Cause::DataFailing));
 
     // One good write in between: it is alive.
     let mut pi = Pi::healthy();
-    pi.s.data.failing_since = pi.s.now;
+    pi.fail_data();
     assert_eq!(pi.run(4 * MIN), None);
     pi.s.data.failing_since = 0;
     assert_eq!(pi.run(MIN), None);
@@ -213,8 +222,53 @@ fn a_drive_that_times_out_and_then_only_gives_errors_restarts_the_pi() {
     // Broken since the boot: another restart doesn't help, the web page does.
     let mut pi = Pi::healthy();
     pi.s.data.worked = false;
+    pi.fail_data();
+    assert_eq!(pi.run(600 * MIN), None);
+    let mut pi = Pi::healthy();
+    pi.s.footage.worked = false;
+    pi.fail_data();
+    assert_eq!(pi.run(600 * MIN), None);
+}
+
+#[test]
+fn errors_on_mutable_alone_never_restart_a_pi_that_can_record() {
+    // Its file system went read-only; the car's drive image still reads.
+    let mut pi = Pi::healthy();
     pi.s.data.failing_since = pi.s.now;
     assert_eq!(pi.run(600 * MIN), None);
+    // The other way round, the services tell the owner.
+    let mut pi = Pi::healthy();
+    pi.s.footage.failing_since = pi.s.now;
+    assert_eq!(pi.run(600 * MIN), None);
+
+    // The drive dies altogether later: the full time from there.
+    let mut pi = Pi::healthy();
+    pi.s.data.failing_since = pi.s.now;
+    assert_eq!(pi.run(60 * MIN), None);
+    pi.s.footage.failing_since = pi.s.now;
+    assert_eq!(pi.run(5 * MIN - 10_000), None);
+    assert_eq!(pi.run(MIN), Some(Cause::DataFailing));
+
+    // A read of the image that hangs counts if the drive does nothing...
+    let mut pi = Pi::healthy();
+    pi.s.data.failing_since = pi.s.now;
+    pi.s.footage.started = pi.s.now;
+    pi.data_moves = false;
+    assert_eq!(pi.run(5 * MIN - 10_000), None);
+    assert_eq!(pi.run(MIN), Some(Cause::DataFailing));
+    // ...not if it waits for other work, like a snapshot of the image.
+    let mut pi = Pi::healthy();
+    pi.s.data.failing_since = pi.s.now;
+    pi.s.footage.started = pi.s.now;
+    assert_eq!(pi.run(600 * MIN), None);
+
+    // With both services silent it isn't working any more.
+    let mut pi = Pi::healthy();
+    pi.s.data.failing_since = pi.s.now;
+    pi.web = false;
+    pi.archive = false;
+    assert_eq!(pi.run(5 * MIN - 10_000), None);
+    assert_eq!(pi.run(MIN), Some(Cause::StorageLost));
 }
 
 #[test]
@@ -247,7 +301,7 @@ fn someone_working_on_the_drive_by_hand_is_left_alone() {
         pi
     };
     let mut pi = stopped();
-    pi.s.data.failing_since = pi.s.now;
+    pi.fail_data();
     assert_eq!(pi.run(600 * MIN), None);
 
     let mut pi = stopped();
@@ -504,6 +558,72 @@ fn an_unmounted_drive_is_dead_only_if_it_left_the_bus() {
 }
 
 #[test]
+fn the_footage_probe_reads_the_first_image_with_data() {
+    // Needs a mount of its own that does direct reads; tmpfs only does since
+    // Linux 6.6.
+    let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+    let sys = tempfile::tempdir().unwrap();
+    let image = |name: &str| dir.path().join(format!("{name}_disk.bin"));
+    let direct = std::fs::write(image("test"), [0u8; 4096]).is_ok()
+        && File::options().read(true).custom_flags(libc::O_DIRECT).open(image("test")).is_ok();
+    if !is_mounted(dir.path()).unwrap() || !direct {
+        return;
+    }
+    let mut dev = 0;
+    let mut probe = |round| {
+        dev = 0;
+        (footage_probe(sys.path(), dir.path(), round, &mut dev), dev != 0)
+    };
+    assert_eq!(probe(0), (Answer::Nothing, false), "no image at all");
+    std::fs::write(image("cam"), "").unwrap();
+    assert_eq!(probe(0), (Answer::Nothing, false), "an empty one");
+    std::fs::write(image("cam"), [1u8; 100]).unwrap();
+    assert_eq!(probe(0), (Answer::Nothing, false), "a short one");
+    std::fs::write(image("boombox"), [1u8; 8192]).unwrap();
+    assert_eq!(probe(1), (Answer::Worked, true), "only media");
+    std::fs::remove_file(image("boombox")).unwrap();
+    File::create(image("cam")).unwrap().set_len(1 << 30).unwrap();
+    assert_eq!(probe(1), (Answer::Nothing, false), "only holes: the drive wasn't asked");
+    // A partition table and then holes, like a fresh image.
+    File::options().write(true).open(image("cam")).unwrap().write_all_at(&[1u8; 512], 0).unwrap();
+    for round in 0..5 {
+        assert_eq!(probe(round), (Answer::Worked, true), "round {round}");
+    }
+}
+
+#[test]
+fn a_direct_read_works_at_any_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image");
+    std::fs::write(&path, [7u8; 12_288]).unwrap();
+    if File::options().read(true).custom_flags(libc::O_DIRECT).open(&path).is_err() {
+        return;
+    }
+    for round in [0, 1, 2, u64::MAX] {
+        assert_eq!(read_block(&path, round).unwrap(), Answer::Worked);
+    }
+    assert_eq!(read_block(&dir.path().join("none"), 0).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn recordings_without_a_mount_of_their_own_say_nothing_unless_the_drive_left() {
+    let here = Path::new("/usr");
+    if is_mounted(here).unwrap() {
+        return;
+    }
+    let sys = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(sys.path().join("dev/block/8:1")).unwrap();
+    let probe = |dir: &Path, mut last: u64| footage_probe(sys.path(), dir, 0, &mut last);
+    assert_eq!(probe(here, 0), Answer::Nothing);
+    assert_eq!(probe(here, libc::makedev(8, 1)), Answer::Nothing, "unmounted, for a repair or by hand");
+    assert_eq!(probe(here, libc::makedev(8, 17)), Answer::Dead);
+    assert_eq!(probe(Path::new("/no/such/folder"), 0), Answer::Nothing);
+    for (code, says) in [(libc::EIO, Answer::Dead), (libc::EUCLEAN, Answer::Dead), (libc::EINVAL, Answer::Nothing), (libc::EACCES, Answer::Nothing)] {
+        assert_eq!(read_answer(Err(std::io::Error::from_raw_os_error(code))), says);
+    }
+}
+
+#[test]
 fn the_write_probe_reaches_its_file_and_never_grows() {
     let dir = tempfile::tempdir_in("/dev/shm").unwrap();
     if is_mounted(dir.path()).unwrap() {
@@ -563,6 +683,7 @@ fn test_guard(dir: &Path, settings: Settings) -> Guard {
         record,
         system_record,
         reported: false,
+        noted_mutable: false,
         stats: Vec::new(),
         line: String::new(),
     }
@@ -614,6 +735,39 @@ fn a_hung_probe_does_not_stop_the_guard_and_the_pi_restarts() {
     assert_eq!(parse_restarts(&record).len(), 1, "counted after the restart: {record}");
     assert_eq!(read("system.log"), "", "the system card is left alone while /mutable takes it");
     drop(keep);
+}
+
+#[test]
+fn errors_on_mutable_alone_are_written_down_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let short = Settings { window: Duration::from_millis(50), ..settings() };
+    let mut guard = test_guard(dir.path(), short);
+    guard.record = Record::start(guard.shared.clone(), dir.path().join("recovery.log"), || true, |_, _| {
+        Err(std::io::Error::from_raw_os_error(libc::EROFS))
+    })
+    .unwrap();
+    let sh = guard.shared.clone();
+    // Both services answer all along.
+    sh.web_ok.store(Ms::MAX, SeqCst);
+    sh.loop_beat.store(Ms::MAX, SeqCst);
+    let mutable = |answer| sh.data.run(&sh.clock, || answer);
+    let footage = |answer| sh.footage.run(&sh.clock, || answer);
+    footage(Answer::Worked);
+    for _ in 0..2 {
+        mutable(Answer::Worked);
+        mutable(Answer::Dead);
+        assert_eq!(tick_for(&mut guard, 300), None);
+    }
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
+    let record = read("system.log");
+    assert_eq!(record.lines().count(), 1, "{record}");
+    assert!(record.contains(" no restart: /mutable only gives errors; staying up, /backingfiles"), "{record}");
+    assert_eq!(parse_restarts(&record), Vec::<i64>::new());
+    assert_eq!(read("sysrq"), "");
+
+    footage(Answer::Dead);
+    assert_eq!(tick_for(&mut guard, 20_000), Some(Cause::DataFailing));
+    assert_eq!(parse_restarts(&read("system.log")).len(), 1);
 }
 
 #[test]
