@@ -334,6 +334,7 @@ Type=simple
 ExecStartPre=/usr/local/bin/sentryusb-pick-binary
 ExecStart=/opt/sentryusb/sentryusb-current --port 80
 ExecStopPost=-/opt/sentryusb/sentryusb-current status-led-restore
+TimeoutStopSec=20
 Restart=always
 RestartSec=5
 Environment=RUST_LOG=info

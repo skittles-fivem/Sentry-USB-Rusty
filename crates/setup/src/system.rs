@@ -496,6 +496,58 @@ pub fn install_archive_service() -> Result<()> {
     Ok(())
 }
 
+/// systemd's own settings: the hardware watchdog, and the limit on the last
+/// phase of a restart. The 99- name makes it the last file systemd reads, after
+/// Raspberry Pi OS's 40-rpi-enable-watchdog.conf; the 10- file of earlier
+/// releases lost to that one. apply_hardware_watchdog in
+/// setup/pi/apply-runtime-patches.sh writes the same three texts on Pis that
+/// are already set up, and explains the values.
+pub(crate) const WATCHDOG_DROPIN: &str = "\
+# Managed by Sentry USB: a hung Pi restarts by itself.
+[Manager]
+RuntimeWatchdogSec=15s
+RebootWatchdogSec=2min
+";
+
+/// Bounds the phase of a restart in which services stop (systemd: 30 minutes).
+pub(crate) const REBOOT_TARGET_DROPIN: &str = "\
+# Managed by Sentry USB: a restart that hangs is forced after 5 minutes.
+[Unit]
+JobTimeoutSec=5min
+JobTimeoutAction=reboot-force
+";
+
+/// The same for a power-off.
+pub(crate) const POWEROFF_TARGET_DROPIN: &str = "\
+# Managed by Sentry USB: a power-off that hangs is forced after 5 minutes.
+[Unit]
+JobTimeoutSec=5min
+JobTimeoutAction=poweroff-force
+";
+
+/// Installs the watchdog settings under `systemd_dir` (/etc/systemd) and
+/// removes the file of earlier releases.
+pub fn install_hardware_watchdog(systemd_dir: &Path) -> Result<()> {
+    for (path, text) in [
+        ("system.conf.d/99-sentryusb-watchdog.conf", WATCHDOG_DROPIN),
+        ("system/reboot.target.d/99-sentryusb.conf", REBOOT_TARGET_DROPIN),
+        ("system/poweroff.target.d/99-sentryusb.conf", POWEROFF_TARGET_DROPIN),
+    ] {
+        let path = systemd_dir.join(path);
+        if std::fs::read_to_string(&path).is_ok_and(|now| now == text) {
+            continue;
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, text).with_context(|| format!("could not write {}", path.display()))?;
+    }
+    match std::fs::remove_file(systemd_dir.join("system.conf.d/10-sentryusb-watchdog.conf")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Installs missing tools, checking binaries because Debian package ownership varies.
 pub async fn install_required_packages(emitter: &SetupEmitter) -> Result<bool> {
     // Map runtime binaries to packages; ntpdig sets time and nc probes archives.
@@ -1131,5 +1183,57 @@ mod archive_service_tests {
         let legacy = include_str!("../../../setup/pi/configure.sh");
         assert!(patch.contains(ARCHIVE_SERVICE.trim_end()), "apply-runtime-patches.sh has another unit text");
         assert!(legacy.contains(ARCHIVE_SERVICE), "configure.sh has another unit text");
+    }
+}
+
+#[cfg(test)]
+mod hardware_watchdog_tests {
+    use super::{install_hardware_watchdog, POWEROFF_TARGET_DROPIN, REBOOT_TARGET_DROPIN, WATCHDOG_DROPIN};
+
+    #[test]
+    fn the_patch_and_the_legacy_setup_write_the_same_texts() {
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        let legacy = include_str!("../../../setup/pi/setup-sentryusb");
+        for (text, variable, path) in [
+            (WATCHDOG_DROPIN, "want", "/etc/systemd/system.conf.d/99-sentryusb-watchdog.conf"),
+            (REBOOT_TARGET_DROPIN, "want_reboot", "/etc/systemd/system/reboot.target.d/99-sentryusb.conf"),
+            (POWEROFF_TARGET_DROPIN, "want_poweroff", "/etc/systemd/system/poweroff.target.d/99-sentryusb.conf"),
+        ] {
+            // The patch writes the variable and one newline.
+            let body = text.strip_suffix('\n').unwrap();
+            assert!(!body.ends_with('\n') && !body.contains('\''));
+            assert!(patch.contains(&format!("    local {variable}='{body}'\n")), "apply-runtime-patches.sh has another text for {path}");
+            assert!(legacy.contains(&format!("cat > {path} << 'EOF'\n{text}EOF\n")), "setup-sentryusb has another text for {path}");
+        }
+    }
+
+    #[test]
+    fn fresh_installs_stop_the_web_server_within_20_seconds() {
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        assert!(patch.contains("TimeoutStopSec=20' \"$unit\""));
+        for script in [include_str!("../../../setup/pi/setup-sentryusb"), include_str!("../../../install-pi.sh")] {
+            let unit = script.split("cat > /etc/systemd/system/sentryusb.service << 'EOF'\n").nth(1)
+                .and_then(|rest| rest.split("\nEOF\n").next()).unwrap();
+            assert_eq!(unit.lines().filter(|l| l.starts_with("TimeoutStopSec=")).collect::<Vec<_>>(), ["TimeoutStopSec=20"]);
+        }
+    }
+
+    #[test]
+    fn installs_the_files_and_removes_the_old_one() {
+        let root = std::env::temp_dir().join(format!("sentryusb-watchdog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("system.conf.d/10-sentryusb-watchdog.conf");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "[Manager]\nRuntimeWatchdogSec=15\n").unwrap();
+        // Twice: the second run changes nothing.
+        for _ in 0..2 {
+            install_hardware_watchdog(&root).unwrap();
+            assert!(!old.exists());
+            let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+            assert_eq!(read("system.conf.d/99-sentryusb-watchdog.conf"), WATCHDOG_DROPIN);
+            assert_eq!(read("system/reboot.target.d/99-sentryusb.conf"), REBOOT_TARGET_DROPIN);
+            assert_eq!(read("system/poweroff.target.d/99-sentryusb.conf"), POWEROFF_TARGET_DROPIN);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
