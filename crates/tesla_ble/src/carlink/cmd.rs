@@ -572,6 +572,14 @@ pub fn deserialize_strict<'de, D: serde::Deserializer<'de>>(d: D) -> Result<CarC
 }
 
 impl CarCmd {
+    /// The off of a heating the Pi may have started (battery, climate, Max).
+    pub fn is_heat_stop(&self) -> bool {
+        matches!(
+            self,
+            CarCmd::BatteryPrecondition { on: false } | CarCmd::Climate { on: false } | CarCmd::DefrostMax { on: false }
+        )
+    }
+
     /// VCSEC or infotainment.
     pub fn domain(&self) -> Domain {
         match self {
