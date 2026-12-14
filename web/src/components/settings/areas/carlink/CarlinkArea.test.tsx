@@ -1247,3 +1247,28 @@ test("a Pi that restarted in between refuses an on from before, and the page rea
     assert.equal(pi.view.control_on, true)
   })
 })
+
+test("an answer that comes after a newer one does not show control on again", async () => {
+  const on = pairedView({ control_on: true, settings_rev: "a-0" })
+  let late: (() => void) | null = null
+  let answered = false
+  await render((method, url, body) => {
+    if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+    // No read covers it up.
+    if (method === "GET") return answered ? new Promise(() => {}) : { body: on }
+    answered = true
+    if ((body as { master_on?: boolean }).master_on === false) {
+      return { body: { ...on, control_on: false, relock_s: 50, settings_rev: "a-2" } }
+    }
+    return new Promise((resolve) => { late = () => resolve({ body: { ...on, relock_s: 50, settings_rev: "a-1" } }) })
+  }, async (dom) => {
+    await dom.type("Relock seconds", "50")
+    await dom.press("Relock seconds", dom.input(MASTER))
+    late!()
+    await dom.settle()
+    assert.equal(dom.input(MASTER).checked, false)
+    assert.equal(dom.input("Relock seconds").value, "50")
+    await dom.click(dom.input(MASTER))
+    assert.deepEqual(dom.sent.at(-1)?.body, { master_on: true, settings_rev: "a-2" })
+  })
+})
