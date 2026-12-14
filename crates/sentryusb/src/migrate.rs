@@ -28,6 +28,7 @@ const MIGRATE_REPO: &str = "Sentry-Six/Sentry-USB-Rusty";
 const MIGRATE_BRANCH: &str = "main";
 /// The source an automatic update stages with the programs.
 const AUTOMATIC_SOURCE: &str = "/opt/sentryusb/auto-update-source.tar.gz";
+const RUNTIME_PATCHES: &str = "/usr/local/bin/sentryusb-apply-runtime-patches";
 const REPAIR_TOOL_SELECTOR: &str = include_str!("../../../run/xfs-repair-tool.py");
 
 /// Optional upgrade preparation, separate from the required migration's
@@ -89,6 +90,27 @@ async fn finish_migration(
     // restart during that wait could incorrectly mark the update failed.
     tokio::spawn(preparation);
     true
+}
+
+/// Runs the runtime patches after the migration script. False when the
+/// migration must not count as done: an automatic update is complete only with
+/// its patches, also when it is finished after an interruption. The next start
+/// or a later archive then repairs it. Otherwise a failure is only logged.
+async fn patches_allow_completion(script: &str, plan: StartupPlan) -> bool {
+    if !Path::new(script).exists() {
+        info!("[migrate] runtime-patches script not present (pre-bootstrap install) — skipping; OTA path will populate it");
+        return true;
+    }
+    match sentryusb_api::runtime_patches::run(script).await {
+        Ok(()) => {
+            info!("[migrate] runtime-patches re-applied post-migration");
+            true
+        }
+        Err(e) => {
+            warn!("[migrate] runtime-patches post-migration run failed: {e} — BLE pairing may be broken on Rock 4C+");
+            !matches!(plan, StartupPlan::Verify | StartupPlan::Finish)
+        }
+    }
 }
 
 pub async fn run_startup_migration() -> bool {
@@ -195,16 +217,8 @@ pub async fn run_startup_migration() -> bool {
                 // every migration. Best-effort: a missing script just yields
                 // an info log — the OTA flow's bootstrap path will populate
                 // it on the next update.
-                if std::path::Path::new("/usr/local/bin/sentryusb-apply-runtime-patches").exists() {
-                    match sentryusb_api::runtime_patches::run("/usr/local/bin/sentryusb-apply-runtime-patches").await {
-                        Ok(_) => info!("[migrate] runtime-patches re-applied post-migration"),
-                        Err(e) => { warn!(
-                            "[migrate] runtime-patches post-migration run failed: {} — BLE pairing may be broken on Rock 4C+",
-                            e
-                        ); if automatic { return false; } },
-                    }
-                } else {
-                    info!("[migrate] runtime-patches script not present (pre-bootstrap install) — skipping; OTA path will populate it");
+                if !patches_allow_completion(RUNTIME_PATCHES, plan).await {
+                    return false;
                 }
 
                 // Existing installations don't rerun setup after an update.
@@ -799,6 +813,30 @@ mod tests {
         }).await);
         tokio::task::yield_now().await;
         assert!(!started.load(Ordering::SeqCst));
+    }
+
+    /// An interrupted update whose patches fail is not a success: it stays to
+    /// be finished at the next start, and is one only once they worked.
+    #[tokio::test]
+    async fn an_interrupted_update_is_not_finished_while_its_patches_fail() {
+        use sentryusb_api::update_attempt::Attempt;
+        for phase in ["awaiting_reboot", "verifying"] {
+            let mut a = Attempt::new("boot-1", "cycle", "v1.0.0", "v2.0.0");
+            a.phase = phase.into();
+            if phase == "verifying" { a.verifying_boot_id = "boot-2".into(); }
+            for boot in ["boot-3", "boot-4"] {
+                a.cut_off_starts = 1; // as the plan of each start records
+                let ok = patches_allow_completion("/bin/false", StartupPlan::Finish).await;
+                assert!(!ok && a.settle(boot, true, "v2.0.0", ok));
+                assert!(a.installed && !a.succeeded() && a.phase == "interrupted", "{phase} {boot}");
+            }
+            let ok = patches_allow_completion("/bin/true", StartupPlan::Finish).await;
+            assert!(ok && a.settle("boot-5", true, "v2.0.0", ok) && a.succeeded(), "{phase}");
+        }
+        assert!(!patches_allow_completion("/bin/false", StartupPlan::Verify).await);
+        // No automatic update waits for them, or there are none yet.
+        assert!(patches_allow_completion("/bin/false", StartupPlan::Ordinary).await);
+        assert!(patches_allow_completion("/nonexistent-patches", StartupPlan::Finish).await);
     }
 
     #[tokio::test]
