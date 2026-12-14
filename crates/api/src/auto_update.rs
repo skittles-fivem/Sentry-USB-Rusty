@@ -390,8 +390,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
             attempt.detail = sentryusb_notify::safe_provider_error(&e, &[]);
             let saved = update_attempt::save(&update_attempt::current_path(), &attempt);
             crate::update_log::status(&state.hub, serde_json::json!({"status":"error", "error":crate::update_restart::NOT_RESTARTED}));
-            let _ = crate::notifications::dispatch_and_record("SentryUSB:", crate::update_restart::NOT_RESTARTED,
-                Some("update"), Some("error"), None, Some(crate::update_restart::NOT_RESTARTED)).await;
+            crate::update_restart::notify_not_restarted().await;
             saved?;
             return Err(e);
         }
@@ -419,7 +418,7 @@ fn comparison_version<'a>(recorded: &'a str, previous: Option<&'a Attempt>) -> &
     // A version file can advance before reboot/migration. An unsuccessful
     // attempt has not established that version as a completed installation.
     match previous {
-        Some(a) if a.phase != "verified" && a.target == recorded => &a.source,
+        Some(a) if !a.succeeded() && a.target == recorded => &a.source,
         _ => recorded,
     }
 }
@@ -473,10 +472,10 @@ pub async fn recover_after_startup(migration_ok: bool) {
             tracing::info!("[auto-update] {} (running the new program: {matches}, startup migration done: {migration_ok})", a.detail);
             update_attempt::save(&update_attempt::current_path(), &a)?;
         }
-        if a.phase == "verified" {
+        if a.succeeded() {
             let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
             if let Err(e) = install::cleanup_uninstalled(Path::new("/opt/sentryusb"), &a.id) {
-                tracing::warn!("Could not remove verified update staging: {e:#}");
+                tracing::warn!("Could not remove finished update staging: {e:#}");
             }
         }
         queue_outcome(&a)
@@ -514,7 +513,7 @@ async fn deliver_pending() {
         let config = sentryusb_notify::NotifyConfig::from_config();
         let delivered: Vec<_> = a.delivered.iter().cloned().collect();
         let results = sentryusb_notify::send_to_selected(&config, &sentryusb_notify::NotifyRequest {
-            title: "SentryUSB:", message: &summary, type_hint: Some(if is_start || a.phase == "verified" { "info" } else { "error" }), notification_type: Some("update"), archive_total_count: None,
+            title: "SentryUSB:", message: &summary, type_hint: Some(if is_start || a.succeeded() { "info" } else { "error" }), notification_type: Some("update"), archive_total_count: None,
         }, &delivered).await;
         let mut errors = std::collections::HashMap::new();
         for (provider, result) in results {
@@ -872,5 +871,13 @@ mod tests {
         a.phase = "verified".into();
         assert_eq!(comparison_version("v4.0.0", Some(&a)), "v4.0.0");
         assert!(!stable_target_is_newer(comparison_version("v4.0.0", Some(&a)), "v4.0.0", false, false));
+    }
+    #[test]
+    fn an_update_finished_after_an_interruption_is_not_installed_again() {
+        let mut a = Attempt::new("old", "cycle", "v3.10.22", "v4.0.0");
+        a.phase = "awaiting_reboot".into();
+        a.settle("new", true, "v4.0.0", true);
+        assert_eq!(a.phase, "interrupted");
+        assert_eq!(comparison_version("v4.0.0", Some(&a)), "v4.0.0");
     }
 }

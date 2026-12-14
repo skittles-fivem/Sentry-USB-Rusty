@@ -156,6 +156,17 @@ grep -q 'could not be made read-only again' "$scratch/err"
 cmp "$SENTRYUSB_FSTAB" "$scratch/expected"
 [ "$(cat "$state")" = rw ]
 
+# An awk that gives nothing, or only a part, never replaces fstab.
+for part in true 'head -3'; do
+    reset
+    printf '#!/bin/sh\nexec %s\n' "$part" > "$bin/awk"; chmod +x "$bin/awk"; hash -r
+    rc=0; apply_fstab_bind_nofail > /dev/null 2> "$scratch/err" || rc=$?
+    rm "$bin/awk"; hash -r
+    [ "$rc" = 1 ] || { echo "expected failure (awk: $part)"; exit 1; }
+    cmp "$SENTRYUSB_FSTAB" "$scratch/fixture"
+    [ ! -s "$calls" ]
+done
+
 # 10. No fstab means nothing to do.
 SENTRYUSB_FSTAB=$scratch/absent/fstab apply_fstab_bind_nofail | grep -q 'not applicable'
 

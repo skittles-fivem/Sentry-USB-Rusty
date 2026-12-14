@@ -116,8 +116,10 @@ with_root_rw() {
     return "$with_root_rw_rc"
 }
 
-# Writes a small file whole (staged, then renamed) and reads it back.
+# Writes a small file whole (staged, then renamed) and reads it back. Never an
+# empty one: no patch wants that, so the command that made the text failed.
 write_text_file() { # path text
+    [ -n "$2" ] || return 1
     if mkdir -p "$(dirname "$1")" 2>/dev/null \
         && printf '%s\n' "$2" 2>/dev/null > "$1.sentryusb-new" \
         && mv -f "$1.sentryusb-new" "$1" 2>/dev/null \
@@ -161,9 +163,16 @@ apply_ble_nonfatal_adv() {
 
 # The part of the patch above that writes; shares its variables.
 _ble_nonfatal_adv_write() {
+    # Edited in a copy, so a step that fails half-way leaves the working
+    # daemon alone. cp keeps its mode.
+    local result new="$f.sentryusb-new"
+    if ! cp -p "$f" "$new" 2>/dev/null; then
+        rm -f "$new" 2>/dev/null || true
+        err "BLE non-fatal-adv: could not stage $f (read-only fs? disk full?) — left as-is"
+        return 1
+    fi
     # AST-aware Python patcher: surgically replaces register_ad_error_cb.
-    local result
-    result="$(python3 - "$f" 2>&1 <<'PYEOF'
+    result="$(python3 - "$new" 2>&1 <<'PYEOF'
 import sys
 p = sys.argv[1]; s = open(p).read()
 a = s.find('def register_ad_error_cb(error):'); b = s.find('\ndef register_app_cb', a)
@@ -181,20 +190,22 @@ else:
 PYEOF
 )" || result="python-error"
 
-    if [ "$result" = "patched" ] && grep -q 'legacy btmgmt advertising' "$f"; then
+    if [ "$result" = "patched" ] && _ble_nonfatal_adv_whole && mv -f "$new" "$f"; then
         log "BLE non-fatal-adv: applied via Python patcher"
     else
         warn "BLE non-fatal-adv: Python path failed ($result), trying sed fallback"
         # sed fallback rewrites register_ad_error_cb body line by line
-        sed -i '/^def register_ad_error_cb(error):$/,/^def register_app_cb/{
+        if cp -p "$f" "$new" 2>/dev/null \
+            && sed -i '/^def register_ad_error_cb(error):$/,/^def register_app_cb/{
             /^def register_ad_error_cb(error):$/!{
                 /^def register_app_cb/!d
             }
-        }' "$f"
-        sed -i '/^def register_ad_error_cb(error):$/a\    log.warning(f"BlueZ advertisement registration failed ({error}); using legacy btmgmt advertising instead; GATT stays up.")\n' "$f"
-        if grep -q 'legacy btmgmt advertising' "$f"; then
+        }' "$new" \
+            && sed -i '/^def register_ad_error_cb(error):$/a\    log.warning(f"BlueZ advertisement registration failed ({error}); using legacy btmgmt advertising instead; GATT stays up.")\n' "$new" \
+            && _ble_nonfatal_adv_whole && mv -f "$new" "$f"; then
             log "BLE non-fatal-adv: applied via sed fallback"
         else
+            rm -f "$new" 2>/dev/null || true
             err  "BLE non-fatal-adv: BOTH patch paths failed — SC discovery may be broken on this install"
             return 1
         fi
@@ -206,6 +217,12 @@ PYEOF
     systemctl reset-failed sentryusb-ble.service 2>/dev/null || true
     systemctl restart sentryusb-ble.service 2>/dev/null || true
     return 0
+}
+
+# Is the staged daemon patched, with the old one's last line still last?
+_ble_nonfatal_adv_whole() {
+    grep -q 'legacy btmgmt advertising' "$new" \
+        && [ "$(tail -n 1 "$new")" = "$(tail -n 1 "$f")" ]
 }
 
 # ── EATT disable (all Pi boards) ────────────────────────────────────────
@@ -593,6 +610,14 @@ _hardware_watchdog_write() {
 apply_server_stop_timeout() {
     local unit=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}/sentryusb.service
     [ -f "$unit" ] || { log "server-stop: no server unit — skipping"; return 0; }
+    # Earlier versions of this patch could leave a single newline here when sed
+    # failed: without this the web server never starts again. Exactly that
+    # size, so a file that can't be read is not taken for it, and an empty one
+    # (systemd's way to mask a unit) stays.
+    if [ "$(stat -c %s "$unit" 2>/dev/null)" = 1 ]; then
+        _server_unit_restore
+        return
+    fi
     if grep -q '^TimeoutStopSec=' "$unit"; then
         log "server-stop: already set"
         return 0
@@ -602,13 +627,58 @@ apply_server_stop_timeout() {
         return 1
     fi
     local want
-    want=$(sed '/^\[Service\]$/a TimeoutStopSec=20' "$unit")
+    if ! want=$(sed '/^\[Service\]$/a TimeoutStopSec=20' "$unit") \
+        || [[ "$want" != *$'\nExecStart='* ]]; then
+        err "server-stop: could not prepare $unit — left alone"
+        return 1
+    fi
     if ! with_root_rw write_text_file "$unit" "$want"; then
         err "server-stop: failed to edit $unit (read-only fs?)"
         return 1
     fi
     systemctl daemon-reload 2>/dev/null || true
     log "server-stop: the web server stops within 20 s"
+    return 0
+}
+
+# Puts the standard unit back: setup-sentryusb's, whose program path exists on
+# every install, after the picker of a CPU's best program where that is there.
+# The link that enables the service still points at the file.
+_server_unit_restore() {
+    local program=${SENTRYUSB_PROGRAM:-/opt/sentryusb/sentryusb}
+    local picker=${SENTRYUSB_PICKER:-/usr/local/bin/sentryusb-pick-binary}
+    if [ ! -x "$program" ]; then
+        err "server-stop: $unit is blank and $program is missing — left alone"
+        return 1
+    fi
+    local pick=""
+    [ ! -x "$picker" ] || pick='ExecStartPre=/usr/local/bin/sentryusb-pick-binary
+'
+    local want='[Unit]
+Description=SentryUSB Web Server
+After=mutable.mount backingfiles.mount
+Wants=mutable.mount backingfiles.mount
+Conflicts=nginx.service
+
+[Service]
+Type=simple
+Environment=MALLOC_ARENA_MAX=2
+'"$pick"'ExecStart=/opt/sentryusb/sentryusb --port 80
+ExecStopPost=-/opt/sentryusb/sentryusb status-led-restore
+TimeoutStopSec=20
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target'
+    if ! with_root_rw write_text_file "$unit" "$want"; then
+        err "server-stop: $unit is blank and could not be restored (read-only fs?)"
+        return 1
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    log "server-stop: $unit was blank; the standard one is back"
     return 0
 }
 
@@ -646,6 +716,9 @@ _archive_mount_lock_write() {
     # never leave a truncated live script (archiveloop may invoke these
     # at any moment, and a half-written file containing the marker would
     # make the next patch run report "already patched").
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > /root/bin/connect-archive.sh.new <<'CONNECT_EOF'
 #!/bin/bash -eu
 
@@ -682,6 +755,7 @@ function mount_archive_locked() {
 mount_archive_locked "${ARCHIVE_MOUNT:-}"
 mount_if_set "${MUSIC_ARCHIVE_MOUNT:-}"
 CONNECT_EOF
+    [ "$?" = 0 ] || staged=no
 
     cat > /root/bin/disconnect-archive.sh.new <<'DISCONNECT_EOF'
 #!/bin/bash -eu
@@ -732,10 +806,11 @@ unmount_if_set() {
 ) 210>"$ARCHIVE_MOUNT_LOCK"
 unmount_if_set "${MUSIC_ARCHIVE_MOUNT:-}" &
 DISCONNECT_EOF
+    [ "$?" = 0 ] || staged=no
 
     chmod 755 /root/bin/connect-archive.sh.new /root/bin/disconnect-archive.sh.new
-    if ! bash -n /root/bin/connect-archive.sh.new || ! bash -n /root/bin/disconnect-archive.sh.new; then
-        err "archive-mount-lock: staged scripts failed bash -n — keeping existing scripts"
+    if [ "$staged" != yes ] || ! bash -n /root/bin/connect-archive.sh.new || ! bash -n /root/bin/disconnect-archive.sh.new; then
+        err "archive-mount-lock: staged scripts failed verification (disk full?) — keeping existing scripts"
         rm -f /root/bin/connect-archive.sh.new /root/bin/disconnect-archive.sh.new
         return 1
     fi
@@ -776,7 +851,10 @@ apply_rfkill_unblock_wifi() {
 _rfkill_unblock_wifi_write() {
     mkdir -p /usr/local/sbin /etc/systemd/system 2>/dev/null || true
 
-    cat > "$helper" << 'WIFIHELPER'
+    # "staged": every byte was written. The check below sees the first
+    # lines only.
+    local staged=yes
+    cat > "$helper.new" << 'WIFIHELPER'
 #!/bin/sh
 # Managed by SentryUSB (ROCK 4C+). Unblocks the WiFi radio at boot.
 # To keep this board radio-silent:  echo off > /etc/sentryusb/wifi-radio
@@ -803,9 +881,10 @@ while [ "$i" -lt 25 ]; do
 done
 exec /usr/sbin/rfkill unblock wifi
 WIFIHELPER
-    chmod 755 "$helper" 2>/dev/null || true
+    [ "$?" = 0 ] || staged=no
+    chmod 755 "$helper.new" 2>/dev/null || true
 
-    cat > "$unit" << 'WIFIUNIT'
+    cat > "$unit.new" << 'WIFIUNIT'
 [Unit]
 Description=Unblock WiFi RF-kill (ROCK 4C+)
 DefaultDependencies=no
@@ -821,9 +900,12 @@ ExecStart=/usr/local/sbin/sentryusb-unblock-wifi
 [Install]
 WantedBy=multi-user.target
 WIFIUNIT
+    [ "$?" = 0 ] || staged=no
 
     # A silent write failure would leave the bug unfixed while reporting success.
-    if ! grep -q "$helper" "$unit" 2>/dev/null || [ ! -x "$helper" ]; then
+    if [ "$staged" != yes ] || ! mv -f "$helper.new" "$helper" || ! mv -f "$unit.new" "$unit" \
+        || ! grep -q "$helper" "$unit" 2>/dev/null || [ ! -x "$helper" ]; then
+        rm -f "$helper.new" "$unit.new" 2>/dev/null || true
         err "rfkill-wifi: install failed (read-only fs? check remountfs_rw)"
         return 1
     fi
@@ -950,6 +1032,9 @@ _rclone_watchdog_write() {
     # leave a truncated live script (archiveloop invokes these every cycle,
     # and a half-written file containing the marker would make the next
     # patch run report "already patched").
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > /root/bin/archive-clips.sh.new <<'RCLONECLIPS_EOF'
 #!/bin/bash -eu
 
@@ -1029,6 +1114,7 @@ done
 # Stop the monitor so it doesn't leak past archive completion.
 kill %1 || true
 RCLONECLIPS_EOF
+    [ "$?" = 0 ] || staged=no
 
     cat > /root/bin/archive-is-reachable.sh.new <<'RCLONEREACH_EOF'
 #!/bin/bash -eu
@@ -1038,10 +1124,11 @@ RCLONECLIPS_EOF
 # Mode for slow mobile links; default matches the original 1s probe.
 ping -q -w "${ARCHIVE_PING_TIMEOUT:-1}" -c 1 "$1" > /dev/null 2>&1
 RCLONEREACH_EOF
+    [ "$?" = 0 ] || staged=no
 
     chmod 755 /root/bin/archive-clips.sh.new /root/bin/archive-is-reachable.sh.new 2>/dev/null || true
 
-    if ! bash -n /root/bin/archive-clips.sh.new 2>/dev/null \
+    if [ "$staged" != yes ] || ! bash -n /root/bin/archive-clips.sh.new 2>/dev/null \
        || ! bash -n /root/bin/archive-is-reachable.sh.new 2>/dev/null; then
         err "rclone-watchdog: staged script failed bash -n (disk full? truncated write?)"
         rm -f /root/bin/archive-clips.sh.new /root/bin/archive-is-reachable.sh.new
@@ -1106,6 +1193,9 @@ _mounted_archive_watchdog_write() {
     # Staged + atomic rename, monitor first: archive-clips.sh sources it
     # by absolute path, so the helper must be live before the script that
     # needs it.
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > /root/bin/mounted-archive-monitor.sh.new <<'MOUNTEDMON_EOF'
 #!/bin/bash -eu
 
@@ -1200,6 +1290,7 @@ function connectionmonitor {
   done
 }
 MOUNTEDMON_EOF
+    [ "$?" = 0 ] || staged=no
 
     if [ "$variant" = nfs ]; then
         cat > "$clips.new" <<'NFSCLIPS_EOF'
@@ -1251,6 +1342,7 @@ rm -rf "$ARCHIVE_MOUNT/${rsynctmp:?}" || true
 
 kill %1 || true
 NFSCLIPS_EOF
+        [ "$?" = 0 ] || staged=no
     else
         cat > "$clips.new" <<'CIFSCLIPS_EOF'
 #!/bin/bash -eu
@@ -1301,11 +1393,12 @@ rm -rf "$ARCHIVE_MOUNT/${rsynctmp:?}" || true
 
 kill %1 || true
 CIFSCLIPS_EOF
+        [ "$?" = 0 ] || staged=no
     fi
 
     chmod 755 /root/bin/mounted-archive-monitor.sh.new "$clips.new" 2>/dev/null || true
 
-    if ! bash -n /root/bin/mounted-archive-monitor.sh.new 2>/dev/null \
+    if [ "$staged" != yes ] || ! bash -n /root/bin/mounted-archive-monitor.sh.new 2>/dev/null \
        || ! bash -n "$clips.new" 2>/dev/null \
        || ! grep -q 'MOUNTED_ARCHIVE_MONITOR_V1' /root/bin/mounted-archive-monitor.sh.new \
        || ! grep -qx "# MOUNTED_ARCHIVE_VARIANT=$variant" "$clips.new" \
@@ -1379,6 +1472,9 @@ apply_clip_time_age_block() {
 
 # The part of the patch above that writes; shares its variables.
 _clip_time_age_write() {
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > "$block" <<'CTA_EOF'
     # Candidates = snapshot dirs that actually hold a snap.bin, oldest
     # first. CLIP_TIME_AGE: age is the newest clip timestamp in the
@@ -1418,6 +1514,7 @@ _clip_time_age_write() {
       LC_ALL=C sort -t $'\t' -k1,1n -k2,2
     )
 CTA_EOF
+    [ "$?" = 0 ] || staged=no
     awk -v start="$start" -v blockfile="$block" '
       skipping == 0 && $0 == start {
         while ((getline l < blockfile) > 0) print l
@@ -1434,7 +1531,7 @@ CTA_EOF
     local rc=$?
     rm -f "$block"
     sed -i 's/(oldest by snap\.bin mtime)"/(oldest by footage time)"/' "$f.new" 2>/dev/null || true
-    if [ "$rc" != 0 ] || ! grep -q 'CLIP_TIME_AGE' "$f.new" || ! bash -n "$f.new" 2>/dev/null; then
+    if [ "$staged" != yes ] || [ "$rc" != 0 ] || ! grep -q 'CLIP_TIME_AGE' "$f.new" || ! bash -n "$f.new" 2>/dev/null; then
         err "eviction-by-age: clip-time block swap failed verification — $f left as-is"
         rm -f "$f.new"
         return 1
@@ -1493,6 +1590,9 @@ _snapshot_eviction_write() {
     # Whole-file staged replace (this script was byte-stable since the
     # port, so the fingerprint above proves we know exactly what we are
     # replacing). Atomic rename so archiveloop can never see a torn file.
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > "$f.new" <<'MFS_EOF'
 #!/bin/bash -eu
 
@@ -1639,8 +1739,9 @@ then
 fi
 manage_free_space "$reserve"
 MFS_EOF
-    if ! bash -n "$f.new" 2>/dev/null; then
-        err "eviction-by-age: staged replacement failed bash -n — aborting"
+    [ "$?" = 0 ] || staged=no
+    if [ "$staged" != yes ] || ! bash -n "$f.new" 2>/dev/null; then
+        err "eviction-by-age: staged replacement failed verification (disk full?) — aborting"
         rm -f "$f.new"
         return 1
     fi
@@ -2102,6 +2203,12 @@ apply_fstab_bind_nofail() {
     if [ "$want" = "$current" ]; then
         log "fstab-nofail: bind mounts already optional"
         return 0
+    fi
+
+    # Only options change, so a result with fewer lines is a failed one.
+    if [ -z "$want" ] || [ "${want//[!$'\n']/}" != "${current//[!$'\n']/}" ]; then
+        err "fstab-nofail: the new $fstab is not complete; it was left unchanged"
+        return 1
     fi
 
     # Root is read-only on a deployed unit: unlock root only (not boot),
@@ -2861,14 +2968,18 @@ case "$action" in
 esac
 exit 0
 TIMESYNC
-)
+) || want_script=""
     want_dns=$(cat <<'TIMEDNS'
 # Managed by Sentry USB: /etc/resolv.conf points into /tmp, which the time
 # service must see to look up its servers.
 [Service]
 PrivateTmp=no
 TIMEDNS
-)
+) || want_dns=""
+    if [ -z "$want_script" ] || [ -z "$want_dns" ]; then
+        err "time-sync: could not prepare the files — nothing was changed"
+        return 1
+    fi
 
     local need_script=no
     if [ -d "$nm_dir" ] && { [ "$(cat "$script" 2>/dev/null)" != "$want_script" ] || [ ! -x "$script" ]; }; then

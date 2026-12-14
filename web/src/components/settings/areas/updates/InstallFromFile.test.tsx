@@ -221,6 +221,42 @@ test('a browser signed out by the restart is sent to the login page as soon as t
   }
 })
 
+const NOT_RESTARTED = "The update is installed, but the Pi didn't restart. Restart it to finish the update."
+
+test('a Pi that did not restart says so on the page, also after the page stopped waiting', async () => {
+  for (const late of [false, true]) {
+    const page = await setup({
+      'GET /api/system/update-file': () => Response.json({ staged: STAGED }),
+      'GET /api/system/version': () => Response.json({ version: '2026.49.5', boot_id: 'boot-before' }),
+      'GET /api/setup/status': () => Response.json({ boot_id: 'boot-before' }),
+      'POST /api/system/update-file/install': () => Response.json({ status: 'started' }),
+    })
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+    try {
+      await act(async () => page.button('Install')!.click())
+      await page.statusMessage({ status: 'restarting' })
+      await act(async () => mock.timers.tick(3000))
+      await settle()
+      assert.match(page.win.document.querySelector('[role="dialog"]')!.textContent, /Waiting for Pi/)
+      if (late) {
+        await act(async () => mock.timers.tick(180000))
+        await settle()
+        assert.match(page.container.querySelector('[role="alert"]')!.textContent, /may still be in progress/)
+      }
+      await page.statusMessage({ status: 'error', error: NOT_RESTARTED })
+      assert.equal(page.win.document.querySelector('[role="dialog"]'), null)
+      assert.equal(page.container.querySelector('[role="alert"]')!.textContent, NOT_RESTARTED)
+      // The waiting is over: nothing replaces the message.
+      await act(async () => mock.timers.tick(200000))
+      await settle()
+      assert.equal(page.container.querySelector('[role="alert"]')!.textContent, NOT_RESTARTED)
+    } finally {
+      mock.timers.reset()
+      await page.close()
+    }
+  }
+})
+
 test('a refused install shows the server sentence and closes progress', async () => {
   const page = await setup({
     'GET /api/system/update-file': () => Response.json({ staged: STAGED }),
