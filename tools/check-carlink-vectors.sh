@@ -28,7 +28,11 @@ if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# Fetch starts git's clean-up in the background; it would still write here
+# while the folder is removed. The result of the comparison is what counts.
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0
+export GIT_CONFIG_KEY_1=maintenance.auto GIT_CONFIG_VALUE_1=false
+trap 'rm -rf "$work" || true' EXIT
 mkdir -p "$work/theirs"
 
 if [ -d "$repo" ]; then
