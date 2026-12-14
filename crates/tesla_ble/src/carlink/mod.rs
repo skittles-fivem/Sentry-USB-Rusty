@@ -8,6 +8,7 @@
 pub mod cmd;
 pub mod lease;
 pub mod read;
+pub mod readings;
 
 use std::path::{Path, PathBuf};
 
