@@ -192,6 +192,9 @@ struct Exec<'a> {
     sent: bool,
     /// See [`CarResult::may_have_run`].
     ran: bool,
+    /// A written try had no usable answer (I.5): every later end that is not
+    /// `done` says "it may have happened".
+    unanswered: bool,
     hold_called: bool,
     /// `warmup-test-stop`'s gate found the car asleep and nothing was sent
     /// (Q105, Q110: every recorded heating ends).
@@ -264,6 +267,7 @@ impl<'a> Exec<'a> {
             attempts: 0,
             sent: false,
             ran: false,
+            unanswered: false,
             hold_called: false,
             stop_found_asleep: false,
             heat_start: None,
@@ -863,11 +867,11 @@ impl Exec<'_> {
 
     /// Steps 5 and 6, with the retries. Every end that is not `done` after a
     /// try with no usable answer says that it may have happened. A later try
-    /// that was not run or not sent does not clear that (`ran`). The key-card
+    /// that was not run or not sent does not clear that (`unanswered`). The key-card
     /// wait has its own words.
     async fn send_loop(&mut self, cmd: &CarCmd) -> End {
         let e = self.send_tries(cmd).await;
-        if self.ran && e.status != ResStatus::Done && verbs::confirm(cmd) != Confirm::Whitelist { maybe_done(e) } else { e }
+        if self.unanswered && e.status != ResStatus::Done && verbs::confirm(cmd) != Confirm::Whitelist { maybe_done(e) } else { e }
     }
 
     async fn send_tries(&mut self, cmd: &CarCmd) -> End {
@@ -981,7 +985,7 @@ impl Exec<'_> {
                 // other kind belongs to a send, so it may have been written.
                 Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => SendOutcome::Unknown { why: UnknownWhy::Transport, msg },
                 Ok(_) => {
-                    self.ran = true;
+                    (self.ran, self.unanswered) = (true, true);
                     return end(ResStatus::Failed, "internal", Some("unexpected answer to send"));
                 }
                 // The helper broke while the send was out: it may have been written.
@@ -1037,7 +1041,7 @@ impl Exec<'_> {
                 SendOutcome::WaitingForTap | SendOutcome::Unknown { .. } => {
                     self.attempts += 1;
                     self.sent = true;
-                    self.ran = true;
+                    (self.ran, self.unanswered) = (true, true);
                     let (code, msg) = match outcome {
                         SendOutcome::Unknown { why: UnknownWhy::Timeout, msg } => ("timeout", msg),
                         SendOutcome::Unknown { msg, .. } => ("ble_error", msg),
@@ -1290,7 +1294,9 @@ impl Exec<'_> {
         };
         if !kept {
             store.car_read(&back, now);
-            return end(ResStatus::Refused, "car_refused", Some(NOT_KEPT));
+            let e = end(ResStatus::Refused, "car_refused", Some(NOT_KEPT));
+            // I.5 (v1.3.4): also when only a later try was answered.
+            return if self.unanswered { maybe_done(e) } else { e };
         }
         let ver = store.car_write_read_back(&back, item, Origin::Sm, now).unwrap_or_else(|| store.ver());
         self.sched = Some(ResSched { ver, item, read_back_failed: false });

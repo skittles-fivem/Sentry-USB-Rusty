@@ -316,13 +316,19 @@ pub fn remote_start_ok(bcs: &Bcs) -> bool {
     bcs.locked == Some(true) && bcs.user_present == Some(false)
 }
 
-/// What a stop of heating the Pi itself started does (E.2 "stop rule", v1.3).
+/// What a stop of heating the Pi itself started does (E.2 "stop rule", v1.3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeatStop {
     /// Send the stop.
     Send,
     /// Send nothing; the heating is recorded as no longer the Pi's own.
     Release,
+    /// The gear could not be read: send nothing, keep the heating on record and
+    /// try the stop again in 60 s.
+    Retry,
+    /// The gear still can't be read past the 2-hour cap: send nothing, and the
+    /// heating ends as an error (the owner has to check the car).
+    GiveUp,
     /// BCS says asleep (Q105): a sleeping car is not heating, so nothing is
     /// sent, the car is not woken, and the heating is recorded as ended.
     Nothing,
@@ -333,6 +339,8 @@ impl HeatStop {
         match self {
             HeatStop::Send => "send",
             HeatStop::Release => "release",
+            HeatStop::Retry => "retry",
+            HeatStop::GiveUp => "give_up",
             HeatStop::Nothing => "nothing",
         }
     }
@@ -343,18 +351,24 @@ impl HeatStop {
 /// read is always `Nothing` (Q105), for every method, whatever an older drive
 /// read says. Otherwise `manual` (battery preconditioning only) is always
 /// stopped, and `climate` and `max` (cabin climate, defrost) are stopped only
-/// when GVD.Drive shows `P`; anything else (R/N/D, SNA, Invalid, absent, a
-/// failed or missing read) releases them with nothing sent. A failed or missing
-/// BCS read never counts as asleep.
-pub fn heat_stop(how: How, bcs: Option<Bcs>, drive: Option<Drive>) -> HeatStop {
+/// when GVD.Drive shows `P`; a good read of anything else (R/N/D, SNA, Invalid,
+/// absent) releases them with nothing sent. A failed or missing GVD.Drive read
+/// says nothing about the car (v1.3.4): `Retry`, or `GiveUp` once the heating is
+/// past its 2-hour cap (`past_cap`, from its real start). A failed or missing BCS
+/// read never counts as asleep.
+pub fn heat_stop(how: How, bcs: Option<Bcs>, drive: Option<Drive>, past_cap: bool) -> HeatStop {
     if bcs.is_some_and(|b| b.asleep) {
         return HeatStop::Nothing;
     }
     if how == How::Manual {
         return HeatStop::Send;
     }
-    let in_p = drive.is_some_and(|d| d.shift == Some(Shift::P));
-    if in_p { HeatStop::Send } else { HeatStop::Release }
+    match drive {
+        Some(d) if d.shift == Some(Shift::P) => HeatStop::Send,
+        Some(_) => HeatStop::Release,
+        None if past_cap => HeatStop::GiveUp,
+        None => HeatStop::Retry,
+    }
 }
 
 #[cfg(test)]
@@ -457,12 +471,18 @@ mod tests {
         let p = Some(Drive { shift: Some(Shift::P), speed: None });
         let d = Some(Drive { shift: Some(Shift::D), speed: Some(30.0) });
         let awake = Some(Bcs::default());
-        assert_eq!(heat_stop(How::Manual, None, None), HeatStop::Send);
-        assert_eq!(heat_stop(How::Climate, awake, p), HeatStop::Send);
-        assert_eq!(heat_stop(How::Max, awake, d), HeatStop::Release);
         let asleep = Some(Bcs { asleep: true, ..Bcs::default() });
-        assert_eq!(heat_stop(How::Max, asleep, None), HeatStop::Nothing);
-        assert_eq!(heat_stop(How::Manual, asleep, p), HeatStop::Nothing);
-        assert_eq!(heat_stop(How::Climate, None, p), HeatStop::Send);
+        for past_cap in [false, true] {
+            assert_eq!(heat_stop(How::Manual, None, None, past_cap), HeatStop::Send);
+            assert_eq!(heat_stop(How::Climate, awake, p, past_cap), HeatStop::Send);
+            assert_eq!(heat_stop(How::Max, awake, d, past_cap), HeatStop::Release);
+            assert_eq!(heat_stop(How::Max, asleep, None, past_cap), HeatStop::Nothing);
+            assert_eq!(heat_stop(How::Manual, asleep, p, past_cap), HeatStop::Nothing);
+            assert_eq!(heat_stop(How::Climate, None, p, past_cap), HeatStop::Send);
+        }
+        for how in [How::Climate, How::Max] {
+            assert_eq!(heat_stop(how, awake, None, false), HeatStop::Retry);
+            assert_eq!(heat_stop(how, None, None, true), HeatStop::GiveUp);
+        }
     }
 }

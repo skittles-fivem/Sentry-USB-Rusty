@@ -1287,7 +1287,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Proposal:** once the Pi commit that adds them lands, Sentry Mate opens the PR that copies `pi-extra/*.json` (and
   the README section listing them) into its `vectors/pi-extra/` and reports any case its implementation answers
   differently.
-- **Answered in v1.3:** SM copied 727 cases from `8756fd7` and all agree; the Pi repo stays the source of `pi-extra/`, and a re-copy leaves it out. Five Pi cases changed with v1.3 (Q105, Q110; listed in `pi-extra/README.md`).
+- **Answered in v1.3:** SM copied 727 cases from `8756fd7` and all agree; the Pi repo stays the source of `pi-extra/`, and a re-copy leaves it out. Five Pi cases changed with v1.3 (Q105, Q110; listed in `pi-extra/README.md`). With v1.3.4 four changed and 13 are new (1,014 cases).
 
 ## Q102. `update_state` when the car answers `Unknown`
 
@@ -1341,7 +1341,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **What the Pi does:** a stop that finds the car asleep sends nothing and records the heating as ended.
 - **Proposal:** E.2: "a stop that finds BCS asleep sends nothing; a sleeping car is not heating, so the heating is
   recorded as ended" (`heat_stop` keeps `send` for asleep, meaning "nothing to release").
-- **Answered in v1.3:** accepted. `park::heat_stop` has a third answer, `nothing`, for a positive ASLEEP read, for every method; UNKNOWN or a failed read is not asleep. The Pi's heating stops send nothing then, never wake, and end every heating on record.
+- **Answered in v1.3:** accepted. `park::heat_stop` has a third answer, `nothing`, for a positive ASLEEP read, for every method; UNKNOWN or a failed read is not asleep. The Pi's heating stops send nothing then, never wake, and end every heating on record. v1.3.4 added `retry` and `give_up` for a Climate or Max stop that can't read the gear.
 
 ## Q106. Car-schedule edits made on the Pi's own Schedules page
 
@@ -1651,8 +1651,11 @@ Entries Q91 to Q98 come from the review of piece 3.
   the first off of the Pi's own that the car refuses ends the mark (with the 30 min rest after the cap). A refused
   Stop does not. The 30 min rest follows whatever that off was sent for (the cap, unplugged, out of Park). For battery
   heat the bound is 2 h + 30 min after the start, whatever limit the schedule has: the Pi then gives up, never without
-  an off tried first, and a run whose off never got through ends in an error ("the car never confirmed the stop").
-- **Accepted by Sentry Mate**, with the 2 h + 30 min for battery heat.
+  an off tried first, and a run whose off never got through ends in an error ("the Pi could not confirm that the
+  heating stopped, check the car").
+- **Accepted by Sentry Mate**, with the 2 h + 30 min for battery heat (in the spec since v1.3.4, S.3).
+- **Since v1.3.4** a Climate or Max off that can't be sent because the gear can't be read ends the mark at the cap too,
+  with no off and as an error (E.2 `give_up`).
 - **Unchanged:** a refused off of heating that is on record. A refused Stop leaves it with its end rules (S.3); a
   refused off of the Pi's own rules counts as stopped.
 - **Proposal:** add the bound to item 1's rule in the spec text.
@@ -1678,3 +1681,4 @@ Entries Q91 to Q98 come from the review of piece 3.
   there is none, or when the status would pass its size cap.
 - **Reader:** a word or state key it does not know counts as absent and never fails the status.
 - **Proposal:** add the three to D.7 as optional fields.
+- **Answered in v1.3.4** (D.7): `ble_why` and `sched_off` are in the spec, as the Pi sends them.

@@ -1407,10 +1407,16 @@ async fn tick(shared: &Shared) {
                     StartOutcome::Unplugged => (Sent::Gated("not-plugged-in"), None),
                 }
             } else {
-                match heat::stop(How::Manual, heat::HeatOwner::BatteryHeat, &|| true).await {
+                // Always `manual`, so an unread gear never holds its off back
+                // and `past_cap` (the 2 h of the E.2 rule) is never looked at:
+                // a run whose offs all failed ends at GIVE_UP_SECS instead.
+                match heat::stop(How::Manual, heat::HeatOwner::BatteryHeat, false, &|| true).await {
                     StopOutcome::Sent(o, d) => (Sent::Command(o), d),
                     // `manual` is never released.
                     StopOutcome::Released | StopOutcome::NotWanted => (Sent::Command(Outcome::Ok), None),
+                    // Nor held back or given up here; a stop that did not go
+                    // out is a failed one.
+                    StopOutcome::Retry(m) | StopOutcome::GaveUp(m) => (Sent::Command(Outcome::Failed), Some(m)),
                     // A sleeping car is not heating (Q105, Q110): every
                     // battery-heat run on record ends, not only this one.
                     StopOutcome::NothingToStop => {

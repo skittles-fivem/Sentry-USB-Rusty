@@ -70,10 +70,11 @@ battery heat never ending without an off (2 h + 30 min bound, full disk, clock
 jump), the re-lock after an unlock or remote-start that may have happened, and
 optional reads that no longer mark Bluetooth as broken.
 
-Open: E.2, a failed drive read at a Climate or Max stop
-(`crates/api/src/carlink/heat.rs`, `stop_on`). Agreed: not a release; try again
-every 60 s; after the 2 h cap release without an off and end as an error that
-says to check the car. Build it when Sentry Mate's heat_stop vectors are there.
+Contract v1.3.4 (Sentry Mate `f4c760f`) is built, E.2 included: a Climate or Max
+stop that can't read the gear is tried again every 60 s; after the 2 h cap the
+heating ends without an off, as an error that says to check the car. See "v1.3.4"
+in `docs/car-control-pi-design.md`. Sentry Mate has yet to copy the 13 new cases
+of `crates/carlink/vectors/pi-extra/park.json`.
 
 Release notes of test.60 tell people to leave battery heating schedules off until
 the next version.

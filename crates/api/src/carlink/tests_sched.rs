@@ -489,6 +489,15 @@ async fn a_car_that_does_not_keep_the_change_is_car_refused_with_a_car_ver() {
     let id = r.car.state().charge_sched[0].id;
     assert_eq!(r.origin(ItemId::Charge(id)), Some("car"));
     assert_eq!(r.ver(), v + 1);
+    // I.5 v1.3.4: an earlier try with no usable answer: the words stay, though
+    // the next one was answered OK.
+    r.car.outcomes([SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() }]);
+    let sent = r.sends().len();
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{},"name":"Garage",{CH}}}"#, r.ver()), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((sc(&f), r.sends().len()), ((ResStatus::Refused, "car_refused"), sent + 2));
+    assert_eq!(f.msg.as_deref(), Some("The car did not keep the change; a send got no usable reply; it may have happened"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -845,6 +854,23 @@ async fn a_failed_sleep_read_with_heating_on_record_is_gear_unknown() {
     assert!(r.sends().is_empty());
     let w = r.svc.fake_warm.st.lock().unwrap().clone();
     assert_eq!((w.heating, w.asleep_ends), (Some(How::Climate), 0), "the record is kept");
+}
+
+/// E.2 v1.3.4: `warmup-test-stop` with the gear unreadable: `gear_unknown`,
+/// nothing sent, and the heating stays on record (its end rules go on).
+#[tokio::test(start_paused = true)]
+async fn a_test_stop_that_cannot_read_the_gear_keeps_the_heating() {
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().heating = Some(How::Climate);
+    r.car.set(|s| s.drive_fail = 50);
+    let id = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Refused, "gear_unknown"));
+    assert!(f.msg.as_deref().is_none_or(|m| !m.contains("may have happened")));
+    assert_eq!((f.fin.as_ref().unwrap().attempts, wakes(&r)), (0, 0));
+    assert!(r.sends().is_empty());
+    assert_eq!(r.svc.fake_warm.st.lock().unwrap().heating, Some(How::Climate));
 }
 
 /// Q110: a test start whose recorded heating ended because the car fell

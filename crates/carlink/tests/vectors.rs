@@ -34,14 +34,14 @@ fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors")
 }
 
-/// The 10 shared files and their case counts (1,387 in all, `vectors/README.md`).
+/// The 10 shared files and their case counts (1,405 in all, `vectors/README.md`).
 const FILES: &[(&str, usize)] = &[
     ("fp.json", 74),
     ("hash.json", 16),
     ("encoding.json", 232),
     ("envelope.json", 89),
     ("registry.json", 584),
-    ("park.json", 87),
+    ("park.json", 105),
     ("cc.json", 38),
     ("sched.json", 131),
     ("log.json", 25),
@@ -140,7 +140,7 @@ fn shared_vectors_pass() {
         total += n;
         results.push((name.to_string(), n, pass, fails));
     }
-    assert_eq!(total, 1387);
+    assert_eq!(total, 1405);
     assert!(report(&results), "some shared vectors fail (see above)");
 }
 
