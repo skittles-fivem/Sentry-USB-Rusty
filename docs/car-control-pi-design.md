@@ -1528,7 +1528,7 @@ answers asleep; GVD reads are made only when the last BCS said awake.
   every key, is 5959 bytes. Agreed with Sentry Mate (Q124).
 - **`ble_why`, `sched_off`** (optional, top level, for D.7; Q124): one word each, left out when there is nothing to
   say. `ble_why` goes out only with `ble` `error`: `telemetry_off` (Bluetooth telemetry is switched off on the Pi),
-  `no_answer_yet` (no answer from the car on record), `repair_required` (the car no longer accepts the Pi's key),
+  `no_answer_yet` (no answer from the car on record), `repair_required` (the car no longer accepts the Pi's key; it wins over the others),
   `paused` (keep-awake or archiving holds the radio), `reconnecting` (the car could not be reached or the link
   dropped; the Pi is retrying). It comes from the same answer of the health gate as `ble`, and is left out for a fault
   that none of the words names. `sched_off` is `tz_unknown` while the Schedules switch is on but the Pi cannot name its
@@ -2547,7 +2547,7 @@ The routes and their JSON shapes stay. Each change additionally goes through the
 
 | Field | From |
 |---|---|
-| `state` | the warm-up `State`, mapped hyphen → underscore to `payload::WarmupState` (11 states, Q13), with these wire rules: `heating` whenever a warm-up or test heating is ours (so a test while the warm-up is off is `heating`, and `off` means warm-up off **and** no test); a heating start refused by the gate (`not_in_park` or `gear_unknown`) shows `not_in_park` for that occurrence until a later start passes or the occurrence ends; a broker that is not usable (`MqttState::Error`, or no URL) is `not_configured` on the wire (S.3 "never part of wu"), while the Pi page keeps its own `error` + `mqttDetail`; `error` only for a failed or refused heating command within `ERROR_SHOWN_SECS` |
+| `state` | the warm-up `State`, mapped hyphen → underscore to `payload::WarmupState` (11 states, Q13), with these wire rules: `heating` whenever a warm-up or test heating is ours (so a test while the warm-up is off is `heating`, and `off` means warm-up off **and** no test); a heating start refused by the gate (`not_in_park` or `gear_unknown`) shows `not_in_park` for that occurrence until a later start passes or the occurrence ends; a broker that is not usable (`MqttState::Error`, or no URL) is `not_configured` on the wire (S.3 "never part of wu"), while the Pi page keeps its own `error` + `mqttDetail`; `error` only for a failed or refused heating command within `ERROR_SHOWN_SECS`; after a stop that gave up, `error` goes before all but `heating` (v1.3.4, Q125) |
 | `msg` | only with `error`: fixed text plus the car's own words, e.g. "The car refused to start battery heating: <car reason>", "The car did not answer when asked to start battery heating; it may have happened" or "Could not start battery heating" (never a helper verb). It never contains helper output, the broker URL, host, user or a path; it is sanitised and cut like D.6 `msg` (≤ 200) |
 | `test` | a tracked test run (P4.10) is going |
 | `how` | the method of the heating that is ours, only while `state` is `heating` |
@@ -2628,7 +2628,7 @@ pub(crate) enum HeatKey { Window(i32 /* local day */), BatteryHeat { id: u64, oc
 pub(crate) enum StartOutcome { Sent(Outcome, Option<String>), NotInPark, GearUnknown, NoWake /* limiter */, Busy }
 pub(crate) enum StopOutcome { Sent(Outcome, Option<String>), Released, Retry(String), GaveUp(String), NothingToStop, NotWanted }
 pub(crate) async fn start(how: How, key: HeatKey) -> StartOutcome;
-pub(crate) async fn stop(how: How, owner: HeatOwner, past_cap: bool, wanted: &dyn Fn() -> bool) -> StopOutcome;
+pub(crate) async fn stop(how: How, owner: HeatOwner, last_try: bool, wanted: &dyn Fn() -> bool) -> StopOutcome;
 pub(crate) fn non_waking_gear(shift: Option<Shift>, at_mono: u64);   // CAN DI_gear, gate file, GVD read while awake
 ```
 
@@ -3223,19 +3223,28 @@ Invalid or absent too) still releases, asleep still ends the heating, and `manua
 
 **`heat::stop`.**
 - A failed BCS read takes no drive read, so a car that may be asleep is left alone. That is a read not taken: `Retry`.
-- `Retry` returns at once: one try per pass, no loop.
-- `GiveUp` reads again in the same pass, 2 s apart, 3 reads in all, and only then is `GaveUp`. No contact with the car
-  at all past the cap gives up as well. A busy BLE slot never does: that stop was not tried.
+- One try per pass, no loop. No contact with the car at all (the lease does not open) is a read not taken too: `Retry`.
+  A busy BLE slot is a failed stop that says nothing about the gear.
+- Its argument is `last_try`, not `past_cap` alone: `GiveUp` needs the cap **and** earlier passes that could not read
+  the gear either. So a short Bluetooth failure at the cap never leaves the heating on; each try is a new connection.
 - A Climate or Max off is written at most 2 s after its P reading was taken (`not_after`). Later, both are read again.
 
 **The warm-up** (`winter_precondition.rs`), for its own offs, the end of a test (`end_sm_tests` and a `cancel`
 included) and offs sent again, for heating on record and for "may be heating":
 - `past_cap` is `Control::past_cap`: 2 h (`MAX_HEAT_SECS`) after the heating's own start, or the mark's, whichever is
   earlier. Both are saved, so a restart does not begin the count again.
+- `last_try` is `Control::last_try`: past the cap, and the gear unread for 2 min or more (`GIVE_UP_AFTER_SECS`, the
+  third try in a row). Tries before the cap count. More than 5 min between two tries, an off that was written, a new
+  start and a restart of the service begin that count again; so the heating ends 2 to 3 min after the cap at the latest
+  when the first stop is the one at the cap.
 - `Retry` is a failed stop: the heating stays on record and the stop is due again after 60 s (`RETRY_SECS`). Nothing
   is read in between. The error says that the Pi tries again every minute.
 - `GaveUp` ends the heating as `StopWhy::GaveUp`: no off, the 30 min rest after the cap, last action `gave-up`, and
   state `error` with "The Pi could not confirm that the heating stopped, so climate may still be on. Check the car."
+  For 15 min that error goes before every state but `heating`, also with the warm-up off, the broker not usable or a
+  refused re-send (`gave_up_error`; Q125).
+- An error of a failed stop goes away once a stop or a start of that method went through, or the car is asleep
+  (`settle_error`): the page never says that the Pi is still trying after it has stopped.
 - The page's Stop answers 502. Before the cap it says that the gear could not be read, that nothing was sent, and to
   press again: a user's Stop is not repeated by itself (S.3). The heating stays on record and the runner goes on with
   its end rules. Past the cap it ends the heating as above.
@@ -3248,11 +3257,15 @@ bounds do not meet: the 2 h cap of E.2 only decides about a gear that can't be r
 **"It may have happened" (I.5).** One case was missing: an S write with no usable answer, sent again and answered OK,
 which the read-back then does not find. Its `refused` now has the words as well.
 
-**As they were:** the re-lock watch (point 4), `ble_why` and `sched_off` (point 5), and `busy` (point 6): it is only
+**`ble_why` (D.7, point 5).** `repair_required` now wins over `telemetry_off` too. A new pairing clears it, also while
+telemetry is off.
+
+**As they were:** the re-lock watch (point 4), `sched_off` (point 5), and `busy` (point 6): it is only
 answered before a command is accepted, so nothing was sent, and an `idem` is recorded only when one is accepted.
 
 Tests: `an_unknown_gear_releases_climate_and_a_failed_read_does_not`,
-`one_failed_read_past_the_cap_still_sends_the_off`, `no_lease_is_a_read_not_taken`,
+`no_lease_is_a_read_not_taken`, `a_short_failure_at_the_cap_does_not_leave_the_heating_on`,
+`only_failed_reads_in_a_row_count_towards_giving_up`, `the_error_of_a_stop_that_gave_up_is_never_hidden`,
 `a_climate_off_never_goes_out_on_an_old_park_reading`,
 `a_stop_that_cannot_read_the_gear_is_sent_again_a_minute_later`,
 `a_gear_that_cannot_be_read_until_the_cap_ends_in_an_error`, `after_a_failed_read_the_next_look_decides`,

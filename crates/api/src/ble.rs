@@ -545,11 +545,6 @@ fn wake_controls_gate(
     archiving: bool,
     now_ts: i64,
 ) -> WakeGate {
-    match enabled {
-        Some(true) => {}
-        Some(false) => return Err(Some(BleWhy::TelemetryOff)),
-        None => return Err(None),
-    }
     let last = last_authenticated_success_ts.unwrap_or(0);
     let health = classify_health(&HealthInput {
         record,
@@ -558,12 +553,19 @@ fn wake_controls_gate(
         archiving,
         now_ts,
     });
+    // D.7: it wins over the others. A new pairing clears it, with telemetry off too.
+    if health.code == "repair_required" {
+        return Err(Some(BleWhy::RepairRequired));
+    }
+    match enabled {
+        Some(true) => {}
+        Some(false) => return Err(Some(BleWhy::TelemetryOff)),
+        None => return Err(None),
+    }
     if last > 0 && (health.severity == Severity::Green || matches!(health.code, "delayed" | "idle")) {
         return Ok(());
     }
     Err(match health.code {
-        // Before "no answer yet": without a new pairing no answer can come.
-        "repair_required" => Some(BleWhy::RepairRequired),
         // The link works but the car's answers do not, or the Pi's adapter
         // failed: a real fault, not a reconnect.
         "reconnecting" if record.is_some_and(|r| r.fault != FaultKind::TransportError) => None,
@@ -1417,7 +1419,11 @@ mod tests {
         let (on, ok) = (Some(true), Some(1_000));
         let repair = rec(FaultKind::RepairRequired, 900);
         let cases = [
-            (gate(Some(false), repair, Some(0), Some("keep_awake"), false), BleWhy::TelemetryOff),
+            // D.7: a key the car does not accept wins over all the others.
+            (gate(Some(false), repair, Some(0), Some("keep_awake"), false), BleWhy::RepairRequired),
+            (gate(None, repair, None, None, false), BleWhy::RepairRequired),
+            (gate(Some(false), rec(FaultKind::TransportError, 1_020), Some(0), Some("keep_awake"), false), BleWhy::TelemetryOff),
+            (gate(Some(false), None, ok, None, false), BleWhy::TelemetryOff),
             (gate(on, None, Some(0), None, false), BleWhy::NoAnswerYet),
             // Nothing to connect "again" before the first answer.
             (gate(on, rec(FaultKind::TransportError, 1_020), Some(0), None, false), BleWhy::NoAnswerYet),

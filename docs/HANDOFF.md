@@ -29,7 +29,7 @@ Boot-speed pass 2, and everything that was pending here before:
 
 - **Sentry Mate's review (11 points, Q122)** and its second list (ids 85, 135,
   138, 142, 146). How it works now: `docs/car-control-pi-design.md`; the
-  questions and answers: `docs/car-control-questions.md` (up to Q124, all accepted).
+  questions and answers: `docs/car-control-questions.md` (up to Q125; Q125 is open).
 - **Car state in every status** (`vehicle.state`). The telemetry daemon hands
   its readings to the server in `/run/sentryusb-carlink-readings.json`
   (`crates/tesla_ble/src/carlink/readings.rs`). Largest status: 6006 of 6144
@@ -71,9 +71,10 @@ jump), the re-lock after an unlock or remote-start that may have happened, and
 optional reads that no longer mark Bluetooth as broken.
 
 Contract v1.3.4 (Sentry Mate `f4c760f`) is built, E.2 included: a Climate or Max
-stop that can't read the gear is tried again every 60 s; after the 2 h cap the
-heating ends without an off, as an error that says to check the car. See "v1.3.4"
-in `docs/car-control-pi-design.md`. Sentry Mate has yet to copy the 13 new cases
+stop that can't read the gear is tried again every 60 s; after the 2 h cap (and
+three tries in a row) the heating ends without an off, as an error that says to
+check the car. See "v1.3.4" in `docs/car-control-pi-design.md`. Open for Sentry
+Mate: Q125 (that error is shown before `off`). Sentry Mate has yet to copy the 13 new cases
 of `crates/carlink/vectors/pi-extra/park.json`.
 
 Release notes of test.60 tell people to leave battery heating schedules off until
@@ -99,7 +100,7 @@ the next version.
   BLEManager.swift:654 (`-[CBService properties]`): an app bug.
 
 ## Car control: other open items
-- Spec questions to Sentry Mate in `docs/car-control-questions.md` (latest Q124;
+- Spec questions to Sentry Mate in `docs/car-control-questions.md` (latest Q125;
   Q122 is accepted).
 - Not built yet: key verbs, legacy scheduled charging/departure (lc/ld, Q114:
   fine to leave out of the first release).

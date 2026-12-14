@@ -12,8 +12,9 @@
 //!   always stopped, and `climate`/`max` are stopped when GVD.Drive shows Park
 //!   and released (nothing sent) when it shows anything else. A gear that can't
 //!   be read decides nothing: the heating stays on record and the runner tries
-//!   again, until the 2-hour cap; then the heating ends as an error. A failed or
-//!   UNKNOWN BCS read is not asleep.
+//!   again; past the 2-hour cap, and only after several passes that could not
+//!   read it either, the heating ends as an error. A failed or UNKNOWN BCS read
+//!   is not asleep.
 //!
 //! - a start says whether it is a first start or the 20-min re-send of heating
 //!   on record ([`StartKind`]), and asks its owner right before each write
@@ -56,9 +57,6 @@ const WAKE_EVERY_MS: u64 = 10 * 60_000;
 /// Gate rounds (reads) and guarded sends before giving up for this pass.
 const GATE_ROUNDS: u32 = 8;
 const SENDS: u32 = 3;
-/// Past the cap a stop that can't read the gear reads it this much later again
-/// (in the same pass, up to `SENDS` reads) before it gives up.
-const CAP_REREAD: Duration = Duration::from_secs(2);
 
 /// What a heating start is for: the limiter is per key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -145,7 +143,7 @@ pub(crate) enum StopOutcome {
     /// `climate`/`max`, and the gear could not be read: nothing sent, and the
     /// heating stays on record. What an owner reads, without what comes next.
     Retry(String),
-    /// The same past the 2-hour cap: nothing sent, and the heating ends as an
+    /// The same on the last try: nothing sent, and the heating ends as an
     /// error. What an owner reads.
     GaveUp(String),
     /// The car is asleep: a sleeping car is not heating (Q105).
@@ -472,13 +470,14 @@ pub(crate) enum HeatOwner {
     BatteryHeat,
 }
 
-/// Stop heating the Pi started with `how` (production context). `past_cap`: the
-/// heating is past its 2-hour cap, counted from its real start (only looked at
-/// when the gear can't be read). `wanted` is asked right before each write: the
+/// Stop heating the Pi started with `how` (production context). `last_try`: the
+/// heating is past its 2-hour cap, counted from its real start, and earlier
+/// passes could not read the gear either (only looked at when this one can't).
+/// `wanted` is asked right before each write: the
 /// run the stop was decided for is still the one on record.
-pub(crate) async fn stop(how: How, owner: HeatOwner, past_cap: bool, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
+pub(crate) async fn stop(how: How, owner: HeatOwner, last_try: bool, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
     let ble = ble();
-    let r = stop_with(&prod_ctx(&ble), how, past_cap, wanted).await;
+    let r = stop_with(&prod_ctx(&ble), how, last_try, wanted).await;
     match r {
         StopOutcome::Sent(Outcome::Ok, _) => after_send().await,
         // E.2 v1.3 (Q105, Q110): an ASLEEP reading ends every heating on
@@ -750,26 +749,31 @@ async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, req: &StartReq<'_>, ask: A
 
 // ---------------------------------------------------------------- stop
 
-pub(crate) async fn stop_with(ctx: &Ctx<'_>, how: How, past_cap: bool, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
+pub(crate) async fn stop_with(ctx: &Ctx<'_>, how: How, last_try: bool, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
     let ask = Ask { how, on: false };
     let Ok(_slot) = tokio::time::timeout(STOP_SLOT_WAIT, ctx.ble.lock()).await else {
         return StopOutcome::Sent(Outcome::Failed, Some(ask.failed("Bluetooth is busy")));
     };
     let mut s = match open(ctx, ask).await {
         Ok(s) => s,
-        // No contact at all: no read was taken, so past the cap this gives up too.
-        Err(_) if park::heat_stop(how, None, None, past_cap) == HeatStop::GiveUp => return StopOutcome::GaveUp(ask.gave_up()),
-        Err(m) => return StopOutcome::Sent(Outcome::Failed, Some(m)),
+        // No contact at all: a read that was not taken (E.2).
+        Err(m) => {
+            return match park::heat_stop(how, None, None, last_try) {
+                HeatStop::Retry => StopOutcome::Retry(m),
+                HeatStop::GiveUp => StopOutcome::GaveUp(ask.gave_up()),
+                _ => StopOutcome::Sent(Outcome::Failed, Some(m)),
+            };
+        }
     };
-    let r = stop_on(ctx, &mut s, ask, past_cap, wanted).await;
+    let r = stop_on(ctx, &mut s, ask, last_try, wanted).await;
     s.bye().await;
     r
 }
 
-async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, ask: Ask, past_cap: bool, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
+async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, ask: Ask, last_try: bool, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
     let how = ask.how;
     let cmd = command(how, false);
-    for round in 1..=SENDS {
+    for _ in 0..SENDS {
         let bcs = s.bcs().await;
         // E.2 v1.3 (Q105): a stop never wakes the car, and a sleeping car is
         // not heating: `heat_stop` answers `Nothing` without a drive read.
@@ -788,14 +792,10 @@ async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, ask: Ask, past_cap: bool, w
             }
             _ => None,
         };
-        match park::heat_stop(how, to(bcs), dv, past_cap) {
+        match park::heat_stop(how, to(bcs), dv, last_try) {
             HeatStop::Nothing => return StopOutcome::NothingToStop,
             HeatStop::Release => return StopOutcome::Released,
             HeatStop::Retry => return StopOutcome::Retry(ask.unread()),
-            HeatStop::GiveUp if round < SENDS => {
-                tokio::time::sleep(CAP_REREAD).await;
-                continue;
-            }
             HeatStop::GiveUp => return StopOutcome::GaveUp(ask.gave_up()),
             HeatStop::Send => {}
         }
@@ -865,10 +865,10 @@ mod tests {
             start_with(&self.ctx(), &StartReq { how, key, kind, before_send: &before_send, asleep }).await
         }
         async fn stop(&self, how: How) -> StopOutcome {
-            self.stop_cap(how, false).await
+            self.stop_last(how, false).await
         }
-        async fn stop_cap(&self, how: How, past_cap: bool) -> StopOutcome {
-            stop_with(&self.ctx(), how, past_cap, &|| true).await
+        async fn stop_last(&self, how: How, last_try: bool) -> StopOutcome {
+            stop_with(&self.ctx(), how, last_try, &|| true).await
         }
         fn sent(&self) -> Vec<CarCmd> {
             self.car.sends().into_iter().filter_map(|e| e.cmd).collect()
@@ -1066,64 +1066,51 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unknown_gear_releases_climate_and_a_failed_read_does_not() {
         for how in [How::Manual, How::Climate, How::Max] {
-            for past_cap in [false, true] {
+            for last_try in [false, true] {
                 for (what, fail) in [("a good read of SNA", 0), ("the read fails", 5)] {
                     let t = t();
                     t.car.set(|s| {
                         s.shift = Some(ShiftFull::Sna);
                         s.drive_fail = fail;
                     });
-                    let r = t.stop_cap(how, past_cap).await;
+                    let r = t.stop_last(how, last_try).await;
                     let drives = t.car.ops().iter().filter(|o| **o == "drive").count();
                     if how == How::Manual {
                         assert_eq!(r, StopOutcome::Sent(Outcome::Ok, None), "{what}");
                         continue;
                     }
                     assert!(t.sent().is_empty(), "{what}");
-                    match (fail, past_cap) {
+                    match (fail, last_try) {
                         (0, _) => assert_eq!((r, drives), (StopOutcome::Released, 1)),
                         (_, false) => {
                             let StopOutcome::Retry(m) = r else { panic!("{r:?}") };
                             assert!(m.starts_with("Could not turn ") && m.ends_with(" off: the gear could not be read"), "{m}");
-                            assert_eq!(drives, 1, "one try per pass");
                         }
                         (_, true) => {
                             let StopOutcome::GaveUp(m) = r else { panic!("{r:?}") };
                             assert!(m.contains("could not confirm that the heating stopped") && m.contains("Check the car"), "{m}");
                             assert!(!m.contains("may have happened"), "nothing was sent: {m}");
-                            assert_eq!(drives, 3, "read again before giving up");
                         }
                     }
+                    assert_eq!(drives, 1, "one try per pass");
                 }
             }
         }
     }
 
-    /// v1.3.4: past the cap one bad read does not give up: the next one in the
-    /// same pass decides.
-    #[tokio::test(start_paused = true)]
-    async fn one_failed_read_past_the_cap_still_sends_the_off() {
-        let t = t();
-        t.car.set(|s| s.drive_fail = 1);
-        let at = tokio::time::Instant::now();
-        assert_eq!(t.stop_cap(How::Climate, true).await, StopOutcome::Sent(Outcome::Ok, None));
-        assert!(at.elapsed() >= CAP_REREAD, "never without a pause");
-        assert_eq!(t.sent(), vec![command(How::Climate, false)]);
-    }
-
     /// No contact with the car (the lease does not open) is a read not taken:
-    /// a failed stop before the cap, given up past it. Manual is never given up.
+    /// tried again, given up on the last try. Manual is a failed stop either way.
     #[tokio::test(start_paused = true)]
     async fn no_lease_is_a_read_not_taken() {
         for how in [How::Manual, How::Climate, How::Max] {
-            for past_cap in [false, true] {
+            for last_try in [false, true] {
                 let t = t();
                 t.car.set(|s| s.lease_fail = true);
-                let r = t.stop_cap(how, past_cap).await;
-                if past_cap && how != How::Manual {
-                    assert!(matches!(r, StopOutcome::GaveUp(_)), "{r:?}");
-                } else {
-                    assert!(matches!(r, StopOutcome::Sent(Outcome::Failed, Some(_))), "{r:?}");
+                let r = t.stop_last(how, last_try).await;
+                match (how, last_try) {
+                    (How::Manual, _) => assert!(matches!(r, StopOutcome::Sent(Outcome::Failed, Some(_))), "{r:?}"),
+                    (_, false) => assert!(matches!(r, StopOutcome::Retry(_)), "{r:?}"),
+                    (_, true) => assert!(matches!(r, StopOutcome::GaveUp(_)), "{r:?}"),
                 }
             }
         }

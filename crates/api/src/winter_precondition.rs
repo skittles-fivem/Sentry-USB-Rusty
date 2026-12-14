@@ -69,6 +69,11 @@ const MAX_HEAT_SECS: u64 = 120 * 60;
 const COOLDOWN_SECS: u64 = 30 * 60;
 /// After a failed command, wait this long before sending another.
 const RETRY_SECS: u64 = 60;
+/// Past the cap, a stop gives up once the gear could not be read for this long
+/// (with RETRY_SECS between the tries: on the third).
+const GIVE_UP_AFTER_SECS: u64 = 2 * RETRY_SECS;
+/// Failed tries further apart than this are not one series.
+const UNREAD_GAP_SECS: u64 = 5 * 60;
 /// After the car refuses a start (old software, low battery, DC charger,
 /// ...), don't ask again with that method for this long: every start wakes
 /// the car, and the answer is likely the same.
@@ -1143,7 +1148,7 @@ pub(crate) struct Heating {
 /// leaves it too. Never shown as heating. It ends with an off the car accepted, a
 /// release, the car asleep, or a later start with the same method the car
 /// accepted (that is heating on record), or past the 2 h cap when the gear still
-/// can't be read ([`StopWhy::GaveUp`]). A refused off does not say that the car
+/// can't be read after several tries ([`StopWhy::GaveUp`]). A refused off does not say that the car
 /// is not heating: the runner sends the next one after REFUSED_RETRY_SECS, and
 /// only its first refused one past the 2 h cap ends the mark. The automation's
 /// own retry may resolve it; in every other case the runner sends the off
@@ -1201,6 +1206,10 @@ pub(crate) struct Control {
     once_unsynced: bool,
     /// "May be heating", per method ([`Method::ALL`]'s order).
     maybe: [Option<Maybe>; 3],
+    /// Per method: the first and the last of the stops in a row that could not
+    /// read the gear (E.2 `retry`). Not saved: after a restart they are counted
+    /// again before the Pi gives up.
+    unread: [Option<(u64, u64)>; 3],
 }
 
 impl Control {
@@ -1223,9 +1232,31 @@ impl Control {
         self.heating.is_some() || self.maybes().next().is_some()
     }
 
+    /// A stop of `m` on record could not read the gear.
+    fn note_unread(&mut self, m: Method, now: u64) {
+        if self.heating.is_none_or(|h| h.method != m) && self.maybe(m).is_none() {
+            return;
+        }
+        let first = self.unread_since(m, now).unwrap_or(now);
+        self.unread[m as usize] = Some((first, now));
+    }
+
+    /// Since when every stop of `m` failed to read the gear. An old one that
+    /// nothing followed (a Stop of the owner that failed) does not count.
+    fn unread_since(&self, m: Method, now: u64) -> Option<u64> {
+        self.unread[m as usize].filter(|(_, last)| now.saturating_sub(*last) < UNREAD_GAP_SECS).map(|(first, _)| first)
+    }
+
+    /// Whether a Climate or Max stop gives up if it can't read the gear either
+    /// (E.2, `park::heat_stop`): past the cap, and not at the first trouble.
+    /// Each try is a new connection, so a short Bluetooth failure at the cap
+    /// never leaves the heating on.
+    fn last_try(&self, m: Method, now: u64) -> bool {
+        self.past_cap(m, now) && self.unread_since(m, now).is_some_and(|t| now.saturating_sub(t) >= GIVE_UP_AFTER_SECS)
+    }
+
     /// Whether heating with `m` (on record, or a start with no usable answer) is
-    /// past the 2 h cap, counted from its real start: from then on a Climate or
-    /// Max stop that can't read the gear gives up (E.2, `park::heat_stop`).
+    /// past the 2 h cap, counted from its real start.
     fn past_cap(&self, m: Method, now: u64) -> bool {
         let on_record = self.heating.filter(|h| h.method == m).map(|h| h.since);
         let since = on_record.into_iter().chain(self.maybe(m).map(|k| k.since)).min();
@@ -1809,6 +1840,9 @@ pub(crate) fn after_action(c: &mut Control, action: Action, outcome: Outcome, no
     }
     c.hold_until = None;
     c.safety_hold_until = None;
+    if let Action::Start(m) | Action::Stop { method: m, .. } = action {
+        c.unread[m as usize] = None;
+    }
     match action {
         Action::Start(method) => {
             // "May be heating" is now heating on record, counted from when it
@@ -2581,7 +2615,8 @@ pub(crate) enum Sent {
     /// A Climate or Max stop: the gear could not be read. Nothing sent, and the
     /// heating stays on record. The text says so; the caller adds what is next.
     Retry(String),
-    /// The same past the 2 h cap: nothing sent, the heating ends as an error.
+    /// The same on the last try past the 2 h cap: nothing sent, the heating ends
+    /// as an error.
     GaveUp(String),
     /// A stop (or a re-send) that found the car asleep: nothing sent, nothing
     /// to stop or to repeat (E.2 v1.3, Q105).
@@ -2627,11 +2662,20 @@ async fn send_start(
 /// caller: the runner's own offs, the page's Stop and a test's end.
 async fn send_stop(m: Method, wanted: &(dyn Fn() -> bool + Send + Sync)) -> Sent {
     use crate::carlink::heat::{self, StopOutcome};
-    let past_cap = lock(runtime()).control.past_cap(m, mono_now());
-    match heat::stop(m.how(), heat::HeatOwner::Warmup, past_cap, wanted).await {
-        StopOutcome::Sent(o, msg) => answered(o, msg, m.ask(false)),
+    let last_try = lock(runtime()).control.last_try(m, mono_now());
+    match heat::stop(m.how(), heat::HeatOwner::Warmup, last_try, wanted).await {
+        StopOutcome::Sent(o, msg) => {
+            if o != Outcome::Failed {
+                // The off was written, so the gear was read.
+                lock(runtime()).control.unread[m as usize] = None;
+            }
+            answered(o, msg, m.ask(false))
+        }
         StopOutcome::Released => Sent::Released,
-        StopOutcome::Retry(e) => Sent::Retry(e),
+        StopOutcome::Retry(e) => {
+            lock(runtime()).control.note_unread(m, mono_now());
+            Sent::Retry(e)
+        }
         StopOutcome::GaveUp(e) => Sent::GaveUp(e),
         // E.2 v1.3 (Q105): a sleeping car is not heating; the stop
         // counts as done with nothing sent.
@@ -2792,7 +2836,7 @@ fn test_started_in(rt: &mut Runtime, from: TestFrom, method: Method, joined: boo
         rt.heating_since_unix = Some(unix_now());
     }
     rt.gate_refused = None;
-    rt.failed_at = None;
+    settle_error(rt, Some(method));
     rt.state = Some(State::Heating);
     rt.last_action = Some(if joined { "test-joined".to_string() } else { method.start_verb().to_string() });
     rt.last_action_at = Some(unix_now());
@@ -2834,6 +2878,7 @@ pub(crate) fn heating_ended_asleep() -> bool {
             return false;
         }
         ended_asleep(&mut rt.control, now);
+        settle_error(&mut rt, None);
         if rt.state == Some(State::Heating) {
             rt.state = Some(State::Waiting);
         }
@@ -2938,6 +2983,7 @@ fn ended_by_request(method: Method, gave_up: Option<String>) {
         rt.heating_since_unix = None;
         rt.last_action = Some(if gave_up.is_some() { GAVE_UP } else { method.stop_verb() }.to_string());
         rt.last_action_at = Some(unix_now());
+        settle_error(&mut rt, Some(method));
         if let Some(e) = gave_up {
             note_failed(&mut rt, action, Outcome::Failed, e, now);
         }
@@ -2962,6 +3008,34 @@ fn note_failed(rt: &mut Runtime, action: Action, outcome: Outcome, e: String, no
     rt.last_error = Some(e);
     rt.last_failed = Some((action, outcome));
     rt.failed_at = Some(now);
+}
+
+/// A heating command went through: the last error is over. The text of a failed
+/// stop of `method` (None: of any method, the car is asleep) goes too: it says
+/// what is still being tried, or that the heating may still be on. One that
+/// gave up on another method stays: that is still for the owner to check.
+fn settle_error(rt: &mut Runtime, method: Option<Method>) {
+    match rt.last_failed {
+        Some((Action::Stop { method: m, .. }, o)) if method.is_none_or(|x| x == m) => {
+            if o != Outcome::Refused {
+                rt.last_error = None;
+            }
+        }
+        Some((Action::Stop { why: StopWhy::GaveUp, .. }, _)) => return,
+        _ => {}
+    }
+    rt.failed_at = None;
+}
+
+/// The error of a stop that gave up, while it is shown: it goes before every
+/// state but `heating` (`off` too), as nothing else tells the owner to check
+/// the car (E.2 `give_up`).
+fn gave_up_error(rt: &Runtime, now: u64) -> Option<&str> {
+    let recent = rt.failed_at.is_some_and(|t| now.saturating_sub(t) < ERROR_SHOWN_SECS);
+    match rt.last_failed {
+        Some((Action::Stop { why: StopWhy::GaveUp, .. }, _)) if recent => rt.last_error.as_deref(),
+        _ => None,
+    }
 }
 
 /// Master off, unpair, a `cancel` naming its id (or `all`), the D.3 stop
@@ -3311,8 +3385,12 @@ async fn tick(shared: &Shared) {
     let saved = to_save(&rt.control, now);
     let cooldown = matches!(action, Action::Stop { why, .. } if why.is_capped());
     match result {
-        Ok(_) => {
-            rt.failed_at = None;
+        Ok(s) => {
+            let method = match action {
+                Action::Start(m) | Action::Stop { method: m, .. } if s != "asleep" => Some(m),
+                _ => None,
+            };
+            settle_error(&mut rt, method);
             rt.state = Some(match action {
                 Action::Start(_) => State::Heating,
                 _ if cooldown => State::Cooldown,
@@ -3496,13 +3574,17 @@ fn done_for_today(settings: &Settings, c: &Control, occurrence: Option<i32>) -> 
 /// not usable is `not_configured` (the broker is never part of `wu`, S.3); a
 /// start the E.2 gate refused shows `not_in_park` for that occurrence; `error`
 /// only for a failed or refused heating command, with fixed text plus the
-/// car's words (never helper output, the broker URL or a path).
+/// car's words (never helper output, the broker URL or a path). The error of a
+/// stop that gave up goes before all but `heating` ([`gave_up_error`]).
 fn wire_state(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) -> (State, Option<String>) {
     let occurrence = settings.occurrence(local);
     let in_window = occurrence.is_some();
     let done_for_today = done_for_today(settings, &rt.control, occurrence);
     if rt.control.heating.is_some() {
         return (State::Heating, None);
+    }
+    if let Some(e) = gave_up_error(rt, now) {
+        return (State::Error, Some(e.to_string()));
     }
     if !settings.enabled {
         return (State::Off, None);
@@ -3522,8 +3604,6 @@ fn wire_state(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) -> 
             (Some((_, Outcome::Refused)), Some(e)) if e.starts_with("The car refused ") => e.clone(),
             // Not the car's doing: the owner has to free the Pi's storage.
             (Some((Action::Start(_), _)), Some(e)) if e.ends_with(crate::carlink::heat::NOT_SAVED) => e.clone(),
-            // The owner has to check the car.
-            (Some((Action::Stop { why: StopWhy::GaveUp, .. }, _)), Some(e)) => e.clone(),
             (Some((Action::Start(m), o)), _) => m.ask(true).outcome(o),
             (Some((Action::Stop { method, .. }, o)), _) => method.ask(false).outcome(o),
             _ => "The car did not answer".to_string(),
@@ -3563,7 +3643,9 @@ fn status_body(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) ->
     let occurrence = settings.occurrence(local);
     let in_window = occurrence.is_some();
     let done_for_today = done_for_today(settings, &rt.control, occurrence);
-    let state = if !settings.enabled {
+    let state = if rt.control.heating.is_none() && gave_up_error(rt, now).is_some() {
+        State::Error
+    } else if !settings.enabled {
         State::Off
     } else if !settings.configured() {
         State::NotConfigured
@@ -5320,6 +5402,7 @@ mod tests {
             stopped_unsynced: false,
             once_unsynced: false,
             maybe: [None; 3],
+            unread: [None; 3],
         };
         let saved = save_control(&c, 2000, 1_700_000_000);
         assert_eq!(saved.heating_since, Some(1_700_000_000 - 1000));
@@ -6819,6 +6902,15 @@ mod tests {
         rt.control.hold_until = None;
     }
 
+    /// The runner's next try is due: the pause after the last one is over.
+    fn a_minute_later() {
+        let mut rt = lock(runtime());
+        rt.control.hold_until = None;
+        for (first, last) in rt.control.unread.iter_mut().flatten() {
+            (*first, *last) = (*first - RETRY_SECS, *last - RETRY_SECS);
+        }
+    }
+
     /// v1.3.4 (E.2): the gear can't be read once: nothing is sent, the heating
     /// stays on record, and the stop goes out a minute later (after a restart
     /// in between too). The passes in between neither read nor send.
@@ -6853,7 +6945,9 @@ mod tests {
             }
             tick(&sh).await;
             assert_eq!(sent_cmds(t), [command(How::Climate, false)], "{on_record} {restarted}");
-            assert!(!control().on_record() && lock(runtime()).failed_at.is_none());
+            assert!(!control().on_record());
+            let rt = lock(runtime());
+            assert_eq!((&rt.last_error, rt.failed_at), (&None, None), "no word of a stop still being tried");
         }
     }
 
@@ -6872,9 +6966,15 @@ mod tests {
             t.car.set(|s| s.drive_fail = 100);
             tick(&sh).await;
             assert!(control().on_record(), "{on_record}");
-            // The same heating past the cap, after a restart.
+            // The same heating past the cap, after a restart: the tries are
+            // counted again, with a pause in between.
             lock(runtime()).control = ending_test(on_record, mono_now() - MAX_HEAT_SECS);
             restart_service();
+            for _ in 0..2 {
+                tick(&sh).await;
+                assert!(control().on_record() && control().hold_until.is_some(), "{on_record}");
+                a_minute_later();
+            }
             tick(&sh).await;
             let c = control();
             assert!(sent_cmds(t).is_empty() && !t.car.ops().contains(&"wake"));
@@ -6891,6 +6991,102 @@ mod tests {
             tick(&sh).await;
             assert_eq!(t.car.ops().len(), contact, "nothing starts, nothing is asked again");
             assert!(lock(runtime()).failed_at.is_some(), "the error stays");
+        }
+    }
+
+    /// v1.3.4: the first stop at the cap meets a short Bluetooth failure (no
+    /// connection, or a read that fails): it is tried again, and the off goes
+    /// out. A Stop of the owner that failed long before does not count.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_failure_at_the_cap_does_not_leave_the_heating_on() {
+        for no_lease in [true, false] {
+            for old_try in [true, false] {
+                let _g = test_runtime().await;
+                let (t, sh) = (sim_car(), automation());
+                let mut c = ending_test(true, mono_now() - MAX_HEAT_SECS);
+                let t0 = mono_now() - UNREAD_GAP_SECS;
+                c.unread[Method::Climate as usize] = old_try.then_some((t0, t0));
+                lock(runtime()).control = c;
+                t.car.set(|s| if no_lease { s.lease_fail = true } else { s.drive_fail = 2 });
+                for _ in 0..2 {
+                    tick(&sh).await;
+                    assert!(control().on_record() && sent_cmds(t).is_empty(), "{no_lease} {old_try}");
+                    a_minute_later();
+                }
+                t.car.set(|s| s.lease_fail = false);
+                tick(&sh).await;
+                assert_eq!(sent_cmds(t), [command(How::Climate, false)], "{no_lease} {old_try}");
+                assert!(!control().on_record());
+            }
+        }
+    }
+
+    /// The tries in a row are over with an off that was written, and with the
+    /// heating; heating that is not on record has none.
+    #[tokio::test(start_paused = true)]
+    async fn only_failed_reads_in_a_row_count_towards_giving_up() {
+        let _g = test_runtime().await;
+        let (t, _sh) = (sim_car(), automation());
+        let m = Method::Climate;
+        t.car.set(|s| s.drive_fail = 2);
+        assert!(matches!(send_stop(m, &|| true).await, Sent::Retry(_)));
+        assert_eq!(control().unread, [None; 3]);
+        lock(runtime()).control = ending_test(true, mono_now() - MAX_HEAT_SECS);
+        assert!(matches!(send_stop(m, &|| true).await, Sent::Retry(_)));
+        assert!(control().unread_since(m, mono_now()).is_some());
+        assert!(matches!(send_stop(m, &|| true).await, Sent::Done(Ok(_))));
+        assert_eq!(control().unread, [None; 3]);
+        let mut c = ending_test(true, 0);
+        c.note_unread(m, 100);
+        c.note_unread(m, 160);
+        assert_eq!(c.unread_since(m, 220), Some(100));
+        assert!(!c.last_try(m, 220), "not past the cap");
+        assert_eq!(c.unread_since(m, 160 + UNREAD_GAP_SECS), None);
+        after_action(&mut c, Action::Stop { method: m, why: StopWhy::GaveUp }, Outcome::Ok, 220);
+        assert_eq!(c.unread, [None; 3]);
+    }
+
+    /// v1.3.4 (E.2): "check the car" is shown whatever the state would be: a
+    /// re-send the gate refused before, the warm-up switched off (a test's
+    /// heating too), the broker not usable. Heating still goes first.
+    #[tokio::test(start_paused = true)]
+    async fn the_error_of_a_stop_that_gave_up_is_never_hidden() {
+        for hidden_by in ["refused re-send", "off", "broker", "not set up"] {
+            let _g = test_runtime().await;
+            let (t, sh) = (sim_car(), automation());
+            {
+                let mut rt = lock(runtime());
+                rt.mqtt = if hidden_by == "broker" { MqttState::Error } else { MqttState::Connected };
+                rt.control = ending_test(true, mono_now() - MAX_HEAT_SECS);
+                let now = mono_now();
+                rt.control.unread[Method::Climate as usize] = Some((now - GIVE_UP_AFTER_SECS, now - RETRY_SECS));
+                let mut settings = lock(&sh.settings);
+                match hidden_by {
+                    "refused re-send" => rt.gate_refused = settings.occurrence(local_now()),
+                    "off" => settings.enabled = false,
+                    "not set up" => settings.mqtt_url.clear(),
+                    _ => {}
+                }
+            }
+            t.car.set(|s| s.drive_fail = 1);
+            tick(&sh).await;
+            assert!(!control().on_record() && sent_cmds(t).is_empty(), "{hidden_by}");
+            let mut rt = lock(runtime());
+            let settings = lock(&sh.settings).clone();
+            let now = mono_now();
+            let (state, msg) = wire_state(&settings, &rt, now, local_now());
+            assert!(state == State::Error && msg.is_some_and(|m| m.ends_with("Check the car.")), "{hidden_by}");
+            assert_eq!(status_body(&settings, &rt, now, local_now())["state"], json!("error"), "{hidden_by}");
+            let later = now + ERROR_SHOWN_SECS;
+            assert_ne!(wire_state(&settings, &rt, later, local_now()).0, State::Error, "{hidden_by}");
+            // An off for another method does not take the error away; one for
+            // this method, or a sleeping car, does.
+            settle_error(&mut rt, Some(Method::Max));
+            assert!(gave_up_error(&rt, now).is_some());
+            settle_error(&mut rt, if hidden_by == "off" { None } else { Some(Method::Climate) });
+            assert!(gave_up_error(&rt, now).is_none() && rt.last_error.is_none());
+            rt.control = heating(Method::Climate, now, now);
+            assert_eq!(wire_state(&settings, &rt, now, local_now()).0, State::Heating);
         }
     }
 
@@ -6949,8 +7145,10 @@ mod tests {
             tick(&sh).await;
             assert_eq!(sent_cmds(t), [command(How::Climate, false)], "{on_record}");
             assert!(!control().on_record());
-            // Past the cap.
-            lock(runtime()).control = ending_test(on_record, mono_now() - MAX_HEAT_SECS);
+            // Past the cap, and the runner could not read it either.
+            let mut c = ending_test(on_record, mono_now() - MAX_HEAT_SECS);
+            c.unread[Method::Climate as usize] = Some((mono_now() - GIVE_UP_AFTER_SECS, mono_now()));
+            lock(runtime()).control = c;
             t.car.set(|s| s.drive_fail = 100);
             let (code, body) = page_stop(None, async { Ok(()) }).await;
             assert_eq!(code, StatusCode::BAD_GATEWAY);

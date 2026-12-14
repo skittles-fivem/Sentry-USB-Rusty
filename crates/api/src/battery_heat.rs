@@ -1408,7 +1408,7 @@ async fn tick(shared: &Shared) {
                 }
             } else {
                 // Always `manual`, so an unread gear never holds its off back
-                // and `past_cap` (the 2 h of the E.2 rule) is never looked at:
+                // and `last_try` (the 2 h of the E.2 rule) is never looked at:
                 // a run whose offs all failed ends at GIVE_UP_SECS instead.
                 match heat::stop(How::Manual, heat::HeatOwner::BatteryHeat, false, &|| true).await {
                     StopOutcome::Sent(o, d) => (Sent::Command(o), d),

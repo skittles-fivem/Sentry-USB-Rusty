@@ -1682,3 +1682,13 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Reader:** a word or state key it does not know counts as absent and never fails the status.
 - **Proposal:** add the three to D.7 as optional fields.
 - **Answered in v1.3.4** (D.7): `ble_why` and `sched_off` are in the spec, as the Pi sends them.
+
+## Q125. "Check the car" when the warm-up is switched off
+
+- **Section:** E.2 (`give_up`), S.5 (`state`).
+- **Issue:** E.2 ends a given-up heating with an error that tells the owner to check the car. S.5 says `off` is
+  "warm-up off and no test running". A test, or heating that was on when the warm-up was switched off, can end this
+  way with the warm-up off. `off` carries no `msg`, so the owner would never hear of it. `not_configured` and
+  `not_in_park` hide it the same way.
+- **What the Pi does:** for 15 min after giving up it sends `error` with the text, before every state but `heating`.
+- **Proposal:** S.5: "`error` after a given-up stop (E.2) goes before `off`, `not_configured` and `not_in_park`".
