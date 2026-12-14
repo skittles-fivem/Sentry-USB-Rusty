@@ -118,6 +118,13 @@ list off. Now:
   clock only when that fails, as a stepped clock counts as unsynced.
 - Without NetworkManager nothing of this runs, as before.
 
+**An open page reloads itself after an update** (`web/src/lib/update/pageVersion.ts`):
+once per version, or a notice with a button while something is unsaved. Pages from
+test.61 or older need one reload by hand.
+
+**No command limits unless the owner sets one** (contract v1.3.5, Sentry Mate
+`fb89857`): see "Car control: other open items" below and Q126.
+
 To check on the Pi: `journalctl -b -u NetworkManager-dispatcher -u systemd-timesyncd`
 shows one "restarted systemd-timesyncd" and the first sync right after it;
 `cat /run/systemd/timesyncd.conf.d/90-sentryusb-dhcp.conf` shows the list.

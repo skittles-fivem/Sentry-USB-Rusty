@@ -45,7 +45,7 @@ const FILES: &[(&str, usize)] = &[
     ("cc.json", 38),
     ("sched.json", 131),
     ("log.json", 25),
-    ("checks.json", 111),
+    ("checks.json", 117),
 ];
 
 /// Keys the README calls informative: compared only when both the case and the op have them.
@@ -140,7 +140,7 @@ fn shared_vectors_pass() {
         total += n;
         results.push((name.to_string(), n, pass, fails));
     }
-    assert_eq!(total, 1405);
+    assert_eq!(total, 1411);
     assert!(report(&results), "some shared vectors fail (see above)");
 }
 
