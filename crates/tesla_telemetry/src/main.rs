@@ -20,6 +20,7 @@
 //!     daemon restart.
 
 mod action_socket;
+mod car_readings;
 mod clock_sync;
 mod config;
 mod db;
@@ -35,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::Connection;
+use sentryusb_tesla_ble::carlink::lease::mono_ms;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -125,6 +127,8 @@ const MAX_FAST_RETRIES: u32 = 3;
 /// alone doesn't carry battery/temps/HVAC, so without this the
 /// parked-with-Sentry dashboard would show frozen values. 3 min keeps
 /// the cards alive at minimal BLE load; safe since the car is awake.
+/// Not measured: whether these infotainment reads hold a car with Sentry
+/// off awake for longer than it would stay awake by itself.
 const PARKED_AWAKE_REFRESH_INTERVAL: Duration = Duration::from_secs(180);
 
 /// `state tire-pressure` poll while parked-awake. 30 min — TPMS doesn't
@@ -496,6 +500,14 @@ async fn main() -> Result<()> {
     // sample data that tick had already collected).
     let mut next_tick_at = tokio::time::Instant::now();
     loop {
+        // A read no poll makes (media, software update) that is due. Only with
+        // the radio held, and only when no lease and no action waits. A poll
+        // that comes due in the pause before it goes first.
+        let extra = if held_radio && car_readings::nobody_waits(&action_rx, &lease_rx) {
+            ble_session.as_mut().and_then(|h| h.next_extra())
+        } else {
+            None
+        };
         tokio::select! {
             _ = sigterm.recv() => {
                 info!("SIGTERM received, releasing radio and exiting");
@@ -540,6 +552,7 @@ async fn main() -> Result<()> {
                     &mut held_radio,
                     &mut ble_session,
                 ).await;
+                if let Some(h) = ble_session.as_mut() { h.extras.after_command(mono_ms()); }
             }
             Some(lease) = lease_rx.recv() => {
                 // A car-control lease: serve only its ops until it ends; no
@@ -547,6 +560,19 @@ async fn main() -> Result<()> {
                 // send are never more than its own 2 s apart. A tick that
                 // came due waits until the lease ends.
                 handle_lease(lease, &mut held_radio, &mut ble_session, &mut action_rx).await;
+                if let Some(h) = ble_session.as_mut() { h.extras.after_command(mono_ms()); }
+            }
+            _ = tokio::time::sleep(car_readings::PAUSE), if extra.is_some() => {
+                if let (Some(what), Some(h)) = (extra, ble_session.as_mut()) {
+                    if !h.session.is_connected().await {
+                        h.extras.link_down(mono_ms());
+                    } else if car_readings::nobody_waits(&action_rx, &lease_rx) && h.next_extra() == Some(what) {
+                        // Still due: the keepalive can have read ASLEEP in the pause.
+                        // One read, then back to the top: whatever came in
+                        // while it was out goes before the next one.
+                        car_readings::read_one(&h.session, what, &mut h.extras).await;
+                    }
+                }
             }
             _ = tokio::time::sleep_until(next_tick_at) => {
                 let (sleep, cfg) = tick(

@@ -28,6 +28,7 @@
 //! * Other faults → returned to the caller.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -36,12 +37,14 @@ use prost::Message;
 use sentryusb_ble_health::{
     DEFAULT_HEALTH_PATH, FaultKind, SuccessKind, record_fault_at, record_success_at,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 use crate::auth;
-use crate::carlink::lease::{NotSent, SendOutcome};
+use crate::carlink::lease::{NotSent, SendOutcome, mono_ms};
+use crate::carlink::read::{Bcs, ChargeSnap, ClimateSnap, ClosuresSnap, MediaSnap, Sleep, SwUpdateSnap};
+use crate::carlink::readings::{At, Readings};
 use crate::crypto::{SessionKey, derive_session_key};
 use crate::gatt::Connection;
 use crate::pairing::PairingRole;
@@ -203,6 +206,60 @@ pub struct PersistentSession {
     /// The Pi's own BLE public key (uncompressed SEC1), for the carlink lease's
     /// "never remove our own key" check.
     own_pub: std::sync::Arc<Vec<u8>>,
+    /// The newest reading of each kind this session made, see [`Self::readings`].
+    readings: std::sync::Arc<watch::Sender<Readings>>,
+    /// See [`Self::asleep_at`]; 0 = never.
+    asleep_at: std::sync::Arc<AtomicU64>,
+}
+
+/// Keep `s`, read at `at_mono`, as the newest reading of its kind (`slot`)
+/// and tell the subscribers. A reading older than the one kept is dropped.
+fn keep_reading<T>(
+    readings: &watch::Sender<Readings>,
+    at_mono: u64,
+    s: T,
+    slot: impl FnOnce(&mut Readings) -> &mut Option<At<T>>,
+) {
+    readings.send_if_modified(|r| {
+        let slot = slot(r);
+        let newer = slot.as_ref().is_none_or(|kept| kept.at_mono <= at_mono);
+        if newer {
+            *slot = Some(At { at_mono, s });
+        }
+        newer
+    });
+}
+
+/// Keep a body controller reading. One that says ASLEEP also leaves its time in
+/// `asleep_at`: the next reading replaces it, and then only this time still
+/// tells that the car slept. Noted first, so whoever sees the reading sees it.
+fn keep_bcs(readings: &watch::Sender<Readings>, asleep_at: &AtomicU64, at_mono: u64, s: Bcs) {
+    if s.sleep == Sleep::Asleep {
+        asleep_at.fetch_max(at_mono, Ordering::SeqCst);
+    }
+    keep_reading(readings, at_mono, s, |r| &mut r.bcs);
+}
+
+/// Fill the kinds `readings` does not have from an earlier session's `old`.
+/// Another car's readings, and a time later than `now`, are ignored. Tells no
+/// subscriber: these came from the file they would be written to.
+fn adopt_readings(readings: &watch::Sender<Readings>, old: Readings, now: u64) {
+    fn fill<T>(slot: &mut Option<At<T>>, old: Option<At<T>>, now: u64) {
+        if slot.is_none() {
+            *slot = old.filter(|o| o.at_mono <= now);
+        }
+    }
+    readings.send_if_modified(|r| {
+        if !r.vin_h.is_empty() && r.vin_h == old.vin_h {
+            fill(&mut r.bcs, old.bcs, now);
+            fill(&mut r.charge, old.charge, now);
+            fill(&mut r.climate, old.climate, now);
+            fill(&mut r.closures, old.closures, now);
+            fill(&mut r.media, old.media, now);
+            fill(&mut r.software_update, old.software_update, now);
+        }
+        false
+    });
 }
 
 /// The last check before a carlink send writes its frame
@@ -509,6 +566,10 @@ enum Command {
     DomainSessions {
         reply: oneshot::Sender<(bool, bool)>,
     },
+    /// Whether a connection to the car is held. No BLE traffic.
+    Connected {
+        reply: oneshot::Sender<bool>,
+    },
     Shutdown,
 }
 
@@ -638,6 +699,11 @@ struct SessionState {
     /// keep-awake nudge loop can't thrash a stuck-but-unreachable session.
     /// `None` until the first force-reconnect; cleared on a fresh connect.
     last_force_reconnect_at: Option<Instant>,
+    /// Shared with the handles: every body controller reading goes in here,
+    /// the keepalive's too.
+    readings: std::sync::Arc<watch::Sender<Readings>>,
+    /// Shared with the handles, see [`PersistentSession::asleep_at`].
+    asleep_at: std::sync::Arc<AtomicU64>,
 }
 
 /// Timing-sample window for the percentiles. 100 ≈ 5-10 min of
@@ -716,6 +782,11 @@ impl PersistentSession {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let own_pub = std::sync::Arc::new(keypair.pub_uncompressed.clone());
+        // A VIN that is none has no hash: the readings are kept all the same,
+        // under an empty name that matches no car.
+        let vin_h = sentryusb_carlink::keys::vin_h(&vin).unwrap_or_default();
+        let readings = std::sync::Arc::new(watch::Sender::new(Readings::new(vin_h)));
+        let asleep_at = std::sync::Arc::new(AtomicU64::new(0));
         let state = SessionState {
             keypair,
             vin,
@@ -738,9 +809,47 @@ impl PersistentSession {
             consecutive_connect_failures: 0,
             query_timeout_retries: 0,
             last_force_reconnect_at: None,
+            readings: std::sync::Arc::clone(&readings),
+            asleep_at: std::sync::Arc::clone(&asleep_at),
         };
         tokio::spawn(run_session_task(state, cmd_rx));
-        Self { cmd_tx, own_pub }
+        Self { cmd_tx, own_pub, readings, asleep_at }
+    }
+
+    /// The newest reading of each kind that worked, whoever asked for it (a
+    /// poll, a lease, an action's own check, the idle keepalive), with the
+    /// time its reply arrived. It costs no Bluetooth traffic. A failed read
+    /// changes nothing.
+    pub fn readings(&self) -> Readings {
+        self.readings.borrow().clone()
+    }
+
+    /// When the body controller last said ASLEEP to this session (`mono_ms`),
+    /// whoever asked. It stays after the car woke, so a sleep is seen even by a
+    /// caller that did not look while it lasted.
+    pub fn asleep_at(&self) -> Option<u64> {
+        Some(self.asleep_at.load(Ordering::SeqCst)).filter(|t| *t != 0)
+    }
+
+    /// Wakes the receiver on every new reading. It ends with the session.
+    pub fn subscribe_readings(&self) -> watch::Receiver<Readings> {
+        self.readings.subscribe()
+    }
+
+    /// Take over the readings an earlier session of the same car left, for the
+    /// kinds this one has not read yet.
+    pub fn adopt_readings(&self, old: Readings) {
+        adopt_readings(&self.readings, old, mono_ms());
+    }
+
+    /// Whether a connection to the car is held now. No BLE traffic; `false`
+    /// when the task is gone.
+    pub async fn is_connected(&self) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(Command::Connected { reply: tx }).await.is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     /// The Pi's own BLE public key (65-byte uncompressed SEC1).
@@ -801,13 +910,19 @@ impl PersistentSession {
     /// `state media` (GetVehicleData field 15).
     pub async fn get_media(&self) -> Result<crate::proto::car_server::MediaState> {
         let bytes = self.query(Domain::Infotainment, VehicleDataState::Media).await?;
-        crate::responses::parse_media(&bytes)
+        let at = mono_ms();
+        let reply = crate::responses::parse_media(&bytes)?;
+        keep_reading(&self.readings, at, MediaSnap::from_proto(&reply), |r| &mut r.media);
+        Ok(reply)
     }
 
     /// `state software-update` (GetVehicleData field 17).
     pub async fn get_software_update(&self) -> Result<crate::proto::car_server::SoftwareUpdateState> {
         let bytes = self.query(Domain::Infotainment, VehicleDataState::SoftwareUpdate).await?;
-        crate::responses::parse_sw_update(&bytes)
+        let at = mono_ms();
+        let reply = crate::responses::parse_sw_update(&bytes)?;
+        keep_reading(&self.readings, at, SwUpdateSnap::from_proto(&reply), |r| &mut r.software_update);
+        Ok(reply)
     }
 
     /// Issue an authenticated state query. Blocks until the response
@@ -1024,7 +1139,10 @@ impl PersistentSession {
         let bytes = self
             .query(Domain::Infotainment, VehicleDataState::Climate)
             .await?;
-        crate::responses::parse_climate(&bytes)
+        let at = mono_ms();
+        let reply = crate::responses::parse_climate(&bytes)?;
+        keep_reading(&self.readings, at, ClimateSnap::from_proto(&reply), |r| &mut r.climate);
+        Ok(reply)
     }
 
     /// `state charge`. Battery %, charger info, range estimate.
@@ -1032,7 +1150,10 @@ impl PersistentSession {
         let bytes = self
             .query(Domain::Infotainment, VehicleDataState::Charge)
             .await?;
-        crate::responses::parse_charge(&bytes)
+        let at = mono_ms();
+        let reply = crate::responses::parse_charge(&bytes)?;
+        keep_reading(&self.readings, at, ChargeSnap::from_proto(&reply), |r| &mut r.charge);
+        Ok(reply)
     }
 
     /// `state drive`. Shift state, speed, heading.
@@ -1223,7 +1344,10 @@ impl PersistentSession {
         let bytes = self
             .query(Domain::Infotainment, VehicleDataState::Closures)
             .await?;
-        crate::responses::parse_closures(&bytes)
+        let at = mono_ms();
+        let reply = crate::responses::parse_closures(&bytes)?;
+        keep_reading(&self.readings, at, ClosuresSnap::from_proto(&reply), |r| &mut r.closures);
+        Ok(reply)
     }
 }
 
@@ -1259,6 +1383,7 @@ async fn run_session_task(
                 // when we hold a connection and it's genuinely idle. A
                 // failure here just drops + reconnects on the next op —
                 // which also proactively recovers a silently-dead link.
+                // Its answer is kept (`PersistentSession::readings`).
                 if state.conn.is_some() && last_activity.elapsed() >= KEEPALIVE_IDLE {
                     let r = handle_body_controller(&mut state).await;
                     handle_transport_error_if_any(&mut state, &r).await;
@@ -1385,6 +1510,10 @@ async fn run_session_task(
                     state.domains.contains_key(&Domain::VehicleSecurity),
                     state.domains.contains_key(&Domain::Infotainment),
                 ));
+                continue;
+            }
+            Command::Connected { reply } => {
+                let _ = reply.send(state.conn.is_some());
                 continue;
             }
             Command::Shutdown => break,
@@ -2275,7 +2404,9 @@ async fn handle_body_controller(
         .as_mut()
         .context("ensure_connected returned without a connection")?;
     // Success-bookkeeping is done by the caller (run_session_task).
-    crate::body_controller::query(conn).await
+    let status = crate::body_controller::query(conn).await?;
+    keep_bcs(&state.readings, &state.asleep_at, mono_ms(), Bcs::from_proto(&status));
+    Ok(status)
 }
 
 /// [`Command::SignedOnce`] handler (P3.3): connect, handshake, then exactly
@@ -3496,5 +3627,61 @@ mod carlink_tests {
         let check = attempt.find("guard_check(").unwrap();
         let write = attempt.find(".round_trip(").unwrap();
         assert!(check < write && !attempt[check..write].contains(".await"), "nothing awaits between the guard and the write");
+    }
+}
+
+#[cfg(test)]
+mod readings_tests {
+    use super::*;
+
+    /// The newest reading of a kind wins, whichever side of a poll it came
+    /// from, and the others stay as they are.
+    #[test]
+    fn a_reading_never_replaces_a_newer_one() {
+        let tx = watch::Sender::new(Readings::new("ab".into()));
+        let mut rx = tx.subscribe();
+        let vol = |v| MediaSnap { volume: Some(v) };
+        keep_reading(&tx, 100, vol(1.0), |r| &mut r.media);
+        assert!(rx.has_changed().unwrap());
+        rx.mark_unchanged();
+        keep_reading(&tx, 90, vol(2.0), |r| &mut r.media);
+        assert!(!rx.has_changed().unwrap(), "an older one changes nothing");
+        assert_eq!(tx.borrow().media, Some(At { at_mono: 100, s: vol(1.0) }));
+        keep_reading(&tx, 120, SwUpdateSnap { status: None }, |r| &mut r.software_update);
+        keep_reading(&tx, 130, vol(3.0), |r| &mut r.media);
+        assert_eq!(tx.borrow().media, Some(At { at_mono: 130, s: vol(3.0) }));
+        assert_eq!(tx.borrow().software_update.map(|u| u.at_mono), Some(120));
+    }
+
+    /// The keepalive can read ASLEEP and then AWAKE while nobody looks.
+    #[test]
+    fn a_sleep_is_still_known_after_the_car_woke() {
+        let bcs = |sleep| Bcs::from_proto(&crate::proto::vcsec::VehicleStatus { vehicle_sleep_status: sleep, ..Default::default() });
+        let (tx, asleep_at) = (watch::Sender::new(Readings::new("ab".into())), AtomicU64::new(0));
+        for (at, sleep, want) in [(100, 1, 0), (200, 0, 0), (300, 2, 300), (400, 2, 400), (500, 1, 400)] {
+            keep_bcs(&tx, &asleep_at, at, bcs(sleep));
+            assert_eq!(asleep_at.load(Ordering::SeqCst), want, "at {at}");
+            assert_eq!(tx.borrow().bcs, Some(At { at_mono: at, s: bcs(sleep) }));
+        }
+    }
+
+    #[test]
+    fn an_earlier_sessions_readings_fill_only_the_gaps_of_the_same_car() {
+        let at = |at_mono, v| Some(At { at_mono, s: MediaSnap { volume: Some(v) } });
+        let tx = watch::Sender::new(Readings::new("ab".into()));
+        let rx = tx.subscribe();
+        let mut old = Readings::new("cd".into());
+        old.media = at(5, 1.0);
+        adopt_readings(&tx, old.clone(), 10);
+        assert_eq!(tx.borrow().media, None, "another car's");
+        old.vin_h = "ab".into();
+        old.software_update = Some(At { at_mono: 11, s: SwUpdateSnap { status: None } });
+        adopt_readings(&tx, old.clone(), 10);
+        assert_eq!(tx.borrow().media, at(5, 1.0));
+        assert_eq!(tx.borrow().software_update, None, "a time later than now");
+        old.media = at(7, 2.0);
+        adopt_readings(&tx, old, 10);
+        assert_eq!(tx.borrow().media, at(5, 1.0), "a kind that is there stays");
+        assert!(!rx.has_changed().unwrap());
     }
 }

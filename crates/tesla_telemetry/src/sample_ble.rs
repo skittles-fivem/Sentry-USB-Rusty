@@ -6,14 +6,16 @@
 //! The `body_controller` path stays unauthenticated and works against a
 //! sleeping car.
 
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
 use sentryusb_tesla_ble::{
-    keys::KeyPair, manager::PersistentSession, proto::car_server,
+    carlink::lease::mono_ms, carlink::readings::{READINGS_PATH, Readings}, keys::KeyPair, manager::PersistentSession, proto::car_server,
 };
 use tracing::{info, warn};
 
+use crate::car_readings::{self, Extra, ExtraReads, Writer};
 use crate::sample::{
     BodyControllerSample, ChargeDetail, ChargeResult, ChargingState, ClimateDetail, ClimateResult,
     ClosuresDetail, ClosuresResult, DriveDetail, DriveResult, ResponseMeta, Sample, SentryMode,
@@ -666,6 +668,20 @@ pub struct SessionHandle {
     pub session: PersistentSession,
     pub vin: String,
     pub adapter: Option<String>,
+    /// When the reads no poll makes are due (media, software update).
+    pub extras: ExtraReads,
+    /// Hands the session's readings to the API. `None` for a VIN that has no
+    /// hash: no status could use the readings.
+    pub writer: Option<Writer>,
+}
+
+impl SessionHandle {
+    /// The read no poll makes that is due now, if any.
+    pub fn next_extra(&mut self) -> Option<Extra> {
+        self.writer.as_ref()?;
+        let (readings, asleep_at) = (self.session.readings(), self.session.asleep_at());
+        self.extras.next(mono_ms(), &readings, asleep_at)
+    }
 }
 
 /// Ensure `handle` is a `PersistentSession` for the given VIN +
@@ -697,9 +713,20 @@ pub fn ensure_session_for(
         // Dropping the existing handle closes the mpsc Sender; the
         // background task notices and shuts down naturally.
     }
-    let keypair = KeyPair::load(std::path::Path::new("/root/.ble/key_private.pem"))?;
+    let keypair = KeyPair::load(Path::new("/root/.ble/key_private.pem"))?;
+    let session = PersistentSession::start(keypair, vin.to_string(), want_adapter.clone());
+    let readings_path = Path::new(READINGS_PATH);
+    // What this daemon read before a restart is still true, with its age.
+    let written = Readings::load(readings_path);
+    if let Some(old) = &written {
+        session.adopt_readings(old.clone());
+    }
+    let writer = (!session.readings().vin_h.is_empty())
+        .then(|| car_readings::spawn_writer(session.subscribe_readings(), readings_path.to_path_buf(), written));
     *handle = Some(SessionHandle {
-        session: PersistentSession::start(keypair, vin.to_string(), want_adapter.clone()),
+        session,
+        extras: ExtraReads::default(),
+        writer,
         vin: vin.to_string(),
         adapter: want_adapter,
     });
