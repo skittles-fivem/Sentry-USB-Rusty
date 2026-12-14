@@ -933,10 +933,8 @@ impl Store {
     }
 
     /// Count an accepted envelope (I.4) and record its `idem` (fsynced); memory
-    /// changes only once it is written. One that counts only against "all
-    /// verbs" and has no `idem` (`ping`, `cancel`, `log-sync`) is not worth a
-    /// write of its own while no per-minute limit is set: its count goes to the
-    /// SD card with the next write.
+    /// changes only once it is written. One that counts nowhere and has no
+    /// `idem` (`ping`, `cancel`, `log-sync`) has nothing to write.
     pub(crate) fn record_accept(
         &mut self,
         bs: &[Bucket],
@@ -944,8 +942,7 @@ impl Store {
         id: Ulid,
         now_ms: u64,
     ) -> Result<(), StateError> {
-        if idem.is_none() && bs == [Bucket::All] && self.settings.limits.all_per_min.is_none() {
-            self.st.caps.record(bs, now_ms);
+        if idem.is_none() && bs.is_empty() {
             return Ok(());
         }
         let mut next = self.st.clone();
@@ -1430,22 +1427,26 @@ mod tests {
         assert!(len < 1_200_000, "{len}");
     }
 
-    /// A system verb's count costs no write of its own while no per-minute
-    /// limit is set; with one set it is saved at once.
+    /// A command that counts nowhere and has no `idem` writes nothing more than
+    /// its receipt; any other is saved at once, with a limit set or not.
     #[test]
-    fn a_system_verb_is_counted_without_a_write_until_a_limit_is_set() {
+    fn an_accept_writes_only_what_it_has() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("c");
-        let saved = |t| Store::open(StateDir::new(&root, None).unwrap(), t).unwrap().caps().used(Bucket::All, t);
         let mut s = Store::open(StateDir::new(&root, None).unwrap(), 0).unwrap();
+        s.record_received("kid", ulid(1), 1, 1000, None, None).unwrap();
+        let file = || fs::metadata(root.join(STATE)).unwrap().ino();
+        for all_per_min in [None, Some(5)] {
+            s.set_settings(Settings { limits: Limits { all_per_min, ..Limits::default() }, ..Settings::default() }).unwrap();
+            let before = file();
+            s.record_accept(&[], None, ulid(1), 1000).unwrap();
+            assert_eq!(file(), before);
+        }
+        s.record_accept(&[], Some(&"a".repeat(32)), ulid(1), 1000).unwrap();
         s.record_accept(&[Bucket::All], None, ulid(1), 1000).unwrap();
-        assert_eq!((s.caps().used(Bucket::All, 1000), saved(1000)), (1, 0));
-        // The next write of any kind saves it too.
-        s.record_received("kid", ulid(2), 1, 1000, None, None).unwrap();
-        assert_eq!(saved(1000), 1);
-        s.set_settings(Settings { limits: Limits { all_per_min: Some(5), ..Limits::default() }, ..Settings::default() }).unwrap();
-        s.record_accept(&[Bucket::All], None, ulid(2), 1000).unwrap();
-        assert_eq!(saved(1000), 2);
+        let s = Store::open(StateDir::new(&root, None).unwrap(), 1000).unwrap();
+        assert_eq!(s.caps().used(Bucket::All, 1000), 1);
+        assert_eq!(s.idem_dup(&"a".repeat(32), &ulid(2), 1000), Some(ulid(1)));
     }
 
     #[test]

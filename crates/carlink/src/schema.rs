@@ -258,6 +258,13 @@ pub fn check_status(m: &Obj) -> Result<(), SchemaError> {
             return Err(err(k, "not_a_string"));
         }
     }
+    // I.4: the owner's limits, only from a build that sends them.
+    if let Some(l) = get(m, "limits") {
+        let l = l.as_obj().ok_or_else(|| err("limits", "not_an_object"))?;
+        for k in ["opening_per_h", "risky_per_h", "all_per_min"] {
+            opt_uint(l, k)?;
+        }
+    }
     if let Some(w) = get(m, "warmup") {
         let w = w.as_obj().ok_or_else(|| err("warmup", "not_an_object"))?;
         let state = need_str(w, "state")?;

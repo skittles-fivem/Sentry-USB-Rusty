@@ -12,8 +12,8 @@
 //! outcome (`last_seq` and the `received` entry; then car-code use, the
 //! I.4 counters and `idem`) is written and fsynced before it returns; when a
 //! write fails, nothing changes in memory either, so a redelivery is checked
-//! afresh. (One exception: the count of a system verb without an `idem` waits
-//! for the next write while no per-minute limit is set, [`Store::record_accept`].)
+//! afresh. (`ping`, `cancel` and `log-sync` use no counter and have no `idem`:
+//! for them the `received` entry is all there is to write.)
 
 use crate::caps::{Limits, buckets};
 use crate::carcode::{self, CcOutcome, CcRule};
@@ -377,8 +377,8 @@ pub fn decide<L: Lookups>(v: &View<'_>, l: &mut L, bytes: &[u8]) -> Result<Decis
         (CcRule::Needed, _) => return Ok(refuse(head, "car_code_needed")),
         _ => {}
     }
-    // 19. The owner's I.4 limits.
-    if !resolved.never_limited() && !l.caps_ok(&resolved, now) {
+    // 19. The owner's I.4 limits (never for an exempt command).
+    if resolved.limited() && !l.caps_ok(&resolved, now) {
         return Ok(refuse(head, "rate_limited"));
     }
     if let Some(i) = idem
@@ -498,7 +498,7 @@ pub fn check(bytes: &[u8], store: &mut Store, clock: Clock, local: &Local<'_>) -
         }
         Decision::Refuse { head, status, code, locked_slot } => Outcome::Refuse { head, status, code, locked_slot },
         Decision::Accept { req, resolved } => {
-            // Passed every check: count it (I.4), record idem (SPEC-Q24), persist.
+            // Passed every check: count it unless exempt (I.4), record idem (SPEC-Q24), persist.
             store.record_accept(&buckets(&resolved), req.idem.as_deref(), req.id, clock.now_ms)?;
             Outcome::Accept(Box::new(Accepted { req, resolved }))
         }

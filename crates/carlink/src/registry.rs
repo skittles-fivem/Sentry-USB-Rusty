@@ -329,17 +329,24 @@ impl Resolved {
         !self.row.is_system() && !self.pi_only
     }
 
-    /// I.4: never refused `rate_limited` (still counted). Each of these can
-    /// only stop, lock or end something, never open, start or move anything,
-    /// so refusing one could only leave the car open or acting.
-    // SPEC-Q27, SPEC-Q126
-    pub fn never_limited(&self) -> bool {
+    /// Safety first: each of these can only stop, lock or end something, never
+    /// open, start or move anything, so refusing one could only leave the car
+    /// open or acting.
+    pub fn first(&self) -> bool {
         match self.row.verb {
             "cancel" | "lock" | "trunk-stop" | "warmup-test-stop" => true,
             // `stop` is the only T0 action of `tonneau`.
             "tonneau" => self.tier == 0,
             _ => false,
         }
+    }
+
+    /// I.4: counted against the owner's limits and refused `rate_limited` by
+    /// them. Not [`Resolved::first`], and not `ping` and `log-sync`, which
+    /// Sentry Mate sends itself and which do nothing to the car.
+    // SPEC-Q27, SPEC-Q126
+    pub fn limited(&self) -> bool {
+        !self.first() && !matches!(self.row.verb, "ping" | "log-sync")
     }
 
     /// D.3 `est_ms`: what one BLE send of this verb may take, for the check

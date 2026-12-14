@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use sentryusb_carlink::caps::{LIMIT_MAX, Limits};
 use sentryusb_carlink::encoding::{Ulid, b64url_encode};
 use sentryusb_carlink::envelope::Topic;
 use sentryusb_carlink::json::Value;
@@ -626,6 +627,8 @@ fn largest(verbs: Vec<String>) -> Status {
         version: "\u{1F697}".repeat(32),
         log_n: max,
         relock_s: Some(300),
+        // The largest the owner can set.
+        limits: Some((&Limits { opening_per_h: Some(LIMIT_MAX), risky_per_h: Some(LIMIT_MAX), all_per_min: Some(LIMIT_MAX) }).into()),
     }
 }
 

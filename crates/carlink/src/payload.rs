@@ -839,6 +839,30 @@ pub struct Busy {
     pub verb: String,
 }
 
+/// The owner's I.4 limits as the status says them; `None` is "No limit".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatusLimits {
+    pub opening_per_h: Option<u64>,
+    pub risky_per_h: Option<u64>,
+    pub all_per_min: Option<u64>,
+}
+
+impl From<&crate::caps::Limits> for StatusLimits {
+    fn from(l: &crate::caps::Limits) -> Self {
+        StatusLimits {
+            opening_per_h: l.opening_per_h.map(u64::from),
+            risky_per_h: l.risky_per_h.map(u64::from),
+            all_per_min: l.all_per_min.map(u64::from),
+        }
+    }
+}
+
+impl StatusLimits {
+    fn members(&self) -> [(&'static str, Option<u64>); 3] {
+        [("opening_per_h", self.opening_per_h), ("risky_per_h", self.risky_per_h), ("all_per_min", self.all_per_min)]
+    }
+}
+
 /// A status (`t:"status"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -875,6 +899,10 @@ pub struct Status {
     pub ble_why: Option<BleWhy>,
     /// Only while `allow` has no `schedules`. Unknown words read as `None`.
     pub sched_off: Option<SchedOff>,
+    /// The limits in force (D.7). This build always sends them, `{}` with none
+    /// set; `None` is a status of an older build.
+    // SPEC-Q126
+    pub limits: Option<StatusLimits>,
 }
 
 impl Status {
@@ -904,6 +932,9 @@ impl Status {
             ("log_n", self.log_n),
         ] {
             safe_u64(v, k)?;
+        }
+        for (k, v) in self.limits.iter().flat_map(StatusLimits::members) {
+            safe_u64(v.unwrap_or(0), k)?;
         }
         if self.car_code_slots > 16 {
             return Err(Range("car_code_slots"));
@@ -1073,6 +1104,15 @@ impl Status {
         if let Some(w) = self.sched_off {
             o.push_str("sched_off", w.as_str());
         }
+        if let Some(l) = &self.limits {
+            let mut lo = Obj::new();
+            for (k, v) in l.members() {
+                if let Some(n) = v {
+                    lo.push_u64(k, n);
+                }
+            }
+            o.push("limits", Value::Obj(lo));
+        }
         Ok(o)
     }
 
@@ -1137,6 +1177,17 @@ impl Status {
                 })
             }
         };
+        let limits = match f.opt_obj("limits")? {
+            None => None,
+            Some(l) => {
+                let l = F(l);
+                Some(StatusLimits {
+                    opening_per_h: l.opt_u64("opening_per_h")?,
+                    risky_per_h: l.opt_u64("risky_per_h")?,
+                    all_per_min: l.opt_u64("all_per_min")?,
+                })
+            }
+        };
         let s = Status {
             car: f.car()?,
             vin_h: f.hex16("vin_h")?,
@@ -1174,6 +1225,7 @@ impl Status {
             relock_s: f.opt_u64("relock_s")?,
             ble_why: f.opt_str("ble_why")?.and_then(BleWhy::parse),
             sched_off: f.opt_str("sched_off")?.and_then(SchedOff::parse),
+            limits,
         };
         s.validate()?;
         Ok(s)
@@ -2445,6 +2497,37 @@ mod tests {
             relock_s: Some(60),
             ble_why: None,
             sched_off: None,
+            limits: None,
+        }
+    }
+
+    /// D.7 `limits`: always an object from this build, absent from an older one.
+    #[test]
+    fn status_limits() {
+        let read = |b: &[u8]| (Status::from_bytes(b), crate::schema::check_status(&parse_body(b).unwrap()));
+        let old = status();
+        let old_text = String::from_utf8(old.to_bytes().unwrap()).unwrap();
+        assert!(!old_text.contains("limits"));
+        assert_eq!(read(old_text.as_bytes()), (Ok(old.clone()), Ok(())));
+        let all = StatusLimits { opening_per_h: Some(0), risky_per_h: Some(100), all_per_min: Some(7) };
+        for (l, want) in [
+            (StatusLimits::default(), "{}"),
+            (StatusLimits { risky_per_h: Some(6), ..Default::default() }, r#"{"risky_per_h":6}"#),
+            (all, r#"{"opening_per_h":0,"risky_per_h":100,"all_per_min":7}"#),
+        ] {
+            let s = Status { limits: Some(l), ..old.clone() };
+            let b = s.to_bytes().unwrap();
+            assert!(String::from_utf8_lossy(&b).ends_with(&format!(r#","limits":{want}}}"#)));
+            assert_eq!(read(&b), (Ok(s), Ok(())));
+        }
+        let with = |l: &str| format!(r#"{},"limits":{l}}}"#, &old_text[..old_text.len() - 1]);
+        // A member this build does not know is skipped, as everywhere in a status.
+        let (s, schema) = read(with(r#"{"all_per_min":500,"later":"x"}"#).as_bytes());
+        assert_eq!(s.unwrap().limits, Some(StatusLimits { all_per_min: Some(500), ..Default::default() }));
+        schema.unwrap();
+        for bad in ["[]", "3", r#""none""#, r#"{"opening_per_h":"3"}"#, r#"{"risky_per_h":-1}"#, r#"{"all_per_min":true}"#] {
+            let (s, schema) = read(with(bad).as_bytes());
+            assert!(s.is_err() && schema.is_err(), "{bad}");
         }
     }
 

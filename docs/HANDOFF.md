@@ -33,7 +33,7 @@ Boot-speed pass 2, and everything that was pending here before:
   questions and answers: `docs/car-control-questions.md` (up to Q125; Q125 is open).
 - **Car state in every status** (`vehicle.state`). The telemetry daemon hands
   its readings to the server in `/run/sentryusb-carlink-readings.json`
-  (`crates/tesla_ble/src/carlink/readings.rs`). Largest status: 6006 of 6144
+  (`crates/tesla_ble/src/carlink/readings.rs`). Largest status: 6095 of 6144
   bytes; a larger one goes out without `state`.
 - **Watchdog**: `99-sentryusb-watchdog.conf` (15 s, 2 min for a restart), and
   restarts and power-offs that hang are forced after 5 minutes.

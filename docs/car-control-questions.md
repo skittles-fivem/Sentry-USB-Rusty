@@ -375,7 +375,7 @@ precondition schedules), `crates/tesla_ble/src/actions.rs` (wake rules).
   count of accepted envelopes in the last hour.
 - **Proposal:** exempt `cancel` (and maybe `ping`, `log-sync`) from "all verbs" and say so; define
   `access_used_hour` as accepted opening-verb envelopes in the last hour.
-- **Since 2026-12-14** there are no fixed caps (Q126).
+- **Since 2026-12-14** there are no fixed caps, and `cancel`, `ping` and `log-sync` are neither limited nor counted (Q126).
 
 ## Q28. Pi log entries other than `cmd`
 
@@ -1701,38 +1701,47 @@ Entries Q91 to Q98 come from the review of piece 3.
   3 an hour either way").
 - **Decided by the owner on 2026-12-14:** "no limits unless manually set". This is a decision, not a question. It
   replaces Q27's fixed caps; Q41's clock rule stays.
+- **Agreed with Sentry Mate on 2026-12-14:** the limits in the signed status (D.7 `limits`), and the seven commands that
+  no limit refuses and none counts. Both are below.
 - **What the Pi does** (`crates/carlink/src/caps.rs`): every fixed cap is gone (10 a minute, `wake`, `honk`/`flash`,
   openings, T2, S edits, test starts). The Pi's page has three limits, each "No limit" until the owner types a number.
 - **The new I.4, for Sentry Mate to put into the spec** (heading "Pi limits (set by the owner, persisted counters)"):
   - **By default there is no limit.** The Pi refuses `rate_limited` only where the owner set a limit on the Pi's page.
-    Nothing from Sentry Mate can set, change or read the limits.
+    Nothing from Sentry Mate can set or change the limits. The signed status shows them (D.7 `limits`).
   - **Opening verbs per hour**, 0..=100: `unlock`, `frunk-open`, `trunk-open`, `door-open`, `tonneau` `open`,
     `windows-vent`, `sunroof` `open`/`vent`, `homelink`, `remote-start`. 0 refuses every one.
   - **Risky verbs per hour**, 0..=100: every command with `tier(verb, args)` = 2, the opening ones included. 0 refuses
     every one.
-  - **All verbs per minute**, 1..=100: every command, system verbs included.
+  - **All verbs per minute**, 1..=100: every command but the seven below. `rotate-key` counts.
   - A command that counts for more than one limit is refused when any one of them is reached.
-  - **Never refused by a limit:** `cancel`, `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`. They are
-    counted. Every other check still holds for them (master switch, group, busy, duplicate, Park gate).
-  - Counted are the accepted envelopes (I.3), with a limit set or not, so a limit that was just set also sees the
-    commands before it. Sliding windows over the Pi's clock, kept over a restart; while no per-minute limit is set, the
-    count of a `ping`, `cancel` or `log-sync` can be lost in a restart. The clock-step rule (Q41) is as before.
+  - **Never refused by a limit, and not counted in any:** `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`,
+    `cancel`, `ping`, `log-sync`. Every other check still holds for them as before (master switch, group, busy,
+    duplicate, Park gate, each where it applies).
+  - Counted are the other accepted envelopes (I.3), with a limit set or not, so a limit that was just set also sees the
+    commands before it. Sliding windows over the Pi's clock, kept over a restart. The clock-step rule (Q41) is as before.
   - `access_used_hour` (D.7) is a pure count of the opening verbs accepted in the last hour. It stops at 1000.
-  - I.3 step 19: "The owner's limits (I.4): `rate_limited` (never for the five verbs above)." Same place, same code.
+  - D.7, new top-level `limits`: `{"opening_per_h": n, "risky_per_h": n, "all_per_min": n}`, whole numbers of 0 or more.
+    A member that is "No limit" is left out; with none set it is `"limits": {}`. This build always sends it, with the
+    limits really in force; a status of an older build has none. A wrong type is refused, an unknown member skipped. A
+    changed limit is sent at once (with the 2 s between two statuses). The largest possible status is 6095 of the 6144
+    bytes (it was 6006), still with `state`.
+  - I.3 step 19: "The owner's limits (I.4): `rate_limited` (never for the seven commands above)." Same place, same code.
   - I.1: unpair and a new pairing keep the limits and the counters. "Reset Sentry Mate control" removes both.
   - D.5: at most 4096 `idem` records are kept; above that the oldest goes, as in the id cache.
 - **Unchanged, as they are no limits on use:** the car-code lockout (B.5), `busy` and the depth 8 of the schedule-store
   queue (I.5), duplicates and replays (D.5), the size caps (D.1), and the bounds of heating (E.2, S.3).
-- **Why the five are safe:** `lock` only locks, `cancel` sends nothing, and the three stops can only stop a motion or
-  heating. None can open, start or move anything. Refusing one could only leave the car open, moving or heating. A
+- **Why the seven are safe:** `ping` and `log-sync` do nothing to the car, and Sentry Mate sends them itself. `lock` only
+  locks, `cancel` sends nothing, and the three stops can only stop a motion or heating.
+  None can open, start or move anything. Refusing one could only leave the car open, moving or heating. A
   flood of them reaches the car one at a time (I.5), as with every other verb.
 - **What a flood can do without a per-minute limit.** Only Sentry Mate's key can cause one; anything else is dropped
-  with nothing written. `cancel` was never limited, so this was already possible. Commands are handled one at a time.
+  with nothing written. `cancel` was never limited, so this was already possible.
+  `cancel`, `ping` and `log-sync` can flood the Pi with a per-minute limit set too. Commands are handled one at a time.
   - Memory and stored time stamps: at most 1000 (openings) and 100 (each other limit). Ids: 4096, as before. `idem`:
     4096 (new; the 10 a minute kept it small until now). The outbox: 64 messages or 512 KB, as before.
-  - SD card: each command writes `state.json` once (`ping`, `cancel`, `log-sync`, every refusal) or twice (the others;
-    until now also the system verbs), plus its cached results and one log line. `state.json` is at most about 1.1 MB,
-    with 4096 ids and as many `idem` records. The log keeps 2 files of 10 MB. So the space is bounded, and the
+  - SD card: each command writes `state.json` once (`ping`, `cancel`, `log-sync`, with a limit set or not: only
+    their receipt; and every refusal) or twice (the others), plus its cached results and one log line.
+    `state.json` is at most about 1.1 MB, with 4096 ids and as many `idem` records. The log keeps 2 files of 10 MB. So the space is bounded, and the
     rate only by the card's own speed, as it already was for refused commands. The Pi does not refuse for that.
   - `log-sync`: finding its first entry read the whole log (up to 20 MB) each time; it now reads one line. One batch a
     second and one request at a time, as before.
@@ -1752,6 +1761,8 @@ Entries Q91 to Q98 come from the review of piece 3.
   minutes and 6 an hour, `wake`, `honk`/`flash`, S edits, test starts). Its reason "so the Pi's 10 / min are never
   reached" is gone. A set limit can now be lower than G.3, so `rate_limited` from the Pi is a normal answer: "The limit
   set on the Pi is reached".
-- **Vectors:** every case of `checks.json` still passes unchanged: `caps_ok` says "no set limit is reached". Wanted new
-  cases, each with `caps_ok:false` and the result `accept`: `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`;
-  and with `rate_limited`: `tonneau` `close`, `auto-secure`, `warmup-test-start`.
+- **Vectors:** `caps_ok:false` in `checks.json` means "a set limit is used up". Sentry Mate will deliver cases with it
+  that are accepted (`ping`, `cancel`, `log-sync`, `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`) and
+  `tonneau` `close` refused `rate_limited`. Until then one case of the present file fails, as it still has the old rule:
+  "ping with the caps reached" (`rate_limited` there). The new cases are in the Pi's own test
+  `decide_with_caps_ok_false`.

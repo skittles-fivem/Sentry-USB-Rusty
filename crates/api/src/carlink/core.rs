@@ -632,7 +632,7 @@ impl Core {
     /// D.8 `log-sync` (answer Q29): at most 200 entries per request, from
     /// `from_n` (or the oldest kept entry) up to the `log_n` at the request.
     pub(crate) fn log_sync_range(&self, from_n: u64) -> (u64, u64) {
-        // One line, not the whole log: nothing limits how often this is asked.
+        // One line, not the whole log: no limit holds back how often this is asked.
         let oldest = self.log.oldest_n().ok().flatten().unwrap_or(1);
         let start = from_n.max(oldest);
         (start, start.saturating_add(LOG_SYNC_MAX - 1).min(self.log.head().n))
@@ -1296,6 +1296,7 @@ impl Core {
             ble_why: car.ble_why.filter(|_| car.ble == BleState::Error),
             // The switch is on; only the zone keeps `schedules` out of `allow`.
             sched_off: (info.tz_unknown && settings.groups.contains(&Group::Schedules)).then_some(SchedOff::TzUnknown),
+            limits: Some((&settings.limits).into()),
         })
     }
 

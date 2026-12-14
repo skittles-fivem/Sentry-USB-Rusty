@@ -11,7 +11,7 @@ use sentryusb_carlink::encoding::Ulid;
 use sentryusb_carlink::envelope::{self, Topic};
 use sentryusb_carlink::json::Obj;
 use sentryusb_carlink::keys::{KeyRole, PiKey, PublicKey};
-use sentryusb_carlink::payload::{CarCodeProof, LogBatch, LogEntry, LogKind, Req, Res, ResStatus, Status, Will};
+use sentryusb_carlink::payload::{CarCodeProof, LogBatch, LogEntry, LogKind, Req, Res, ResStatus, Status, StatusLimits, Will};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -679,6 +679,36 @@ fn the_status_counts_openings_without_a_limit() {
         pi.core.finish_car(&job, &done, &*pi.env).unwrap();
     }
     assert_eq!(pi.up().access_used_hour, 8);
+}
+
+/// D.7 `limits`: always sent, as really in force, and a change is sent as soon
+/// as a status may go out.
+#[test]
+fn the_status_shows_the_limits_and_a_change_is_sent_at_once() {
+    let mut pi = Pi::paired();
+    assert_eq!(pi.up().limits, Some(StatusLimits::default()));
+    let set = |pi: &mut Pi, l: LimitsUpdate| {
+        pi.core.set_settings(&SettingsUpdate { limits: Some(l), ..Default::default() }, &*pi.env).unwrap();
+        pi.env.advance(2_000);
+        let pk = pi.pi_pub();
+        pi.core.status_if_due(&*pi.env).unwrap().map(|o| match o {
+            Out::Status { bytes, .. } => open_status(&bytes, &pk).limits.unwrap(),
+            o => panic!("{o:?}"),
+        })
+    };
+    let l = LimitsUpdate { opening_per_h: Some(Some(0)), ..Default::default() };
+    let mut want = StatusLimits { opening_per_h: Some(0), ..Default::default() };
+    assert_eq!(set(&mut pi, l), Some(want));
+    let l = LimitsUpdate { risky_per_h: Some(Some(6)), all_per_min: Some(Some(30)), ..Default::default() };
+    (want.risky_per_h, want.all_per_min) = (Some(6), Some(30));
+    assert_eq!(set(&mut pi, l.clone()), Some(want));
+    assert_eq!(set(&mut pi, l), None, "nothing changed");
+    // After a restart too: what is in force, not what was typed.
+    let mut pi = pi.reopen();
+    assert_eq!(pi.up().limits, Some(want));
+    let l = LimitsUpdate { opening_per_h: Some(None), ..Default::default() };
+    want.opening_per_h = None;
+    assert_eq!(set(&mut pi, l), Some(want));
 }
 
 #[test]
@@ -1649,15 +1679,15 @@ fn finals(outs: &[Out], pi: &PublicKey) -> Vec<(Ulid, bool, Res)> {
 
 #[test]
 fn a_store_failure_after_the_receipt_stops_the_service_and_the_restart_answers() {
-    // Writes while handling a ping with a per-minute limit set: 1 received,
-    // 2 its count, 3 accepted, 4 final.
-    for fail_at in 1..=4u64 {
+    // Writes while handling a ping: 1 received, 2 accepted, 3 final; a wake:
+    // 1 received, 2 its count and `idem`, 3 accepted.
+    for (verb, fail_at) in ["ping", "wake"].into_iter().flat_map(|v| (1..=3u64).map(move |n| (v, n))) {
         let mut h = hooked();
         h.pi.core.pair(&pair_req(&sm_key()), &*h.pi.env).unwrap();
-        let l = LimitsUpdate { all_per_min: Some(Some(10)), ..Default::default() };
-        h.pi.core.set_settings(&SettingsUpdate { limits: Some(l), ..Default::default() }, &*h.pi.env).unwrap();
+        let u = SettingsUpdate { master_on: Some(true), groups: Some([("security".to_string(), true)].into()), ..Default::default() };
+        h.pi.core.set_settings(&u, &*h.pi.env).unwrap();
         let pk = h.pi.pi_pub();
-        let r = req(1, 1, "ping", Obj::new(), 0);
+        let r = req(1, 1, verb, Obj::new(), 0);
         h.arm.store(fail_at, Ordering::SeqCst);
         let e = h.pi.core.handle_req(&seal_req(&r, &sm_key(), T0), &*h.pi.env).unwrap_err();
         h.arm.store(0, Ordering::SeqCst);

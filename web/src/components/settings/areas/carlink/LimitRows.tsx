@@ -14,7 +14,7 @@ const ROWS: { name: LimitName; id: string; label: string; hint: string }[] = [
   },
   {
     name: "all_per_min", id: "carlink-all", label: "All commands per minute",
-    hint: "Everything Sentry Mate sends, its own connection checks too.",
+    hint: "Every command, such as wake, honk and climate, the ones above too.",
   },
 ]
 
@@ -28,7 +28,7 @@ export function LimitRows({ limits, busy, error, onSave }: {
         <LimitRow key={row.name} {...row} value={limits[row.name]} busy={busy} onSave={(value) => onSave({ [row.name]: value })} />
       ))}
       <SettingRow id="carlink-opening" label="About the limits"
-        hint="Lock, the stop commands and cancel always go through."
+        hint="Lock, the stop commands, cancel and Sentry Mate's own connection checks always go through and are not counted."
         below={error && <RowError>{error}</RowError>} />
     </SettingsGroup>
   )

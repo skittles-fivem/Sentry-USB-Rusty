@@ -1,8 +1,8 @@
 //! I.4 limits on Sentry Mate's commands, all off until the owner sets one on
 //! the Pi's page. The counters behind them are sliding windows over the Pi's
 //! clock, persisted so a reboot does not reset them. Counted for every envelope
-//! that passed every I.3 check, with a limit set or not, so a new limit also
-//! sees the commands before it.
+//! that passed every I.3 check and is not exempt ([`Resolved::limited`]), with a
+//! limit set or not, so a new limit also sees the commands before it.
 
 use crate::json::{Obj, Value};
 use crate::registry::Resolved;
@@ -22,7 +22,7 @@ pub struct Limits {
     pub opening_per_h: Option<u32>,
     /// T2 verbs per hour, the opening ones included, 0..=[`LIMIT_MAX`].
     pub risky_per_h: Option<u32>,
-    /// All verbs per minute, [`ALL_LIMIT_MIN`]..=[`LIMIT_MAX`].
+    /// All verbs but the exempt ones per minute, [`ALL_LIMIT_MIN`]..=[`LIMIT_MAX`].
     pub all_per_min: Option<u32>,
 }
 
@@ -37,7 +37,7 @@ impl Limits {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Bucket {
-    /// All verbs, per minute.
+    /// All verbs but the exempt ones, per minute.
     All,
     /// Opening verbs, per hour.
     Opening,
@@ -88,9 +88,13 @@ impl Bucket {
     }
 }
 
-/// The buckets an envelope for `r` counts against.
-// SPEC-Q27: every verb counts against "all verbs", system verbs included.
+/// The buckets an envelope for `r` counts against: none for an exempt command,
+/// so it neither uses up a limit nor is held back by one.
+// SPEC-Q126
 pub fn buckets(r: &Resolved) -> Vec<Bucket> {
+    if !r.limited() {
+        return Vec::new();
+    }
     let mut b = vec![Bucket::All];
     if r.opening {
         b.push(Bucket::Opening);
@@ -196,8 +200,19 @@ mod tests {
         assert_eq!(buckets(&res("unlock", "{}")), vec![Bucket::All, Bucket::Opening, Bucket::Tier2]);
         assert_eq!(buckets(&res("tonneau", r#"{"action":"close"}"#)), vec![Bucket::All]);
         assert_eq!(buckets(&res("sunroof", r#"{"action":"vent"}"#)), vec![Bucket::All, Bucket::Opening, Bucket::Tier2]);
-        for v in ["honk", "wake", "ping", "warmup-test-start"] {
+        for v in ["honk", "wake", "auto-secure", "warmup-test-start"] {
             assert_eq!(buckets(&res(v, "{}")), vec![Bucket::All], "{v}");
+        }
+        for (v, a) in [
+            ("ping", "{}"),
+            ("cancel", r#"{"all":true}"#),
+            ("log-sync", r#"{"from_n":1}"#),
+            ("lock", "{}"),
+            ("trunk-stop", "{}"),
+            ("tonneau", r#"{"action":"stop"}"#),
+            ("warmup-test-stop", "{}"),
+        ] {
+            assert_eq!(buckets(&res(v, a)), vec![], "{v}");
         }
         assert_eq!(buckets(&res("sentry-off", "{}")), vec![Bucket::All, Bucket::Tier2]);
     }

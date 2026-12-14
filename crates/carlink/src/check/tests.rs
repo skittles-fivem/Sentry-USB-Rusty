@@ -201,8 +201,8 @@ fn dropped(o: &Outcome) -> &DropReason {
 #[test]
 fn accept_and_persist() {
     let mut f = Fx::new();
-    let a = accepted(&f.send("lock", "{}")).clone();
-    assert_eq!(a.req.verb, "lock");
+    let a = accepted(&f.send("wake", "{}")).clone();
+    assert_eq!(a.req.verb, "wake");
     assert_eq!(f.store.last_seq(&f.sm.public().kid()), 1);
     assert_eq!(f.store.caps().used(crate::caps::Bucket::All, f.now), 1);
     // State survives a reopen.
@@ -694,18 +694,18 @@ fn limits_opening_risky_and_all() {
     refused(&g.send("unlock", "{}"), "rate_limited");
     accepted(&g.send("wake", "{}"));
 
-    // All commands per minute, the system verbs too.
+    // All commands per minute.
     let mut g = Fx::new();
     limits(&mut g, None, None, Some(10));
     for _ in 0..10 {
-        accepted(&g.send("ping", "{}"));
+        accepted(&g.send("wake", "{}"));
     }
-    refused(&g.send("ping", "{}"), "rate_limited");
     refused(&g.send("wake", "{}"), "rate_limited");
+    refused(&g.send("honk", "{}"), "rate_limited");
     g.reopen();
-    refused(&g.send("ping", "{}"), "rate_limited");
+    refused(&g.send("wake", "{}"), "rate_limited");
     g.now += 60_000;
-    accepted(&g.send("ping", "{}"));
+    accepted(&g.send("wake", "{}"));
 }
 
 /// 0, set by hand before or after the change, blocks every opening command.
@@ -866,26 +866,36 @@ fn late_fields_keep_their_i3_position() {
     refused(&f.run_bytes(&f.seal(s.as_bytes())), "unknown_verb");
 }
 
-/// SPEC-Q27, SPEC-Q126: no limit refuses what only stops or locks.
+/// What no limit holds back and none counts (SPEC-Q126).
+const EXEMPT: [(&str, &str); 7] = [
+    ("ping", "{}"),
+    ("cancel", r#"{"all":true}"#),
+    ("log-sync", r#"{"from_n":1}"#),
+    ("lock", "{}"),
+    ("trunk-stop", "{}"),
+    ("tonneau", r#"{"action":"stop"}"#),
+    ("warmup-test-stop", "{}"),
+];
+
 #[test]
-fn a_stop_is_never_rate_limited() {
+fn exempt_commands_are_never_limited_and_never_counted() {
     let mut f = Fx::new();
     limits(&mut f, Some(0), Some(0), Some(1));
-    accepted(&f.send("ping", "{}"));
-    for (v, a) in [
-        ("cancel", r#"{"all":true}"#),
-        ("lock", "{}"),
-        ("trunk-stop", "{}"),
-        ("tonneau", r#"{"action":"stop"}"#),
-        ("warmup-test-stop", "{}"),
-    ] {
+    // Not counted: the one command a minute is still there after all of them.
+    for (v, a) in EXEMPT {
         for _ in 0..3 {
             accepted(&f.send(v, a));
         }
     }
+    assert_eq!(f.store.caps(), &crate::caps::Caps::default());
+    accepted(&f.send("wake", "{}"));
+    // Not held back: with every limit used up they still pass.
+    for (v, a) in EXEMPT {
+        accepted(&f.send(v, a));
+    }
     // Everything else is refused, the near names too.
     for (v, a) in [
-        ("ping", "{}"),
+        ("wake", "{}"),
         ("auto-secure", "{}"),
         ("trunk-close", "{}"),
         ("tonneau", r#"{"action":"close"}"#),
@@ -896,13 +906,71 @@ fn a_stop_is_never_rate_limited() {
     ] {
         refused(&f.send(v, a), "rate_limited");
     }
-    // They are counted, and the other checks still hold for them.
-    assert_eq!(f.store.caps().used(crate::caps::Bucket::All, f.now), 16);
+    assert_eq!(f.store.caps().used(crate::caps::Bucket::All, f.now), 1);
+    // The other checks still hold for them.
     f.local.busy = true;
     refused(&f.send("lock", "{}"), "busy");
     accepted(&f.send("cancel", r#"{"all":true}"#));
     f.settings(|s| s.master_on = false);
     refused(&f.send("lock", "{}"), "control_off");
+}
+
+/// `checks.json` asks a lookup that says "a set limit is used up": the cases
+/// Sentry Mate will add, on [`decide`] itself.
+#[test]
+fn decide_with_caps_ok_false() {
+    struct Full;
+    impl Lookups for Full {
+        type Error = StateError;
+        fn id_cache(&self, _: &Ulid) -> Cached {
+            Cached::No
+        }
+        fn received(&mut self, _: Ulid, _: u64, _: Option<String>, _: Option<String>) -> Result<(), StateError> {
+            Ok(())
+        }
+        fn car_code(&mut self, _: &str, _: &str, _: u64) -> Result<(CcOutcome, bool), StateError> {
+            panic!("no car code here")
+        }
+        fn caps_ok(&self, _: &Resolved, _: u64) -> bool {
+            false
+        }
+        fn idem_earlier(&self, _: &str, _: &Ulid, _: u64) -> Option<String> {
+            None
+        }
+        fn executor_busy(&self) -> bool {
+            false
+        }
+        fn store_queue_full(&self) -> bool {
+            false
+        }
+    }
+    let mut f = Fx::new();
+    let sm = f.sm.public();
+    let mut run = |v: &str, a: &str| {
+        let r = f.req(v, a);
+        let bytes = f.seal(&r.to_bytes());
+        let view = View {
+            sm_kid: &sm.kid(),
+            sm_pub: &sm,
+            car: CAR,
+            vin_h: VIN_H,
+            last_seq: 0,
+            clock: Clock { now_ms: f.now, synced: true },
+            control_on: true,
+            car_code_switch: false,
+            allow: &Group::SWITCHABLE,
+            supported: &|_| true,
+        };
+        decide(&view, &mut Full, &bytes).unwrap()
+    };
+    for (v, a) in EXEMPT {
+        let d = run(v, a);
+        assert!(matches!(d, Decision::Accept { .. }), "{v}: {d:?}");
+    }
+    for a in [r#"{"action":"close"}"#, r#"{"action":"open"}"#] {
+        let d = run("tonneau", a);
+        assert!(matches!(&d, Decision::Refuse { status: ResStatus::Refused, code, .. } if code == "rate_limited"), "{d:?}");
+    }
 }
 
 /// A failed state write: Err, no panic, nothing changed in memory; the
@@ -943,7 +1011,7 @@ fn failed_write_changes_nothing() {
     // A failure in a later write (caps/idem) leaves the counters as they were.
     let used = f.store.caps().used(crate::caps::Bucket::All, f.now);
     f.fail_writes.store(true, Ordering::SeqCst);
-    let r = f.req("lock", "{}");
+    let r = f.req("wake", "{}");
     assert!(check(&f.seal(&r.to_bytes()), &mut f.store, clock, &f.local).is_err());
     assert_eq!(f.store.caps().used(crate::caps::Bucket::All, f.now), used);
 }
@@ -1129,10 +1197,10 @@ fn clock_step_back_through_check() {
     limits(&mut f, None, None, Some(10));
     f.now = 2_000_000_000_000;
     for _ in 0..10 {
-        accepted(&f.send("ping", "{}"));
+        accepted(&f.send("wake", "{}"));
     }
     f.now = T0 + 120_000;
-    refused(&f.send("ping", "{}"), "rate_limited");
+    refused(&f.send("wake", "{}"), "rate_limited");
     f.now += 60_000;
-    accepted(&f.send("ping", "{}"));
+    accepted(&f.send("wake", "{}"));
 }

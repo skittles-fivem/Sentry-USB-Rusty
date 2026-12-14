@@ -590,6 +590,7 @@ vehicle               Env::car (gear + gear_age_ms only, see P2.3)
 busy                  absent (no executor)
 last_seq              store.last_seq(sm_kid)
 access_used_hour      store.caps().used(Bucket::Opening, now)
+limits                settings.limits, always sent; a limit that is not set is left out (Q126)
 car_code_slots        carcodes.slots().len(); car_code_required: carcodes.required
 verbs                 system verbs only
 warmup, sched_ver     absent (S not shipped, see the questions file intro)
@@ -734,7 +735,8 @@ where marked.
   marker, `link.json`, `conn.json`, `results/*` and `unacked/*`; `pi.key` and `log/` stay, each renamed aside
   (`*.broken-<ms>`) only if it cannot be read. The state is opened again (unpaired, all off) and the reset is logged
   as `pair {what:"unpaired"}`. The service also tries to open a failed state again by itself every 60 s.
-- **Settings** (I.7): `master_on`, `groups` (only `Group::SWITCHABLE` names), `opening_per_h` 0..=3 through
+- **Settings** (I.7): `master_on`, `groups` (only `Group::SWITCHABLE` names), `limits` (`opening_per_h` and `risky_per_h`
+  0..=100, `all_per_min` 1..=100; a name left out stays, `null` is "No limit"; Q126) and `relock_s` 30..=300, through
   `store.set_settings`. Master on → off: append `kill {what:"master_off"}` (G.5; nothing to stop in this build).
   Status published at once (subject to the 2 s spacing).
 - **Car codes** (B.5): begin `{label}` (1..=32 chars) → `begin_enrol(label, getrandom 4 bytes, getrandom 20
@@ -770,7 +772,7 @@ All under `/api/carlink`, registered in `router.rs`. Every route:
 | `DELETE /api/carlink/pair` | `{confirm:true}` | `View` |
 | `PUT /api/carlink/link` | `{broker_url?, user?, pass?, spki_pin?}` (`spki_pin:""` removes it) | `View` |
 | `POST /api/carlink/pi-key` | `{confirm:true}` | `View` |
-| `PUT /api/carlink/settings` | `{master_on?, groups?: {<name>: bool}, opening_per_h?}` | `View` |
+| `PUT /api/carlink/settings` | `{master_on?, groups?: {<name>: bool}, limits?: {opening_per_h?, risky_per_h?, all_per_min?}, relock_s?}` | `View` |
 | `POST /api/carlink/car-codes` | `{label}` | `{token, slot, uri, secret, qr_svg}` (`qr_svg` rendered by `qr.rs`) |
 | `POST /api/carlink/car-codes/finish` | `{token, code}` | `View` |
 | `DELETE /api/carlink/car-codes/{slot}` | | `View` |
@@ -800,7 +802,7 @@ without a session comes before these routes and carries no `code`. The routes ar
                "last_status_ms":0,"last_req_ms":0,"last_ping_ms":0,"outbox":0,"outbox_dropped":0},
  "clock_synced":true,"control_on":false,
  "groups":[{"name":"charging","on":false},"… the 9 of Group::SWITCHABLE, in that order"],
- "opening_per_h":3,
+ "limits":{"opening_per_h":null,"risky_per_h":null,"all_per_min":null},
  "car_codes":{"required":false,"slots":[{"id":"cc-1a2b3c4d","label":"Anna","locked_until_ms":null}],"max":16},
  "verbs":["ping","cancel","log-sync","rotate-key"],
  "drops":{"count":0,"reasons":{}},
@@ -3301,7 +3303,9 @@ Tests: `an_unknown_gear_releases_climate_and_a_failed_read_does_not`,
 
 The rules, the flood check and what a downgrade does are in Q126 of `docs/car-control-questions.md`. In the code:
 
-- `caps::Limits` (in `Settings`) holds the three limits. `Resolved::never_limited` names the five verbs no limit refuses.
+- `caps::Limits` (in `Settings`) holds the three limits. `Resolved::limited` is false for the seven commands no limit
+  refuses and none counts: `Resolved::first` (`cancel`, `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`), and
+  `ping` and `log-sync`. `caps::buckets` is empty for them.
 - `Caps` keeps the newest 1000 stamps of opening verbs and 100 of each other bucket. 100 is the largest limit, so a
   dropped stamp never loosens one. Counters of the removed caps in an older `state.json` are read and dropped.
 - `settings.json` keeps the form of test.61 (`opening_per_h` 0..=3, 3 for "No limit"), as an older version that cannot
@@ -3309,14 +3313,18 @@ The rules, the flood check and what a downgrade does are in Q126 of `docs/car-co
   `limits.json` with the real master switch; `settings.json` then says `master_on:false`. The switch in `limits.json`
   counts only with the very `settings.json` (its key order is one test.61 never writes) and SM key, so a crash between the two writes, or a
   change by an older version, can only leave control off. "Reset Sentry Mate control" removes both files.
-- `Store::record_accept` writes nothing for a system verb without an `idem` while no per-minute limit is set. `IDEM_HARD`
-  bounds the `idem` map. `CmdLog::oldest_n` reads one line.
+- `Store::record_accept` writes nothing for `ping`, `cancel` and `log-sync`: they have no `idem` and count nowhere, so
+  their receipt is their only write of `state.json`. `IDEM_HARD` bounds the `idem` map. `CmdLog::oldest_n` reads one line.
+- Status: `payload::StatusLimits`, always sent (`"limits":{}` with none set). It is in the status fingerprint, so a
+  changed limit goes out at once (at most one status per 2 s). A status without it (an older build) still reads. The
+  largest status is now 6095 of 6144 bytes, with `state`.
 - API: the view has `limits: {opening_per_h, risky_per_h, all_per_min}`, a number or `null`. `PUT /api/carlink/settings`
   takes the same object; a name that is left out stays, `null` removes the limit. A page of test.61 or older that sends
   `opening_per_h` gets 400 "This page is from an older version. Reload it, then set the limit again", and nothing of that
   request is saved.
 
 Tests: `nothing_is_limited_by_default`, `limits_opening_risky_and_all`, `zero_openings_stays_blocked`,
-`a_stop_is_never_rate_limited`, `settings_of_older_versions_are_read`, `limits_round_trip_and_an_older_version_fails_safe`,
+`exempt_commands_are_never_limited_and_never_counted`, `decide_with_caps_ok_false`, `an_accept_writes_only_what_it_has`,
+`status_limits`, `the_status_shows_the_limits_and_a_change_is_sent_at_once`, `settings_of_older_versions_are_read`, `limits_round_trip_and_an_older_version_fails_safe`,
 `what_an_older_version_changed_is_not_undone`, `a_crash_between_the_two_files_is_safe`, `limits_file_over_pairing_and_rotation`,
 `a_flood_keeps_the_counters_small`, `a_flood_cannot_grow_the_state_without_bound`, `limits_are_off_until_set_and_checked`.
