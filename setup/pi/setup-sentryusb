@@ -520,6 +520,7 @@ Type=simple
 Environment=MALLOC_ARENA_MAX=2
 ExecStart=/opt/sentryusb/sentryusb --port 80
 ExecStopPost=-/opt/sentryusb/sentryusb status-led-restore
+TimeoutStopSec=20
 Restart=always
 RestartSec=5
 StandardOutput=journal
@@ -531,6 +532,34 @@ EOF
   systemctl daemon-reload
   systemctl enable sentryusb 2>/dev/null || true
   setup_progress "sentryusb.service updated."
+}
+
+# A hung Pi, or a restart or power-off that hangs, ends in a restart by
+# itself. Same texts as crates/setup/src/system.rs; why these values:
+# apply_hardware_watchdog in setup/pi/apply-runtime-patches.sh.
+function install_hardware_watchdog () {
+  setup_progress "Turning on the hardware watchdog..."
+  mkdir -p /etc/systemd/system.conf.d /etc/systemd/system/reboot.target.d /etc/systemd/system/poweroff.target.d
+  # 99-: Raspberry Pi OS's own 40- file would win over a lower number.
+  cat > /etc/systemd/system.conf.d/99-sentryusb-watchdog.conf << 'EOF'
+# Managed by Sentry USB: a hung Pi restarts by itself.
+[Manager]
+RuntimeWatchdogSec=15s
+RebootWatchdogSec=2min
+EOF
+  rm -f /etc/systemd/system.conf.d/10-sentryusb-watchdog.conf
+  cat > /etc/systemd/system/reboot.target.d/99-sentryusb.conf << 'EOF'
+# Managed by Sentry USB: a restart that hangs is forced after 5 minutes.
+[Unit]
+JobTimeoutSec=5min
+JobTimeoutAction=reboot-force
+EOF
+  cat > /etc/systemd/system/poweroff.target.d/99-sentryusb.conf << 'EOF'
+# Managed by Sentry USB: a power-off that hangs is forced after 5 minutes.
+[Unit]
+JobTimeoutSec=5min
+JobTimeoutAction=poweroff-force
+EOF
 }
 
 function disable_unused_services () {
@@ -1773,6 +1802,7 @@ get_common_scripts
 install_ble_daemon
 update_sentryusb_binary
 update_sentryusb_service
+install_hardware_watchdog
 disable_unused_services
 install_avahi_service
 

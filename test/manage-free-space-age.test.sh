@@ -28,8 +28,9 @@ assert mfs == want, 'MFS_EOF body differs from run/manage_free_space.sh'
 assert cta == want, 'CTA_EOF block differs from run/manage_free_space.sh'
 (work / 'block.sh').write_text(want.replace('/backingfiles/snapshots', str(work / 'snaps')))
 # The in-place patch function, pointed at test paths.
-a = patcher.index('apply_clip_time_age_block() {')
-(work / 'patchfn.sh').write_text(patcher[a:patcher.index('\n}\n', a) + 3])
+(work / 'patchfn.sh').write_text(''.join(
+    patcher[a:patcher.index('\n}\n', a) + 3]
+    for a in (patcher.index(name + '() {') for name in ['with_root_rw', 'apply_clip_time_age_block', '_clip_time_age_write'])))
 PY
 
 # 2. Ordering: real-clock snapshots from home (31, 32) and stale-clock

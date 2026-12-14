@@ -30,7 +30,8 @@ for variant in ['cifs', 'nfs']:
 
 start = patcher.index('apply_mounted_archive_watchdog() {')
 end = patcher.index('\n}\n', patcher.index('archive-clips.sh refreshed', start)) + 3
-function = patcher[start:end]
+helper = patcher.index('with_root_rw() {')
+function = patcher[helper:patcher.index('\n}\n', helper) + 3] + patcher[start:end]
 # Move only the patch's own paths; heredoc bodies stay as shipped.
 pieces, pos = [], 0
 for heredoc in re.finditer(r"<<'(\w+)'\n.*?\n\1\n", function, re.S):
@@ -78,8 +79,6 @@ bin="$work/root/bin"
 reset_install() {
   rm -rf "$work/root" "$work/calls" "$work/patch.log"
   mkdir -p "$bin"
-  printf '#!/bin/bash\necho remountfs_rw >> "%s"\n' "$work/calls" > "$bin/remountfs_rw"
-  chmod +x "$bin/remountfs_rw"
   cp "$1" "$bin/archive-clips.sh"
   if [ -n "${2:-}" ]; then cp "$2" "$bin/mounted-archive-monitor.sh"; fi
   export FINDMNT_OPTIONS=rw,noatime
@@ -126,7 +125,7 @@ reset_install "$work/fixtures/v1-cifs" "$monitor_new"
 export FINDMNT_OPTIONS=ro,noatime
 apply_mounted_archive_watchdog
 cmp -s "$bin/archive-clips.sh" "$cifs_new"
-[ "$(cat "$work/calls")" = "$(printf 'remountfs_rw\nmount -o remount,ro /')" ]
+[ "$(cat "$work/calls")" = "$(printf 'mount -o remount,rw /\nmount -o remount,ro /')" ]
 echo 'PASS: a read-only root is remounted for the write and restored afterwards'
 
 # ── rsync exit handling against a share that rejects chown ──────────────

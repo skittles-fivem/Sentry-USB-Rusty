@@ -251,6 +251,11 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     update_image_fstab_entries().await?;
     initialize_drive_directories().await?;
 
+    // A hung Pi, or a restart that hangs, ends in a restart by itself.
+    if let Err(e) = crate::system::install_hardware_watchdog(std::path::Path::new("/etc/systemd")) {
+        emitter.progress(&format!("WARNING: could not set up the hardware watchdog: {e:#}"));
+    }
+
     // Archive configuration.
     if env.get_bool("CONFIGURE_ARCHIVING", true) {
         crate::archive::configure_archive(&env, &emitter).await?;
