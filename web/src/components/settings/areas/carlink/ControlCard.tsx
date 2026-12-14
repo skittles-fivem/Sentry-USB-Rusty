@@ -39,14 +39,18 @@ export function ControlCard({ view, onChange }: { view: View; onChange: Change }
     const setText = body.limits ? setLimitError : body.relock_s !== undefined ? setRelockError : setError
     const show = (text: string | null) => pressEnd().then(() => setText(text))
     void show(null)
+    const groups = Object.values(body.groups ?? {})
+    const kind = body.master_on === false ? "off" : body.master_on || groups.includes(true) ? "on" : "settings"
+    // The Pi takes an "off" whatever the page last saw, and an older Pi knows no revision.
+    const onlyOff = kind === "off" || groups.includes(false)
     try {
-      await onChange(() => carlink("PUT", "/settings", parseView, body), (now) => ({
+      await onChange((rev) => carlink("PUT", "/settings", parseView, onlyOff || rev === null ? body : { ...body, settings_rev: rev }), (now) => ({
         ...now,
         control_on: body.master_on ?? now.control_on,
         groups: now.groups.map((group) => ({ ...group, on: body.groups?.[group.name] ?? group.on })),
         relock_s: body.relock_s ?? now.relock_s,
         limits: { ...now.limits, ...body.limits },
-      }), body.master_on)
+      }), kind)
     } catch (err) {
       await show(err instanceof Error ? err.message : String(err))
     }

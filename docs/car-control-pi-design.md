@@ -773,7 +773,7 @@ All under `/api/carlink`, registered in `router.rs`. Every route:
 | `DELETE /api/carlink/pair` | `{confirm:true}` | `View` |
 | `PUT /api/carlink/link` | `{broker_url?, user?, pass?, spki_pin?}` (`spki_pin:""` removes it) | `View` |
 | `POST /api/carlink/pi-key` | `{confirm:true}` | `View` |
-| `PUT /api/carlink/settings` | `{master_on?, groups?: {<name>: bool}, limits?: {opening_per_h?, risky_per_h?, all_per_min?}, relock_s?}` | `View` |
+| `PUT /api/carlink/settings` | `{master_on?, groups?: {<name>: bool}, limits?: {opening_per_h?, risky_per_h?, all_per_min?}, relock_s?, settings_rev?}` | `View` (see "The settings revision") |
 | `POST /api/carlink/car-codes` | `{label}` | `{token, slot, uri, secret, qr_svg}` (`qr_svg` rendered by `qr.rs`) |
 | `POST /api/carlink/car-codes/finish` | `{token, code}` | `View` |
 | `DELETE /api/carlink/car-codes/{slot}` | | `View` |
@@ -782,7 +782,7 @@ All under `/api/carlink`, registered in `router.rs`. Every route:
 | `GET /api/carlink/log/verify` | | `{ok, entries, error}` |
 
 Errors: `{"error": "<plain words>", "code": "<code>"}` with 400 `bad_request`, 401, 403 `login_required`, 409
-`conflict` / `clock_unsynced` / `not_paired`, 415, 500 `internal`, 503 `not_running`. Request bodies are parsed with
+`conflict` / `clock_unsynced` / `not_paired` / `stale`, 415, 500 `internal`, 503 `not_running`. Request bodies are parsed with
 `serde_json` into structs with `deny_unknown_fields`.
 
 As built (step B): the 401 is `unauthorized`, a cross-site change is 403 `cross_site`, a non-JSON change is 415
@@ -808,7 +808,8 @@ without a session comes before these routes and carries no `code`. The routes ar
  "verbs":["ping","cancel","log-sync","rotate-key"],
  "drops":{"count":0,"reasons":{}},
  "log":{"head_n":12},
- "vin_configured":true}
+ "vin_configured":true,
+ "settings_rev":"<32 hex>-4"}
 ```
 
 `state` is `"failed"` with `error` set when the service could not open its state; `paired`/`link` are `null` when
@@ -816,6 +817,40 @@ unpaired; `vin_matches` is `null` without a configured VIN and `false` when the 
 from the paired one (the page then says "The car's VIN changed since pairing. Pair again."). `connection.state` ∈
 `off` | `connecting` | `connected` | `error`. Times are the Pi's epoch ms. The password and car-code secrets are
 never in a `View`.
+
+### The settings revision
+
+So that an "on" that comes late never undoes a newer "off", the view carries `settings_rev`, the revision of the master
+switch, the groups, the limits and `relock_s`. It is null while the state is `failed`.
+
+- **What needs it.** `PUT /api/carlink/settings` sends back the `settings_rev` of the view the change was made on. With any
+  other value the Pi answers 409 `stale` "The settings changed in the meantime. Check what this page shows now, then try
+  again" and saves nothing. This holds for every change but a request that only turns the master switch or groups off: that
+  is always taken, with an old revision or none. A request that mixes an "off" with anything else needs the revision.
+- **A page without it** (test.61 and the builds before the revision): its "off" works; the rest gets 409 `stale` "This page is
+  from an older version. Reload it, then try again". To let it work as before would keep the late "on".
+- **What moves it** (`Core::settings_moved`): every accepted settings change, an "off" that changes nothing too (so an "on"
+  sent before it is stale), pairing, pairing again and unpair. It moves before the first write, so a change that fails half
+  way moved it as well. A refused request does not move it. Sentry Mate cannot change these settings: `rotate-key` keeps
+  them, so it moves nothing.
+- **Where it lives.** Only in memory, in `Core`: 128 random bits drawn at every open of the state, then a counter that only
+  goes up. A restart, the reset, a reopen after a failure, and a downgrade and back all open the state again, so they start
+  from a new random value and no value an old page still holds can come back. Nothing is written, so a file that is
+  restored, deleted or older cannot repeat one either.
+- **The answer** of a settings change is made under the lock that made the change, so it carries the change's own revision
+  and never that of a newer "off" from another page.
+
+The page (`useChanges.ts`) sends its changes one after the other, each with the revision of the settings answer before it, or
+of the state shown at the press. A read is not used while a change waits. Master off goes out at once and takes back every
+"on" from before it; leaving the area takes back an "on" that was not sent. An "off" is sent a second time only when the
+first got no answer at all and nothing was switched since. After a failed change the page reads the state again; it never
+sends an "on" again by itself. To an older Pi, whose view has no `settings_rev`, it sends none.
+
+Tests: `an_on_that_comes_after_a_newer_off_is_refused`, `with_two_tabs_only_an_off_passes_on_old_settings`,
+`a_page_without_a_revision_can_only_turn_things_off`, `unpair_and_a_new_pairing_make_an_on_stale`,
+`a_restart_makes_every_old_page_stale_and_never_repeats_a_revision`, `an_answer_never_carries_the_revision_of_a_newer_off`,
+`a_change_that_fails_half_way_moves_the_revision_and_a_refused_one_does_not`, `a_reopened_or_reset_state_has_a_new_revision`,
+and the races in `CarlinkArea.test.tsx`.
 
 ## P2.10 The page: Settings > Sentry Mate control (step B)
 
@@ -3322,7 +3357,7 @@ The rules, the flood check and what a downgrade does are in Q126 of `docs/car-co
   largest status is now 6095 of 6144 bytes, with `state`.
 - API: the view has `limits: {opening_per_h, risky_per_h, all_per_min}`, a number or `null`. `PUT /api/carlink/settings`
   takes the same object; a name that is left out stays, `null` removes the limit. A page of test.61 or older that sends
-  `opening_per_h` gets 400 "This page is from an older version. Reload it, then set the limit again", and nothing of that
+  `opening_per_h` (its limit box; the rest of that page gets 409 `stale`, P2.9) gets 400 "This page is from an older version. Reload it, then set the limit again", and nothing of that
   request is saved.
 
 Tests: `nothing_is_limited_by_default`, `limits_opening_risky_and_all`, `zero_openings_stays_blocked`,

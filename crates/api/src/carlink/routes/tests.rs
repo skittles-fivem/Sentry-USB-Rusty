@@ -58,6 +58,11 @@ impl Call {
         self.content_type = Some("application/json");
         self
     }
+    /// A settings change as the page sends it: with the revision it shows now.
+    fn settings(self, pi: &Pi, mut body: Value) -> Self {
+        body["settings_rev"] = json!(pi.svc.view().settings_rev);
+        self.json(body)
+    }
     fn raw(mut self, body: &str, content_type: Option<&'static str>) -> Self {
         self.body = Some(body.into());
         self.content_type = content_type;
@@ -231,10 +236,10 @@ async fn changes_need_json_and_the_same_site() {
     assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let (s, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"limits": {"opening_per_h": 1}})).site("cross-site")).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
-    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"limits": {"opening_per_h": 1}})).site("same-origin")).await;
+    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").settings(&pi, json!({"limits": {"opening_per_h": 1}})).site("same-origin")).await;
     assert_eq!(s, StatusCode::OK);
     let (s, v) = pi
-        .send(call("PUT", "/api/carlink/settings").raw(r#"{"limits":{"opening_per_h":1}}"#, Some("application/json; charset=utf-8")))
+        .send(call("PUT", "/api/carlink/settings").raw(r#"{"groups":{"access":false}}"#, Some("application/json; charset=utf-8")))
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     // Unknown fields and broken JSON are refused.
@@ -321,11 +326,11 @@ async fn pairing_needs_the_tick_a_fresh_fingerprint_and_a_replace_tick() {
 #[tokio::test]
 async fn settings_round_trip_and_need_a_pairing_for_the_master_switch() {
     let pi = Pi::new();
-    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"master_on": true}))).await;
+    let (s, v) = pi.send(call("PUT", "/api/carlink/settings").settings(&pi, json!({"master_on": true}))).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("not_paired")));
     pi.send(call("POST", "/api/carlink/pair").json(pair_body(&sm()))).await;
     let (s, v) = pi
-        .send(call("PUT", "/api/carlink/settings").json(json!({
+        .send(call("PUT", "/api/carlink/settings").settings(&pi, json!({
             "master_on": true, "groups": {"charging": true, "alerts": true}, "limits": {"opening_per_h": 2},
         })))
         .await;
@@ -340,7 +345,7 @@ async fn settings_round_trip_and_need_a_pairing_for_the_master_switch() {
         .map(|g| g["name"].as_str().unwrap())
         .collect();
     assert_eq!(on, ["charging", "alerts"]);
-    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"groups": {"basic": true}}))).await;
+    let (s, _) = pi.send(call("PUT", "/api/carlink/settings").settings(&pi, json!({"groups": {"basic": true}}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "only the switchable groups");
     let (_, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"master_on": false}))).await;
     assert_eq!(v["control_on"], false);
@@ -354,7 +359,7 @@ async fn limits_are_off_until_set_and_checked() {
     let none = json!({"opening_per_h": null, "risky_per_h": null, "all_per_min": null});
     let (_, v) = pi.send(call("GET", "/api/carlink")).await;
     assert_eq!(v["limits"], none);
-    let put = |b: serde_json::Value| call("PUT", "/api/carlink/settings").json(b);
+    let put = |b: serde_json::Value| call("PUT", "/api/carlink/settings").settings(&pi, b);
     // A limit that is not named stays; null takes it away.
     let (s, v) = pi.send(put(json!({"limits": {"opening_per_h": 0, "risky_per_h": 100}}))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -392,7 +397,7 @@ async fn relock_seconds_and_the_sentry_hold_release() {
     let (_, v) = pi.send(call("GET", "/api/carlink")).await;
     assert_eq!(v["relock_s"], 60);
     for (n, ok) in [(30, true), (300, true), (29, false), (301, false)] {
-        let (s, v) = pi.send(call("PUT", "/api/carlink/settings").json(json!({"relock_s": n}))).await;
+        let (s, v) = pi.send(call("PUT", "/api/carlink/settings").settings(&pi, json!({"relock_s": n}))).await;
         assert_eq!(s == StatusCode::OK, ok, "{n}: {v}");
         if ok {
             assert_eq!(v["relock_s"], n);
@@ -453,7 +458,7 @@ async fn car_codes_enrol_with_a_real_code_and_guard_the_last_slot() {
 async fn the_log_pages_newest_first_and_verifies() {
     let pi = Pi::new();
     pi.send(call("POST", "/api/carlink/pair").json(pair_body(&sm()))).await;
-    pi.send(call("PUT", "/api/carlink/settings").json(json!({"master_on": true}))).await;
+    pi.send(call("PUT", "/api/carlink/settings").settings(&pi, json!({"master_on": true}))).await;
     pi.send(call("PUT", "/api/carlink/settings").json(json!({"master_on": false}))).await;
     let (s, v) = pi.send(call("GET", "/api/carlink/log")).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -527,4 +532,154 @@ async fn unpair_new_pi_key_and_reset_need_confirm_true() {
     let (s, v) = pi.send(call("DELETE", "/api/carlink/pair").json(json!({"confirm": true}))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(v["paired"].is_null());
+}
+
+// ------------------------------------------------------------------ the settings revision
+
+const SETTINGS: &str = "/api/carlink/settings";
+
+/// `body` with the revision `view` showed.
+fn on_view(view: &Value, mut body: Value) -> Call {
+    assert!(view["settings_rev"].is_string(), "{view}");
+    body["settings_rev"] = view["settings_rev"].clone();
+    call("PUT", SETTINGS).json(body)
+}
+
+fn paired_pi() -> Pi {
+    let pi = Pi::new();
+    pi.svc.pair(serde_json::from_value(pair_body(&sm())).unwrap()).unwrap();
+    pi
+}
+
+fn assert_stale(answer: &(StatusCode, Value), what: &str) {
+    assert_eq!((answer.0, answer.1["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{what}: {}", answer.1);
+    assert_eq!(answer.1["error"], "The settings changed in the meantime. Check what this page shows now, then try again");
+}
+
+#[tokio::test]
+async fn an_on_that_comes_after_a_newer_off_is_refused() {
+    let pi = paired_pi();
+    let (_, seen) = pi.send(call("GET", "/api/carlink")).await;
+    // The page pressed on (its request hangs), then off: control is off
+    // already, and still the late on is stale.
+    let (s, off) = pi.send(call("PUT", SETTINGS).json(json!({"master_on": false}))).await;
+    assert_eq!((s, &off["control_on"]), (StatusCode::OK, &json!(false)));
+    let late = pi.send(on_view(&seen, json!({"master_on": true}))).await;
+    assert_stale(&late, "late on");
+    assert_eq!(pi.send(call("GET", "/api/carlink")).await.1["control_on"], false);
+    // The next press uses the answer of the one before, as often as it likes.
+    let mut view = off;
+    for body in [json!({"master_on": true}), json!({"groups": {"access": true}}), json!({"relock_s": 90}), json!({"limits": {"all_per_min": 5}})] {
+        let (s, v) = pi.send(on_view(&view, body.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{body}: {v}");
+        assert_ne!(v["settings_rev"], view["settings_rev"], "{body}");
+        view = v;
+    }
+    assert_eq!((&view["control_on"], &view["relock_s"]), (&json!(true), &json!(90)));
+}
+
+#[tokio::test]
+async fn with_two_tabs_only_an_off_passes_on_old_settings() {
+    let pi = paired_pi();
+    let (_, first) = pi.send(call("GET", "/api/carlink")).await;
+    let (s, _) = pi.send(on_view(&first, json!({"master_on": true, "groups": {"access": true, "media": true}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let before = pi.send(call("GET", "/api/carlink")).await.1;
+    for body in [
+        json!({"master_on": true}),
+        json!({"groups": {"security": true}}),
+        json!({"groups": {"access": false, "security": true}}),
+        json!({"master_on": false, "relock_s": 90}),
+        json!({"limits": {"all_per_min": null}}),
+        json!({"limits": {"risky_per_h": 3}}),
+        json!({"relock_s": 300}),
+    ] {
+        assert_stale(&pi.send(on_view(&first, body.clone())).await, &body.to_string());
+    }
+    let after = pi.send(call("GET", "/api/carlink")).await.1;
+    assert_eq!(before, after, "a refused change saves nothing and does not move the revision");
+    let (s, v) = pi.send(on_view(&first, json!({"groups": {"access": false}}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = pi.send(on_view(&first, json!({"master_on": false, "groups": {"media": false}}))).await;
+    assert_eq!((s, &v["control_on"]), (StatusCode::OK, &json!(false)), "{v}");
+    assert!(v["groups"].as_array().unwrap().iter().all(|g| g["on"] == false));
+}
+
+#[tokio::test]
+async fn a_page_without_a_revision_can_only_turn_things_off() {
+    let pi = paired_pi();
+    for body in [json!({"master_on": true}), json!({"groups": {"access": true}}), json!({"relock_s": 90}), json!({"limits": {"all_per_min": 5}})] {
+        let (s, v) = pi.send(call("PUT", SETTINGS).json(body.clone())).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{body}");
+        assert_eq!(v["error"], "This page is from an older version. Reload it, then try again");
+    }
+    let (s, _) = pi.send(call("PUT", SETTINGS).settings(&pi, json!({"master_on": true, "groups": {"access": true}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = pi.send(call("PUT", SETTINGS).json(json!({"groups": {"access": false}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = pi.send(call("PUT", SETTINGS).json(json!({"master_on": false}))).await;
+    assert_eq!((s, &v["control_on"]), (StatusCode::OK, &json!(false)));
+}
+
+#[tokio::test]
+async fn unpair_and_a_new_pairing_make_an_on_stale() {
+    let pi = Pi::new();
+    let (_, seen) = pi.send(call("GET", "/api/carlink")).await;
+    let (_, paired) = pi.send(call("POST", "/api/carlink/pair").json(pair_body(&sm()))).await;
+    assert_stale(&pi.send(on_view(&seen, json!({"master_on": true}))).await, "first pairing");
+    let mut again = pair_body(&sm2());
+    again["replace_fingerprint"] = json!(sm().public().fingerprint());
+    again["replace_confirm"] = json!(true);
+    let (s, new) = pi.send(call("POST", "/api/carlink/pair").json(again)).await;
+    assert_eq!(s, StatusCode::OK, "{new}");
+    assert_stale(&pi.send(on_view(&paired, json!({"master_on": true}))).await, "pairing again");
+    let (_, none) = pi.send(call("DELETE", "/api/carlink/pair").json(json!({"confirm": true}))).await;
+    assert_stale(&pi.send(on_view(&new, json!({"relock_s": 90}))).await, "unpair");
+    assert_eq!(pi.send(on_view(&none, json!({"relock_s": 90}))).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_restart_makes_every_old_page_stale_and_never_repeats_a_revision() {
+    let mut pi = paired_pi();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut old = Vec::new();
+    for _ in 0..20 {
+        let (_, v) = pi.send(call("GET", "/api/carlink")).await;
+        for (i, o) in old.iter().enumerate() {
+            assert_stale(&pi.send(on_view(o, json!({"master_on": true}))).await, &format!("page {i}"));
+        }
+        assert!(seen.insert(v["settings_rev"].to_string()), "a revision came twice");
+        old.push(v);
+        // The same counter value after every restart: only the start differs.
+        pi.svc = Service::for_tests(&pi._dir.path().join("ctl"), pi.env.clone());
+    }
+}
+
+/// The answer's revision is the change's own: a newer "off" from another
+/// page, made before the answer is written, is not hidden in it.
+#[test]
+fn an_answer_never_carries_the_revision_of_a_newer_off() {
+    let pi = paired_pi();
+    let n = |rev: &Option<String>| rev.as_ref().unwrap().rsplit_once('-').unwrap().1.parse::<u64>().unwrap();
+    let off = || serde_json::from_value(json!({"master_on": false})).unwrap();
+    std::thread::scope(|t| {
+        for _ in 0..4 {
+            t.spawn(|| {
+                let mut last = 0;
+                for _ in 0..100 {
+                    let now = n(&pi.svc.set_settings(off()).unwrap().settings_rev);
+                    assert!(now > last);
+                    last = now;
+                }
+            });
+        }
+        let revs: Vec<_> = (0..2)
+            .map(|_| t.spawn(|| (0..100).map(|_| n(&pi.svc.set_settings(off()).unwrap().settings_rev)).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        let distinct: std::collections::BTreeSet<_> = revs.iter().collect();
+        assert_eq!(distinct.len(), revs.len(), "two changes answered with the same revision");
+    });
 }

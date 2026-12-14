@@ -22,6 +22,10 @@ impl UiError {
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
         UiError { status: 409, code: "conflict", message: message.into() }
     }
+    /// A change made on settings that are not the current ones.
+    pub(crate) fn stale(message: impl Into<String>) -> Self {
+        UiError { status: 409, code: "stale", message: message.into() }
+    }
     pub(crate) fn not_paired() -> Self {
         UiError { status: 409, code: "not_paired", message: "Pair with Sentry Mate first".into() }
     }
@@ -66,6 +70,9 @@ pub(crate) struct View {
     pub busy: Option<BusyView>,
     /// I.6 relock watches running now (master off and unpair drop them).
     pub relock_watches: u32,
+    /// The revision of `control_on`, `groups`, `limits` and `relock_s`, sent
+    /// back with a change of them. None while the service is stopped.
+    pub settings_rev: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -289,6 +296,10 @@ pub(crate) struct SettingsUpdate {
     pub opening_per_h: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub relock_s: Option<u32>,
+    /// The `settings_rev` of the view the change was made on. Not needed to
+    /// turn the master switch or a group off.
+    #[serde(default)]
+    pub settings_rev: Option<String>,
 }
 
 /// A car-code enrolment, shown once.

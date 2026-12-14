@@ -419,6 +419,10 @@ pub(crate) struct Core {
     sched_applying: Option<encoding::Ulid>,
     /// The warm-up, for `cancel`, master off and unpair (an SM test run ends).
     warm: Option<Arc<dyn super::warmup::WarmupCtl>>,
+    /// The settings revision: a random start drawn at every open, and how
+    /// often the switches and limits moved since ([`Core::settings_rev`]).
+    rev_start: String,
+    rev_n: u64,
 }
 
 /// The schedule-store queue's depth (E.2).
@@ -464,6 +468,8 @@ impl Core {
         pre_write: Option<sentryusb_carlink::state::PreWrite>,
     ) -> Result<(Core, Vec<Out>), CoreError> {
         let now = env.now_ms();
+        let mut start = [0u8; 16];
+        getrandom::fill(&mut start).map_err(|_| CoreError::other("random source failed"))?;
         let store = Store::open(StateDir::new(root, pre_write)?, now)?;
         let mut log = CmdLog::open(&root.join(LOG_DIR))?;
         store.repair_log(&mut log)?;
@@ -492,6 +498,8 @@ impl Core {
             sched_queue: std::collections::VecDeque::new(),
             sched_applying: None,
             warm: None,
+            rev_start: hex_lower(&start),
+            rev_n: 0,
         };
         let mut out = Vec::new();
         if core.store.pairing().is_some() {
@@ -1424,6 +1432,7 @@ impl Core {
             sentry_hold: super::sidefx::hold_state(&self.root).map(|since_ms| SentryHoldView { since_ms }),
             busy: self.running.as_ref().map(|r| BusyView { id: r.id.as_str().to_string(), verb: r.verb.clone() }),
             relock_watches: self.watches.len() as u32,
+            settings_rev: Some(self.settings_rev()),
         }
     }
 
@@ -1481,6 +1490,7 @@ impl Core {
     /// pairing is unpair then pair (I.1, answer Q42): the whole unpair wipe
     /// first, car-code slots included.
     pub(crate) fn pair_commit(&mut self, plan: PairPlan, env: &dyn Env) -> Result<(Vec<Out>, LinkConfig), UiError> {
+        self.settings_moved();
         let mut pre = Vec::new();
         if self.pairing().is_some() {
             pre = self.unpair_wipe(env)?;
@@ -1541,6 +1551,7 @@ impl Core {
     /// entries are not published (the pairing is gone first).
     fn unpair_wipe(&mut self, env: &dyn Env) -> Result<Vec<Out>, CoreError> {
         let Some(sm_kid) = self.pairing().map(|p| p.sm_kid()) else { return Ok(Vec::new()) };
+        self.settings_moved();
         // G.5: whatever runs stops before its next BLE send, whatever fails below.
         self.stop_flags(&StopScope::All);
         for w in &self.watches {
@@ -1679,7 +1690,42 @@ impl Core {
         Ok((out, self.link_config()))
     }
 
-    /// I.7 switches. Master on → off logs `kill {master_off}` (G.5; nothing
+    /// The revision of the I.7 settings the page shows (master switch, groups,
+    /// limits, relock seconds). A change that could loosen something names the
+    /// revision its page last saw, and is refused once that is not the current
+    /// one: so an "on" that comes late never undoes a newer "off".
+    ///
+    /// It is only in memory and never repeats: 128 random bits drawn at every
+    /// open of the state (start, reset, reopen after a failure, so also after a
+    /// downgrade and back), then a counter that only goes up.
+    pub(crate) fn settings_rev(&self) -> String {
+        format!("{}-{}", self.rev_start, self.rev_n)
+    }
+
+    /// Called before the first write of every change, so that one that fails
+    /// half way has moved the revision too.
+    fn settings_moved(&mut self) {
+        self.rev_n += 1;
+    }
+
+    /// Refuses a page's change made on settings that are not the current ones.
+    /// A request that only turns the master switch or groups off always passes.
+    pub(crate) fn check_settings_rev(&self, req: &SettingsUpdate) -> Result<(), UiError> {
+        let only_off = req.master_on != Some(true)
+            && req.groups.iter().flatten().all(|(_, on)| !on)
+            && req.limits.is_none()
+            && req.relock_s.is_none();
+        match &req.settings_rev {
+            _ if only_off => Ok(()),
+            Some(rev) if *rev == self.settings_rev() => Ok(()),
+            Some(_) => Err(UiError::stale("The settings changed in the meantime. Check what this page shows now, then try again")),
+            None => Err(UiError::stale("This page is from an older version. Reload it, then try again")),
+        }
+    }
+
+    /// I.7 switches. Every accepted request moves the revision, an "off" that
+    /// changes nothing too: an "on" sent before it is then stale.
+    /// Master on → off logs `kill {master_off}` (G.5; nothing
     /// runs in this build, so no id is ended).
     pub(crate) fn set_settings(&mut self, req: &SettingsUpdate, env: &dyn Env) -> Result<Vec<Out>, UiError> {
         let mut s: Settings = self.store.settings().clone();
@@ -1716,6 +1762,7 @@ impl Core {
         if s.master_on && self.pairing().is_none() {
             return Err(UiError::not_paired());
         }
+        self.settings_moved();
         self.store.set_settings(s).map_err(CoreError::from)?;
         let mut out = Vec::new();
         if was_on && !self.store.settings().master_on {

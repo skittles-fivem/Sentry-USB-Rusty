@@ -744,7 +744,7 @@ fn the_service_reports_a_failed_state_and_connects_nothing() {
     let v = svc.view();
     assert_eq!(v.state, "failed");
     assert!(svc.link_config().is_none());
-    assert_eq!(svc.set_settings(SettingsUpdate::default()).unwrap_err().code, "not_running");
+    assert_eq!(svc.set_settings_now(SettingsUpdate::default()).unwrap_err().code, "not_running");
 }
 
 #[test]
@@ -1295,7 +1295,7 @@ async fn a_shared_sched_follows_the_first_status_and_a_pi_change_is_logged_then_
     let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
     svc.pair(pair_req(&sm_key())).unwrap();
     let u = SettingsUpdate { master_on: Some(true), groups: Some([("schedules".to_string(), true)].into()), ..Default::default() };
-    svc.set_settings(u).unwrap();
+    svc.set_settings_now(u).unwrap();
     let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
@@ -1374,7 +1374,7 @@ async fn a_change_of_pi_invalid_alone_publishes_with_the_same_ver() {
     let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
     svc.pair(pair_req(&sm_key())).unwrap();
     let u = SettingsUpdate { master_on: Some(true), groups: Some([("schedules".to_string(), true)].into()), ..Default::default() };
-    svc.set_settings(u).unwrap();
+    svc.set_settings_now(u).unwrap();
     svc.sched_tick();
     let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1430,7 +1430,7 @@ async fn an_sm_edit_publishes_the_new_sched_before_its_final() {
     let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
     svc.pair(pair_req(&sm_key())).unwrap();
     let u = SettingsUpdate { master_on: Some(true), groups: Some([("schedules".to_string(), true)].into()), ..Default::default() };
-    svc.set_settings(u).unwrap();
+    svc.set_settings_now(u).unwrap();
     svc.sched_tick();
     let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1521,7 +1521,7 @@ async fn a_car_item_edit_publishes_the_new_sched_before_its_final() {
     let svc = Service::for_tests_with(&dir.path().join("ctl"), env.clone(), Arc::new(car.clone()), None);
     svc.pair(pair_req(&sm_key())).unwrap();
     let groups = sentryusb_carlink::registry::Group::SWITCHABLE.iter().map(|g| (g.as_str().to_string(), true)).collect();
-    svc.set_settings(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
+    svc.set_settings_now(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
     svc.sched_tick();
     let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2103,7 +2103,7 @@ fn log_sync_waits_while_a_log_message_is_still_queued() {
     let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
     svc.pair(pair_req(&sm_key())).unwrap();
     for i in 0..60u64 {
-        svc.set_settings(SettingsUpdate { master_on: Some(i % 2 == 0), ..Default::default() }).unwrap();
+        svc.set_settings_now(SettingsUpdate { master_on: Some(i % 2 == 0), ..Default::default() }).unwrap();
     }
     svc.outbox().clear();
     let epoch = svc.with_core(|c, _| c.begin_connection().map(|p| p.epoch)).unwrap();
@@ -2257,4 +2257,64 @@ async fn a_silent_broker_is_closed_after_the_silence_limit() {
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(host.events.lock().unwrap().iter().any(|e| matches!(e, LinkEvent::Down { error: Some(m), .. } if m.contains("stopped answering"))));
     task.abort();
+}
+
+// ------------------------------------------------------------------ the settings revision
+
+/// Every way these settings change moves the revision, a write that fails too:
+/// the change may be on the disk by then.
+#[test]
+fn a_change_that_fails_half_way_moves_the_revision_and_a_refused_one_does_not() {
+    let mut h = hooked();
+    let first = h.pi.core.settings_rev();
+    let mut seen = vec![first.clone()];
+    let mut moved = |core: &Core, what: &str| {
+        let rev = core.settings_rev();
+        assert!(!seen.contains(&rev), "{what}");
+        seen.push(rev);
+    };
+    let on = SettingsUpdate { master_on: Some(true), ..Default::default() };
+    assert_eq!(h.pi.core.set_settings(&on, &*h.pi.env).unwrap_err().code, "not_paired");
+    assert_eq!(h.pi.core.settings_rev(), first, "nothing was changed");
+    h.pi.core.pair(&pair_req(&sm_key()), &*h.pi.env).unwrap();
+    moved(&h.pi.core, "pairing");
+    h.pi.core.set_settings(&on, &*h.pi.env).unwrap();
+    moved(&h.pi.core, "master on");
+    h.arm.store(1, Ordering::SeqCst);
+    let off = SettingsUpdate { master_on: Some(false), ..Default::default() };
+    assert_eq!(h.pi.core.set_settings(&off, &*h.pi.env).unwrap_err().status, 500);
+    moved(&h.pi.core, "an off that was not saved");
+    assert!(h.pi.core.unpair(&*h.pi.env).is_err());
+    moved(&h.pi.core, "an unpair that failed");
+    h.arm.store(0, Ordering::SeqCst);
+    h.pi.core.unpair(&*h.pi.env).unwrap();
+    moved(&h.pi.core, "unpair");
+    h.arm.store(1, Ordering::SeqCst);
+    assert!(h.pi.core.pair(&pair_req(&sm_key()), &*h.pi.env).is_err());
+    moved(&h.pi.core, "a pairing that failed");
+}
+
+/// A state that stopped and opened again, by itself or by the reset, counts
+/// from a new start: a page from before it is stale.
+#[test]
+fn a_reopened_or_reset_state_has_a_new_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Arc::new(FakeEnv::new(T0));
+    let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
+    let first = svc.view().settings_rev;
+    assert!(first.is_some());
+    let on = |rev: &Option<String>| SettingsUpdate { relock_s: Some(90), settings_rev: rev.clone(), ..Default::default() };
+    let stop = || svc.with_core(|_, _| Err::<(), _>(super::core::CoreError { fatal: true, msg: "stopped".into() })).unwrap_err();
+    stop();
+    assert_eq!(svc.view().settings_rev, None);
+    env.advance(super::REOPEN_MS + 1);
+    svc.retry_open();
+    let second = svc.view().settings_rev;
+    assert!(second.is_some() && second != first);
+    assert_eq!(svc.set_settings(on(&first)).unwrap_err().code, "stale");
+    stop();
+    let third = svc.reset().unwrap().settings_rev;
+    assert!(third.is_some() && third != second && third != first);
+    assert_eq!(svc.set_settings(on(&second)).unwrap_err().code, "stale");
+    svc.set_settings(on(&third)).unwrap();
 }
