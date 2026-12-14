@@ -30,6 +30,7 @@ use sentryusb_carlink::payload::{
 };
 use sentryusb_carlink::registry::{self, Group, Row};
 use sentryusb_carlink::state::{Pairing, PendingCmd, Settings, StateDir, StateError, Store};
+use sentryusb_tesla_ble::carlink::readings::Readings;
 
 use super::env::Env;
 use super::exec::{CarResult, Job};
@@ -401,8 +402,12 @@ pub(crate) struct Core {
     /// flags set under the core's lock like `running`'s, and what they did so
     /// far for a `dropped` entry).
     watches: Vec<WatchSlot>,
-    /// The newest readings any lease made (status, P3.6).
+    /// The newest readings (status, P3.6) of this pairing's car. Unpair and a
+    /// VIN change put a new one here, so a lease still reading the old car
+    /// fills only the old one.
     cache: Arc<Mutex<CarCache>>,
+    /// Logged once: a status went out without `vehicle.state`.
+    state_left_out: bool,
     /// The schedule store's part of the status (`sched_ver`, `warmup`, the
     /// zone), a leaf lock shared with the store (piece 4).
     sched_info: Arc<Mutex<super::sched::SchedInfo>>,
@@ -428,6 +433,18 @@ pub(crate) struct WatchSlot {
 
 fn lock_cache(m: &Mutex<CarCache>) -> std::sync::MutexGuard<'_, CarCache> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Seal `s`. Over the D.1 cap with `vehicle.state`: seal it again without (true),
+/// so a status always goes out; no other field is ever cut for it.
+pub(crate) fn seal_status(key: &PiKey, s: &mut Status) -> Result<(Vec<u8>, bool), CoreError> {
+    match envelope::seal(key, Topic::Status, &s.to_bytes()?) {
+        Err(envelope::EnvelopeError::TooLarge(_)) if !s.vehicle.state.is_empty() => {
+            s.vehicle.state.clear();
+            Ok((envelope::seal(key, Topic::Status, &s.to_bytes()?)?, true))
+        }
+        r => Ok((r?, false)),
+    }
 }
 
 impl Core {
@@ -468,7 +485,8 @@ impl Core {
             facts: CarFacts::from_vin(env.vin().as_deref()),
             running: None,
             watches: Vec::new(),
-            cache: Arc::new(Mutex::new(CarCache::default())),
+            cache: Arc::default(),
+            state_left_out: false,
             sched_info: Arc::new(Mutex::new(super::sched::SchedInfo::default())),
             sched_queue: std::collections::VecDeque::new(),
             sched_applying: None,
@@ -1060,6 +1078,20 @@ impl Core {
         Arc::clone(&self.cache)
     }
 
+    /// The telemetry daemon's readings into the status cache, when they are of
+    /// the paired car and the BLE key is too (`vin`: that key's VIN). Another
+    /// car's VIN empties the cache; no VIN at all keeps it, and the status
+    /// carries no `state` meanwhile.
+    pub(crate) fn take_readings(&mut self, r: Option<&Readings>, vin: Option<&str>, mono: u64) {
+        let Some(paired) = self.pairing().map(|p| p.vin_h.as_str()) else { return };
+        let Some(ble) = vin.and_then(|v| keys::vin_h(v).ok()) else { return };
+        if ble != paired {
+            self.cache = Arc::default();
+        } else if let Some(r) = r.filter(|r| r.vin_h == paired) {
+            lock_cache(&self.cache).merge(r, mono);
+        }
+    }
+
     pub(crate) fn relock_s(&self) -> u32 {
         self.store.settings().relock_s
     }
@@ -1222,6 +1254,12 @@ impl Core {
         // P4.6: sharing needs the `schedules` group and a zone the Pi can name;
         // without a zone the group counts as off (`allow` omits it).
         let sharing = self.sharing_on() && !info.tz_unknown;
+        let vin = env.vin();
+        let vin_ok = vin.as_deref().and_then(|v| keys::vin_h(v).ok()).as_deref() == Some(p.vin_h.as_str());
+        let mut vehicle = cache.vehicle(car.vehicle, mono);
+        if vin_ok {
+            vehicle.state = cache.state(&CarFacts::from_vin(vin.as_deref()), mono);
+        }
         Some(Status {
             car: p.car.clone(),
             vin_h: p.vin_h.clone(),
@@ -1233,7 +1271,7 @@ impl Core {
             pi_ms: now,
             clock_synced: env.clock_synced(),
             // I.1, answer Q43: off while the BLE key's VIN is not the paired car's.
-            control_on: settings.master_on && !self.vin_mismatch(env),
+            control_on: settings.master_on && vin_ok,
             // SPEC-Q48: only the switched-on groups, in I.7 order.
             allow: Group::SWITCHABLE
                 .iter()
@@ -1245,7 +1283,7 @@ impl Core {
             // SPEC-Q49: from the last lease's hello and the newest readings.
             session_vcsec,
             session_infotainment,
-            vehicle: cache.vehicle(car.vehicle, mono),
+            vehicle,
             busy: self.running.as_ref().map(|r| sentryusb_carlink::payload::Busy { id: r.id, verb: r.verb.clone() }),
             last_seq: self.store.last_seq(&sm_kid),
             access_used_hour: self.store.caps().used(Bucket::Opening, now) as u64,
@@ -1264,7 +1302,7 @@ impl Core {
         })
     }
 
-    /// What a status would say, without `n`, `pi_ms` and `gear_age_ms`
+    /// What a status would say, without `n`, `pi_ms` and the readings' ages
     /// (change detection).
     pub(crate) fn status_fingerprint(&self, env: &dyn Env) -> Option<Vec<u8>> {
         let mut s = self.status_payload(env, env.now_ms(), 1)?;
@@ -1280,6 +1318,9 @@ impl Core {
         if let Some(b) = s.vehicle.bcs.as_mut() {
             b.age_ms = 0;
         }
+        for i in s.vehicle.state.iter_mut() {
+            i.age_ms = 0;
+        }
         s.to_bytes().ok()
     }
 
@@ -1290,9 +1331,12 @@ impl Core {
         let fp = self.status_fingerprint(env);
         let Some(c) = self.conn.as_ref().filter(|c| c.up) else { return Ok(None) };
         let (epoch, n) = (c.epoch, c.n + 1);
-        let Some(s) = self.status_payload(env, now, n) else { return Ok(None) };
+        let Some(mut s) = self.status_payload(env, now, n) else { return Ok(None) };
         let Some(key) = self.key.as_ref() else { return Ok(None) };
-        let bytes = envelope::seal(key, Topic::Status, &s.to_bytes()?)?;
+        let (bytes, cut) = seal_status(key, &mut s)?;
+        if cut && !std::mem::replace(&mut self.state_left_out, true) {
+            tracing::warn!("Sentry Mate control: a status was too large with the car's state; it goes out without it");
+        }
         if let Some(c) = self.conn.as_mut() {
             c.n = n;
             c.last_fp = fp;
@@ -1509,6 +1553,7 @@ impl Core {
         if let Some(w) = self.warm.as_ref() {
             w.end_sm_tests(None);
         }
+        self.cache = Arc::default();
         // Nothing may be published for the old pairing, whatever fails below.
         self.link = None;
         self.conn = None;

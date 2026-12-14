@@ -5,6 +5,7 @@
 use std::sync::Mutex;
 
 use sentryusb_carlink::payload::{BleState, BleWhy, Gear, Vehicle};
+use sentryusb_tesla_ble::carlink::readings::{READINGS_PATH, Readings};
 
 /// The status inputs the Pi already knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,9 @@ pub(crate) trait Env: Send + Sync + 'static {
     /// The VIN the Pi's BLE key is paired with (SPEC-Q43), canonical.
     fn vin(&self) -> Option<String>;
     fn car(&self, now_ms: u64) -> CarView;
+    /// The telemetry daemon's newest readings (a small file in RAM), when
+    /// there is a sound one. The caller checks the car and the times.
+    fn readings(&self) -> Option<Readings>;
     /// ≤ 32 characters.
     fn version(&self) -> String;
     /// A car verb ended `done`: the Pi's other pages read the car again
@@ -141,14 +145,18 @@ impl Env for RealEnv {
 
     fn car(&self, now_ms: u64) -> CarView {
         let mut vehicle = Vehicle::default();
-        // SPEC-Q49: only gear (from the telemetry gate file); asleep,
-        // user_present and bcs are not read by this build.
+        // SPEC-Q49: only gear (from the telemetry gate file); the rest comes
+        // from the status cache (`CarCache`).
         if let Some((g, age_s)) = crate::ble::gate_gear((now_ms / 1000) as i64) {
             vehicle.gear = Gear::parse(&g);
             vehicle.gear_age_ms = vehicle.gear.map(|_| (age_s as u64).saturating_mul(1000));
         }
         let (ble, ble_why) = self.ble_state(now_ms);
         CarView { ble, ble_why, rssi: None, vehicle }
+    }
+
+    fn readings(&self) -> Option<Readings> {
+        Readings::load(std::path::Path::new(READINGS_PATH))
     }
 
     fn version(&self) -> String {
@@ -181,6 +189,8 @@ pub(crate) struct FakeEnv {
     /// When set, the gate file's gear was read at this wall time (its age
     /// grows with the clock, as the real file's does).
     pub gear_read_wall: Mutex<Option<u64>>,
+    /// The daemon's readings file (None: the daemon is not running).
+    pub readings: Mutex<Option<std::path::PathBuf>>,
 }
 
 #[cfg(test)]
@@ -203,6 +213,7 @@ impl FakeEnv {
             car: Mutex::new(CarView::default()),
             tokio_base: Mutex::new(None),
             gear_read_wall: Mutex::new(None),
+            readings: Mutex::new(None),
         }
     }
 
@@ -243,6 +254,9 @@ impl Env for FakeEnv {
             c.vehicle.gear_age_ms = Some(now_ms.saturating_sub(at));
         }
         c
+    }
+    fn readings(&self) -> Option<Readings> {
+        Readings::load(self.readings.lock().unwrap().as_deref()?)
     }
     fn version(&self) -> String {
         "test-1.0".into()
