@@ -6,8 +6,8 @@ import { timeWarning, type TimeSync } from "../../../../lib/timeSync.ts"
 import { TimeServerRow } from "./TimeServerRow.tsx"
 
 const base: TimeSync = {
-  synced: true, service: "systemd-timesyncd", setting: "", setting_used: true, server: "192.0.2.1", source: "router",
-  source_file: null, file_server: null, last_sync_ms: null, reachable: true, problem: null, show_warning: false,
+  synced: true, service: "systemd-timesyncd", setting: "", setting_used: true, service_file: null, server: "192.0.2.1", source: "router",
+  source_file: null, file_server: null, server_synced: true, last_sync_ms: null, reachable: true, problem: null, show_warning: false,
 }
 
 async function draw(answer: (method: string, body: unknown) => Response, run: (dom: {
@@ -68,11 +68,12 @@ test("the warning shows only when the Pi says so", () => {
   const warn = { ...base, synced: false, reachable: false, show_warning: true }
   assert.equal(timeWarning({ ...warn, problem: "no_answer" }), "Time server not reachable (UDP port 123 may be blocked by your router)")
   assert.match(timeWarning({ ...warn, problem: "name_lookup" })!, /name not found/)
+  assert.match(timeWarning({ ...warn, problem: "not_set" })!, /its own clock is not set/)
 })
 
 test("a synced clock names its server, and a new one is saved with the result of asking it", async () => {
   await draw((method) => Response.json(method === "PUT"
-    ? { ...base, setting: "192.0.2.7", server: "192.0.2.7", source: "setting", file_server: "192.0.2.5", test: "no_answer" }
+    ? { ...base, setting: "192.0.2.7", server: "192.0.2.7", source: "setting", file_server: "192.0.2.5", server_synced: false, reachable: false, test: "no_answer" }
     : base), async (dom) => {
     assert.match(dom.text(), /Clock synced · 192\.0\.2\.1, from your router/)
     assert.doesNotMatch(dom.text(), /not reachable/)
@@ -81,6 +82,7 @@ test("a synced clock names its server, and a new one is saved with the result of
     await dom.click(dom.save()!)
     assert.deepEqual(dom.sent, [{ server: "192.0.2.7" }])
     assert.match(dom.text(), /Saved, but this time server does not answer/)
+    assert.match(dom.text(), /Clock synced · trying 192\.0\.2\.7/, "the new server has not synced it")
     assert.match(dom.text(), /192\.0\.2\.5, set in a file on the Pi, stays in use too/)
     assert.equal(dom.save(), undefined)
   })
@@ -105,5 +107,15 @@ test("another time service: the setting is off and says so", async () => {
   await draw(() => Response.json({ ...base, service: "ntpsec", setting_used: false, server: null, source: null }), async (dom) => {
     assert.equal(dom.input.disabled, true)
     assert.match(dom.text(), /keeps its clock with ntpsec/)
+  })
+})
+
+test("another time service without an answer: the advice is one that can be followed", async () => {
+  const other = { ...base, synced: false, server_synced: false, service: "ntpsec", setting_used: false, service_file: "/etc/ntpsec/ntp.conf",
+    server: null, source: null, reachable: false, problem: "no_answer", show_warning: true }
+  await draw(() => Response.json(other), async (dom) => {
+    assert.match(dom.text(), /Time server not reachable/)
+    assert.match(dom.text(), /Allow outbound UDP port 123 in your router, or set a time server that answers in \/etc\/ntpsec\/ntp\.conf on the Pi\./)
+    assert.doesNotMatch(dom.text(), /try your router's address/)
   })
 })

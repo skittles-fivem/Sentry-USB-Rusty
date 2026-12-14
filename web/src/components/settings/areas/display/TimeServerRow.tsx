@@ -2,9 +2,9 @@ import { useState } from "react"
 import { Callout, RowButton, RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { RowInput } from "@/components/settings/rows/RowControls"
 import { agoText } from "@/lib/schedules"
-import { saveTimeServer, timeWarning, useTimeSync, type TimeAnswer, type TimeSync } from "@/lib/timeSync"
+import { otherServiceAdvice, saveTimeServer, timeWarning, useTimeSync, type TimeAnswer, type TimeSync } from "@/lib/timeSync"
 
-/** "Synced 5 min ago with 192.0.2.1, from your router". */
+/** "Clock synced 5 min ago · 192.0.2.1, from your router"; a server that has not synced it is only "trying". */
 function clockLine(sync: TimeSync): string {
   const ago = sync.synced && sync.last_sync_ms ? ` ${agoText(sync.last_sync_ms, Date.now())}` : ""
   const state = sync.synced ? `Clock synced${ago}` : "Clock not synced yet"
@@ -12,13 +12,21 @@ function clockLine(sync: TimeSync): string {
   if (!sync.server) return state
   const from = sync.source === "router" ? ", from your router"
     : sync.source === "file" ? `, set in ${sync.source_file?.split("/").pop() ?? "a file on the Pi"}` : ""
-  return `${state} · ${sync.server}${from}`
+  const trying = sync.synced && !sync.server_synced ? "trying " : ""
+  return `${state} · ${trying}${sync.server}${from}`
 }
 
 const SAVED: Record<TimeAnswer, string> = {
   answered: "Saved. This time server answers.",
+  not_set: "Saved, but this time server has no time itself: its own clock is not set.",
   no_answer: "Saved, but this time server does not answer (UDP port 123 may be blocked by your router).",
   name_lookup: "Saved, but this name was not found.",
+}
+
+function advice(sync: TimeSync | null): string {
+  return otherServiceAdvice(sync) ?? (sync?.problem === "not_set"
+    ? "Set the time on that device, or enter another time server."
+    : "Many routers are a time server themselves: try your router's address.")
 }
 
 /** The Pi's time server: empty is automatic. Saved on its own, not with the bar, as it applies at once. */
@@ -56,8 +64,7 @@ export function TimeServerRow() {
       {ownFile && <p className="t-xs">{ownFile}, set in a file on the Pi, stays in use too.</p>}
       {warning && (
         <Callout tone="amber" title={warning}>
-          Car control refuses every command until the clock is synced. Many routers are a time server themselves: try your
-          router's address.
+          Car control refuses every command until the clock is synced. {advice(sync)}
         </Callout>
       )}
     </div>

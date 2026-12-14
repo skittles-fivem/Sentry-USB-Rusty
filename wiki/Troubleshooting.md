@@ -106,10 +106,14 @@ The Bluetooth keep-awake holds your Tesla awake by talking to the car over BLE. 
 The Pi sets its clock from a time server after every start. Car control refuses every command until that worked.
 
 1. Some routers and firewalls block the port time servers use (UDP 123, outbound). Allow it, or use a time server inside your network: many routers are one themselves.
-2. Open **Settings → Display & Units → Time server**, enter the address (for example your router's) and press **Save**. The page says whether it answers.
+2. Open **Settings → Display & Units → Time server**, enter the address (for example your router's) and press **Save**. The page says whether it answers. The usual internet time servers stay in use after it, for when the Pi is on another network.
 3. Leave it empty for automatic: the Pi then uses the time server your router offers, and the usual internet ones.
 
+If the page says the time server's own clock is not set, set the time on that device or enter another one.
+
 A time server you set yourself in a file under `/etc/systemd/timesyncd.conf.d/` stays in use.
+
+If the Pi keeps its clock with another service (`ntpsec`, `ntp` or `chrony`), the setting is off: set the time server in the file the page names, or allow UDP 123 in the router.
 
 ## "Footage drive not found" or storage needs repair
 

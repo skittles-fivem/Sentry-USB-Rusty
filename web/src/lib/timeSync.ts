@@ -1,8 +1,8 @@
 // The Pi's clock sync and the Time server setting (/api/system/time-sync).
 import { useCallback, useEffect, useState } from "react"
 
-/** Whether a time server answered: `no_answer` is silence, `name_lookup` a name without an address. */
-export type TimeAnswer = "answered" | "no_answer" | "name_lookup"
+/** Whether a time server answered: `not_set` answers without having the time itself, `no_answer` is silence, `name_lookup` a name without an address. */
+export type TimeAnswer = "answered" | "not_set" | "no_answer" | "name_lookup"
 
 export interface TimeSync {
   synced: boolean
@@ -11,10 +11,14 @@ export interface TimeSync {
   setting: string
   /** False when another time service than systemd-timesyncd runs, which has its own settings. */
   setting_used: boolean
+  /** The file that other service takes its servers from. */
+  service_file: string | null
   server: string | null
   source: "setting" | "file" | "router" | "default" | null
   source_file: string | null
   file_server: string | null
+  /** False with a synced clock: `server` is only being tried, it has not synced it lately. */
+  server_synced: boolean
   last_sync_ms: number | null
   reachable: boolean | null
   problem: TimeAnswer | null
@@ -68,7 +72,16 @@ export function useTimeSync(): { sync: TimeSync | null; setSync: (next: TimeSync
 /** Why the clock cannot be set, when that is what the Pi found. */
 export function timeWarning(sync: TimeSync | null): string | null {
   if (!sync?.show_warning) return null
-  return sync.problem === "name_lookup"
-    ? "Time server name not found (check the name, or the DNS server of your network)"
-    : "Time server not reachable (UDP port 123 may be blocked by your router)"
+  if (sync.problem === "name_lookup") return "Time server name not found (check the name, or the DNS server of your network)"
+  if (sync.problem === "not_set") return "Time server has no time itself (it answers, but its own clock is not set)"
+  return "Time server not reachable (UDP port 123 may be blocked by your router)"
+}
+
+/** What to do about the warning when another time service runs, where the Time server setting is off. */
+export function otherServiceAdvice(sync: TimeSync | null): string | null {
+  if (!sync || sync.setting_used !== false) return null
+  const file = sync.service_file ?? "its configuration file"
+  return sync.problem === "no_answer"
+    ? `Allow outbound UDP port 123 in your router, or set a time server that answers in ${file} on the Pi.`
+    : `Set a time server that answers in ${file} on the Pi.`
 }

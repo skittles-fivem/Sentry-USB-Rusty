@@ -35,13 +35,19 @@ const TIMESYNCD: &str = "systemd-timesyncd";
 /// Services that keep the clock synced; `ntp` is another name of `ntpsec`.
 const TIME_SERVICES: [&str; 4] = [TIMESYNCD, "ntpsec", "ntp", "chrony"];
 /// What Debian's timesyncd asks when nothing is set.
-const DEFAULT_SERVERS: [&str; 2] = ["0.debian.pool.ntp.org", "1.debian.pool.ntp.org"];
+const DEFAULT_SERVERS: [&str; 4] =
+    ["0.debian.pool.ntp.org", "1.debian.pool.ntp.org", "2.debian.pool.ntp.org", "3.debian.pool.ntp.org"];
 
 /// How long the Pi is online without a synced clock before the page warns.
 const WARN_AFTER: Duration = Duration::from_secs(180);
 const WATCH_EVERY: Duration = Duration::from_secs(60);
 /// One check of the servers serves every page open meanwhile.
 const CHECK_FOR: Duration = Duration::from_secs(30);
+/// A working timesyncd asks again after 34 minutes at most, so a last sync
+/// older than two of those no longer shows that its server answers.
+const SYNC_FRESH_FOR: Duration = Duration::from_secs(75 * 60);
+/// When timesyncd does not take over the servers set, how soon to try again.
+const RELOAD_AGAIN_AFTER: Duration = Duration::from_secs(600);
 
 // ── The configuration files ─────────────────────────────────────────────
 
@@ -105,10 +111,10 @@ fn configured(etc: &Path, run: &Path) -> Vec<Configured> {
                 servers.clear();
             }
             let source = match name.as_str() {
-                SETTING_FILE => Source::Setting,
-                // Its second line repeats the system's own list.
+                SETTING_FILE if n == 0 => Source::Setting,
                 ROUTER_FILE if n == 0 => Source::Router,
-                ROUTER_FILE => Source::Default,
+                // Their second line repeats the system's own list.
+                SETTING_FILE | ROUTER_FILE => Source::Default,
                 _ => Source::File,
             };
             for server in line {
@@ -166,7 +172,9 @@ fn clean_server(input: &str) -> Result<String, &'static str> {
 }
 
 /// Writes or removes the setting's drop-in (`server` from [`clean_server`]).
-fn write_setting(etc: &Path, server: &str) -> std::io::Result<()> {
+/// A server set in a file turns the system's own list (`fallback`) off, so it
+/// follows on a second line: the router's address is of no use away from home.
+fn write_setting(etc: &Path, server: &str, fallback: &[String]) -> std::io::Result<()> {
     let path = setting_path(etc);
     if server.is_empty() {
         return match std::fs::remove_file(&path) {
@@ -176,8 +184,14 @@ fn write_setting(etc: &Path, server: &str) -> std::io::Result<()> {
     }
     std::fs::create_dir_all(etc.join("timesyncd.conf.d"))?;
     let new = path.with_extension("conf.new");
+    let mut usual: Vec<String> = fallback.iter().filter_map(|s| clean_server(s).ok()).filter(|s| !s.is_empty()).collect();
+    if usual.is_empty() {
+        usual = DEFAULT_SERVERS.map(str::to_owned).to_vec();
+    }
     let text = format!(
-        "# Managed by Sentry USB: the Time server setting (Settings, Display & Units).\n[Time]\nNTP={server}\n"
+        "# Managed by Sentry USB: the Time server setting (Settings, Display & Units), then the usual ones.\n\
+         [Time]\nNTP={server}\nNTP={}\n",
+        usual.join(" ")
     );
     std::fs::write(&new, text)
         .and_then(|_| std::fs::File::open(&new)?.sync_all())
@@ -206,6 +220,8 @@ fn daemon_servers(text: &str) -> Vec<String> {
 #[serde(rename_all = "snake_case")]
 enum Answer {
     Answered,
+    /// It answers, but its own clock is not set, so nobody can use its time.
+    NotSet,
     /// Asked twice, nothing came back.
     #[serde(rename = "no_answer")]
     Silent,
@@ -222,29 +238,39 @@ fn ntp_request(nonce: u64) -> [u8; 48] {
     packet
 }
 
-fn is_ntp_answer(packet: &[u8], nonce: u64) -> bool {
-    packet.len() >= 48 && packet[0] & 7 == 4 && packet[24..32] == nonce.to_be_bytes()
+/// What `packet` says when it is the answer to the request with `nonce`. The
+/// time services drop an answer that says "not synchronised" (leap 3) or has
+/// no stratum from 1 to 15, so it must not count as a working time server.
+fn read_ntp_answer(packet: &[u8], nonce: u64) -> Option<Answer> {
+    if packet.len() < 48 || packet[0] & 7 != 4 || packet[24..32] != nonce.to_be_bytes() {
+        return None;
+    }
+    let usable = packet[0] >> 6 != 3 && (1..=15).contains(&packet[1]);
+    Some(if usable { Answer::Answered } else { Answer::NotSet })
 }
 
 /// Asks one address twice, a second apart, for at most two and a half seconds.
-async fn ask(addr: SocketAddr) -> bool {
+async fn ask(addr: SocketAddr) -> Answer {
     let local: SocketAddr = if addr.is_ipv4() { ([0u8; 4], 0).into() } else { ([0u16; 8], 0).into() };
-    let Ok(socket) = UdpSocket::bind(local).await else { return false };
+    let Ok(socket) = UdpSocket::bind(local).await else { return Answer::Silent };
     if socket.connect(addr).await.is_err() {
-        return false;
+        return Answer::Silent;
     }
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
     for wait_ms in [1000, 1500] {
         if socket.send(&ntp_request(nonce)).await.is_err() {
-            return false;
+            return Answer::Silent;
         }
         let heard = tokio::time::timeout(Duration::from_millis(wait_ms), async {
             let mut buf = [0u8; 256];
             loop {
                 match socket.recv(&mut buf).await {
-                    Ok(n) if is_ntp_answer(&buf[..n], nonce) => return true,
-                    Ok(_) => {}
-                    Err(_) => return false, // refused: no time server there
+                    Ok(n) => {
+                        if let Some(answer) = read_ntp_answer(&buf[..n], nonce) {
+                            return answer;
+                        }
+                    }
+                    Err(_) => return Answer::Silent, // refused: no time server there
                 }
             }
         })
@@ -253,7 +279,7 @@ async fn ask(addr: SocketAddr) -> bool {
             return heard;
         }
     }
-    false
+    Answer::Silent
 }
 
 async fn ask_server(server: &str, port: u16) -> Answer {
@@ -268,17 +294,17 @@ async fn ask_server(server: &str, port: u16) -> Answer {
     addrs.sort_by_key(|addr| addr.is_ipv6());
     addrs.truncate(2);
     let heard = futures_util::future::join_all(addrs.into_iter().map(ask)).await;
-    if heard.contains(&true) { Answer::Answered } else { Answer::Silent }
+    overall(&heard).unwrap_or(Answer::Silent)
 }
 
 /// One answer is enough. A failed name lookup is only the reason when no
 /// server could even be asked.
 fn overall(answers: &[Answer]) -> Option<Answer> {
-    [Answer::Answered, Answer::Silent, Answer::NameLookup].into_iter().find(|a| answers.contains(a))
+    [Answer::Answered, Answer::NotSet, Answer::Silent, Answer::NameLookup].into_iter().find(|a| answers.contains(a))
 }
 
 async fn ask_servers(servers: &[String]) -> Option<Answer> {
-    let answers = futures_util::future::join_all(servers.iter().take(4).map(|s| ask_server(s, 123))).await;
+    let answers = futures_util::future::join_all(servers.iter().take(6).map(|s| ask_server(s, 123))).await;
     overall(&answers)
 }
 
@@ -318,11 +344,36 @@ static CHECK: tokio::sync::Mutex<Option<Check>> = tokio::sync::Mutex::const_new(
 /// One save at a time.
 static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Notes once a minute whether the clock is synced, so the page can tell a
-/// clock that just needs a moment from one that stays unsynced. While it is
-/// synced this reads one kernel value and sends nothing.
+/// timesyncd reads its files only when it starts. The router's server may be
+/// written while the clock still counts as synced, and a synced service is
+/// not restarted then, so this finds out once the clock is unsynced.
+#[derive(Default)]
+struct Reload {
+    last: Option<(Instant, Vec<String>)>,
+}
+
+impl Reload {
+    /// Must timesyncd, which has `loaded`, start over to use `servers`? Never
+    /// while the clock is synced.
+    fn due(&mut self, now: Instant, synced: bool, servers: &[Configured], loaded: &[String]) -> bool {
+        let missing: Vec<String> = servers.iter().map(|s| s.server.clone()).filter(|s| !loaded.contains(s)).collect();
+        let tried = self.last.as_ref()
+            .is_some_and(|(at, what)| *what == missing && now.saturating_duration_since(*at) < RELOAD_AGAIN_AFTER);
+        if synced || missing.is_empty() || tried {
+            return false;
+        }
+        self.last = Some((now, missing));
+        true
+    }
+}
+
+/// Once a minute: notes whether the clock is synced, so the page can tell a
+/// clock that just needs a moment from one that stays unsynced, and restarts
+/// an unsynced timesyncd that does not know the servers set by now. While the
+/// clock is synced this reads one kernel value and sends nothing.
 pub fn spawn() {
     tokio::spawn(async {
+        let mut reload = Reload::default();
         let mut tick = tokio::time::interval(WATCH_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -330,6 +381,16 @@ pub fn spawn() {
             let synced = kernel_clock_synced();
             let online = !synced && crate::update::internet_reachable().await;
             WATCH.lock().unwrap_or_else(|e| e.into_inner()).note(Instant::now(), synced, online);
+            if !online || active_service().await != Some(TIMESYNCD) {
+                continue;
+            }
+            let Some(timesyncd) = ask_timesyncd().await else { continue };
+            let servers = configured(etc(), Path::new("/run/systemd"));
+            // Asked again: it may have synced meanwhile.
+            if reload.due(Instant::now(), kernel_clock_synced(), &servers, &timesyncd.loaded) {
+                tracing::info!("time server: {TIMESYNCD} has an older list of servers, restarting it");
+                restart_timesyncd().await;
+            }
         }
     });
 }
@@ -350,21 +411,48 @@ struct Timesyncd {
     /// The server in use or being tried.
     server: Option<String>,
     address: Option<String>,
+    /// The `NTP=` servers it read when it started.
+    loaded: Vec<String>,
     fallback: Vec<String>,
 }
 
 fn parse_timesyncd(out: &str) -> Timesyncd {
     let mut t = Timesyncd::default();
     for (key, value) in out.lines().filter_map(|line| line.split_once('=')) {
+        let list = || value.split_whitespace().map(str::to_owned).collect();
         let one = || Some(value.trim().to_owned()).filter(|v| !v.is_empty());
         match key {
             "ServerName" => t.server = one(),
             "ServerAddress" => t.address = one(),
-            "FallbackNTPServers" => t.fallback = value.split_whitespace().map(str::to_owned).collect(),
+            "SystemNTPServers" => t.loaded = list(),
+            "FallbackNTPServers" => t.fallback = list(),
             _ => {}
         }
     }
     t
+}
+
+/// Only for a running timesyncd: asking would start one that is off.
+async fn ask_timesyncd() -> Option<Timesyncd> {
+    let args = ["show-timesync", "-p", "ServerName", "-p", "ServerAddress", "-p", "SystemNTPServers", "-p", "FallbackNTPServers"];
+    let out = sentryusb_shell::run_with_timeout(Duration::from_secs(5), "timedatectl", &args).await.ok()?;
+    Some(parse_timesyncd(&out))
+}
+
+/// The kernel counts the clock as synced for hours after the last sync, and
+/// over a restart of the service. Only timesyncd's own marker, which goes away
+/// when it stops, tells that the service running now has synced it lately.
+fn synced_lately(last_sync_ms: Option<u64>, now_ms: u64) -> bool {
+    last_sync_ms.and_then(|at| now_ms.checked_sub(at)).is_some_and(|age| u128::from(age) < SYNC_FRESH_FOR.as_millis())
+}
+
+/// The file another time service takes its servers from.
+fn service_file(service: &str) -> &'static str {
+    match service {
+        "chrony" => "/etc/chrony/chrony.conf",
+        _ if Path::new("/etc/ntpsec/ntp.conf").exists() => "/etc/ntpsec/ntp.conf",
+        _ => "/etc/ntp.conf",
+    }
 }
 
 /// What was read for one answer.
@@ -375,7 +463,9 @@ struct Read<'a> {
     servers: &'a [Configured],
     timesyncd: Timesyncd,
     last_sync_ms: Option<u64>,
-    /// None while the clock is synced: nobody is asked then.
+    /// [`synced_lately`] for a clock that is synced.
+    server_synced: bool,
+    /// None when nobody was asked.
     check: Option<Check>,
     long_enough: bool,
 }
@@ -389,6 +479,8 @@ struct Status {
     setting: String,
     /// The setting is one of systemd-timesyncd; another service ignores it.
     setting_used: bool,
+    /// Where that other service has its servers.
+    service_file: Option<&'static str>,
     /// The time server in use or being tried.
     server: Option<String>,
     address: Option<String>,
@@ -397,6 +489,9 @@ struct Status {
     source_file: Option<String>,
     /// A server from someone's own file, tried along with the setting.
     file_server: Option<String>,
+    /// The running service synced the clock lately. False with a synced clock:
+    /// that was an earlier run or a while ago, and `server` is only tried.
+    server_synced: bool,
     /// Epoch ms of the last sync, if known.
     last_sync_ms: Option<u64>,
     /// Whether a time server answers; null while it is not known.
@@ -417,22 +512,24 @@ impl Status {
             source = server.as_ref().map(|_| named.map_or(Source::Default, |s| s.source));
             source_file = named.filter(|s| s.source == Source::File).map(|s| s.file.display().to_string());
         }
-        let answer = read.check.filter(|c| c.online && !read.synced).and_then(|c| c.answer);
-        let reachable = if read.synced { Some(true) } else { answer.map(|a| a == Answer::Answered) };
+        let answer = read.check.filter(|c| c.online).and_then(|c| c.answer);
+        let reachable = if read.server_synced { Some(true) } else { answer.map(|a| a == Answer::Answered) };
         Status {
             synced: read.synced,
             service: read.service,
             setting: read.setting,
             setting_used: read.service.is_none() || uses_timesyncd,
+            service_file: read.service.filter(|_| !uses_timesyncd).map(service_file),
             server,
             address: read.timesyncd.address.filter(|_| uses_timesyncd),
             source,
             source_file,
             file_server: read.servers.iter().find(|s| s.source == Source::File).map(|s| s.server.clone()),
+            server_synced: read.server_synced,
             last_sync_ms: read.last_sync_ms,
             reachable,
             problem: answer.filter(|a| *a != Answer::Answered),
-            show_warning: read.long_enough && reachable == Some(false),
+            show_warning: !read.synced && read.long_enough && reachable == Some(false),
         }
     }
 }
@@ -443,14 +540,7 @@ async fn servers_to_ask(service: Option<&str>, servers: &[Configured], fallback:
         Some(TIMESYNCD) if !servers.is_empty() => servers.iter().map(|s| s.server.clone()).collect(),
         Some(TIMESYNCD) if !fallback.is_empty() => fallback.to_vec(),
         Some(TIMESYNCD) => DEFAULT_SERVERS.map(str::to_owned).to_vec(),
-        Some(service) => {
-            let file = match service {
-                "chrony" => "/etc/chrony/chrony.conf",
-                _ if Path::new("/etc/ntpsec/ntp.conf").exists() => "/etc/ntpsec/ntp.conf",
-                _ => "/etc/ntp.conf",
-            };
-            daemon_servers(&tokio::fs::read_to_string(file).await.unwrap_or_default())
-        }
+        Some(service) => daemon_servers(&tokio::fs::read_to_string(service_file(service)).await.unwrap_or_default()),
         None => Vec::new(),
     }
 }
@@ -465,17 +555,17 @@ async fn status() -> Status {
     let servers = configured(etc(), Path::new("/run/systemd"));
     let (mut timesyncd, mut last_sync_ms) = (Timesyncd::default(), None);
     if service == Some(TIMESYNCD) {
-        let args = ["show-timesync", "-p", "ServerName", "-p", "ServerAddress", "-p", "FallbackNTPServers"];
-        if let Ok(out) = sentryusb_shell::run_with_timeout(Duration::from_secs(5), "timedatectl", &args).await {
-            timesyncd = parse_timesyncd(&out);
-        }
+        timesyncd = ask_timesyncd().await.unwrap_or_default();
         last_sync_ms = std::fs::metadata(SYNCED_MARKER)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64);
     }
-    let check = if synced {
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let server_synced = synced && synced_lately(last_sync_ms, now_ms);
+    // Another service keeps the kernel's answer current itself.
+    let check = if server_synced || (synced && service != Some(TIMESYNCD)) {
         None
     } else {
         Some(check_servers(servers_to_ask(service, &servers, &timesyncd.fallback).await).await)
@@ -487,7 +577,8 @@ async fn status() -> Status {
         watch.long_enough(now)
     };
     Status::of(Read {
-        synced, service, setting: read_setting(etc()), servers: &servers, timesyncd, last_sync_ms, check, long_enough,
+        synced, service, setting: read_setting(etc()), servers: &servers, timesyncd, last_sync_ms, server_synced, check,
+        long_enough,
     })
 }
 
@@ -525,15 +616,17 @@ pub async fn set_time_server(State(_s): State<AppState>, Json(body): Json<SaveBo
         Err(why) => return crate::json_error(StatusCode::BAD_REQUEST, why).into_response(),
     };
     let _one = SAVING.lock().await;
-    if let Some(other) = active_service().await.filter(|s| *s != TIMESYNCD) {
+    let service = active_service().await;
+    if let Some(other) = service.filter(|s| *s != TIMESYNCD) {
         let why = format!("This Pi keeps its clock with {other}, which has its own settings.");
         return crate::json_error(StatusCode::CONFLICT, &why).into_response();
     }
     if read_setting(etc()) != server {
         let wanted = server.clone();
+        let fallback = if service.is_some() { ask_timesyncd().await.unwrap_or_default().fallback } else { Vec::new() };
         let written = tokio::task::spawn_blocking(move || {
             let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
-            write_setting(etc(), &wanted)
+            write_setting(etc(), &wanted, &fallback)
         })
         .await;
         if !matches!(written, Ok(Ok(()))) {
@@ -552,13 +645,18 @@ pub async fn set_time_server(State(_s): State<AppState>, Json(body): Json<SaveBo
 }
 
 /// The setting replaces the router's server or lets it back in; then the
-/// service starts over with the new list (a service that is off stays off).
+/// service starts over with the new list.
 async fn apply_setting() {
     if Path::new(DISPATCHER).exists() {
         let _ = sentryusb_shell::run_with_timeout(Duration::from_secs(15), DISPATCHER, &["none", "sentryusb-rebuild"]).await;
     }
+    restart_timesyncd().await;
+}
+
+/// A service that is off stays off.
+async fn restart_timesyncd() {
     let unit = format!("{TIMESYNCD}.service");
-    // Several saves in a row must not run into systemd's start limit.
+    // Several restarts in a row must not run into systemd's start limit.
     let _ = sentryusb_shell::run_with_timeout(Duration::from_secs(5), "systemctl", &["reset-failed", &unit]).await;
     if let Err(e) = sentryusb_shell::run_with_timeout(Duration::from_secs(20), "systemctl", &["try-restart", &unit]).await {
         tracing::warn!("time server: {TIMESYNCD} did not restart: {e}");
@@ -611,18 +709,27 @@ mod tests {
         put(&own, "[Time]\nNTP=192.0.2.1\n");
         put(&run.join("timesyncd.conf.d").join(ROUTER_FILE), "[Time]\nNTP=192.0.2.9 192.0.2.1\nNTP=pool.example\n");
 
-        write_setting(&etc, "time.example.com").unwrap();
+        write_setting(&etc, "time.example.com", &["pool.example".into(), "x\ny".into()]).unwrap();
         assert_eq!(read_setting(&etc), "time.example.com");
         assert_eq!(names(&configured(&etc, &run)), vec![
             ("192.0.2.1", Source::File),
             ("time.example.com", Source::Setting),
-            ("192.0.2.9", Source::Router),
+            // The usual servers follow the setting: it may not exist on
+            // another network.
             ("pool.example", Source::Default),
+            ("192.0.2.9", Source::Router),
         ]);
+        write_setting(&etc, "192.0.2.7", &[]).unwrap();
+        assert_eq!(read_setting(&etc), "192.0.2.7");
+        assert_eq!(
+            std::fs::read_to_string(setting_path(&etc)).unwrap().lines().skip(1).collect::<Vec<_>>(),
+            vec!["[Time]", "NTP=192.0.2.7",
+                "NTP=0.debian.pool.ntp.org 1.debian.pool.ntp.org 2.debian.pool.ntp.org 3.debian.pool.ntp.org"]
+        );
 
         // Automatic again: only our own file goes.
-        write_setting(&etc, "").unwrap();
-        write_setting(&etc, "").unwrap();
+        write_setting(&etc, "", &[]).unwrap();
+        write_setting(&etc, "", &[]).unwrap();
         assert_eq!(read_setting(&etc), "");
         assert_eq!(std::fs::read_to_string(&own).unwrap(), "[Time]\nNTP=192.0.2.1\n");
         assert_eq!(std::fs::read_dir(etc.join("timesyncd.conf.d")).unwrap().count(), 1, "nothing left behind");
@@ -649,10 +756,11 @@ mod tests {
     #[test]
     fn timesyncd_and_other_daemons_are_read() {
         assert_eq!(
-            parse_timesyncd("FallbackNTPServers=a.example b.example\nServerName=a.example\nServerAddress=192.0.2.1\n"),
+            parse_timesyncd("SystemNTPServers=192.0.2.9 c.example\nFallbackNTPServers=a.example b.example\nServerName=a.example\nServerAddress=192.0.2.1\n"),
             Timesyncd {
                 server: Some("a.example".into()),
                 address: Some("192.0.2.1".into()),
+                loaded: vec!["192.0.2.9".into(), "c.example".into()],
                 fallback: vec!["a.example".into(), "b.example".into()],
             }
         );
@@ -670,13 +778,13 @@ mod tests {
     fn view(synced: bool, check: Option<Check>, long_enough: bool) -> Status {
         Status::of(Read {
             synced, service: Some(TIMESYNCD), setting: String::new(), servers: &[], timesyncd: Timesyncd::default(),
-            last_sync_ms: None, check, long_enough,
+            last_sync_ms: None, server_synced: false, check, long_enough,
         })
     }
 
     #[test]
     fn the_warning_needs_online_minutes_unsynced_and_no_answer() {
-        for silent in [Answer::Silent, Answer::NameLookup] {
+        for silent in [Answer::Silent, Answer::NameLookup, Answer::NotSet] {
             let s = view(false, check(true, Some(silent)), true);
             assert!(s.show_warning && s.reachable == Some(false) && s.problem == Some(silent));
         }
@@ -691,9 +799,55 @@ mod tests {
         // Nobody to ask.
         let s = view(false, check(true, None), true);
         assert!(!s.show_warning && s.reachable.is_none());
-        // Synced.
+        // Synced, nobody asked: not known.
         let s = view(true, None, true);
-        assert!(!s.show_warning && s.reachable == Some(true));
+        assert!(!s.show_warning && s.reachable.is_none());
+    }
+
+    /// The kernel's "synced" outlives the last sync by hours, so it says
+    /// nothing about a server just saved, or about a network that blocks now.
+    #[test]
+    fn a_synced_clock_does_not_vouch_for_a_silent_server() {
+        let s = view(true, check(true, Some(Answer::Silent)), true);
+        assert!(s.synced && !s.server_synced && !s.show_warning);
+        assert_eq!((s.reachable, s.problem), (Some(false), Some(Answer::Silent)));
+
+        let hour = 3_600_000;
+        assert!(synced_lately(Some(9 * hour), 10 * hour));
+        assert!(!synced_lately(Some(7 * hour), 10 * hour), "too long ago");
+        assert!(!synced_lately(None, 10 * hour), "not since the service started");
+        assert!(!synced_lately(Some(11 * hour), 10 * hour), "the clock was set back");
+        let s = Status::of(Read {
+            synced: true, service: Some(TIMESYNCD), setting: String::new(), servers: &[], timesyncd: Timesyncd::default(),
+            last_sync_ms: Some(1), server_synced: true, check: None, long_enough: false,
+        });
+        assert_eq!((s.server_synced, s.reachable), (true, Some(true)));
+    }
+
+    /// The router's server arrives while the clock counts as synced from
+    /// another network; hours later the clock is unsynced and no connection
+    /// event comes to restart the service.
+    #[test]
+    fn servers_set_while_synced_are_loaded_once_unsynced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (etc, run) = (dir.path().join("etc"), dir.path().join("run"));
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut reload = Reload::default();
+        assert!(!reload.due(at(0), false, &configured(&etc, &run), &[]), "nothing set");
+
+        put(&run.join("timesyncd.conf.d").join(ROUTER_FILE), "[Time]\nNTP=192.0.2.1\nNTP=pool.example\n");
+        let servers = configured(&etc, &run);
+        assert!(!reload.due(at(60), true, &servers, &[]), "never while synced");
+        assert!(reload.due(at(120), false, &servers, &[]));
+        let loaded = ["192.0.2.1".to_owned(), "pool.example".to_owned()];
+        assert!(!reload.due(at(180), false, &servers, &loaded), "it has them now");
+        // It did not take: not every minute, but again later.
+        assert!(!reload.due(at(240), false, &servers, &[]));
+        assert!(reload.due(at(720), false, &servers, &[]));
+        // Someone's new file does not wait for that.
+        put(&etc.join("timesyncd.conf.d/50-local.conf"), "[Time]\nNTP=192.0.2.5\n");
+        assert!(reload.due(at(780), false, &configured(&etc, &run), &loaded));
     }
 
     #[test]
@@ -723,7 +877,7 @@ mod tests {
             Status::of(Read {
                 synced: true, service, setting: "t.example".into(), servers: &servers,
                 timesyncd: Timesyncd { server: server.map(str::to_owned), ..Timesyncd::default() },
-                last_sync_ms: Some(5), check: None, long_enough: false,
+                last_sync_ms: Some(5), server_synced: true, check: None, long_enough: false,
             })
         };
         let s = with(None, Some(TIMESYNCD));
@@ -736,18 +890,43 @@ mod tests {
         // Another time service: none of timesyncd's files count.
         let s = with(None, Some("chrony"));
         assert!(s.server.is_none() && s.source.is_none() && !s.setting_used);
+        assert_eq!(s.service_file, Some("/etc/chrony/chrony.conf"));
         assert!(with(None, None).setting_used);
+        assert!(with(None, Some(TIMESYNCD)).service_file.is_none());
     }
 
     #[test]
     fn one_answer_is_enough() {
         use Answer::*;
         assert_eq!(overall(&[NameLookup, Answered, Silent]), Some(Answered));
+        assert_eq!(overall(&[Silent, NotSet]), Some(NotSet));
         assert_eq!(overall(&[NameLookup, Silent]), Some(Silent));
         assert_eq!(overall(&[NameLookup]), Some(NameLookup));
         assert_eq!(overall(&[]), None);
         // The words the page knows.
-        assert_eq!(serde_json::json!([Answered, Silent, NameLookup]), serde_json::json!(["answered", "no_answer", "name_lookup"]));
+        assert_eq!(
+            serde_json::json!([Answered, NotSet, Silent, NameLookup]),
+            serde_json::json!(["answered", "not_set", "no_answer", "name_lookup"])
+        );
+    }
+
+    /// systemd-timesyncd drops these, so the clock would never be set.
+    #[test]
+    fn a_server_without_the_time_itself_does_not_count() {
+        let answer = |first: u8, stratum: u8| {
+            let mut packet = [0u8; 48];
+            (packet[0], packet[1]) = (first, stratum);
+            packet[24..32].copy_from_slice(&7u64.to_be_bytes());
+            read_ntp_answer(&packet, 7)
+        };
+        for (first, stratum) in [(0x24, 1), (0x24, 15), (0x64, 3), (0x1c, 2)] {
+            assert_eq!(answer(first, stratum), Some(Answer::Answered), "{first:#x} {stratum}");
+        }
+        for (first, stratum) in [(0xe4, 3), (0xe4, 16), (0x24, 0), (0x24, 16), (0x24, 255)] {
+            assert_eq!(answer(first, stratum), Some(Answer::NotSet), "{first:#x} {stratum}");
+        }
+        assert_eq!(answer(0x23, 2), None, "not from a server");
+        assert_eq!(read_ntp_answer(&[0x24; 47], 7), None);
     }
 
     #[tokio::test]
@@ -761,7 +940,7 @@ mod tests {
                 let (n, from) = server.recv_from(&mut buf).await.unwrap();
                 assert_eq!((n, buf[0]), (48, 0x23));
                 let mut answer = [0u8; 48];
-                answer[0] = 0x24;
+                (answer[0], answer[1]) = (0x24, 2);
                 if real {
                     answer[24..32].copy_from_slice(&buf[40..48]);
                 }
