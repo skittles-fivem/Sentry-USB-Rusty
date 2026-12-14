@@ -1263,7 +1263,9 @@ gates `handle_action_request` applies today: BLE enabled, VIN set, session start
 op line to the main loop through a new `ActionRequest::Lease { ops: mpsc::Receiver<(Op, oneshot<Reply>)>, cancel }`
 variant. The main loop's arm runs `serve` until `bye`, EOF, 10 s idle or 150 s total, with no tick in between. A
 `cancel` line is handled in the socket task itself (sets the `AtomicBool`), so it takes effect while an op waits on
-the car. The existing one-line verbs are unchanged, except that one arriving while a lease runs is answered at
+the car. End of input with no `bye` (the caller is gone) sets it too, except for a heating stop already asked for: that
+one still goes out within its `not_after`. The existing one-line verbs are unchanged, except that one arriving while a
+lease runs is answered at
 once with `ERR busy: Sentry Mate car control is using the car, try again shortly` (the client reads it as
 `DaemonRejected` and does not go to direct BLE); it is never queued to run after the lease, when its client has
 already given up.
@@ -1405,6 +1407,8 @@ recomputed before each send. `accepted_mono` is taken when `Core` signs `accepte
     `Unknown`; the auto-wake is not counted, the `wake` verb's wake is, SPEC-Q65), `before`, `after` (keys only from
     `row.state_keys`), through `Core::finish_car` (P3.6). After a `done`, as `integration/control.rs` does today:
     `ble::invalidate_latest_sample()`, `charging::invalidate_latest_charge()` and `SIGUSR1` to the daemon.
+    The daemon holds that full poll (and any tick that comes due) back for 8 s after a lease that set the trunk or the
+    tonneau in motion, so a stop's lease is served at once; a stop that worked ends the hold.
 
 `cancel` while the action's send is already on the wire, or after it was answered OK, does not rewrite the outcome:
 a command the car ran ends `done` (SPEC-Q68); `cancelled` means no further send was made.

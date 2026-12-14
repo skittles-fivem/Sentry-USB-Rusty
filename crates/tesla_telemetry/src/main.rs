@@ -28,6 +28,7 @@ mod diag_log;
 mod keep_accessory;
 mod keep_awake;
 mod lock;
+mod motion_hold;
 mod sample;
 mod sample_ble;
 mod usb_watch;
@@ -499,6 +500,8 @@ async fn main() -> Result<()> {
     // pattern dropped the tick mid-await, silently discarding whatever
     // sample data that tick had already collected).
     let mut next_tick_at = tokio::time::Instant::now();
+    // Keeps the link free for a stop while a trunk or tonneau moves.
+    let mut motion = motion_hold::MotionHold::default();
     loop {
         // A read no poll makes (media, software update) that is due. Only with
         // the radio held, and only when no lease and no action waits. A poll
@@ -539,8 +542,10 @@ async fn main() -> Result<()> {
                 parked_polls = 0;
                 unreadable_drive_polls = 0;
                 // Fire the tick now rather than waiting out the current
-                // inter-tick sleep (up to 30s in Quiet).
-                next_tick_at = tokio::time::Instant::now();
+                // inter-tick sleep (up to 30s in Quiet). While a trunk or
+                // tonneau moves it waits; everything stays due, so that one
+                // tick is the full poll, however many signals come meanwhile.
+                next_tick_at = motion.not_before(tokio::time::Instant::now());
             }
             Some(req) = action_rx.recv() => {
                 // IPC: an external process (sentryusb-ble-action) wants a
@@ -559,7 +564,9 @@ async fn main() -> Result<()> {
                 // tick runs meanwhile, so the API's Park-gate read and its
                 // send are never more than its own 2 s apart. A tick that
                 // came due waits until the lease ends.
-                handle_lease(lease, &mut held_radio, &mut ble_session, &mut action_rx).await;
+                handle_lease(lease, &mut held_radio, &mut ble_session, &mut action_rx, &mut motion).await;
+                motion.lease_ended(tokio::time::Instant::now());
+                next_tick_at = motion.not_before(next_tick_at);
                 if let Some(h) = ble_session.as_mut() { h.extras.after_command(mono_ms()); }
             }
             _ = tokio::time::sleep(car_readings::PAUSE), if extra.is_some() => {
@@ -2117,6 +2124,7 @@ async fn handle_lease(
     held_radio: &mut bool,
     ble_session: &mut Option<sample_ble::SessionHandle>,
     action_rx: &mut mpsc::Receiver<action_socket::ActionRequest>,
+    motion: &mut motion_hold::MotionHold,
 ) {
     use sentryusb_tesla_ble::carlink::lease::{self, LeaseStart};
     use tokio::io::AsyncWriteExt;
@@ -2168,7 +2176,9 @@ async fn handle_lease(
     info!("carlink lease: started (no sampler tick until it ends)");
     let started = Instant::now();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let serve = lease::serve_lines(reader, &mut writer, &handle.session, "daemon", lease::LIMITS, cancel);
+    let serve = lease::serve_lines_with(reader, &mut writer, &handle.session, "daemon", lease::LIMITS, cancel, |cmd, o| {
+        motion.sent(cmd, o);
+    });
     let end = serve_answering_busy(serve, action_rx).await;
     info!("carlink lease: ended after {}ms: {end:?}", started.elapsed().as_millis());
 }

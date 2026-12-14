@@ -674,6 +674,28 @@ async fn a_cancel_after_a_send_with_no_answer_is_failed() {
     assert_eq!(r.msg.as_deref(), Some("cancelled after a send with no reply; it may have happened"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_once_verb_cancelled_after_a_send_with_no_answer_says_so() {
+    const CANCELLED: &str = "cancelled after a send with no reply; it may have happened";
+    for (verb, args) in [("trunk-open", "{}"), ("trunk-close", "{}"), ("tonneau", r#"{"action":"open"}"#)] {
+        for (why, code) in [(UnknownWhy::Timeout, "timeout"), (UnknownWhy::Transport, "ble_error")] {
+            for cancelled in [true, false] {
+                let t = t();
+                t.car.outcomes([SendOutcome::Unknown { why, msg: "no reply".into() }]);
+                let c = Arc::clone(&t.cancel);
+                if cancelled {
+                    *t.car.0.on_send.lock().unwrap() = Some(Box::new(move |_| c.set()));
+                }
+                let r = t.run(verb, args).await;
+                assert_eq!((sc(&r), r.attempts), ((ResStatus::Failed, code), 1), "{verb}");
+                assert_eq!(r.msg.as_deref(), Some(if cancelled { CANCELLED } else { MAYBE }), "{verb}");
+                assert!(r.may_have_run);
+                assert_eq!(t.car.sends().len(), 1, "{verb} resent");
+            }
+        }
+    }
+}
+
 fn no_reply() -> SendOutcome {
     SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no reply".into() }
 }
