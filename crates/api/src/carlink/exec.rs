@@ -25,6 +25,7 @@ use sentryusb_carlink::registry::SchedArgs;
 use sentryusb_carlink::sched::RawCarItem;
 
 use super::env::Env;
+use super::heat::{NOT_SAVED, Ready};
 use super::link::SentMark;
 use super::sched::{SchedStore, SmRefusal};
 use super::warmup::{StopPlan, TestPlan, WarmupCtl};
@@ -775,13 +776,20 @@ impl Exec<'_> {
             return end(ResStatus::Cancelled, "cancelled", None);
         }
         let not_after = self.deadline_mono().saturating_sub(EST_MS_VCSEC);
+        // The lease the read above left open: an op on it that breaks may have
+        // been written (as in `send_tries`).
+        let open = self.lease.is_some();
         let o = match self.op(Op::Wake { not_after }).await {
             Ok(OpReply { r: Reply::Send(o), .. }) => o,
             Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return end(ResStatus::Failed, "ble_down", Some(&msg)),
             Ok(_) => return end(ResStatus::Failed, "internal", Some("unexpected answer to wake")),
-            Err(e) => return end(ResStatus::Failed, "ble_down", Some(&e.to_string())),
+            Err(e) => {
+                self.ran |= open;
+                let e = end(ResStatus::Failed, "ble_down", Some(&e.to_string()));
+                return if open { maybe_done(e) } else { e };
+            }
         };
-        if matches!(o, SendOutcome::Replied(_) | SendOutcome::NotExecuted(_) | SendOutcome::Unknown { .. }) {
+        if matches!(o, SendOutcome::Replied(_) | SendOutcome::NotExecuted(_) | SendOutcome::Unknown { .. } | SendOutcome::WaitingForTap) {
             // The wake verb's wake is its action (SPEC-Q65); its after read is owed.
             self.attempts += 1;
             self.sent = true;
@@ -789,15 +797,27 @@ impl Exec<'_> {
         if let Some(e) = wake_send_end(&o) {
             return e;
         }
+        // I.5: what a cancel and the other ends say after this wake: answered OK,
+        // or the code of one with no usable answer.
+        let unanswered = match &o {
+            SendOutcome::Unknown { why: UnknownWhy::Timeout, .. } => Some("timeout"),
+            SendOutcome::Unknown { .. } | SendOutcome::WaitingForTap => Some("ble_error"),
+            _ => None,
+        };
+        let answered_ok = matches!(o, SendOutcome::Replied(_));
+        self.ran = answered_ok || unanswered.is_some();
         self.woke = true;
         let r = self.poll_awake(0).await;
         self.after_fixed = Some(match self.last_bcs {
             Some(b) => verbs::state(keys, &Reading::Bcs(&b.v), &self.job.args),
             None => verbs::state(keys, &Reading::None, &self.job.args),
         });
-        match r {
-            Ok(()) => end(ResStatus::Done, "ok", None),
-            Err(e) => e,
+        match (r, unanswered) {
+            (Ok(()), _) => end(ResStatus::Done, "ok", None),
+            (Err(e), None) if e.status == ResStatus::Cancelled && answered_ok => end(ResStatus::Done, "ok", None),
+            (Err(e), Some(code)) if e.status == ResStatus::Cancelled => end(ResStatus::Failed, code, Some(CANCEL_MAYBE)),
+            (Err(e), Some(_)) => maybe_done(e),
+            (Err(e), None) => e,
         }
     }
 
@@ -937,11 +957,16 @@ impl Exec<'_> {
                 }
                 // A heating start: "may be heating" is saved before the frame
                 // goes out, unless a cancel or an off switch came meanwhile.
-                if let (Some((seq, how)), Some(warm)) = (self.heat_start, self.fx.warm())
-                    && !warm.before_start(seq, how)
-                {
-                    self.start_not_wanted = true;
-                    return end(ResStatus::Cancelled, "cancelled", None);
+                // When it cannot be saved nothing is sent either.
+                if let (Some((seq, how)), Some(warm)) = (self.heat_start, self.fx.warm()) {
+                    match warm.before_start(seq, how) {
+                        Ready::Go => {}
+                        Ready::NotWanted => {
+                            self.start_not_wanted = true;
+                            return end(ResStatus::Cancelled, "cancelled", None);
+                        }
+                        Ready::NotSaved => return end(ResStatus::Failed, "internal", Some(NOT_SAVED)),
+                    }
                 }
             }
             let gate_finished = match (pass, gate_drive) {

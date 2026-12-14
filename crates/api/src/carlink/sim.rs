@@ -160,6 +160,8 @@ pub(crate) struct Inner {
     pub send_ms: Mutex<u64>,
     /// Outcomes for the next written sends (then `Replied(Ok)`).
     pub outcomes: Mutex<VecDeque<SendOutcome>>,
+    /// Outcomes for the next written wakes (then `Replied(Ok)`).
+    pub wake_outcomes: Mutex<VecDeque<SendOutcome>>,
     /// Run on the car state after each written action send.
     #[allow(clippy::type_complexity)]
     pub on_send: Mutex<Option<Box<dyn Fn(&mut CarState) + Send>>>,
@@ -198,6 +200,7 @@ impl SimCar {
             read_ms: Mutex::new(200),
             send_ms: Mutex::new(300),
             outcomes: Mutex::new(VecDeque::new()),
+            wake_outcomes: Mutex::new(VecDeque::new()),
             on_send: Mutex::new(None),
             break_send: Mutex::new(None),
             events: Mutex::new(Vec::new()),
@@ -403,7 +406,7 @@ impl SimLease {
                         if st.sleep != Sleep::Awake {
                             st.awake_at = st.wakes_after_ms.map(|d| now + d);
                         }
-                        SendOutcome::Replied(CarReply::Ok)
+                        inner.wake_outcomes.lock().unwrap().pop_front().unwrap_or(SendOutcome::Replied(CarReply::Ok))
                     }
                     Some(c) => {
                         let o = inner.outcomes.lock().unwrap().pop_front().unwrap_or(SendOutcome::Replied(CarReply::Ok));

@@ -75,6 +75,21 @@ pub(crate) enum StartKind {
     Resend,
 }
 
+/// The owner's last word right before a start's frame goes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ready {
+    /// Still wanted, and "may be heating" is on disk.
+    Go,
+    /// No longer wanted: nothing is sent.
+    NotWanted,
+    /// "May be heating" could not be saved: nothing is sent, or a restart would
+    /// leave the car heating with no end rule.
+    NotSaved,
+}
+
+/// Why a start was not sent ([`Ready::NotSaved`]), in an owner's words.
+pub(crate) const NOT_SAVED: &str = "the Pi could not save its state (storage full or read-only)";
+
 /// One start to send.
 pub(crate) struct StartReq<'a> {
     pub how: How,
@@ -83,8 +98,8 @@ pub(crate) struct StartReq<'a> {
     /// Asked right before each write, after the gate passed: whether the start
     /// is still wanted (no Stop since it was decided, the run it repeats still
     /// on record). It also saves "may be heating" before the frame goes out,
-    /// so a power cut in that moment leaves the mark. False: nothing is sent.
-    pub before_send: &'a (dyn Fn() -> bool + Send + Sync),
+    /// so a power cut in that moment leaves the mark.
+    pub before_send: &'a (dyn Fn() -> Ready + Send + Sync),
     /// The start's own BCS reading said ASLEEP, before any wake: every heating
     /// on record (and "may be heating") has ended.
     pub asleep: &'a (dyn Fn() + Send + Sync),
@@ -408,7 +423,7 @@ fn prod_ctx(ble: &tokio::sync::Mutex<()>) -> Ctx<'_> {
 /// for `kind` and `before_send`. After a start the car accepted, the warm-up
 /// page is told (a manual start shows the car's preconditioning status from the
 /// telemetry read `after_send` asks for: no extra read here).
-pub(crate) async fn start(how: How, key: HeatKey, kind: StartKind, before_send: &(dyn Fn() -> bool + Send + Sync)) -> StartOutcome {
+pub(crate) async fn start(how: How, key: HeatKey, kind: StartKind, before_send: &(dyn Fn() -> Ready + Send + Sync)) -> StartOutcome {
     let ble = ble();
     let req = StartReq { how, key, kind, before_send, asleep: &|| {
         asleep_ends_all_heating();
@@ -684,8 +699,10 @@ async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, req: &StartReq<'_>, ask: A
                 if ctx.blocked.load(Ordering::SeqCst) {
                     return StartOutcome::Blocked;
                 }
-                if !(req.before_send)() {
-                    return StartOutcome::NotWanted;
+                match (req.before_send)() {
+                    Ready::Go => {}
+                    Ready::NotWanted => return StartOutcome::NotWanted,
+                    Ready::NotSaved => return StartOutcome::Sent(Outcome::Failed, Some(ask.failed(NOT_SAVED))),
                 }
                 sends += 1;
                 match s.send(&cmd, finished + park::FRESH_MS, ask).await {
@@ -801,7 +818,8 @@ mod tests {
             before_send: &(dyn Fn() -> bool + Send + Sync),
             asleep: &(dyn Fn() + Send + Sync),
         ) -> StartOutcome {
-            start_with(&self.ctx(), &StartReq { how, key, kind, before_send, asleep }).await
+            let before_send = || if before_send() { Ready::Go } else { Ready::NotWanted };
+            start_with(&self.ctx(), &StartReq { how, key, kind, before_send: &before_send, asleep }).await
         }
         async fn stop(&self, how: How) -> StopOutcome {
             stop_with(&self.ctx(), how, &|| true).await

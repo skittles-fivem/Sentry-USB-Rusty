@@ -488,15 +488,17 @@ impl Service {
                 }
             }
             "sentry-on" if done => self.clear_hold("Sentry Mate turned Sentry Mode on"),
-            // I.6, answer Q90: an unlock that ended `done` starts its watch,
-            // also when a cancel arrived first (a cancel never prevents one).
-            "unlock" if done => {
+            // I.6, answer Q90: an unlock that ended `done`, or that may have
+            // run (a written try with no usable answer), starts its watch, also
+            // when a cancel arrived first (a cancel never prevents one).
+            "unlock" if done || r.may_have_run => {
                 let window = self.with_core(|c, _| Ok(c.relock_s())).unwrap_or(sentryusb_carlink::state::RELOCK_DEFAULT_S);
                 self.start_watch(job.head.id, WatchKind::Unlock, u64::from(window) * 1000, None, saved);
             }
-            // I.6, answer Q96: a remote-start the car ran always gets its
-            // re-lock (master off and unpair still keep it from starting).
-            "remote-start" if done => {
+            // I.6, answer Q96: a remote-start the car ran, or may have run,
+            // always gets its re-lock (master off and unpair still keep it from
+            // starting).
+            "remote-start" if done || r.may_have_run => {
                 self.start_watch(job.head.id, WatchKind::RemoteStart, sidefx::REMOTE_START_WINDOW_MS, None, saved);
             }
             // I.6, SPEC-Q97: the unlock watch ends once a lock has worked, not
