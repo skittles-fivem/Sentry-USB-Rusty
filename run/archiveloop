@@ -1985,6 +1985,9 @@ function intersect {
 ARCHIVE_VERIFY_QUEUE=/mutable/archive_verify_pending
 ARCHIVE_VERIFY_LEDGER=/mutable/archive_verified.tsv
 ARCHIVE_VERIFY_WORK=/tmp/archive-verify
+# Written by the web UI's "Verify now" button (POST /api/archive-verify/now):
+# the next cycle runs the second check at once instead of after the gap.
+ARCHIVE_VERIFY_NOW_FLAG=/mutable/archive_verify_now
 
 # Print a setting from sentryusb.conf, read fresh (same file search order
 # and isolated-subshell parsing as travel_mode_active).
@@ -3100,6 +3103,16 @@ function queue_archive_rechecks () {
   local gap
   gap=$(archive_conf_value ARCHIVE_VERIFY_RECHECK_SECONDS)
   [[ "$gap" =~ ^[0-9]+$ ]] || gap=3600
+  # "Verify now" (Settings > Footage): run the second check this cycle,
+  # without waiting out the gap. The Pi's page cache is dropped first so
+  # the second read comes from the archive server, not from memory left by
+  # the first check.
+  if [ "${ARCHIVE_VERIFY_NOW:-0}" = 1 ]
+  then
+    gap=0
+    sync
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+  fi
   awk -F'\t' -v cutoff="$(( $(date +%s) - gap ))" -v now="$(date +%s)" '
     { last[$1] = $0 }
     END {
@@ -3450,6 +3463,17 @@ function archive_verify_gone_through () {
 # on) release snapshots verified twice. Runs with the archive connected and
 # the car's USB drive already back online.
 function verify_archived_clips () {
+  # One-shot request from the "Verify now" button, consumed by this cycle.
+  ARCHIVE_VERIFY_NOW=0
+  if [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ]
+  then
+    rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
+    if archive_auto_delete_enabled
+    then
+      ARCHIVE_VERIFY_NOW=1
+      log "Verify now: checking clips verified once again without waiting, then releasing snapshots verified twice"
+    fi
+  fi
   if ! archive_verify_enabled
   then
     rm -f "$ARCHIVE_VERIFY_QUEUE"

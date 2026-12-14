@@ -115,6 +115,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/gadget-enable", post(crate::system::gadget_enable))
         .route("/api/system/gadget-disable", post(crate::system::gadget_disable))
         .route("/api/system/trigger-sync", post(crate::system::trigger_sync))
+        .route("/api/archive-verify/now", post(crate::archive_verify::verify_now))
         .route("/api/system/cancel-archive", post(crate::system::cancel_archive))
         .route("/api/system/ble-pair", post(crate::system::ble_pair))
         .route("/api/system/ble-reset-pair", post(crate::system::ble_reset_pair))

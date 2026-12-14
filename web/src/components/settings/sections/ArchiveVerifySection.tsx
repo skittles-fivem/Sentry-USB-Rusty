@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
-import { RowError, RowSwitch, SettingRow } from "@/components/settings/rows/SettingsRows"
+import { RowButton, RowError, RowSwitch, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { InfoButton } from "@/components/ui/InfoButton"
 
 type VerifyMode = "full" | "basic"
@@ -34,6 +34,7 @@ export function ArchiveVerifySection() {
   const [settings, setSettings] = useState<ArchiveVerifySettings | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [verifyNow, setVerifyNow] = useState<{ busy: boolean; message: string | null; failed: boolean }>({ busy: false, message: null, failed: false })
 
   useEffect(() => {
     let active = true
@@ -63,6 +64,18 @@ export function ArchiveVerifySection() {
       setError("Could not save archive verification settings. Try again.")
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function runVerifyNow() {
+    setVerifyNow({ busy: true, message: null, failed: false })
+    try {
+      const response = await fetch("/api/archive-verify/now", { method: "POST" })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(data?.error ?? "Could not start verification. Try again.")
+      setVerifyNow({ busy: false, message: data?.message ?? "Verifying now.", failed: false })
+    } catch (e) {
+      setVerifyNow({ busy: false, message: e instanceof Error ? e.message : "Could not start verification. Try again.", failed: true })
     }
   }
 
@@ -130,6 +143,24 @@ export function ArchiveVerifySection() {
           disabled={!settings || saving || noArchive || !settings.verify}
           onChange={(auto_delete) => void save({ auto_delete })}
         />
+      </SettingRow>
+      <SettingRow
+        id="archive-verify-now"
+        label="Verify now"
+        hint={settings?.auto_delete
+          ? "Run the second check now instead of waiting an hour, then delete snapshots verified twice."
+          : "Turn on “Delete snapshots once verified twice” to use this."}
+        below={verifyNow.message && (verifyNow.failed
+          ? <RowError>{verifyNow.message}</RowError>
+          : <p className="t-xs text-[11.5px]" role="status">{verifyNow.message}</p>)}
+      >
+        <RowButton
+          kind="primary"
+          disabled={!settings || saving || noArchive || !settings.verify || !settings.auto_delete || verifyNow.busy}
+          onClick={() => void runVerifyNow()}
+        >
+          {verifyNow.busy ? "Starting…" : "Verify now"}
+        </RowButton>
       </SettingRow>
       {mountedShare && (
         <SettingRow
