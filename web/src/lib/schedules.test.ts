@@ -292,8 +292,8 @@ test("battery heat status reads in words", () => {
   assert.equal(batteryHeatStatusText({ state: "done", reason: "car-finished", nextRun: null, error: null }), "Done: the car finished")
   assert.equal(batteryHeatStatusText({ state: "done", reason: "already-warm", nextRun: null, error: null }), "Done: battery already warm")
   assert.equal(
-    batteryHeatStatusText({ state: "error", reason: "refused", detail: "The car refused manual-precondition-start: not allowed", nextRun: null, error: null }),
-    "Error: the car refused (The car refused manual-precondition-start: not allowed)",
+    batteryHeatStatusText({ state: "error", reason: "refused", detail: "The car refused to start battery heating: not allowed", nextRun: null, error: null }),
+    "Error: the car refused (The car refused to start battery heating: not allowed)",
   )
   assert.equal(batteryHeatReasonText("safety-limit"), "2-hour safety limit reached")
   assert.equal(batteryHeatReasonText(null), "")
@@ -347,7 +347,12 @@ test("a tracked test and a release read in words", () => {
   assert.equal(winterTestText({ test: true, testFrom: "sentry-mate", testEndsInSecs: 1500 }), "Test (from Sentry Mate) · ends in 25 min at the latest")
   assert.equal(winterTestText({ test: true, testFrom: "pi", testEndsInSecs: null }), "Test")
   assert.equal(lastActionText("released"), "Climate was left on because the car is not in Park")
-  assert.equal(lastActionText("climate-on"), "climate-on")
+  assert.equal(lastActionText("manual-precondition-start"), "Start battery heating")
+  assert.equal(lastActionText("manual-precondition-stop"), "Stop battery heating")
+  assert.equal(lastActionText("climate-on"), "Turn climate on")
+  assert.equal(lastActionText("climate-off"), "Turn climate off")
+  assert.equal(lastActionText("precondition-max-on"), "Turn Max (Defrost) on")
+  assert.equal(lastActionText("precondition-max-off"), "Turn Max (Defrost) off")
   assert.equal(lastActionText("asleep"), "Heating ended: the car is asleep. Nothing was sent")
 })
 

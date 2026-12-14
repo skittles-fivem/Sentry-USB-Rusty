@@ -149,7 +149,7 @@ pub(crate) fn command(how: How, on: bool) -> CarCmd {
     }
 }
 
-/// The helper verb name a message talks about (as the warm-up always said).
+/// The helper verb name, for the journal only: an owner reads [`Ask`]'s words.
 pub(crate) fn verb_name(how: How, on: bool) -> &'static str {
     match (how, on) {
         (How::Manual, true) => "manual-precondition-start",
@@ -158,6 +158,65 @@ pub(crate) fn verb_name(how: How, on: bool) -> &'static str {
         (How::Climate, false) => "climate-off",
         (How::Max, true) => "precondition-max-on",
         (How::Max, false) => "precondition-max-off",
+    }
+}
+
+/// Longest message an owner sees (D.6 and S.5 `msg`).
+const TEXT_MAX: usize = 200;
+
+/// What the car is asked to do, in the words an owner reads. Every message
+/// about a heating command is built here, so none names a helper verb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ask {
+    pub how: How,
+    pub on: bool,
+}
+
+impl Ask {
+    pub(crate) fn words(self) -> &'static str {
+        match (self.how, self.on) {
+            (How::Manual, true) => "start battery heating",
+            (How::Manual, false) => "stop battery heating",
+            (How::Climate, true) => "turn climate on",
+            (How::Climate, false) => "turn climate off",
+            (How::Max, true) => "turn Max (Defrost) on",
+            (How::Max, false) => "turn Max (Defrost) off",
+        }
+    }
+
+    /// What a command that did not go well ended as, without a cause.
+    pub(crate) fn outcome(self, o: Outcome) -> String {
+        match o {
+            Outcome::Refused => format!("The car refused to {}", self.words()),
+            Outcome::Unknown => format!("The car did not answer when asked to {}; it may have happened", self.words()),
+            Outcome::Ok | Outcome::Failed => format!("Could not {}", self.words()),
+        }
+    }
+
+    fn with_cause(self, o: Outcome, cause: &str) -> String {
+        self.journal(cause);
+        format!("{}: {cause}", self.outcome(o)).chars().take(TEXT_MAX).collect()
+    }
+
+    /// The car said no, with its own words.
+    fn refused(self, why: &str) -> String {
+        self.with_cause(Outcome::Refused, why)
+    }
+
+    /// Certainly not run.
+    fn failed(self, why: &str) -> String {
+        self.with_cause(Outcome::Failed, why)
+    }
+
+    /// Written (or it may have been) with no usable answer. The cause is for
+    /// the journal only.
+    fn unanswered(self, why: &str) -> String {
+        self.journal(why);
+        self.outcome(Outcome::Unknown)
+    }
+
+    fn journal(self, why: &str) {
+        tracing::info!("[heat] {}: {why}", verb_name(self.how, self.on));
     }
 }
 
@@ -495,26 +554,26 @@ impl Session<'_> {
     /// not built, `lease::serve_op`); no other kind belongs to a send, so it is
     /// `Unknown`, as is an op that failed or timed out (the helper may have
     /// written the frame before it ended).
-    async fn send(&mut self, cmd: &CarCmd, not_after: u64, verb: &str) -> Result<(Outcome, Option<String>), ()> {
+    async fn send(&mut self, cmd: &CarCmd, not_after: u64, ask: Ask) -> Result<(Outcome, Option<String>), ()> {
         let o = match self.lease.op(Op::Send { cmd: cmd.clone(), not_after }).await {
             Ok(OpReply { r: Reply::Send(o), .. }) => o,
             Ok(OpReply { r: Reply::Err { kind: ErrKind::Invalid, msg }, .. }) => {
-                return Ok((Outcome::Failed, Some(format!("{verb} failed: {msg}"))));
+                return Ok((Outcome::Failed, Some(ask.failed(&msg))));
             }
-            Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return Ok((Outcome::Unknown, Some(format!("{verb} failed: {msg}")))),
-            Ok(_) => return Ok((Outcome::Unknown, Some(format!("{verb} failed: unexpected answer")))),
-            Err(e) => return Ok((Outcome::Unknown, Some(format!("{verb} failed: {e}")))),
+            Ok(OpReply { r: Reply::Err { msg, .. }, .. }) => return Ok((Outcome::Unknown, Some(ask.unanswered(&msg)))),
+            Ok(_) => return Ok((Outcome::Unknown, Some(ask.unanswered("unexpected answer")))),
+            Err(e) => return Ok((Outcome::Unknown, Some(ask.unanswered(&e.to_string())))),
         };
         Ok(match o {
             SendOutcome::Replied(CarReply::Ok | CarReply::Already(_)) => (Outcome::Ok, None),
-            SendOutcome::Replied(CarReply::Refused(m)) => (Outcome::Refused, Some(format!("The car refused {verb}: {m}"))),
+            SendOutcome::Replied(CarReply::Refused(m)) => (Outcome::Refused, Some(ask.refused(&m))),
             SendOutcome::NotSent(NotSent::Guard) => return Err(()),
-            SendOutcome::NotSent(NotSent::Cancelled) => (Outcome::Failed, Some(format!("{verb} failed: cancelled"))),
+            SendOutcome::NotSent(NotSent::Cancelled) => (Outcome::Failed, Some(ask.failed("cancelled"))),
             SendOutcome::NotSent(NotSent::Connect(m) | NotSent::Handshake(m)) | SendOutcome::NotExecuted(m) => {
-                (Outcome::Failed, Some(format!("{verb} failed: {m}")))
+                (Outcome::Failed, Some(ask.failed(&m)))
             }
-            SendOutcome::Unknown { msg, .. } => (Outcome::Unknown, Some(format!("{verb} failed: no answer ({msg})"))),
-            SendOutcome::WaitingForTap => (Outcome::Unknown, Some(format!("{verb} failed: unexpected answer"))),
+            SendOutcome::Unknown { msg, .. } => (Outcome::Unknown, Some(ask.unanswered(&msg))),
+            SendOutcome::WaitingForTap => (Outcome::Unknown, Some(ask.unanswered("unexpected answer"))),
         })
     }
 
@@ -523,32 +582,32 @@ impl Session<'_> {
     }
 }
 
-async fn open<'a>(ctx: &Ctx<'a>, verb: &str) -> Result<Session<'a>, String> {
+async fn open<'a>(ctx: &Ctx<'a>, ask: Ask) -> Result<Session<'a>, String> {
     match ctx.port.lease(Cancel::new()).await {
         Ok(lease) => Ok(Session { lease, env: ctx.env }),
-        Err(e) => Err(format!("{verb} failed: {e}")),
+        Err(e) => Err(ask.failed(&e.to_string())),
     }
 }
 
 // ---------------------------------------------------------------- start
 
 pub(crate) async fn start_with(ctx: &Ctx<'_>, req: &StartReq<'_>) -> StartOutcome {
-    let verb = verb_name(req.how, true);
+    let ask = Ask { how: req.how, on: true };
     // D.3: no contact with the car at all for a start that may not go out.
     if ctx.blocked.load(Ordering::SeqCst) {
         return StartOutcome::Blocked;
     }
     let Ok(_slot) = tokio::time::timeout(START_SLOT_WAIT, ctx.ble.lock()).await else { return StartOutcome::Busy };
-    let mut s = match open(ctx, verb).await {
+    let mut s = match open(ctx, ask).await {
         Ok(s) => s,
         Err(m) => return StartOutcome::Sent(Outcome::Failed, Some(m)),
     };
-    let r = start_on(ctx, &mut s, req, verb).await;
+    let r = start_on(ctx, &mut s, req, ask).await;
     s.bye().await;
     r
 }
 
-async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, req: &StartReq<'_>, verb: &str) -> StartOutcome {
+async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, req: &StartReq<'_>, ask: Ask) -> StartOutcome {
     let (how, key) = (req.how, req.key);
     let row = resolved(how);
     let cmd = command(how, true);
@@ -568,18 +627,18 @@ async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, req: &StartReq<'_>, verb: 
             lock(ctx.limiter).woke(key, now);
             match s.wake().await {
                 Ok(b) => bcs = b,
-                Err(m) => return StartOutcome::Sent(Outcome::Failed, Some(format!("{verb} failed: {m}"))),
+                Err(m) => return StartOutcome::Sent(Outcome::Failed, Some(ask.failed(&m))),
             }
         }
         Read::Ok(_) => {}
-        _ => return StartOutcome::Sent(Outcome::Failed, Some(format!("{verb} failed: the car's state could not be read"))),
+        _ => return StartOutcome::Sent(Outcome::Failed, Some(ask.failed("the car's state could not be read"))),
     }
     // The plug (every method: heating never starts off the plug), then for
     // manual battery preconditioning the car's own flags.
     match s.charge_check(how).await {
         Ok(()) => {}
         Err(ChargeRefusal::Unplugged) => return StartOutcome::Unplugged,
-        Err(ChargeRefusal::Car(why)) => return StartOutcome::Sent(Outcome::Refused, Some(format!("The car refused {verb}: {why}"))),
+        Err(ChargeRefusal::Car(why)) => return StartOutcome::Sent(Outcome::Refused, Some(ask.refused(why))),
     }
     // The decision is now: the GVD.Drive read the gate uses starts after it.
     let decided = ctx.env.mono_ms().saturating_sub(1);
@@ -589,7 +648,7 @@ async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, req: &StartReq<'_>, verb: 
     loop {
         rounds += 1;
         if rounds > GATE_ROUNDS {
-            return StartOutcome::Sent(Outcome::Failed, Some(format!("{verb} failed: the car could not be read in time")));
+            return StartOutcome::Sent(Outcome::Failed, Some(ask.failed("the car could not be read in time")));
         }
         let inp = GateInput { accepted_ms: decided, send_ms: ctx.env.mono_ms() + SEND_ALLOWANCE_MS, bcs, drive };
         match park::gate(&row, &inp) {
@@ -629,14 +688,14 @@ async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, req: &StartReq<'_>, verb: 
                     return StartOutcome::NotWanted;
                 }
                 sends += 1;
-                match s.send(&cmd, finished + park::FRESH_MS, verb).await {
+                match s.send(&cmd, finished + park::FRESH_MS, ask).await {
                     Ok((o, m)) => return StartOutcome::Sent(o, m),
                     // Nothing written: the reads were too old by then. Read again.
                     Err(_) if sends < SENDS => {
                         bcs = Read::NotRead;
                         drive = Read::NotRead;
                     }
-                    Err(_) => return StartOutcome::Sent(Outcome::Failed, Some(format!("{verb} failed: the car could not be reached in time"))),
+                    Err(_) => return StartOutcome::Sent(Outcome::Failed, Some(ask.failed("the car could not be reached in time"))),
                 }
             }
         }
@@ -646,20 +705,20 @@ async fn start_on(ctx: &Ctx<'_>, s: &mut Session<'_>, req: &StartReq<'_>, verb: 
 // ---------------------------------------------------------------- stop
 
 pub(crate) async fn stop_with(ctx: &Ctx<'_>, how: How, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
-    let verb = verb_name(how, false);
+    let ask = Ask { how, on: false };
     let Ok(_slot) = tokio::time::timeout(STOP_SLOT_WAIT, ctx.ble.lock()).await else {
-        return StopOutcome::Sent(Outcome::Failed, Some(format!("{verb} failed: Bluetooth is busy")));
+        return StopOutcome::Sent(Outcome::Failed, Some(ask.failed("Bluetooth is busy")));
     };
-    let mut s = match open(ctx, verb).await {
+    let mut s = match open(ctx, ask).await {
         Ok(s) => s,
         Err(m) => return StopOutcome::Sent(Outcome::Failed, Some(m)),
     };
-    let r = stop_on(ctx, &mut s, how, verb, wanted).await;
+    let r = stop_on(ctx, &mut s, how, ask, wanted).await;
     s.bye().await;
     r
 }
 
-async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, verb: &str, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
+async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, ask: Ask, wanted: &(dyn Fn() -> bool + Send + Sync)) -> StopOutcome {
     let cmd = command(how, false);
     for _ in 0..SENDS {
         let bcs = s.bcs().await;
@@ -689,12 +748,12 @@ async fn stop_on(ctx: &Ctx<'_>, s: &mut Session<'_>, how: How, verb: &str, wante
             return StopOutcome::NotWanted;
         }
         let not_after = ctx.env.mono_ms() + park::FRESH_MS + SEND_ALLOWANCE_MS;
-        match s.send(&cmd, not_after, verb).await {
+        match s.send(&cmd, not_after, ask).await {
             Ok((o, m)) => return StopOutcome::Sent(o, m),
             Err(_) => continue,
         }
     }
-    StopOutcome::Sent(Outcome::Failed, Some(format!("{verb} failed: the car could not be reached in time")))
+    StopOutcome::Sent(Outcome::Failed, Some(ask.failed("the car could not be reached in time")))
 }
 
 #[cfg(test)]
@@ -833,12 +892,63 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn messages_use_plain_words_for_every_command() {
+        use sentryusb_tesla_ble::carlink::lease::UnknownWhy;
+        const VERBS: [&str; 6] = [
+            "manual-precondition-start", "manual-precondition-stop", "climate-on", "climate-off",
+            "precondition-max-on", "precondition-max-off",
+        ];
+        for (how, on, words) in [
+            (How::Manual, true, "start battery heating"),
+            (How::Manual, false, "stop battery heating"),
+            (How::Climate, true, "turn climate on"),
+            (How::Climate, false, "turn climate off"),
+            (How::Max, true, "turn Max (Defrost) on"),
+            (How::Max, false, "turn Max (Defrost) off"),
+        ] {
+            let maybe = format!("The car did not answer when asked to {words}; it may have happened");
+            let long = format!("The car refused to {words}: {}", "\u{e9}".repeat(300));
+            for (o, outcome, want) in [
+                (SendOutcome::Replied(CarReply::Refused("low battery".into())), Outcome::Refused, format!("The car refused to {words}: low battery")),
+                (SendOutcome::Replied(CarReply::Refused("\u{e9}".repeat(300))), Outcome::Refused, long.chars().take(200).collect()),
+                (SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "x".repeat(300) }, Outcome::Unknown, maybe.clone()),
+                (SendOutcome::WaitingForTap, Outcome::Unknown, maybe.clone()),
+                (SendOutcome::NotSent(NotSent::Connect("out of range".into())), Outcome::Failed, format!("Could not {words}: out of range")),
+                (SendOutcome::NotExecuted("busy".into()), Outcome::Failed, format!("Could not {words}: busy")),
+            ] {
+                let t = t();
+                t.car.outcomes([o]);
+                let (got, msg) = if on {
+                    let StartOutcome::Sent(got, msg) = t.start(how, W).await else { panic!("sent") };
+                    (got, msg.unwrap())
+                } else {
+                    let StopOutcome::Sent(got, msg) = t.stop(how).await else { panic!("sent") };
+                    (got, msg.unwrap())
+                };
+                assert_eq!((got, msg.as_str()), (outcome, want.as_str()));
+                assert!(msg.chars().count() <= 200 && !VERBS.iter().any(|v| msg.contains(v)), "{msg}");
+            }
+            // The helper ended while the frame was out.
+            let t = t();
+            t.car.break_next_send(None);
+            let msg = if on {
+                let StartOutcome::Sent(Outcome::Unknown, msg) = t.start(how, W).await else { panic!("unknown") };
+                msg
+            } else {
+                let StopOutcome::Sent(Outcome::Unknown, msg) = t.stop(how).await else { panic!("unknown") };
+                msg
+            };
+            assert_eq!(msg, Some(maybe));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_cars_refusal_and_its_manual_flags_are_refusals() {
         let t = t();
         t.car.outcomes([SendOutcome::Replied(CarReply::Refused("low battery".into()))]);
         assert_eq!(
             t.start(How::Manual, W).await,
-            StartOutcome::Sent(Outcome::Refused, Some("The car refused manual-precondition-start: low battery".into()))
+            StartOutcome::Sent(Outcome::Refused, Some("The car refused to start battery heating: low battery".into()))
         );
         let t = super::tests::t();
         t.car.set(|s| s.charge.precon_supported = Some(false));

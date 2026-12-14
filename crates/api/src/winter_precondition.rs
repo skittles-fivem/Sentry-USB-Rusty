@@ -50,6 +50,7 @@ use serde_json::json;
 use sentryusb_carlink::payload::How;
 use tokio::sync::{Notify, watch};
 
+use crate::carlink::heat::Ask;
 use crate::sentry_mate_mqtt::{self as mqtt, MqttConfig, MqttEvent};
 
 /// The control loop's regular pace; new MQTT data also starts a pass.
@@ -139,6 +140,11 @@ impl Method {
             Method::Climate => How::Climate,
             Method::Max => How::Max,
         }
+    }
+
+    /// The start or stop in the words an owner reads (never a helper verb).
+    fn ask(self, on: bool) -> Ask {
+        Ask { how: self.how(), on }
     }
 
     fn start_verb(self) -> &'static str {
@@ -1852,8 +1858,8 @@ struct Runtime {
     /// A start in this window occurrence was refused by the E.2 gate: the
     /// status shows `not_in_park` until a start passes or the occurrence ends.
     gate_refused: Option<i32>,
-    /// The last failed command was the car's refusal (not a missing answer).
-    last_refused: bool,
+    /// The last command that failed and how, for the status's words.
+    last_failed: Option<(Action, Outcome)>,
     /// Every heating start and off on its way to the car ([`InFlight`]). A
     /// start (the warm-up's automatic ones and re-sends, the page's Test now,
     /// `warmup-test-start`) counts as heating on record for a Stop (v1.3.2,
@@ -2505,10 +2511,10 @@ pub(crate) enum Sent {
     Held(NotSentWhy),
 }
 
-fn answered(o: Outcome, m: Option<String>, verb: &str) -> Sent {
+fn answered(o: Outcome, m: Option<String>, ask: Ask) -> Sent {
     Sent::Done(match o {
         Outcome::Ok => Ok(String::new()),
-        o => Err((o, m.unwrap_or_else(|| format!("{verb} failed")))),
+        o => Err((o, m.unwrap_or_else(|| ask.outcome(o)))),
     })
 }
 
@@ -2522,7 +2528,7 @@ async fn send_start(
 ) -> Sent {
     use crate::carlink::heat::{self, StartOutcome};
     match heat::start(m.how(), key, kind, before_send).await {
-        StartOutcome::Sent(o, msg) => answered(o, msg, m.start_verb()),
+        StartOutcome::Sent(o, msg) => answered(o, msg, m.ask(true)),
         StartOutcome::NotWanted => Sent::NotWanted,
         StartOutcome::Asleep => Sent::Asleep,
         StartOutcome::Blocked => Sent::Held(NotSentWhy::Blocked),
@@ -2539,7 +2545,7 @@ async fn send_start(
 async fn send_stop(m: Method, wanted: &(dyn Fn() -> bool + Send + Sync)) -> Sent {
     use crate::carlink::heat::{self, StopOutcome};
     match heat::stop(m.how(), heat::HeatOwner::Warmup, wanted).await {
-        StopOutcome::Sent(o, msg) => answered(o, msg, m.stop_verb()),
+        StopOutcome::Sent(o, msg) => answered(o, msg, m.ask(false)),
         StopOutcome::Released => Sent::Released,
         // E.2 v1.3 (Q105): a sleeping car is not heating; the stop
         // counts as done with nothing sent.
@@ -3192,7 +3198,7 @@ async fn tick(shared: &Shared) {
         Err((outcome, e)) => {
             tracing::warn!("[winter-precondition] {e}");
             rt.last_error = Some(e);
-            rt.last_refused = outcome == Outcome::Refused;
+            rt.last_failed = Some((action, outcome));
             rt.failed_at = Some(now);
             if outcome == Outcome::Refused && matches!(action, Action::Stop { .. }) {
                 // Counted as stopped: save that, and let the rules go on.
@@ -3378,9 +3384,11 @@ fn wire_state(settings: &Settings, rt: &Runtime, now: u64, local: LocalTime) -> 
         return (State::NotInPark, None);
     }
     if rt.failed_at.is_some_and(|t| now.saturating_sub(t) < ERROR_SHOWN_SECS) {
-        let msg = match (&rt.last_error, rt.last_refused) {
-            // "The car refused <verb>: <the car's words>", built in `carlink::heat`.
-            (Some(e), true) if e.starts_with("The car refused ") => e.clone(),
+        let msg = match (rt.last_failed, &rt.last_error) {
+            // "The car refused to <do it>: <the car's words>", built in `carlink::heat`.
+            (Some((_, Outcome::Refused)), Some(e)) if e.starts_with("The car refused ") => e.clone(),
+            (Some((Action::Start(m), o)), _) => m.ask(true).outcome(o),
+            (Some((Action::Stop { method, .. }, o)), _) => method.ask(false).outcome(o),
             _ => "The car did not answer".to_string(),
         };
         let msg = sentryusb_carlink::encoding::sanitise_name(&msg, 200).unwrap_or_else(|| "The car did not answer".into());
@@ -3512,8 +3520,12 @@ const START_STILL_SENDING: &str =
 const START_STILL_SENDING_NO_HOLD: &str = "A start is still being sent to the car. Press Stop heating again in a moment.";
 const STOP_STILL_SENDING: &str = "A stop is still being sent to the car. Nothing was started. Try again in a moment.";
 const HEAT_BUSY: &str = "Another heating command is still being sent to the car. Nothing was started. Try again in a moment.";
-const START_NO_ANSWER: &str = "The car did not answer, so it may be heating. The Pi now sends a stop to be safe.";
 const NO_LONGER_WANTED: &str = "Not sent: the heating changed meanwhile";
+
+/// A page start with no usable answer.
+fn start_no_answer(m: Method) -> String {
+    format!("{}. The Pi now sends a stop to be safe.", m.ask(true).outcome(Outcome::Unknown))
+}
 
 type Answer = (StatusCode, Json<serde_json::Value>);
 
@@ -3623,16 +3635,16 @@ async fn page_start(method: Option<Method>, ready: impl std::future::Future<Outp
     let answer = match sent {
         Sent::Done(Ok(_)) => {
             test_started(TestFrom::PiPage, m, false, Some(seq));
-            test_reply(m.start_verb(), sent)
+            test_reply(m, true, sent)
         }
         // It may be heating: the mark stays, and the runner sends the off once
         // this start is off the list.
-        Sent::Done(Err((Outcome::Unknown, _))) => crate::json_error(StatusCode::BAD_GATEWAY, START_NO_ANSWER),
+        Sent::Done(Err((Outcome::Unknown, _))) => crate::json_error(StatusCode::BAD_GATEWAY, &start_no_answer(m)),
         _ => {
             start_not_run(seq);
             match sent {
                 Sent::Held(NotSentWhy::Unplugged) => crate::json_error(StatusCode::CONFLICT, PLUG_IN_FIRST),
-                sent => test_reply(m.start_verb(), sent),
+                sent => test_reply(m, true, sent),
             }
         }
     };
@@ -3673,7 +3685,7 @@ async fn page_stop(method: Option<Method>, ready: impl std::future::Future<Outpu
             // (as the page always could); nothing on record changes.
             (StopPlan::NotHeating, Some(m)) => {
                 drop(turn);
-                return test_reply(m.stop_verb(), send_stop(m, &|| true).await);
+                return test_reply(m, false, send_stop(m, &|| true).await);
             }
             (StopPlan::NotHeating, None) => return page_ok("test", "The warm-up is not heating", true),
         }
@@ -3688,12 +3700,13 @@ async fn page_stop(method: Option<Method>, ready: impl std::future::Future<Outpu
         }
         _ => {}
     }
-    test_reply(m.stop_verb(), sent)
+    test_reply(m, false, sent)
 }
 
-fn test_reply(verb: &str, sent: Sent) -> (StatusCode, Json<serde_json::Value>) {
+fn test_reply(m: Method, on: bool, sent: Sent) -> (StatusCode, Json<serde_json::Value>) {
+    let (verb, words) = (if on { m.start_verb() } else { m.stop_verb() }, m.ask(on).words());
     match sent {
-        Sent::Done(Ok(_)) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "verb": verb, "message": format!("{verb} sent; the car accepted it") }))),
+        Sent::Done(Ok(_)) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "verb": verb, "message": format!("The car accepted the command to {words}") }))),
         Sent::Done(Err((outcome, msg))) => {
             let code = if outcome == Outcome::Refused { StatusCode::CONFLICT } else { StatusCode::BAD_GATEWAY };
             crate::json_error(code, &msg)
@@ -3707,7 +3720,7 @@ fn test_reply(verb: &str, sent: Sent) -> (StatusCode, Json<serde_json::Value>) {
             "message": "Not sent: the car is not in Park, so climate is left on (stop it in the car)",
         }))),
         Sent::NotWanted => crate::json_error(StatusCode::CONFLICT, NO_LONGER_WANTED),
-        Sent::Held(why) => crate::json_error(StatusCode::CONFLICT, &format!("{verb} not sent: {}", why.as_str())),
+        Sent::Held(why) => crate::json_error(StatusCode::CONFLICT, &format!("The command to {words} was not sent: {}", why.as_str())),
     }
 }
 
@@ -6272,6 +6285,66 @@ mod tests {
         set_test_car(SimCar::new(env.clone()), env)
     }
 
+    /// What the page and the status say for all six commands: plain words,
+    /// and "it may have happened" only for a frame with no usable answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_page_and_the_status_never_name_a_helper_verb() {
+        let clear = |text: &str| {
+            for m in [Method::Manual, Method::Climate, Method::Max] {
+                assert!(!text.contains(m.start_verb()) && !text.contains(m.stop_verb()), "{text}");
+            }
+        };
+        for (m, on, words) in [
+            (Method::Manual, true, "start battery heating"),
+            (Method::Manual, false, "stop battery heating"),
+            (Method::Climate, true, "turn climate on"),
+            (Method::Climate, false, "turn climate off"),
+            (Method::Max, true, "turn Max (Defrost) on"),
+            (Method::Max, false, "turn Max (Defrost) off"),
+        ] {
+            for (what, o, may) in failures() {
+                let _g = test_runtime().await;
+                let (t, sh) = (sim_car(), automation());
+                t.car.outcomes([o]);
+                let sent = if on {
+                    send_start(m, crate::carlink::heat::HeatKey::Test(0), crate::carlink::heat::StartKind::First, &|| true).await
+                } else {
+                    send_stop(m, &|| true).await
+                };
+                let Sent::Done(Err((outcome, text))) = sent else { panic!("{what}") };
+                // The page's reply to a button.
+                let (_, reply) = test_reply(m, on, Sent::Done(Err((outcome, text.clone()))));
+                assert!(reply.0.to_string().contains(&text), "{}", reply.0);
+                let wire = match what {
+                    "refused" => format!("The car refused to {words}: no"),
+                    _ if may => format!("The car did not answer when asked to {words}; it may have happened"),
+                    _ => format!("Could not {words}"),
+                };
+                assert!(text.starts_with(&wire), "{what}: {text}");
+                assert_eq!(text.contains("it may have happened"), may, "{what}");
+                clear(&text);
+                // The status Sentry Mate gets, and the page's last error.
+                let action = if on { Action::Start(m) } else { Action::Stop { method: m, why: StopWhy::Requested } };
+                let mut rt = lock(runtime());
+                rt.last_failed = Some((action, outcome));
+                rt.last_error = Some(text.clone());
+                rt.failed_at = Some(mono_now());
+                rt.mqtt = MqttState::Connected;
+                let settings = lock(&sh.settings).clone();
+                assert_eq!(wire_state(&settings, &rt, mono_now(), local_now()), (State::Error, Some(wire)), "{what}");
+                assert_eq!(status_body(&settings, &rt, mono_now(), local_now())["lastError"], json!(text));
+            }
+            // Accepted, and not sent at all.
+            let (_, ok) = test_reply(m, on, Sent::Done(Ok(String::new())));
+            assert_eq!(ok.0["message"], json!(format!("The car accepted the command to {words}")));
+            assert_eq!(ok.0["verb"], json!(if on { m.start_verb() } else { m.stop_verb() }), "the reply's fields stay");
+            let (_, held) = test_reply(m, on, Sent::Held(NotSentWhy::Busy));
+            let held = held.0.to_string();
+            assert!(held.contains(&format!("The command to {words} was not sent: Bluetooth is busy")), "{held}");
+            clear(&held);
+        }
+    }
+
     /// The automation on, with a window around now.
     fn automation() -> Shared {
         let minute = local_now().minute;
@@ -6380,7 +6453,7 @@ mod tests {
             let c = control();
             assert_eq!((c.heating, c.test, c.maybe(Method::Climate).map(|k| k.test)), (None, None, may.then_some(PAGE)), "{what}");
             if may {
-                assert!(body.0.to_string().contains(START_NO_ANSWER), "{what}: {}", body.0);
+                assert!(body.0.to_string().contains("The car did not answer when asked to turn climate on; it may have happened. The Pi now sends a stop"), "{what}: {}", body.0);
                 assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "{what}");
             }
             // The automation is on and due, but a test's start is never retried.

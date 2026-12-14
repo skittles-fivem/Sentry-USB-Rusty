@@ -2538,7 +2538,7 @@ The routes and their JSON shapes stay. Each change additionally goes through the
 | Field | From |
 |---|---|
 | `state` | the warm-up `State`, mapped hyphen → underscore to `payload::WarmupState` (11 states, Q13), with these wire rules: `heating` whenever a warm-up or test heating is ours (so a test while the warm-up is off is `heating`, and `off` means warm-up off **and** no test); a heating start refused by the gate (`not_in_park` or `gear_unknown`) shows `not_in_park` for that occurrence until a later start passes or the occurrence ends; a broker that is not usable (`MqttState::Error`, or no URL) is `not_configured` on the wire (S.3 "never part of wu"), while the Pi page keeps its own `error` + `mqttDetail`; `error` only for a failed or refused heating command within `ERROR_SHOWN_SECS` |
-| `msg` | only with `error`: fixed text plus the car's own words, e.g. "The car refused manual battery preconditioning: <car reason>" or "The car did not answer". It never contains helper output, the broker URL, host, user or a path; it is sanitised and cut like D.6 `msg` (≤ 200) |
+| `msg` | only with `error`: fixed text plus the car's own words, e.g. "The car refused to start battery heating: <car reason>", "The car did not answer when asked to start battery heating; it may have happened" or "Could not start battery heating" (never a helper verb). It never contains helper output, the broker URL, host, user or a path; it is sanitised and cut like D.6 `msg` (≤ 200) |
 | `test` | a tracked test run (P4.10) is going |
 | `how` | the method of the heating that is ours, only while `state` is `heating` |
 | `pack_min_dc` / `pack_max_dc` | `dc_from_c(Readings.min_c / max_c)` while `can_live`, else `null` (the warm-up only uses live readings) |

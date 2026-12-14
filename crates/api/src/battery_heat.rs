@@ -2264,7 +2264,7 @@ mod tests {
     fn a_refused_start_shows_the_reason_and_backs_off_ten_minutes() {
         let s = sched();
         let mut t = Track { run: Some(Run { occurrence: Some(SUN + 1), start_by: NOW + 3600, ..Run::default() }), ..Track::default() };
-        let why = Some("The car refused manual-precondition-start: not allowed".to_string());
+        let why = Some("The car refused to start battery heating: not allowed".to_string());
         apply(&s, &mut t, Step::Start, Sent::Command(Outcome::Refused), why.clone(), NOW, 0);
         assert_eq!(t.error, why);
         assert_eq!(t.run.unwrap().heating_since, None);
@@ -2551,6 +2551,13 @@ mod tests {
             tick(&sh).await;
             let run = lock(&sh.entries)[0].track.run.unwrap();
             assert_eq!((run.heating_since, run.maybe_since.is_some()), (None, may), "{what}");
+            // The page shows this error as it is.
+            let error = status_body(&lock(&sh.entries)[0], winter::mono_now(), winter::unix_now(), winter::local_now(), None)["error"].clone();
+            assert_eq!(error, json!(match what {
+                "not written" => "Could not start battery heating: out of range",
+                "refused" => "The car refused to start battery heating: no",
+                _ => "The car did not answer when asked to start battery heating; it may have happened",
+            }));
             t.car.0.outcomes.lock().unwrap().clear();
             let before = sent().len();
             {
