@@ -209,6 +209,38 @@ pub fn clear_after_manual_repair(path: &Path, counter: &StartCounter) -> anyhow:
     remove_durably(path)
 }
 
+const MIGRATED: &str = ".migrated-";
+
+/// Says that the startup migration of `version` has run; in `opt`
+/// (`/opt/sentryusb`).
+pub fn migration_marker(opt: &Path, version: &str) -> PathBuf { opt.join(format!("{MIGRATED}{version}")) }
+
+/// `version` is being installed, so its startup migration has to run, also
+/// when it ran for an earlier install of it: another version's scripts may be
+/// in place since. To be called before the version file is written, or a
+/// power cut in between would leave the new version with the old marker.
+pub(crate) fn forget_migration(opt: &Path, version: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(migration_marker(opt, version)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// `version` is recorded as installed, so no other one's scripts count as in
+/// place any more. Going back and then forward again with an older release's
+/// installer, which leaves the markers alone, migrates again this way. Not
+/// before the version is recorded: until then its predecessor's marker holds.
+pub(crate) fn forget_other_migrations(opt: &Path, version: &str) {
+    let current = format!("{MIGRATED}{version}");
+    let Ok(entries) = std::fs::read_dir(opt) else { return; };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(MIGRATED) && name != *current {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn remove_durably(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {
@@ -464,7 +496,7 @@ pub fn save(path: &Path, attempt: &Attempt) -> anyhow::Result<()> {
     write_durably(path, &serde_json::to_vec(attempt)?)
 }
 
-fn write_durably(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_durably(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     let parent = path.parent().ok_or_else(|| anyhow::anyhow!("missing parent"))?;
     std::fs::create_dir_all(parent)?;
     let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), rand::random::<u64>()));

@@ -67,6 +67,19 @@ async fn download(source: &crate::release_download::Source, what: &str, dest: &P
         .map_err(|e| anyhow::anyhow!("Couldn't download {what}: {}", e.sentence()))
 }
 
+/// The attempts whose staging folder is still in `root`, all but the `open`
+/// one. Only real folders named as `Attempt::new` names an attempt.
+pub(super) fn old_staging(root: &Path, open: Option<&str>) -> Vec<String> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new(); };
+    entries.flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|entry| entry.file_name().to_str()?.strip_prefix("stage-").map(str::to_owned))
+        .filter(|id| id.strip_prefix("auto-update-").and_then(|id| id.split_once('-')).is_some_and(|(ms, pid)| digits(ms) && digits(pid)))
+        .filter(|id| Some(id.as_str()) != open)
+        .collect()
+}
+
 pub(super) fn cleanup_uninstalled(root: &Path, id: &str) -> Result<()> {
     ensure!(id.starts_with("auto-update-") && id.len() < 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "Invalid staging identity");
     let dir = root.join(format!("stage-{id}"));
@@ -204,17 +217,24 @@ fn stage_archive_runtime(
     Ok(())
 }
 
-pub(super) async fn commit(staged: &Staged, a: &mut Attempt) -> Result<()> {
-    let manifest = staged.binary.parent().context("Missing staging directory")?.join("replacement-plan.json");
+pub(super) async fn commit(staged: &Staged, a: &mut Attempt, record: &Path) -> Result<()> {
+    let stage = staged.binary.parent().context("Missing staging directory")?;
+    let opt = stage.parent().context("Missing installation directory")?;
+    let manifest = stage.join("replacement-plan.json");
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&manifest)?;
     file.write_all(&serde_json::to_vec(&staged.files)?)?;
     file.sync_all()?;
     sync_parent(&manifest)?;
-    sync_parent(staged.binary.parent().context("Missing staging directory")?)?;
+    sync_parent(stage)?;
     a.binary_sha256 = sha256(&staged.binary)?;
+    // Its record makes the next start migrate whatever the marker says. But
+    // once a later attempt has replaced that record only the marker counts.
+    update_attempt::forget_migration(opt, &a.target)?;
     a.phase = "installing".into();
-    update_attempt::save(&update_attempt::current_path(), a)?;
-    replace_files(&staged.files)
+    update_attempt::save(record, a)?;
+    replace_files(&staged.files)?;
+    update_attempt::forget_other_migrations(opt, &a.target);
+    Ok(())
 }
 
 fn sync_parent(path: &Path) -> std::io::Result<()> {
@@ -376,6 +396,45 @@ mod tests {
             std::os::unix::fs::symlink(elsewhere.path(), &stage).unwrap();
             assert!(cleanup_uninstalled(d.path(), "auto-update-1").is_err());
             assert!(elsewhere.path().exists());
+        }
+    }
+    #[test]
+    fn only_the_staging_of_other_attempts_is_old() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in ["stage-auto-update-1700000000000-12", "stage-auto-update-1700000000001-13", "stage-auto-update-", "stage-auto-update-1",
+            "stage-auto-update-1-", "stage-auto-update-1-2-3", "stage-auto-update-1-2.bak", "my-stage-auto-update-1-2", "stage-mine", "auto-update-1-2"] {
+            std::fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        std::fs::write(d.path().join("stage-auto-update-3-4"), "a file").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.path().join("stage-mine"), d.path().join("stage-auto-update-5-6")).unwrap();
+        assert_eq!(old_staging(d.path(), Some("auto-update-1700000000001-13")), ["auto-update-1700000000000-12"]);
+        assert_eq!(old_staging(d.path(), None).len(), 2);
+        assert!(old_staging(&d.path().join("missing"), None).is_empty());
+    }
+    /// The version may have been installed before: its marker must not be
+    /// trusted once the record of this install is gone.
+    #[tokio::test]
+    async fn an_automatic_install_takes_the_old_marker_away() {
+        for works in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let (opt, record) = (d.path().join("opt"), d.path().join("updates/attempt.json"));
+            let mut a = Attempt::new("boot", "cycle", "v1.0.0", "v2.0.0");
+            let stage = opt.join(format!("stage-{}", a.id));
+            std::fs::create_dir_all(&stage).unwrap();
+            std::fs::write(opt.join("sentryusb"), "old").unwrap();
+            std::fs::write(opt.join("version"), "v1.0.0").unwrap();
+            for version in ["v1.0.0", "v2.0.0"] { std::fs::write(update_attempt::migration_marker(&opt, version), "migrated\n").unwrap(); }
+            std::fs::write(stage.join("sentryusb"), "new").unwrap();
+            std::fs::write(stage.join("version"), "v2.0.0").unwrap();
+            let mut files = vec![(stage.join("sentryusb"), opt.join("sentryusb")), (stage.join("version"), opt.join("version"))];
+            if !works { files.push((stage.join("missing"), opt.join("other"))); }
+            let staged = Staged { files, binary: stage.join("sentryusb"), _rw: sentryusb_config::rootfs::WritableRoot::hold_without_unlocking() };
+            assert_eq!(commit(&staged, &mut a, &record).await.is_ok(), works);
+            assert_eq!(std::fs::read_to_string(opt.join("version")).unwrap(), if works { "v2.0.0" } else { "v1.0.0" });
+            assert!(!update_attempt::migration_marker(&opt, "v2.0.0").exists());
+            // The version before keeps its marker while it is the installed one.
+            assert_eq!(update_attempt::migration_marker(&opt, "v1.0.0").exists(), !works);
         }
     }
     #[test]

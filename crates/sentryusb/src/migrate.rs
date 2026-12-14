@@ -8,7 +8,7 @@
 //! has run once, future boots will self-heal automatically.
 //!
 //! Gated by a marker file (`/opt/sentryusb/.migrated-<version>`) so it runs
-//! at most once per installed version. Never touches user setup configuration.
+//! at most once per install of a version: every installer removes the marker. Never touches user setup configuration.
 //!
 //! The files come from the source of the installed version: downloaded from
 //! GitHub by tag for a release, staged with the programs by an automatic
@@ -123,7 +123,8 @@ pub async fn run_startup_migration() -> bool {
         return false;
     }
 
-    let marker_file = format!("{}/.migrated-{}", MIGRATE_DIR, current_version);
+    let marker_file = sentryusb_api::update_attempt::migration_marker(Path::new(MIGRATE_DIR), &current_version)
+        .to_string_lossy().into_owned();
     let migrated = tokio::fs::metadata(&marker_file).await.is_ok();
     // Hashes the running program and saves the count, so not on a worker thread.
     let version = current_version.clone();
