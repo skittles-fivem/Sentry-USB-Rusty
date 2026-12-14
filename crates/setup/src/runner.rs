@@ -78,6 +78,8 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     if !am_root() {
         bail!("Setup must run as root");
     }
+    // Setup stops services and formats drives: no stuck-Pi restart meanwhile.
+    let _hold = sentryusb_config::health_hold::take("setup", sentryusb_config::health_hold::MAX);
 
     // The STARTED/FINISHED markers (and several early phases) live on the
     // boot partition (/sentryusb). On a re-run of an already-read-only

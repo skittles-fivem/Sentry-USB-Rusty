@@ -2661,6 +2661,81 @@ apply_server_unit_trim() {
     return 0
 }
 
+# ── Stuck-Pi recovery (sentryusb stuck-guard) ───────────────────────────
+#
+# The hardware watchdog only restarts a Pi whose kernel or systemd hangs. A
+# Pi whose card stopped answering, or whose services all hang, stayed dead
+# until someone pulled the plug. The stuck-guard service restarts it after
+# about 5 minutes. Same text as STUCK_GUARD_SERVICE in
+# crates/setup/src/system.rs. Only with a program that has the command.
+# Enabled when first installed; switched off later it stays off. Not started
+# here: this runs in the middle of an update, which ends in a reboot.
+apply_stuck_guard() {
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local program=${SENTRYUSB_PROGRAM:-/opt/sentryusb/sentryusb}
+    local unit=$systemd_dir/sentryusb-stuck-guard.service
+    local want='[Unit]
+Description=Sentry USB recovery (restarts a Pi that stopped working)
+
+[Service]
+Type=simple
+Environment=MALLOC_ARENA_MAX=1 TOKIO_WORKER_THREADS=1
+ExecStart=/opt/sentryusb/sentryusb stuck-guard
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=0 2
+TimeoutStopSec=5
+Nice=-5
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target'
+
+    if [ -L "$unit" ]; then
+        log "stuck-guard: the service is masked — leaving it alone"
+        return 0
+    fi
+    if [ "$(cat "$unit" 2>/dev/null)" = "$want" ]; then
+        log "stuck-guard: service already current"
+        return 0
+    fi
+    if ! timeout 10 "$program" --help 2>/dev/null | grep -q 'stuck-guard'; then
+        log "stuck-guard: the installed program doesn't have it yet — skipping"
+        return 0
+    fi
+    local is_new=no
+    [ -f "$unit" ] || is_new=yes
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    local written=no
+    if printf '%s\n' "$want" > "$unit.sentryusb-new" 2>/dev/null \
+        && mv -f "$unit.sentryusb-new" "$unit" 2>/dev/null; then
+        written=yes
+        if [ "$is_new" = yes ] && ! systemctl enable sentryusb-stuck-guard.service 2>/dev/null; then
+            # Without its link it would never start: install it again next time.
+            rm -f "$unit" 2>/dev/null || true
+            written=no
+        fi
+    fi
+    rm -f "$unit.sentryusb-new" 2>/dev/null || true
+    if [ "$ro_before" = yes ]; then
+        sync -f /
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    if [ "$written" != yes ]; then
+        err "stuck-guard: could not install $unit (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    log "stuck-guard: installed; runs from the next boot"
+    return 0
+}
+
 # The offline refresh comes first; then cap inode reserves to prevent data loss
 # on single-disk installs
 # running v3.20.0-v3.20.8, and the updater bounds this whole script
@@ -2696,6 +2771,7 @@ run_patch apply_archive_service_shutdown
 run_patch apply_boot_services_off
 run_patch apply_boot_priority_dropins
 run_patch apply_server_unit_trim
+run_patch apply_stuck_guard
 
 # Future patches that must survive an OTA update get appended here. Each
 # one self-checks board / precondition / marker so the whole script stays

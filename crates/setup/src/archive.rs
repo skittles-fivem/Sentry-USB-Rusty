@@ -355,6 +355,7 @@ pub async fn configure_archive(env: &SetupEnv, emitter: &SetupEmitter) -> Result
     crate::system::install_archive_service()?;
     let _ = sentryusb_shell::run("systemctl", &["daemon-reload"]).await;
     let _ = sentryusb_shell::run("systemctl", &["enable", "sentryusb-archive.service"]).await;
+    crate::system::install_stuck_guard().await?;
 
     emitter.progress("Archive configuration complete.");
     Ok(true)

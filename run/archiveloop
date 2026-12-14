@@ -104,6 +104,33 @@ function log_boot_uptime_probes () {
   rm -f "$BOOT_UPTIME_PROBES" 2>/dev/null || true
 }
 
+# Sign of life for the stuck-Pi recovery (crates/sentryusb/src/stuck_guard.rs):
+# a file in /run touched every 30 s. touch and sleep are separate programs on
+# purpose, so it also shows that programs can still be started.
+LOOP_ALIVE_FILE=${LOOP_ALIVE_FILE:-/run/sentryusb-archiveloop.alive}
+function loop_heartbeat () {
+  echo -n loopheartbeat > /proc/self/comm || true
+  while true
+  do
+    touch "$LOOP_ALIVE_FILE" 2>/dev/null || true
+    sleep 30 || true
+  done
+}
+
+# health_hold NAME SECONDS: ask the stuck-Pi recovery not to restart the Pi
+# while NAME runs; health_unhold NAME ends it early. The file holds the uptime
+# at which it ends (crates/config/src/health_hold.rs). Never fails.
+HEALTH_HOLD_DIR=${HEALTH_HOLD_DIR:-/run/sentryusb-health-hold}
+function health_hold () {
+  local up
+  { mkdir -p "$HEALTH_HOLD_DIR" && read -r up _ < /proc/uptime &&
+    echo "$(( ${up%%.*} + $2 ))" > "$HEALTH_HOLD_DIR/.$1.new" &&
+    mv -f "$HEALTH_HOLD_DIR/.$1.new" "$HEALTH_HOLD_DIR/$1"; } 2>/dev/null || true
+}
+function health_unhold () {
+  rm -f "$HEALTH_HOLD_DIR/$1" 2>/dev/null || true
+}
+
 # One-line boot forensics: distinguishes a car power-cut from a PMIC
 # brownout or watchdog reset when reconstructing an incident later.
 # power_reset is a Pi 5 PMIC flag (all zeros = clean power-on); throttled
@@ -1021,12 +1048,15 @@ function connect_usb_drives_to_host_locked() {
     else
       IMAGES_CHECKED_GADGET_DOWN=0
       boot_mark fsck2_start
+      health_hold fsck 600 2>/dev/null || true
       if ! fix_errors_in_images
       then
+        health_unhold fsck 2>/dev/null || true
         BOOT_MEDIA_SYNCED=0
         log "ERROR: a disk image may still be mounted; not presenting the drive"
         return 1
       fi
+      health_unhold fsck 2>/dev/null || true
       boot_mark fsck2_done
     fi
   else
@@ -2055,11 +2085,14 @@ function disconnect_usb_drives_from_host_locked () {
       return 1
     fi
     boot_mark fsck1_start
+    health_hold fsck 600 2>/dev/null || true
     if ! fix_errors_in_images
     then
+      health_unhold fsck 2>/dev/null || true
       log "ERROR: a disk image may still be mounted; not mounting it again"
       return 1
     fi
+    health_unhold fsck 2>/dev/null || true
     boot_mark fsck1_done
     # Boot only: let the connect that follows under the same lock hold skip
     # its second pass, but only if every image was checked unattached.
@@ -7850,6 +7883,7 @@ log "Starting archiveloop at $(awk '{print $1}' /proc/uptime) seconds uptime..."
 boot_mark archiveloop_start
 log_boot_uptime_probes
 log_boot_reason &
+loop_heartbeat &
 
 set_sys_param /proc/sys/vm/dirty_background_bytes DIRTY_BACKGROUND_BYTES 65536
 set_sys_param /proc/sys/vm/dirty_ratio DIRTY_RATIO 80

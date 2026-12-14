@@ -32,6 +32,14 @@ Sentry USB checks the Wi-Fi link every 30 seconds, on the built-in Wi-Fi or a US
 1.  Plug a USB Wi-Fi adapter into a **USB 2** (black) port. USB 3 ports interfere with 2.4 GHz Wi-Fi, and some drivers say so in the kernel log.
 2.  If the adapter keeps dropping, use the built-in Wi-Fi or another adapter.
 
+## The Pi has power but is dead: no drive in the car, no web page
+
+Sometimes the SD card or SSD stops answering or only gives errors, or everything running on the Pi hangs, while the Pi itself stays powered. Sentry USB notices this and restarts the Pi after about 5 minutes (up to about 10 if the drive first hangs and then fails). It doesn't react to slow work (a long archive, a busy card), a lost network or a sleeping car, and it does nothing in the first 10 minutes after boot or during setup, an update or a storage repair. If you stop the web or archive service by hand, you can unmount or unplug the drive without causing a restart. Each restart is noted in `/mutable/sentryusb-recovery.log`, or in `/root/sentryusb-recovery.log` if that drive is the one that failed. It stops after 2 restarts in an hour. If everything is on one card and that card is dead, the count can't be saved, and the Pi may restart every 10 to 15 minutes until you replace the card or pull the plug. To change the time or turn it off, set `STUCK_RECOVERY_MINUTES` or `STUCK_RECOVERY_ENABLED=false` in `sentryusb.conf` and restart.
+
+**Try, if it keeps happening:**
+
+1.  Replace the SD card, or check the SSD's cable and power. A card that stopped answering often needs the plug pulled once, because a restart doesn't cut its power.
+
 ## sentryusb.local stops resolving during setup
 
 Setup reboots the Pi several times, and each reboot drops the `sentryusb.local` name until mDNS re-announces it — which can take a minute, and some networks/browsers cache the failure longer. The Pi itself is fine and setup keeps running on the device.
