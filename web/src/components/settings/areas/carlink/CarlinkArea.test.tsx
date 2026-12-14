@@ -276,12 +276,33 @@ test("an empty certificate pin warns and never blocks Save; no warning where no 
     assert.equal(dom.sent.filter((call) => call.url === "/api/carlink/pair").length, 1)
     assert.match(dom.text(), /spk1:AAAA/)
     assert.match(dom.text(), warning, "still said after saving while it cannot connect")
-    // Changing only the password of a link saved without a pin is not warned about.
+    // The form where the pin can be added to this link says it too.
     await dom.click(dom.button("Change broker password"))
-    assert.doesNotMatch(dom.text(), warning)
-    await dom.type("New broker URL", "mqtts://other.example.net:443")
     assert.match(dom.text(), warning)
+    await dom.type("New certificate pin", "ab".repeat(32))
+    assert.doesNotMatch(dom.text(), warning)
   })
+})
+
+test("changing the link warns about an empty pin unless the saved link works without one", async () => {
+  const link = { broker_url: "mqtts://sm.example.com:443", user: "carlink-c1-0123abcd", spki_pin: null as string | null }
+  const warning = /No certificate pin/
+  for (const [state, warned] of [["connected", false], ["off", false], ["connecting", true], ["error", true]] as const) {
+    const base = pairedView()
+    const view = pairedView({ link, connection: { ...(base.connection as object), state } })
+    await render((method, url) => {
+      if (url === "/api/carlink" && method === "GET") return { body: view }
+      if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
+      return { status: 404, body: {} }
+    }, async (dom) => {
+      await dom.click(dom.button("Change broker password"))
+      assert.equal(warning.test(dom.text()), warned, state)
+      await dom.type("New broker URL", "mqtts://other.example.net:443")
+      assert.match(dom.text(), warning, state)
+      await dom.type("New broker URL", "mqtt://other.example.net:443")
+      assert.doesNotMatch(dom.text(), warning, state)
+    })
+  }
 })
 
 test("pairing again needs the second box, Replace the Sentry Mate this Pi trusts", async () => {

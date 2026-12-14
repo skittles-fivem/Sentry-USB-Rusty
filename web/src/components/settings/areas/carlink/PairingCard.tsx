@@ -17,6 +17,10 @@ function Fingerprint({ value, label }: { value: string; label: string }) {
 /** A pin only applies to mqtts://; the Pi refuses any other address form. */
 const pinMissing = (url: string, pin: string | null | undefined) => url.trim().startsWith("mqtts://") && !pin?.trim()
 
+/** The saved link has no pin and the Pi is not connected: the missing pin may be why. */
+const savedPinMissing = ({ link, connection }: View) =>
+  !!link && pinMissing(link.broker_url, link.spki_pin) && (connection.state === "error" || connection.state === "connecting")
+
 /** A public certificate needs no pin, so this only warns. */
 function NoPinWarning() {
   return (
@@ -251,8 +255,9 @@ function LinkForm({ view, onView, onCancel }: { view: View; onView: (view: View)
   const [pin, setPin] = useState(view.link?.spki_pin ?? "")
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // A link that already works without a pin gets no warning.
-  const warnPin = pinMissing(url, pin) && (!!view.link?.spki_pin || url.trim() !== view.link?.broker_url)
+  // An unchanged link that works without a pin gets no warning.
+  const warnPin = pinMissing(url, pin)
+    && (savedPinMissing(view) || !!view.link?.spki_pin || url.trim() !== view.link?.broker_url)
 
   async function save() {
     const body: Record<string, string> = {}
@@ -374,7 +379,7 @@ export function PairingCard({ view, now, onView }: { view: View; now: number; on
   }
 
   const c = view.connection
-  const noPin = !!view.link && pinMissing(view.link.broker_url, view.link.spki_pin) && (c.state === "error" || c.state === "connecting")
+  const noPin = savedPinMissing(view)
   const dropReasons = Object.entries(view.drops.reasons).map(([reason, count]) => `${reason} ${count}`).join(", ")
 
   return (
