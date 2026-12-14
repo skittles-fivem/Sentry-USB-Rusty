@@ -5,6 +5,7 @@ import { useAppDialog } from "@/components/ui/useAppDialog"
 import { GROUPS, RELOCK_MAX_S, RELOCK_MIN_S, carlink, parseView, piTime, vinOffText, type GroupName, type Limits, type View } from "./api"
 import { LimitRows } from "./LimitRows"
 import type { Change } from "./useChanges"
+import { usePressEnd } from "./usePressEnd"
 
 /**
  * The Pi's own switches (I.7): the master switch and the E.4 groups, all off
@@ -12,7 +13,8 @@ import type { Change } from "./useChanges"
  * owner's limits (I.4), none at the start.
  * A group can always be turned off; turning one on waits for the master.
  * Leaving a number box saves it, often because a switch is being pressed, so
- * a save disables nothing and moves nothing here: the browser would drop that click.
+ * a save disables nothing here, and an error line comes or goes only after the
+ * press: the browser would drop that click.
  */
 export function ControlCard({ view, onChange }: { view: View; onChange: Change }) {
   const [releasing, setReleasing] = useState(false)
@@ -23,6 +25,7 @@ export function ControlCard({ view, onChange }: { view: View; onChange: Change }
   const [relockError, setRelockError] = useState<string | null>(null)
   const [limitError, setLimitError] = useState<string | null>(null)
   const { confirm, dialog } = useAppDialog()
+  const pressEnd = usePressEnd()
 
   // The text being typed; null shows the saved value.
   const [draft, setDraft] = useState<string | null>(null)
@@ -33,8 +36,9 @@ export function ControlCard({ view, onChange }: { view: View; onChange: Change }
   async function save(body: {
     master_on?: boolean; groups?: Partial<Record<GroupName, boolean>>; relock_s?: number; limits?: Partial<Limits>
   }) {
-    const show = body.limits ? setLimitError : body.relock_s !== undefined ? setRelockError : setError
-    show(null)
+    const setText = body.limits ? setLimitError : body.relock_s !== undefined ? setRelockError : setError
+    const show = (text: string | null) => pressEnd().then(() => setText(text))
+    void show(null)
     try {
       await onChange(() => carlink("PUT", "/settings", parseView, body), (now) => ({
         ...now,
@@ -42,9 +46,9 @@ export function ControlCard({ view, onChange }: { view: View; onChange: Change }
         groups: now.groups.map((group) => ({ ...group, on: body.groups?.[group.name] ?? group.on })),
         relock_s: body.relock_s ?? now.relock_s,
         limits: { ...now.limits, ...body.limits },
-      }))
+      }), body.master_on)
     } catch (err) {
-      show(err instanceof Error ? err.message : String(err))
+      await show(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -54,6 +58,7 @@ export function ControlCard({ view, onChange }: { view: View; onChange: Change }
     try {
       await onChange(() => carlink("POST", "/sentry-hold/release", parseView, { confirm: true }))
     } catch (err) {
+      await pressEnd()
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setReleasing(false)

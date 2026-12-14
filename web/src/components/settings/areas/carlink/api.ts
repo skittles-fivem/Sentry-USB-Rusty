@@ -289,9 +289,14 @@ export function parseLogVerify(value: unknown): LogVerify {
   return { ok: bool(v.ok), entries: num(v.entries), error: strOrNull(v.error) }
 }
 
+/** How long a call may go without an answer. */
+const ANSWER_MS = 15_000
+
 /**
  * One call to a carlink route. A change sends JSON (the routes refuse
  * anything else); a refusal becomes a `CarlinkError` with the route's words.
+ * A lost connection must not hold back the changes that wait behind this one,
+ * so every call has a time limit, but for the log's (a long log takes its time).
  */
 export async function carlink<T>(
   method: "GET" | "POST" | "PUT" | "DELETE", path: string, parse: (value: unknown) => T, body?: unknown,
@@ -301,8 +306,13 @@ export async function carlink<T>(
     init.headers = { "Content-Type": "application/json" }
     init.body = JSON.stringify(body ?? {})
   }
-  const response = await fetch(`/api/carlink${path}`, init)
-  const data: unknown = await response.json().catch(() => null)
+  const limit = path.startsWith("/log") ? null : AbortSignal.timeout(ANSWER_MS)
+  init.signal = limit
+  const failed = (err: unknown): never => {
+    throw limit?.aborted ? new Error("The Pi did not answer in time. Check what this page shows, then try again.") : err
+  }
+  const response = await fetch(`/api/carlink${path}`, init).catch(failed)
+  const data: unknown = await response.json().catch((err: unknown) => limit?.aborted ? failed(err) : null)
   if (!response.ok) {
     const answer = data && typeof data === "object" ? data as Record<string, unknown> : {}
     const message = typeof answer.error === "string" && answer.error ? answer.error : "Sentry Mate control did not answer. Try again."
