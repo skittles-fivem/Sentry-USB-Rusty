@@ -58,6 +58,21 @@ async function page(width: number, run: (page: Page) => Promise<void>) {
   }
   resetConfigDraftForTests()
   const { createRoot } = await import("react-dom/client")
+  // The page loads an area when it is opened. Loaded here first, so that opening
+  // one takes no longer on a slow machine than settle() waits. (An area with a
+  // map cannot load in these tests; none of them opens one.)
+  await Promise.allSettled([
+    import("./settings/areas/CarArea.tsx"),
+    import("./settings/areas/CarlinkArea.tsx"),
+    import("./settings/areas/DisplayArea.tsx"),
+    import("./settings/areas/FootageArea.tsx"),
+    import("./settings/areas/IntegrationsArea.tsx"),
+    import("./settings/areas/NetworkArea.tsx"),
+    import("./settings/areas/NotificationsArea.tsx"),
+    import("./settings/areas/SecurityArea.tsx"),
+    import("./settings/areas/SystemArea.tsx"),
+    import("./settings/areas/UpdatesArea.tsx"),
+  ])
   const container = win.document.createElement("div") as unknown as HTMLElement
   win.document.body.append(container as never)
   const root = createRoot(container)

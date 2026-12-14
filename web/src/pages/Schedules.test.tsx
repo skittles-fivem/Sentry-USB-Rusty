@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act, createElement } from "react"
+import { act as reactAct, createElement } from "react"
 import { MemoryRouter } from "react-router-dom"
 import { Window } from "happy-dom"
 import Schedules from "./Schedules.tsx"
@@ -45,9 +45,34 @@ const BATTERY = {
 
 type Call = { path: string; method: string; body: unknown }
 
+/**
+ * act(), then waits until the page stops changing: what a request or a timer
+ * started can end after act() on a busy machine.
+ */
+async function act(run: () => unknown) {
+  await reactAct(async () => { await run() })
+  for (let same = 0, rounds = 0, before = ""; same < 3 && rounds < 200; rounds++) {
+    await reactAct(async () => { await new Promise(resolve => setTimeout(resolve, 2)) })
+    const now = globalThis.document?.body?.innerHTML ?? ""
+    same = now === before ? same + 1 : 0
+    before = now
+  }
+}
+
+/**
+ * An answer whose body is there at once. Reading a real Response takes several
+ * turns of the event loop, and on a busy machine act() ends before that.
+ */
+const ReadyResponse = {
+  json: (data: unknown, init?: ResponseInit) => {
+    const text = JSON.stringify(data), status = init?.status ?? 200
+    return { ok: status < 300, status, statusText: "", headers: new Headers(), text: async () => text, json: async () => JSON.parse(text) as unknown }
+  },
+}
+
 async function mount(answer: (call: Call) => Response | Promise<Response> | undefined) {
   const win = new Window({ url: "http://localhost/schedules" })
-  const values = { window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true }
+  const values = { window: win, document: win.document, navigator: win.navigator, Response: ReadyResponse, IS_REACT_ACT_ENVIRONMENT: true }
   const originals = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
   const oldFetch = globalThis.fetch

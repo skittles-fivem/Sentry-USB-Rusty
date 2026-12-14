@@ -62,8 +62,6 @@ After the update and its restart:
   take up to 2; the update goes on.
 - The Bluetooth bundle download is not cleaned of addresses; the diagnostics
   report is.
-- `web/src/pages/Settings.test.tsx` and `Schedules.test.tsx` can fail on a slow
-  disk (fixed short waits).
 
 ## After test.60 (not released yet)
 
