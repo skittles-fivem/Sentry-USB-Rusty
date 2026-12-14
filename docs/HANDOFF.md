@@ -156,6 +156,10 @@ Known and left (rare, a router that serves a wrong time as a good one, no intern
 a router silent in the first round is in the list unjudged, so one that starts to
 answer wrongly later is believed until the comparison once online.
 
+Also left: with the saved time ahead of the true one and no internet at all, several
+local time servers that agree stay left out too, not only a single one (the 3 minutes
+count only while online). Control refuses commands until the Pi has been online.
+
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network
   with Wi-Fi 7 multi-link; drops at weak signal. Suggested moving the Pi to the
