@@ -338,6 +338,15 @@ pub async fn make_readonly(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
     install_dhcpcd_hook(emitter).await?;
     install_dhclient_hook(emitter).await?;
 
+    // ---- Time service: let it look up names ----
+    let dns_fixed = write_time_dns_dropins_in(
+        Path::new("/etc/systemd/system"),
+        &["/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"].map(Path::new),
+    );
+    if !dns_fixed.is_empty() {
+        emitter.progress(&format!("Time server names can be looked up by {}", dns_fixed.join(", ")));
+    }
+
     // ---- Disable systemd-resolved (conflicts with our setup) ----
     if sentryusb_shell::run("systemctl", &["is-active", "--quiet", "systemd-resolved"])
         .await
@@ -556,6 +565,46 @@ fn root_check_args(root_dev: &str) -> [&str; 5] {
 const NTP_INSTALL_SCRIPT: &str =
     "apt-get -y install ntp || systemctl enable systemd-timesyncd.service || true";
 
+/// The services that can keep the clock synced.
+const TIME_SERVICES: [&str; 4] = ["systemd-timesyncd", "ntpsec", "ntp", "chrony"];
+
+/// They run with a private, empty /tmp, where /etc/resolv.conf (a link to
+/// /tmp/resolv.conf here) points to nothing, so no time server given by name
+/// was ever found. apply_time_sync in setup/pi/apply-runtime-patches.sh
+/// writes the same on installed Pis.
+const TIME_DNS_DROPIN: &str = "\
+# Managed by Sentry USB: /etc/resolv.conf points into /tmp, which the time
+# service must see to look up its servers.
+[Service]
+PrivateTmp=no
+";
+
+/// Writes [`TIME_DNS_DROPIN`] for each installed time service; returns those
+/// newly written. An alias (ntp for ntpsec) is a symlink and is skipped.
+fn write_time_dns_dropins_in(systemd_dir: &Path, unit_dirs: &[&Path]) -> Vec<&'static str> {
+    TIME_SERVICES
+        .into_iter()
+        .filter(|service| {
+            let unit = format!("{service}.service");
+            let installed = unit_dirs.iter().any(|dir| {
+                std::fs::symlink_metadata(dir.join(&unit)).is_ok_and(|meta| meta.is_file())
+            });
+            let dir = systemd_dir.join(format!("{unit}.d"));
+            let path = dir.join("sentryusb-dns.conf");
+            if !installed || std::fs::read_to_string(&path).is_ok_and(|text| text == TIME_DNS_DROPIN) {
+                return false;
+            }
+            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, TIME_DNS_DROPIN)) {
+                Ok(()) => true,
+                Err(e) => {
+                    info!("could not write {}: {e}", path.display());
+                    false
+                }
+            }
+        })
+        .collect()
+}
+
 /// Stock services that only cost boot time on a Sentry USB: registering
 /// extra program formats, a bootloader firmware check that also installs
 /// whatever is waiting, the local keyboard layout and console font (the HDMI
@@ -756,6 +805,11 @@ async fn install_nm_dns_config(emitter: &SetupEmitter) -> Result<()> {
     )?;
     let _ = sentryusb_shell::run(
         "chmod", &["0755", "/etc/NetworkManager/dispatcher.d/50-write-resolv-conf"],
+    ).await;
+    // After 50-write-resolv-conf, so names can be looked up.
+    std::fs::write("/etc/NetworkManager/dispatcher.d/60-sentryusb-timesync", NM_TIMESYNC_SCRIPT)?;
+    let _ = sentryusb_shell::run(
+        "chmod", &["0755", "/etc/NetworkManager/dispatcher.d/60-sentryusb-timesync"],
     ).await;
     Ok(())
 }
@@ -1013,6 +1067,11 @@ case "$2" in
 esac
 "#;
 
+/// Hands the router's time server to systemd-timesyncd and restarts an
+/// unsynced time service when a connection comes up. The shell setup scripts
+/// and the after-update patch carry the same text.
+const NM_TIMESYNC_SCRIPT: &str = include_str!("../../../setup/pi/nm-timesync.sh");
+
 const DHCPCD_HOOK: &str = r#"# Write DHCP-provided DNS servers to /tmp/resolv.conf.
 # /etc/resolv.conf is a symlink to /tmp/resolv.conf on SentryUSB.
 if [ -n "${new_domain_name_servers:-}" ]; then
@@ -1126,6 +1185,45 @@ mod tests {
         assert!(NTP_INSTALL_SCRIPT.starts_with("apt-get -y install ntp ||"));
         assert!(NTP_INSTALL_SCRIPT.contains("systemctl enable systemd-timesyncd.service"));
         assert!(!NTP_INSTALL_SCRIPT.contains("busybox"));
+    }
+
+    /// Every way of installing writes the same files.
+    #[test]
+    fn the_time_sync_files_match_the_shell_scripts() {
+        let services = format!("for unit in {}; do", TIME_SERVICES.join(" "));
+        for script in [
+            include_str!("../../../setup/pi/apply-runtime-patches.sh"),
+            include_str!("../../../setup/pi/make-root-fs-readonly.sh"),
+            include_str!("../../../setup/pi/fix-readonly-networking.sh"),
+        ] {
+            assert!(script.contains(&format!("'TIMESYNC'\n{NM_TIMESYNC_SCRIPT}TIMESYNC\n")));
+            assert!(script.contains(&format!("'TIMEDNS'\n{TIME_DNS_DROPIN}TIMEDNS\n")));
+            assert!(script.contains(&services));
+            assert!(script.contains("dispatcher.d/60-sentryusb-timesync"));
+        }
+        assert!(NM_TIMESYNC_SCRIPT.contains(&services));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_installed_time_services_get_the_dns_dropin() {
+        let root = std::env::temp_dir().join(format!("sentryusb-time-dns-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (etc, lib) = (root.join("etc"), root.join("lib"));
+        std::fs::create_dir_all(&lib).unwrap();
+        let run = || write_time_dns_dropins_in(&etc, &[&etc, &lib]);
+        assert!(run().is_empty());
+        assert!(!etc.exists());
+
+        std::fs::write(lib.join("systemd-timesyncd.service"), "").unwrap();
+        std::fs::write(lib.join("ntpsec.service"), "").unwrap();
+        std::os::unix::fs::symlink("ntpsec.service", lib.join("ntp.service")).unwrap();
+        assert_eq!(run(), vec!["systemd-timesyncd", "ntpsec"]);
+        let written = std::fs::read_to_string(etc.join("systemd-timesyncd.service.d/sentryusb-dns.conf")).unwrap();
+        assert!(written.ends_with("[Service]\nPrivateTmp=no\n"));
+        assert!(!etc.join("ntp.service.d").exists());
+        assert!(run().is_empty(), "already current");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

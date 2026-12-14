@@ -433,11 +433,13 @@ test("a state that cannot be opened offers a confirmed local reset", async () =>
 test("an unsynced clock says why commands are refused", async () => {
   await render((method, url) => {
     if (url === "/api/carlink" && method === "GET") return { body: pairedView({ clock_synced: false }) }
+    if (url === "/api/system/time-sync") return { body: { synced: false, setting: "", problem: "no_answer", show_warning: true } }
     if (url.startsWith("/api/carlink/log")) return { body: emptyLog }
     return { status: 404, body: {} }
   }, async (dom) => {
     assert.match(dom.text(), /Every command is refused until NTP has synced the Pi's clock/)
     assert.match(dom.text(), /after the clock was set/)
+    assert.match(dom.text(), /Time server not reachable \(UDP port 123 may be blocked by your router\)\. Set one under Time server/)
   })
 })
 

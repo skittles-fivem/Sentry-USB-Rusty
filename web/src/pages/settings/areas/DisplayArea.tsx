@@ -1,6 +1,7 @@
 import { useState } from "react"
 import { AdvancedGroup, RowButton, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { TireBandsEditor } from "@/components/settings/sections/TireBandsEditor"
+import { TimeServerRow } from "@/components/settings/areas/display/TimeServerRow"
 import { TIME_ZONES } from "@/components/settings/areas/display/timeZones"
 import { resolvedUnits, unitUpdates, type UnitKey } from "@/components/settings/areas/display/units"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
@@ -28,6 +29,7 @@ export default function DisplayArea() {
       </SettingsGroup>
       <SettingsGroup title="Region">
         <TimeZoneRow />
+        <TimeServerRow />
       </SettingsGroup>
       {inHolidayWindow(holidayClock.now()) && (
         <SettingsGroup title="Appearance">

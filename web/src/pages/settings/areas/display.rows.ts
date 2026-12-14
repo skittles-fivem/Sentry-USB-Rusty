@@ -7,6 +7,7 @@ export const rows: SearchRow[] = [
   { id: "PRESSURE_UNIT", label: "Tire pressure", group: "Units", keywords: "psi bar tyre units" },
   { id: "TIRE_PSI_BANDS", label: "Tire pressure ranges", group: "Units", keywords: "psi bar tyre bands optimal unsafe cybertruck" },
   { id: "TIME_ZONE", label: "Time zone", group: "Region", keywords: "timezone clock detect automatically" },
+  { id: "time-server", label: "Time server", group: "Region", keywords: "clock sync ntp timesyncd udp port 123 router" },
   { id: "holiday_theme", label: "Holiday theme", group: "Appearance", keywords: "christmas snow festive decorations season" },
   { id: "SYSTEM_TEMPERATURE_UNIT", label: "Pi temperatures", group: "Advanced", keywords: "system cpu celsius fahrenheit" },
 ]

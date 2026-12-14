@@ -101,6 +101,16 @@ The Bluetooth keep-awake holds your Tesla awake by talking to the car over BLE. 
     ```
     If that errors, the error message tells you exactly what's wrong.
 
+## The clock is not synced / "Time server not reachable"
+
+The Pi sets its clock from a time server after every start. Car control refuses every command until that worked.
+
+1. Some routers and firewalls block the port time servers use (UDP 123, outbound). Allow it, or use a time server inside your network: many routers are one themselves.
+2. Open **Settings → Display & Units → Time server**, enter the address (for example your router's) and press **Save**. The page says whether it answers.
+3. Leave it empty for automatic: the Pi then uses the time server your router offers, and the usual internet ones.
+
+A time server you set yourself in a file under `/etc/systemd/timesyncd.conf.d/` stays in use.
+
 ## "Footage drive not found" or storage needs repair
 
 If the web UI says it can't find the footage drive, or a notification says storage repair needs attention:
