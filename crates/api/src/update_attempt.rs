@@ -34,12 +34,25 @@ pub struct Attempt {
     /// Starts whose migration never came to an end, since the last one that did.
     #[serde(default)]
     pub cut_off_starts: u32,
+    /// The installed version whose startup migration is taken to bring the Pi
+    /// down: neither run nor installed again by itself. Handed on to later
+    /// attempts (see `follow`) while that version stays installed.
+    #[serde(default)]
+    pub given_up: String,
+    /// How often in a row automatic updates have installed `target`.
+    #[serde(default)]
+    pub installs: u32,
 }
 
 /// After this many starts in a row that were cut off in the migration, it is
 /// taken to be what brings the Pi down and is not run again (one more is
 /// recorded then).
 const MAX_CUT_OFF_STARTS: u32 = 5;
+
+/// A release that was installed this often and still has not finished its
+/// startup steps (a runtime patch that fails every time, say) is not
+/// installed again automatically.
+const MAX_INSTALLS: u32 = 3;
 
 /// What the startup migration may do after an automatic update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +80,22 @@ impl Attempt {
             boot_id: boot.into(), cycle_id: cycle.into(), source: source.into(), target: target.into(),
             phase: "preparing".into(), binary_sha256: String::new(), detail: String::new(),
             delivered: BTreeSet::new(), history_recorded: false, verifying_boot_id: String::new(), timestamp: chrono::Utc::now().timestamp(),
-            installed: false, restart_unconfirmed: false, finished: false, cut_off_starts: 0 }
+            installed: false, restart_unconfirmed: false, finished: false, cut_off_starts: 0,
+            given_up: String::new(), installs: 0 }
+    }
+    /// Takes over what must outlive the `previous` record, which this one
+    /// replaces. `installed` is the version in place now.
+    pub fn follow(&mut self, previous: Option<&Attempt>, installed: &str) {
+        let Some(previous) = previous else { return; };
+        if previous.given_up == installed { self.given_up = previous.given_up.clone(); }
+        self.installs = if previous.target == self.target && !previous.succeeded() { previous.installs } else { 0 };
+    }
+    /// `version` is installed but its startup steps could not be completed,
+    /// and automatic updates have stopped trying. Only a newer release or an
+    /// install by the owner, which removes this record, moves on from it.
+    pub fn stopped_trying(&self, version: &str) -> bool {
+        !version.is_empty() && (self.given_up == version
+            || (self.target == version && self.terminal() && !self.succeeded() && self.installs >= MAX_INSTALLS))
     }
     pub fn terminal(&self) -> bool { matches!(self.phase.as_str(), "verified" | "failed" | "interrupted") }
     /// The new version runs and its startup steps are done.
@@ -96,6 +124,7 @@ impl Attempt {
                 self.describe();
             } else if self.cut_off_starts > MAX_CUT_OFF_STARTS {
                 self.installed = false;
+                self.given_up = version.into();
             } else if self.cut_off_starts == 0 {
                 return false;
             }
@@ -112,6 +141,7 @@ impl Attempt {
             _ => false,
         };
         self.installed = in_place && !migration_ok && self.cut_off_starts <= MAX_CUT_OFF_STARTS;
+        if in_place && !migration_ok && !self.installed { self.given_up = version.into(); }
         self.finished = in_place && migration_ok;
         self.cut_off_starts = 0;
         self.phase = self.boot_outcome(boot, binary_matches, migration_ok).into();
@@ -126,6 +156,8 @@ impl Attempt {
         match self.phase.as_str() {
             _ if self.finished => format!("Updated to {}. It was interrupted and finished at the next start.", self.target),
             "verified" => format!("Updated to {} successfully.", self.target),
+            _ if self.stopped_trying(&self.target) => format!("{} is installed, but its startup steps could not be completed. \
+                It will not be installed again automatically. Install it again in Settings, or wait for the next release.", self.target),
             "interrupted" => "Update was interrupted. Check Notifications for details.".into(),
             _ if self.target.is_empty() => "Automatic update check failed. Check Notifications for details.".into(),
             _ => format!("Update to {} failed. Check Notifications for details.", self.target),
@@ -183,6 +215,11 @@ pub fn startup_plan(path: &Path, boot: &str, running: impl FnOnce() -> anyhow::R
         Ok(Some(a)) => a,
         Err(e) => { tracing::warn!("Cannot verify automatic update receipt: {e:#}"); return StartupPlan::Skip; }
     };
+    // Also once a later attempt has replaced the record that gave up on it.
+    if a.given_up == version {
+        tracing::warn!("The startup steps of {version} were given up; not running them again");
+        return StartupPlan::Skip;
+    }
     if a.succeeded() || (a.terminal() && a.target != version) { return StartupPlan::Ordinary; }
     if a.target != version { return StartupPlan::Skip; }
     let in_place = a.boot_id != boot && !a.binary_sha256.is_empty()
@@ -286,6 +323,7 @@ async fn save_or_log(path: &Path, attempt: &Attempt) {
 /// receipt takes a while and the car can cut the power meanwhile.
 pub(crate) async fn installed(path: &Path, attempt: &mut Attempt, arm_receipt: impl Future<Output = anyhow::Result<()>>) {
     attempt.phase = "awaiting_reboot".into();
+    attempt.installs = attempt.installs.saturating_add(1);
     tracing::info!("[auto-update] All files of {} are installed", attempt.target);
     save_or_log(path, attempt).await;
     match arm_receipt.await {
@@ -438,6 +476,79 @@ mod tests {
             assert!(!a.installed && !a.succeeded(), "{phase}");
             save(&p, &a).unwrap();
             assert_eq!(plan(7), StartupPlan::Skip, "{phase}");
+            assert!(a.stopped_trying("v2.0.0") && !a.stopped_trying("v1.0.0"), "{phase}");
+            assert!(a.summary().contains("will not be installed again automatically"), "{}", a.summary());
+
+            // A failed check, or a newer release that could not be installed,
+            // replaces the record: v2.0.0 is still in place and given up.
+            for target in ["", "v3.0.0"] {
+                let mut next = Attempt::new("boot-7", "cycle", "v2.0.0", target);
+                next.follow(load(&p).unwrap().as_ref(), "v2.0.0");
+                next.phase = "failed".into();
+                save(&p, &next).unwrap();
+                assert_eq!(plan(8), StartupPlan::Skip, "{phase} {target}");
+                assert!(next.stopped_trying("v2.0.0"));
+                assert!(!next.summary().contains("startup steps"), "told once, not again for {target:?}");
+            }
+            // The newer release itself is not held back.
+            let mut newer = Attempt::new("boot-8", "cycle", "v2.0.0", "v3.0.0");
+            newer.follow(load(&p).unwrap().as_ref(), "v2.0.0");
+            (newer.phase, newer.binary_sha256, newer.restart_unconfirmed) = ("awaiting_reboot".into(), "v3-program".into(), true);
+            let q = d.path().join("newer.json");
+            save(&q, &newer).unwrap();
+            assert_eq!(startup_plan(&q, "boot-9", || Ok("v3-program".into()), "v3.0.0"), StartupPlan::Verify);
+
+            // The owner installs v2.0.0 again: allowed, and a clean start.
+            assert_eq!(load(&p).unwrap().unwrap().blocks_update(Some("boot-7")), None);
+            clear_after_manual_repair(&p).unwrap();
+            assert_eq!(plan(10), StartupPlan::Ordinary, "{phase}");
+        }
+    }
+
+    /// A patch that fails at every start: each round is an installation and
+    /// starts whose migration comes to a bad end.
+    #[tokio::test]
+    async fn a_release_whose_startup_steps_keep_failing_is_installed_only_a_few_times() {
+        for clean_restart in [true, false] {
+            let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+            for round in 1..=MAX_INSTALLS {
+                let previous = load(&p).unwrap();
+                assert!(!previous.as_ref().is_some_and(|a| a.stopped_trying("v2.0.0")), "{round}");
+                // A download that fails in between is no installation, and does not start the count again.
+                let mut broken = Attempt::new("boot-old", "cycle", "v1.0.0", "v2.0.0");
+                broken.follow(previous.as_ref(), "v2.0.0");
+                broken.phase = "failed".into();
+                assert!(!broken.stopped_trying("v2.0.0"), "{round}");
+                let mut a = Attempt::new("boot-old", "cycle", "v1.0.0", "v2.0.0");
+                a.follow(Some(&broken), "v2.0.0");
+                a.binary_sha256 = "new-program".into();
+                installed(&p, &mut a, async { Ok(()) }).await;
+                assert!(!a.stopped_trying("v2.0.0"), "still being verified");
+                if clean_restart { expect_no_receipt(&p, &a).await; }
+                for boot in ["boot-1", "boot-2"] {
+                    let plan = startup_plan(&p, boot, || Ok("new-program".into()), "v2.0.0");
+                    assert_eq!(plan, match (clean_restart, boot) {
+                        (true, "boot-1") => StartupPlan::Verify,
+                        (true, _) => StartupPlan::Skip,
+                        // Still finished at a later start if that works.
+                        (false, _) => StartupPlan::Finish,
+                    }, "{round}");
+                    let mut a = load(&p).unwrap().unwrap();
+                    a.settle(boot, true, "v2.0.0", false);
+                    save(&p, &a).unwrap();
+                }
+            }
+            let mut a = load(&p).unwrap().unwrap();
+            assert!(a.stopped_trying("v2.0.0"));
+            assert!(a.summary().contains("will not be installed again automatically"));
+            // A newer release starts its own count.
+            let mut newer = Attempt::new("boot-2", "cycle", "v2.0.0", "v3.0.0");
+            newer.follow(Some(&a), "v2.0.0");
+            assert_eq!(newer.installs, 0);
+            if !clean_restart {
+                assert!(a.settle("boot-3", true, "v2.0.0", true));
+                assert!(a.succeeded() && !a.stopped_trying("v2.0.0"));
+            }
         }
     }
 
@@ -568,9 +679,10 @@ mod tests {
     fn a_record_from_an_earlier_version_still_loads() {
         let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
         let mut v = serde_json::to_value(Attempt::new("a", "c", "v1.0.0", "v2.0.0")).unwrap();
-        for key in ["installed", "restart_unconfirmed", "finished", "cut_off_starts"] { v.as_object_mut().unwrap().remove(key); }
+        for key in ["installed", "restart_unconfirmed", "finished", "cut_off_starts", "given_up", "installs"] { v.as_object_mut().unwrap().remove(key); }
         std::fs::write(&p, v.to_string()).unwrap();
         let a = load(&p).unwrap().unwrap();
         assert!(!a.installed && !a.restart_unconfirmed && !a.finished && a.cut_off_starts == 0);
+        assert!(a.given_up.is_empty() && a.installs == 0 && !a.stopped_trying("v2.0.0") && !a.stopped_trying(""));
     }
 }

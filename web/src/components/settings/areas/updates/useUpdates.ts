@@ -62,6 +62,7 @@ export function isDeveloperVersion(version: string | null): boolean {
 export function useUpdates({ includePrerelease }: { includePrerelease: boolean }) {
   const [version, setVersion] = useState<string | null>(null)
   const [developerBuild, setDeveloperBuild] = useState(false)
+  const [installAgain, setInstallAgain] = useState(false)
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle")
   const [updateError, setUpdateError] = useState<string | null>(null)
   const [updateMessage, setUpdateMessage] = useState<string | null>(null)
@@ -82,10 +83,11 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     let cancelled = false
     fetch("/api/system/version")
       .then((response) => response.json())
-      .then((data: { version?: string; developer_build?: boolean }) => {
+      .then((data: { version?: string; developer_build?: boolean; install_again?: boolean }) => {
         if (cancelled) return
         const installed = data.version || "unknown"
         setVersion(installed)
+        setInstallAgain(data.install_again === true)
         setDeveloperBuild(typeof data.developer_build === "boolean" ? data.developer_build : isDeveloperVersion(installed))
       })
       .catch(() => { if (!cancelled) setVersion("unknown") })
@@ -328,7 +330,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
   const installing = updateStatus !== "idle" && updateStatus !== "error" && updateStatus !== "done"
 
   return {
-    version, developerBuild, updateStatus, updateError, updateMessage, installedVersion, checking,
+    version, developerBuild, installAgain, updateStatus, updateError, updateMessage, installedVersion, checking,
     stable, prerelease, revert, revertPrerelease, showModal, downloadPercent, installing,
     check, install, closeModal: () => setShowModal(false),
   }

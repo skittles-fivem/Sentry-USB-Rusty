@@ -323,6 +323,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
     }
     let current = comparison_version(&recorded_version, previous.as_ref()).to_owned();
     let mut attempt = Attempt::new(&c.boot_id, &c.cycle_id, &current, "");
+    attempt.follow(previous.as_ref(), &recorded_version);
     let paired = Path::new("/root/.ble/paired").try_exists()?;
     let (config, _) = sentryusb_config::parse_file(sentryusb_config::find_config_path())?;
     let ble = |action: &'static str| async move {
@@ -346,6 +347,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
             return Ok(());
         }
         attempt.target = target;
+        attempt.follow(previous.as_ref(), &recorded_version);
         tracing::info!("[auto-update] Updating from {current} to {}", attempt.target);
         update_attempt::save(&update_attempt::current_path(), &attempt)?;
         let staged = tokio::select! {
@@ -417,8 +419,9 @@ async fn coordinate(state: &AppState) -> Result<()> {
 fn comparison_version<'a>(recorded: &'a str, previous: Option<&'a Attempt>) -> &'a str {
     // A version file can advance before reboot/migration. An unsuccessful
     // attempt has not established that version as a completed installation.
+    // Once it was tried often enough, only a newer release is taken.
     match previous {
-        Some(a) if !a.succeeded() && a.target == recorded => &a.source,
+        Some(a) if !a.succeeded() && a.target == recorded && !a.stopped_trying(recorded) => &a.source,
         _ => recorded,
     }
 }
@@ -439,7 +442,13 @@ async fn monitor_cycle(state: &AppState, c: &Cycle) -> Result<()> {
     }
 }
 
-fn outcome_path(a: &Attempt) -> PathBuf { update_attempt::directory().join(format!("{}.outcome.json", a.id)) }
+/// One notice per outcome. That automatic updates have stopped trying is a
+/// notice of its own: the attempt may have been reported interrupted before,
+/// and may still be finished later.
+fn outcome_id(a: &Attempt) -> String {
+    if a.stopped_trying(&a.target) { format!("{}-stopped", a.id) } else { a.id.clone() }
+}
+fn outcome_path(a: &Attempt) -> PathBuf { update_attempt::directory().join(format!("{}.outcome.json", outcome_id(a))) }
 fn queue_outcome(a: &Attempt) -> Result<()> {
     let p = outcome_path(a);
     if update_attempt::load(&p)?.is_none() { update_attempt::save(&p, a)?; }
@@ -462,7 +471,8 @@ pub async fn recover_after_startup(migration_ok: bool) {
         let version = crate::update::read_current_version();
         if a.terminal() {
             if a.settle("", true, &version, migration_ok) {
-                tracing::info!("[auto-update] The startup steps of {} are done", a.target);
+                if a.succeeded() { tracing::info!("[auto-update] The startup steps of {} are done", a.target); }
+                else { tracing::warn!("[auto-update] The startup steps of {} are not done; given up: {}", a.target, a.stopped_trying(&version)); }
                 update_attempt::save(&update_attempt::current_path(), &a)?;
             }
         } else {
@@ -522,7 +532,7 @@ async fn deliver_pending() {
         let mut statuses: std::collections::HashMap<String, String> = a.delivered.iter().map(|p| (p.clone(), "ok".into())).collect();
         statuses.extend(errors.keys().map(|p| (p.clone(), "error".into())));
         let event = crate::notification_center::NotificationEvent {
-            id: if is_start { format!("{}-start", a.id) } else { a.id.clone() }, timestamp: a.timestamp, event_type: "update".into(), title: "SentryUSB:".into(),
+            id: if is_start { format!("{}-start", a.id) } else { outcome_id(&a) }, timestamp: a.timestamp, event_type: "update".into(), title: "SentryUSB:".into(),
             message: format!("{summary}\n{}", a.detail), summary: Some(summary),
             providers: statuses.keys().cloned().collect(), results: statuses, provider_errors: errors,
         };
@@ -879,5 +889,39 @@ mod tests {
         a.settle("new", true, "v4.0.0", true);
         assert_eq!(a.phase, "interrupted");
         assert_eq!(comparison_version("v4.0.0", Some(&a)), "v4.0.0");
+    }
+    #[test]
+    fn a_release_that_was_given_up_is_replaced_only_by_a_newer_one_and_told_once() {
+        // It brought the Pi down at every start.
+        let mut down = Attempt::new("old", "cycle", "v3.10.22", "v4.0.0");
+        down.phase = "awaiting_reboot".into();
+        assert!(down.settle("boot-1", true, "v4.0.0", false));
+        let interrupted = outcome_path(&down);
+        assert_eq!(comparison_version("v4.0.0", Some(&down)), "v3.10.22", "one bad start is still repaired");
+        down.cut_off_starts = 6; // as the plan of the last start records
+        assert!(down.settle("", true, "v4.0.0", false));
+        // It was installed three times and its patches failed every time.
+        let mut failing = Attempt::new("old", "cycle", "v3.10.22", "v4.0.0");
+        failing.phase = "failed".into();
+        failing.installs = 2;
+        assert_eq!(comparison_version("v4.0.0", Some(&failing)), "v3.10.22");
+        failing.installs = 3;
+        for a in [&down, &failing] {
+            let installed = comparison_version("v4.0.0", Some(a));
+            assert!(!stable_target_is_newer(installed, "v4.0.0", false, false));
+            assert!(stable_target_is_newer(installed, "v4.0.1", false, false));
+        }
+        // A notice of its own, though the interruption was reported before,
+        // and the same one at each later start.
+        let stopped = outcome_path(&down);
+        assert_ne!(stopped, interrupted);
+        assert!(!down.settle("", true, "v4.0.0", false));
+        assert_eq!(outcome_path(&down), stopped);
+        // The record of a later attempt reports that attempt.
+        let mut next = Attempt::new("boot-9", "cycle", "v4.0.0", "v4.0.1");
+        next.follow(Some(&down), "v4.0.0");
+        next.phase = "failed".into();
+        assert!(outcome_path(&next).to_string_lossy().ends_with(&format!("{}.outcome.json", next.id)));
+        assert_eq!(comparison_version("v4.0.0", Some(&next)), "v4.0.0");
     }
 }
