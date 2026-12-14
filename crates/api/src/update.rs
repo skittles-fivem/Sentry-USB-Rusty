@@ -1118,6 +1118,10 @@ pub async fn get_version() -> (StatusCode, Json<serde_json::Value>) {
         "boot_id": read_boot_id(),
         "developer_build": developer_build,
         "device_mark": device_mark,
+        // Its startup steps never worked and automatic updates stopped
+        // trying: Settings offers to install the same version again.
+        "install_again": crate::update_attempt::load(&crate::update_attempt::current_path())
+            .ok().flatten().is_some_and(|a| a.stopped_trying(installed.trim())),
     })))
 }
 

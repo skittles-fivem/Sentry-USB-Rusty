@@ -56,6 +56,52 @@ test('update installation starts only on explicit action and a failed preflight 
   }
 })
 
+test('a version that automatic updates gave up on can be installed again', async () => {
+  const win = new Window({ url: 'http://localhost/settings?area=updates' })
+  class TestSocket { static OPEN = 1; readyState = 1; close() {}; send() {}; addEventListener() {}; removeEventListener() {} }
+  const values = { window: win, document: win.document, navigator: win.navigator, localStorage: win.localStorage, WebSocket: TestSocket, IS_REACT_ACT_ENVIRONMENT: true }
+  const descriptors = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
+  const oldFetch = globalThis.fetch
+  let installAgain = true
+  const installs: unknown[] = []
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url === '/api/system/version') return Response.json({ version: 'v3.23.0', boot_id: 'boot', install_again: installAgain })
+    if (url === '/api/system/check-internet') return Response.json({ connected: true })
+    if (url === '/api/system/update') { installs.push(JSON.parse(String(init?.body))); return Response.json({ error: 'refused' }, { status: 409 }) }
+    return Response.json({})
+  }
+  const { createRoot } = await import('react-dom/client')
+  const { default: UpdatesArea } = await import('../../../../pages/settings/areas/UpdatesArea.tsx')
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  try {
+    for (installAgain of [true, false]) {
+      resetConfigDraftForTests()
+      const container = win.document.createElement('div')
+      win.document.body.append(container)
+      const root = createRoot(container)
+      await act(async () => root.render(createElement(UpdatesArea)))
+      await settle()
+      const button = [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install again')
+      assert.equal(button !== undefined, installAgain)
+      if (button) {
+        await act(async () => button.click())
+        await settle()
+      }
+      await act(async () => root.unmount())
+    }
+    assert.deepEqual(installs, [{ version: 'v3.23.0' }])
+  } finally {
+    const { wsClient } = await import('../../../../lib/ws.ts')
+    wsClient.disconnect()
+    resetConfigDraftForTests()
+    globalThis.fetch = oldFetch
+    for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
+    win.close()
+  }
+})
+
 test('a developer build offers the way back to the latest pre-release as well as the official release', async () => {
   const win = new Window({ url: 'http://localhost/settings?area=updates' })
   class TestSocket { static OPEN = 1; readyState = 1; close() {}; send() {}; addEventListener() {}; removeEventListener() {} }
