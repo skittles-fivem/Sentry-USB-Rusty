@@ -153,7 +153,12 @@ pub(crate) async fn start_install(
     let hub = hub.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        hub.broadcast("update_status", serde_json::json!({"status": "running"}));
+        crate::update_log::status(&hub, serde_json::json!({"status": "running"}));
+        tracing::info!("Installing {} over {}", match &origin {
+            Origin::Release(Some(version)) => format!("release {version}"),
+            Origin::Release(None) => "the latest release".to_string(),
+            Origin::File(staged) => format!("update file {}", staged.version()),
+        }, read_current_version());
 
         let result = self_update(&hub, &origin).await;
 
@@ -162,7 +167,7 @@ pub(crate) async fn start_install(
                 // A successful explicit manual update supersedes a failed
                 // automatic attempt; its outcome queue remains independent.
                 if let Err(e) = crate::update_attempt::clear_after_manual_repair(&crate::update_attempt::current_path()) {
-                    hub.broadcast("update_status", serde_json::json!({"status":"error", "error":format!("Installed files but could not clear superseded recovery state: {e}")}));
+                    crate::update_log::status(&hub, serde_json::json!({"status":"error", "error":format!("Installed files but could not clear superseded recovery state: {e}")}));
                     return;
                 }
                 // The upload is installed; what the startup migration needs
@@ -170,28 +175,23 @@ pub(crate) async fn start_install(
                 if let Origin::File(staged) = &origin {
                     staged.discard();
                 }
-                hub.broadcast("update_status", serde_json::json!({
+                crate::update_log::status(&hub, serde_json::json!({
                     "status": "complete",
                     "output": msg
                 }));
 
                 // Allow each WebSocket status to reach the client before rebooting.
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                hub.broadcast("update_status", serde_json::json!({
+                crate::update_log::status(&hub, serde_json::json!({
                     "status": "restarting",
                     "message": "Restarting Pi to apply update…"
                 }));
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-                match sentryusb_shell::run("reboot", &[]).await {
-                    Ok(_) => {
-                        let e = await_reboot().await;
-                        hub.broadcast("update_status", serde_json::json!({"status":"error", "error":e.to_string()}));
-                    }
-                    Err(e) => hub.broadcast("update_status", serde_json::json!({"status":"error", "error":e.to_string()})),
-                }
+                let e = crate::update_restart::restart().await;
+                crate::update_log::status(&hub, serde_json::json!({"status":"error", "error":e.to_string()}));
             }
-            Err(e) => hub.broadcast("update_status", serde_json::json!({
+            Err(e) => crate::update_log::status(&hub, serde_json::json!({
                 "status": "error",
                 "error": e.to_string()
             })),
@@ -201,19 +201,18 @@ pub(crate) async fn start_install(
     (StatusCode::OK, Json(serde_json::json!({"status": "started"})))
 }
 
-/// Returns only if a requested reboot never got under way. Shutdown can stop
-/// this server long after the deadline (its graceful drain waits on open
-/// connections), so a system still stopping is progressing, not failed.
-pub(crate) async fn await_reboot() -> anyhow::Error {
-    await_reboot_with(std::time::Duration::from_secs(90), std::time::Duration::from_secs(5), system_stopping).await
+/// Returns only if a requested reboot never got under way within `deadline`.
+/// Shutdown can stop this server long after it (its graceful drain waits on
+/// open connections), so a system still stopping is progressing, not failed.
+pub(crate) async fn await_reboot(deadline: std::time::Duration) {
+    await_reboot_with(deadline, std::time::Duration::from_secs(5), system_stopping).await
 }
 
 async fn await_reboot_with<F: std::future::Future<Output = bool>>(
     deadline: std::time::Duration, poll: std::time::Duration, mut stopping: impl FnMut() -> F,
-) -> anyhow::Error {
+) {
     tokio::time::sleep(deadline).await;
     while stopping().await { tokio::time::sleep(poll).await; }
-    anyhow::anyhow!("Device did not reboot after update")
 }
 
 async fn system_stopping() -> bool {
@@ -390,10 +389,7 @@ async fn download_with_progress(
     dest: &str,
 ) -> Result<(), crate::release_download::FetchError> {
     let notify = |message: &str| {
-        hub.broadcast(
-            "update_status",
-            serde_json::json!({"status": "downloading", "message": message, "percent": null}),
-        );
+        crate::update_log::status(hub, serde_json::json!({"status": "downloading", "message": message, "percent": null}));
     };
     let mut last_percent: i64 = -1;
     let mut last_emit = std::time::Instant::now();
@@ -409,16 +405,13 @@ async fn download_with_progress(
                 last_percent = p;
             }
             last_emit = std::time::Instant::now();
-            hub.broadcast(
-                "update_status",
-                serde_json::json!({
-                    "status": "downloading",
-                    "message": if source.is_local() { "Unpacking update…" } else { "Downloading update…" },
-                    "percent": percent,
-                    "bytes_done": done,
-                    "bytes_total": total,
-                }),
-            );
+            crate::update_log::status(hub, serde_json::json!({
+                "status": "downloading",
+                "message": if source.is_local() { "Unpacking update…" } else { "Downloading update…" },
+                "percent": percent,
+                "bytes_done": done,
+                "bytes_total": total,
+            }));
         }
     };
     crate::release_download::download(source, std::path::Path::new(dest), &notify, &mut progress).await
@@ -505,13 +498,10 @@ impl Files<'_> {
 }
 
 async fn self_update(hub: &sentryusb_ws::Hub, origin: &Origin) -> anyhow::Result<String> {
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "checking", "message": match origin {
-            Origin::Release(_) => "Checking release…",
-            Origin::File(_) => "Checking update file…",
-        }}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "checking", "message": match origin {
+        Origin::Release(_) => "Checking release…",
+        Origin::File(_) => "Checking update file…",
+    }}));
     let suffix = detect_release_suffix().await?;
     install(hub, origin, &suffix, &Layout::system()).await
 }
@@ -528,7 +518,7 @@ async fn install(
     use crate::release_download::{self as rd, FetchError};
 
     let checking = |message: &str| {
-        hub.broadcast("update_status", serde_json::json!({"status": "checking", "message": message}));
+        crate::update_log::status(hub, serde_json::json!({"status": "checking", "message": message}));
     };
 
     let files = match origin {
@@ -587,12 +577,13 @@ async fn install(
     }
 
     // Try overlay-aware, standard, and legacy remount forms for supported images.
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "remounting", "message": "Preparing filesystem…"}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "remounting", "message": "Preparing filesystem…"}));
     // Writable until this function returns, whether it installed or failed.
-    let rw = layout.live.then(sentryusb_config::rootfs::WritableRoot::acquire);
+    let rw = if layout.live {
+        Some(tokio::task::spawn_blocking(sentryusb_config::rootfs::WritableRoot::acquire).await?)
+    } else {
+        None
+    };
     if rw.as_ref().is_some_and(|rw| !rw.is_held()) {
         anyhow::bail!("Couldn't make the filesystem writable for the update. {UNCHANGED}");
     }
@@ -628,10 +619,7 @@ async fn install(
         anyhow::bail!("{e}. {UNCHANGED}");
     }
 
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "installing", "message": "Installing update…"}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "installing", "message": "Installing update…"}));
     sentryusb_shell::run("chmod", &["+x", tmp]).await?;
     // Check the staged executable before replacing the working binary.
     let target_help = sentryusb_shell::run_with_timeout(
@@ -684,7 +672,7 @@ async fn install(
     // Activate the target's bundled archive scripts for the next boot without
     // depending on GitHub again or restarting the currently running archive.
     if target_help.contains("refresh-archive-scripts") {
-        hub.broadcast("update_status", serde_json::json!({
+        crate::update_log::status(hub, serde_json::json!({
             "status": "updating_scripts", "message": "Updating archive scripts…"
         }));
         if let Err(error) = sentryusb_shell::run_with_timeout(
@@ -697,12 +685,9 @@ async fn install(
     }
 
     // Keep the optional telemetry sampler on the main binary's release and ABI.
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "installing", "message": "Installing components…"}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "installing", "message": "Installing components…"}));
     let installing = |message: &str| {
-        hub.broadcast("update_status", serde_json::json!({"status": "installing", "message": message}));
+        crate::update_log::status(hub, serde_json::json!({"status": "installing", "message": message}));
     };
     let telemetry_name = format!("sentryusb-tesla-telemetry-{suffix}");
     // Stage beside the destination for an atomic rename.
@@ -891,10 +876,7 @@ async fn install(
     }
 
     // Refresh and reapply hardware-specific runtime patches after the binary swap.
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "updating_scripts", "message": "Updating scripts…"}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "updating_scripts", "message": "Updating scripts…"}));
     let patches_path = layout.local_bin.join("sentryusb-apply-runtime-patches").to_string_lossy().into_owned();
     let patches_path = patches_path.as_str();
     // Pin the helper to the installed tag. With no tag, retain an existing
@@ -1036,13 +1018,7 @@ async fn install(
     }
 
     if std::path::Path::new(patches_path).exists() {
-        match sentryusb_shell::run_with_timeout(
-            std::time::Duration::from_secs(30),
-            patches_path,
-            &[],
-        )
-        .await
-        {
+        match crate::runtime_patches::run(patches_path).await {
             Ok(_) => tracing::info!("update.rs: runtime-patches re-applied successfully"),
             Err(e) => install_warnings.push(format!(
                 "runtime-patches re-apply FAILED: {e} — board-specific fixes \
@@ -1051,6 +1027,10 @@ async fn install(
             )),
         }
     }
+
+    // Read-only again, and flushed to the card, before the caller restarts.
+    // A slow card holds up this task, not a worker thread.
+    let _ = tokio::task::spawn_blocking(move || drop(rw)).await;
 
     if install_warnings.is_empty() {
         Ok(format!(
@@ -1672,8 +1652,7 @@ mod hardware_identity_tests {
         assert!(tokio::time::timeout(ms(50), pending).await.is_err());
         // Shutdown never began, or was abandoned: report the failure.
         let polls = std::cell::Cell::new(0);
-        let e = await_reboot_with(ms(1), ms(1), || { polls.set(polls.get() + 1); async { polls.get() < 3 } }).await;
-        assert_eq!(e.to_string(), "Device did not reboot after update");
+        await_reboot_with(ms(1), ms(1), || { polls.set(polls.get() + 1); async { polls.get() < 3 } }).await;
         assert_eq!(polls.get(), 3);
     }
 }

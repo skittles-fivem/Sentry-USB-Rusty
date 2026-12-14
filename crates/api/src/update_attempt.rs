@@ -19,6 +19,27 @@ pub struct Attempt {
     pub verifying_boot_id: String,
     #[serde(default)]
     pub timestamp: i64,
+    /// Every file was in place when the restart went wrong, so the startup
+    /// migration still has to run.
+    #[serde(default)]
+    pub installed: bool,
+    /// The restart could not be carried out, or its receipt not arranged, so
+    /// a missing receipt does not speak against this update.
+    #[serde(default)]
+    pub restart_unconfirmed: bool,
+}
+
+/// What the startup migration may do after an automatic update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupPlan {
+    /// No automatic update is waiting for it.
+    Ordinary,
+    /// The update restarted as expected: migrate and verify it.
+    Verify,
+    /// The files are in place but the restart was not a clean one: migrate,
+    /// without calling the update verified.
+    Finish,
+    Skip,
 }
 
 impl Attempt {
@@ -26,7 +47,8 @@ impl Attempt {
         Self { schema: 1, id: format!("auto-update-{}-{}", chrono::Utc::now().timestamp_millis(), std::process::id()),
             boot_id: boot.into(), cycle_id: cycle.into(), source: source.into(), target: target.into(),
             phase: "preparing".into(), binary_sha256: String::new(), detail: String::new(),
-            delivered: BTreeSet::new(), history_recorded: false, verifying_boot_id: String::new(), timestamp: chrono::Utc::now().timestamp() }
+            delivered: BTreeSet::new(), history_recorded: false, verifying_boot_id: String::new(), timestamp: chrono::Utc::now().timestamp(),
+            installed: false, restart_unconfirmed: false }
     }
     pub fn terminal(&self) -> bool { matches!(self.phase.as_str(), "verified" | "failed" | "interrupted") }
     pub fn boot_outcome(&self, boot: &str, binary_matches: bool, migration_ok: bool) -> &'static str {
@@ -76,14 +98,54 @@ pub fn clear_after_manual_repair(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Decides about the startup migration of `version`, and starts verifying an
+/// update whose restart went as expected.
+///
+/// `running` is the hash of the running program: when it is the attempt's, the
+/// files were committed (a failed commit puts the old ones back). Such an
+/// update is never skipped for a restart that failed, which would leave the
+/// new program with the old scripts.
+pub fn startup_plan(path: &Path, boot: &str, running: impl FnOnce() -> anyhow::Result<String>, version: &str) -> StartupPlan {
+    let a = match load(path) {
+        Ok(None) => return StartupPlan::Ordinary,
+        Ok(Some(a)) => a,
+        Err(e) => { tracing::warn!("Cannot verify automatic update receipt: {e:#}"); return StartupPlan::Skip; }
+    };
+    if a.phase == "verified" || (a.terminal() && a.target != version) { return StartupPlan::Ordinary; }
+    if a.target != version { return StartupPlan::Skip; }
+    let in_place = a.verifying_boot_id.is_empty() && a.boot_id != boot && !a.binary_sha256.is_empty()
+        && running().is_ok_and(|sha| sha == a.binary_sha256);
+    // Versions up to this one called an update failed when only its restart
+    // had: a failed one that never began verifying, with its program running.
+    if a.phase == "awaiting_reboot" || (a.phase == "failed" && in_place) {
+        let verifying = if in_place { begin_verification(path, boot) }
+            else { Err(anyhow::anyhow!("Running executable does not match staged update")) };
+        match verifying {
+            Ok(_) => { tracing::info!("Update to {version} restarted; running its startup steps"); return StartupPlan::Verify; }
+            Err(e) => tracing::warn!("Automatic update did not complete an expected shutdown: {e:#}"),
+        }
+    }
+    if in_place && (a.phase == "awaiting_reboot" || (a.phase == "interrupted" && a.installed)) {
+        tracing::info!("All files of {version} are installed; running its startup steps");
+        return StartupPlan::Finish;
+    }
+    tracing::warn!("Previous automatic update is {}; not replaying its migration on a later boot", a.phase);
+    StartupPlan::Skip
+}
+
 /// Consume the expected-shutdown evidence before migration starts. A crash
 /// during migration leaves `verifying` and is never resumed on another boot.
-pub fn begin_verification(path: &Path, boot: &str) -> anyhow::Result<Attempt> {
+fn begin_verification(path: &Path, boot: &str) -> anyhow::Result<Attempt> {
     let mut a = load(path)?.ok_or_else(|| anyhow::anyhow!("No update attempt"))?;
-    anyhow::ensure!(a.phase == "awaiting_reboot" && a.boot_id != boot, "Update did not complete its expected reboot");
-    let receipt = path.with_file_name(format!("{}.shutdown.json", a.id));
-    let proof: serde_json::Value = serde_json::from_slice(&std::fs::read(receipt)?)?;
-    anyhow::ensure!(proof["id"] == a.id && proof["boot_id"] == a.boot_id, "Invalid expected-shutdown receipt");
+    let restart_failed = a.phase == "failed" && a.verifying_boot_id.is_empty();
+    anyhow::ensure!((a.phase == "awaiting_reboot" || restart_failed) && a.boot_id != boot, "Update did not complete its expected reboot");
+    if !restart_failed && !a.restart_unconfirmed {
+        let receipt = path.with_file_name(format!("{}.shutdown.json", a.id));
+        let proof = std::fs::read(receipt).map_err(|e| anyhow::anyhow!("No shutdown receipt: {e}"))?;
+        let proof: serde_json::Value = serde_json::from_slice(&proof)?;
+        anyhow::ensure!(proof["id"] == a.id && proof["boot_id"] == a.boot_id, "Invalid expected-shutdown receipt");
+        tracing::info!("The shutdown receipt is there: the Pi shut down for this update");
+    }
     a.phase = "verifying".into();
     a.verifying_boot_id = boot.into();
     save(path, &a)?;
@@ -179,5 +241,69 @@ mod tests {
         assert_eq!(verifying.boot_outcome("new-boot", true, true), "verified");
         assert_eq!(verifying.boot_outcome("another-boot", true, true), "interrupted");
         assert!(begin_verification(&p, "another-boot").is_err(), "must not replay interrupted startup migration");
+    }
+
+    /// The plan for an attempt left in `phase` by the boot before, and the
+    /// phase it is in afterwards.
+    fn planned(phase: &str, change: impl FnOnce(&mut Attempt)) -> (StartupPlan, String) {
+        let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+        let mut a = Attempt::new("old-boot", "cycle", "v1.0.0", "v2.0.0");
+        a.phase = phase.into();
+        a.binary_sha256 = "new-program".into();
+        change(&mut a);
+        save(&p, &a).unwrap();
+        let plan = startup_plan(&p, "new-boot", || Ok("new-program".into()), "v2.0.0");
+        (plan, load(&p).unwrap().unwrap().phase)
+    }
+
+    #[test]
+    fn a_failed_restart_never_skips_the_startup_migration() {
+        // Every way to restart failed; the owner restarted the Pi, or cut its power.
+        assert_eq!(planned("awaiting_reboot", |a| a.restart_unconfirmed = true), (StartupPlan::Verify, "verifying".into()));
+        // As earlier versions recorded the same.
+        assert_eq!(planned("failed", |_| {}), (StartupPlan::Verify, "verifying".into()));
+        // Power cut during a restart that hung: no receipt, but every file is there.
+        assert_eq!(planned("awaiting_reboot", |_| {}), (StartupPlan::Finish, "awaiting_reboot".into()));
+        // ... and its migration has not worked yet on the boot after that.
+        assert_eq!(planned("interrupted", |a| a.installed = true), (StartupPlan::Finish, "interrupted".into()));
+    }
+
+    #[test]
+    fn a_failed_install_or_migration_is_still_not_replayed() {
+        for phase in ["failed", "awaiting_reboot"] {
+            let other_program = |a: &mut Attempt| a.binary_sha256 = "rolled-back-program".into();
+            assert_eq!(planned(phase, other_program).0, StartupPlan::Skip, "{phase}");
+            assert_eq!(planned(phase, |a| a.binary_sha256.clear()).0, StartupPlan::Skip, "{phase}");
+            assert_eq!(planned(phase, |a| a.boot_id = "new-boot".into()).0, StartupPlan::Skip, "{phase}");
+        }
+        // Its migration began and did not finish.
+        for phase in ["failed", "interrupted", "verifying"] {
+            let began = |a: &mut Attempt| { a.verifying_boot_id = "boot-between".into(); a.installed = true; };
+            assert_eq!(planned(phase, began).0, StartupPlan::Skip, "{phase}");
+        }
+        for phase in ["preparing", "installing", "interrupted"] {
+            assert_eq!(planned(phase, |_| {}).0, StartupPlan::Skip, "{phase}");
+        }
+        assert_eq!(planned("awaiting_reboot", |a| a.target = "v3.0.0".into()).0, StartupPlan::Skip);
+    }
+
+    #[test]
+    fn a_settled_update_leaves_the_migration_to_its_marker() {
+        assert_eq!(planned("verified", |_| {}).0, StartupPlan::Ordinary);
+        assert_eq!(planned("failed", |a| a.target = "v3.0.0".into()).0, StartupPlan::Ordinary);
+        let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+        assert_eq!(startup_plan(&p, "b", || Ok(String::new()), "v2.0.0"), StartupPlan::Ordinary);
+        std::fs::write(&p, "damaged").unwrap();
+        assert_eq!(startup_plan(&p, "b", || Ok(String::new()), "v2.0.0"), StartupPlan::Skip);
+    }
+
+    #[test]
+    fn a_record_from_an_earlier_version_still_loads() {
+        let d = tempfile::tempdir().unwrap(); let p = d.path().join("attempt.json");
+        let mut v = serde_json::to_value(Attempt::new("a", "c", "v1.0.0", "v2.0.0")).unwrap();
+        for key in ["installed", "restart_unconfirmed"] { v.as_object_mut().unwrap().remove(key); }
+        std::fs::write(&p, v.to_string()).unwrap();
+        let a = load(&p).unwrap().unwrap();
+        assert!(!a.installed && !a.restart_unconfirmed);
     }
 }

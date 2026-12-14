@@ -17,6 +17,7 @@ fn log_path(name: &str) -> Option<&'static str> {
         "archiveloop" => Some("/mutable/archiveloop.log"),
         "setup" => Some("/sentryusb/sentryusb-setup.log"),
         "diagnostics" => Some("/tmp/diagnostics.txt"),
+        "update" => Some(crate::update_log::path()),
         "syslog" => Some("/var/log/syslog"),
         "kern" => Some("/var/log/kern.log"),
         "auth" => Some("/var/log/auth.log"),
@@ -287,6 +288,12 @@ mod tests {
         let mut f = tempfile::tempfile().unwrap();
         f.write_all(body.as_bytes()).unwrap();
         f
+    }
+
+    #[test]
+    fn the_update_log_is_a_known_log() {
+        assert_eq!(log_path("update"), Some(crate::update_log::path()));
+        assert!(crate::update_log::path().ends_with("/sentryusb-update.log"));
     }
 
     #[test]

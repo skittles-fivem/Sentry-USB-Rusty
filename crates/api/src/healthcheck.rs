@@ -731,6 +731,10 @@ const DIAGNOSTICS_SCRIPT: &str = r#"{
   timeout 2 tail -500 /mutable/kernel.log 2>&1 || echo "no persistent kernel history available"
   echo ""
 
+  echo "====== update log (last 200) ======"
+  timeout 2 tail -200 /mutable/sentryusb-update.log 2>&1 || echo "no update log available"
+  echo ""
+
   echo "====== BLE heartbeat history (last 120) ======"
   timeout 2 tail -120 /mutable/sentryusb-ble.log 2>&1 || echo "no BLE heartbeat history available"
   echo ""

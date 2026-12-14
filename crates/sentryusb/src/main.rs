@@ -18,6 +18,7 @@ use tracing::info;
 mod embed;
 mod https;
 mod migrate;
+mod update_trace;
 
 #[derive(Parser)]
 #[command(name = "sentryusb", about = "SentryUSB server")]
@@ -153,12 +154,10 @@ async fn main() {
     let t0 = std::time::Instant::now();
 
     // Initialize tracing
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "sentryusb=info,sentryusb_api=info,sentryusb_drives=info,tower_http=info".into()),
-        )
-        .init();
+    update_trace::init(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "sentryusb=info,sentryusb_api=info,sentryusb_drives=info,tower_http=info".into()),
+    );
 
     macro_rules! phase {
         ($name:expr) => {
@@ -183,6 +182,16 @@ async fn main() {
     }
 
     info!("SentryUSB server starting on port {}", args.port);
+
+    // Guards are dropped on worker threads here; a stalled card must not keep
+    // one, and the restore goes on behind it.
+    sentryusb_config::rootfs::set_release_wait(std::time::Duration::from_secs(5));
+    if !args.dev {
+        sentryusb_api::update_log::start();
+        let version = std::fs::read_to_string("/opt/sentryusb/version").unwrap_or_default();
+        sentryusb_api::update_log::line("start", &format!("Sentry USB started, installed version {}",
+            match version.trim() { "" => "unknown", version => version }));
+    }
 
     // Only the server owns LEDs; short-lived gadget/snapshot commands do not.
     let led = if args.dev { None } else {

@@ -143,3 +143,33 @@ test('StrictMode reads legacy logs when an unknown tail route returns HTML with 
     win.close()
   }
 })
+
+test('the update log is a tab of its own, with time, part and message', async () => {
+  const win = new Window({ url: 'http://localhost/logs?tab=update' })
+  const values = { window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true }
+  const descriptors = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
+  const oldFetch = globalThis.fetch
+  const requests: string[] = []
+  globalThis.fetch = async input => {
+    requests.push(String(input))
+    return Response.json({ cursor: 'c', before: 0, reset: true, has_more: false, content:
+      '2026-03-20T21:27:22-07:00 up=812.4s boot=aaaa1111 [shutdown] stopping, 1 jobs: example.service stop running\n' +
+      '2026-03-20T21:28:30-07:00 up=14.2s boot=bbbb2222 [start] Sentry USB started, installed version v1.2.3\n' })
+  }
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.createElement('div'); win.document.body.append(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(createElement(MemoryRouter, { initialEntries: ['/logs?tab=update'] }, createElement(Logs))))
+    assert.ok(requests[0].startsWith('/api/logs/update/tail'), requests[0])
+    const text = container.textContent
+    assert.ok(text.includes('21:27:22') && text.includes('[shutdown]') && text.includes('stopping, 1 jobs'))
+    assert.ok(!text.includes('boot=aaaa1111') && !text.includes('up=812.4s'))
+    assert.equal(text.split('Mar 20').length - 1, 2, 'a date heading for each start of the Pi')
+  } finally {
+    await act(async () => root.unmount()); globalThis.fetch = oldFetch
+    for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
+    win.close()
+  }
+})
