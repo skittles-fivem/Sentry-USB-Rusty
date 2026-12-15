@@ -127,6 +127,7 @@ nmcli() {
       call "nmcli $*"
       [[ $heal != reconnect ]] || heal_now
       up wlan1 ;;
+    "device disconnect "*|"device connect "*|"con "*) call "nmcli $*" ;;
     *) return 0 ;;
   esac
 }
@@ -452,9 +453,9 @@ for ((i = 1; i <= 12; i++)); do echo $((i * 1000000)) > "$S/class/net/wlan1/stat
 tick 5; [[ $(recoveries) == 1 ]] || fail 'a link that stopped receiving was not recovered'
 
 # 11. Adapter kernel faults shorten the wait to 2 checks but never act
-#     alone, and count as evidence even when the scan sees no saved
-#     network; Broadcom messages stay with the old watchdog.
-reset_world; tick 2; scan_wlan1='Neighbour\n'
+#     alone, and count as evidence when the adapter sees no networks at all;
+#     Broadcom messages stay with the old watchdog.
+reset_world; tick 2; scan_wlan1='' scan_wlan0=''
 wifi_link_observe_kernel '[ 2000.1] rtw89_8922au_git 2-1:1.0: failed to download firmware' 2000 || fail 'rtw89 fault ignored'
 [[ -s $work/run/sentryusb_wifi_link.hint ]] || fail 'no hint'
 tick 10
@@ -462,6 +463,29 @@ tick 10
 echo "$mock_clock" > "$work/run/sentryusb_wifi_link.hint"
 drop; tick 1; [[ $(recoveries) == 0 ]] || fail 'one check after a fault acted'
 tick 1; [[ $(recoveries) == 1 ]] || fail 'fault did not shorten the wait'
+grep -q 'the adapter logged a fault and sees no networks' "$work/log" || fail 'fault evidence'
+#     ...and when the scan fails, or a saved network is in range.
+reset_world; tick 2; scan_wlan1=fail; echo "$mock_clock" > "$work/run/sentryusb_wifi_link.hint"; drop; tick 2
+[[ $(recoveries) == 1 ]] || fail 'fault plus a failing scan did not act'
+reset_world; tick 2; echo "$mock_clock" > "$work/run/sentryusb_wifi_link.hint"; drop; tick 2
+[[ $(recoveries) == 1 ]] || fail 'fault plus the saved network in range did not act'
+#     Driving away: a fresh fault, but the adapter scans and sees networks,
+#     none of them saved. That is out of range: nothing is touched.
+reset_world; tick 2; scan_wlan1='Neighbour\nCafe\n'
+echo "$mock_clock" > "$work/run/sentryusb_wifi_link.hint"; drop; tick 12
+[[ $(recoveries) == 0 && -z $(calls | grep -v '^ping') ]] || fail 'out of range after a kernel fault acted'
+grep -q 'no saved network is in range; not recovering' "$work/log" || fail 'out-of-range note after a fault'
+[[ ! -e $work/run/sentryusb_wifi_link.backoff ]] || fail 'backoff committed while out of range'
+#     The lines mac80211 logs when the network fades are no fault of the
+#     adapter, even naming its interface.
+rm -f "$work/run/sentryusb_wifi_link.hint"; WIFI_LINK_STATE_READ=-1000
+for line in 'wlan1: authentication with aa:bb:cc:dd:ee:ff timed out' 'wlan1: association with aa:bb:cc:dd:ee:ff timed out' \
+  'wlan1: Connection to AP aa:bb:cc:dd:ee:ff lost' 'wlan1: deauthenticated from aa:bb:cc:dd:ee:ff (Reason: 15=4WAY_HANDSHAKE_TIMEOUT)' \
+  'wlan1: disassociated from aa:bb:cc:dd:ee:ff (Reason: 4=DISASSOC_DUE_TO_INACTIVITY)'; do
+  wifi_link_observe_kernel "[ 9.0] $line" 3000 && fail "counted: $line"
+done
+[[ ! -e $work/run/sentryusb_wifi_link.hint ]] || fail 'hint for a fading network'
+wifi_link_observe_kernel '[ 9.0] wlan1: failed to set channel: error -110' 3000 || fail 'a fault naming the interface ignored'
 rm -f "$work/run/sentryusb_wifi_link.hint"
 wifi_link_observe_kernel '[ 9.0] usb 2-1: USB disconnect, device number 3' 3000 || fail 'adapter disconnect ignored'
 rm -f "$work/run/sentryusb_wifi_link.hint"
@@ -567,5 +591,59 @@ grep -q 'on the USB gadget controller' "$work/log" && [[ -z $(calls) ]] || fail 
 reset_world; mkdir -p "$USBDEV/2-1:1.1" "$S/bus/usb/drivers/btusb"; echo ff > "$USBDEV/2-1:1.1/bInterfaceClass"
 ln -s "$S/bus/usb/drivers/btusb" "$USBDEV/2-1:1.1/driver"
 [[ $(wifi_link_usb_reset_allowed "$USBDEV" rtw89_8922au) == *Bluetooth* ]] || fail 'btusb-bound vendor interface allowed'
+
+# 18. The backstop while waiting for home: the client is plainly
+#     disconnected and a saved network is in its scan list, so NetworkManager
+#     is asked to join it on the real client interface. Nothing disconnected
+#     or reset, the recovery backoff ignored and left alone.
+joins() { calls | grep -c '^nmcli --wait 30 connection up uuid 11111111-1111-1111-1111-111111111111 ifname wlan1$' || true; }
+reset_world; tick 2; drop; heal=reconnect
+echo "$((mock_clock + 3000)) 2400" > "$work/run/sentryusb_wifi_link.backoff"
+wifi_station_backstop || fail 'backstop did not join'
+[[ $(joins) == 1 ]] || fail "backstop calls: $(calls | grep -v '^ping' | tr '\n' '|')"
+! calls | grep -q 'disconnect\|device connect\|^tee\|rmmod\|chip-reset' || fail 'backstop disconnected or reset something'
+[[ $(cat "$work/run/sentryusb_wifi_link.backoff") == "$((mock_clock + 3000)) 2400" ]] || fail 'backstop touched the backoff'
+grep -q 'it joined after asking NetworkManager' "$work/log" || fail 'backstop join not logged'
+! grep -q 'secret-home' "$work/log" || fail 'network name in the log'
+#     Nothing to do: not in range, a connection in progress, connected, a
+#     profile tied to another interface, early boot, or another recovery
+#     holding the lock.
+none() { local name=$1; [[ $(joins) == 0 ]] || fail "backstop joined: $name"; }
+reset_world; tick 2; drop; scan_wlan1='Neighbour\n'; wifi_station_backstop && fail 'joined out of range'; none 'out of range'
+reset_world; tick 2; drop; nm_states='wlan1:wifi:connecting (configuring)\n'; wifi_station_backstop || true; none connecting
+reset_world; tick 2; drop; nm_states='wlan1:wifi:connected\n'; wifi_station_backstop || true; none connected
+reset_world; tick 2; drop; nm_bound=wlan0; wifi_station_backstop || true; none 'tied to wlan0'
+reset_world; tick 2; drop; mock_clock=60; wifi_station_backstop || true; none 'early boot'
+reset_world; tick 2; drop; : > "$work/flock_busy"; rc=0; wifi_station_backstop || rc=$?
+[[ $rc == 75 ]] || fail "lock busy rc $rc"; none 'lock busy'
+#     Never with a hotspot, in Away Mode, Travel Mode, setup or an update.
+reset_world; tick 2; drop; mkdir -p "$S/class/net/ap0"; wifi_station_backstop || true; none hotspot
+reset_world; tick 2; drop; away=yes; wifi_station_backstop || true; none 'away mode'
+reset_world; tick 2; drop; travel=yes; wifi_station_backstop || true; none 'travel mode'
+reset_world; tick 2; drop; : > "$work/SENTRYUSB_SETUP_STARTED"; wifi_station_backstop || true; none setup
+#     Without a remembered interface it finds the client the way the
+#     watchdog does (here the only USB adapter, not the idle wlan0).
+reset_world; rm -f "$work/run/sentryusb_wifi_link.state"; up_wlan1=no heal=reconnect
+wifi_station_backstop || fail 'backstop without a remembered interface'
+[[ $(joins) == 1 ]] || fail 'backstop did not pick the USB adapter'
+#     A join that fails is logged a few times, then only now and then.
+reset_world; tick 2; drop
+WIFI_STATION_TRIES=0
+for ((i = 0; i < 10; i++)); do wifi_station_backstop && fail 'a failed join succeeded'; done
+[[ $(joins) == 10 && $(grep -c 'asking NetworkManager to join it failed' "$work/log") == 3 ]] || fail 'failed joins not paced in the log'
+
+# 19. wifi_cycle (a hotspot left over while waiting for home) removes it and
+#     brings the saved connection up on the real client interface; it never
+#     disconnects, and never names wlan0 when the client is wlan1.
+eval "$(awk '/^function wifi_cycle / {keep=1} keep {print} keep && /^}/ {exit}' "$root/run/archiveloop" | tr -d '\r')"
+reset_world; tick 2; drop; heal=reconnect; : > "$work/calls"
+wifi_cycle
+got=$(calls | grep -v '^ping' | tr '\n' '|')
+[[ $got == 'nmcli con down SENTRYUSB_AP|nmcli --wait 30 connection up uuid 11111111-1111-1111-1111-111111111111 ifname wlan1|' ]] || fail "wifi_cycle: $got"
+grep -q 'wlan1 reconnected' "$work/log" || fail 'wifi_cycle success log'
+#     A client already connecting is left alone.
+reset_world; tick 2; drop; nm_states='wlan1:wifi:connecting (need-auth)\n'; : > "$work/calls"
+wifi_cycle
+[[ $(calls | grep -v '^ping' | tr '\n' '|') == 'nmcli con down SENTRYUSB_AP|' ]] || fail 'wifi_cycle disturbed a connection in progress'
 
 echo 'Wi-Fi link watchdog: healthy, short failure, ladder order, backoff, blocks, USB/gadget/Bluetooth safety, interface choice, ICMP, kernel-hint, out-of-range, no-iw, hang, lock and gone-from-bus checks passed'
