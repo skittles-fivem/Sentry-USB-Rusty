@@ -68,7 +68,7 @@ enabled() { case $(setting WIFI_LINK_WATCHDOG) in [Nn][Oo]|[Ff][Aa][Ll][Ss][Ee]|
 travel_mode() { case $(setting TRAVEL_MODE_ENABLED) in [Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|1|[Oo][Nn]) return 0 ;; esac; return 1; }
 
 reset_state() {
-  REASON='' JOIN_FAILED=no OFFLINE_SINCE=-1 ONLINE_SINCE=-1 TRIES=0 JOIN_FAILS=0 SERVICES_BAD_SINCE=-1 LOCK_BUSY_SINCE=-1
+  REASON='' JOIN_FAILED=no OFFLINE_SINCE=-1 ONLINE_SINCE=-1 TRIES=0 HIDDEN_TRIES=0 JOIN_FAILS=0 SERVICES_BAD_SINCE=-1 LOCK_BUSY_SINCE=-1
   SERVICES_AT=-1 SERVICES_FIRST=-1 SERVICES_WAIT=1800 ADAPTER_GONE_SINCE=-1 QUIET_SINCE=-1 WRITTEN='' NOTED='' TICKS=0
   declare -gA BOUND_MISSING=()
 }
@@ -269,13 +269,21 @@ usable_on() {
 # when none is in range any more, not while NetworkManager tries by itself in
 # between or a scan shows nothing at all.
 join() {
-  local now=$1 iface uuid hidden rc=0 i
+  local now=$1 iface uuid hidden rc=0 i pick unseen=()
   # Its own attempt is not cut short.
   if wifi_busy; then return 1; fi
   find_joins "$now"
   [ "$IN_RANGE" != no ] || JOIN_FAILS=0
   [ "${#JOINS[@]}" -gt 0 ] || return 1
-  read -r iface uuid hidden <<< "${JOINS[$((TRIES % ${#JOINS[@]}))]}"
+  pick=$((TRIES % ${#JOINS[@]}))
+  # A hidden one is only listed now and then, so it goes first, whatever else
+  # is in range and fails.
+  for i in "${!JOINS[@]}"; do [[ ${JOINS[$i]} != *' hidden' ]] || unseen+=("$i"); done
+  if [ "${#unseen[@]}" -gt 0 ]; then
+    pick=${unseen[$((HIDDEN_TRIES % ${#unseen[@]}))]}
+    HIDDEN_TRIES=$((HIDDEN_TRIES + 1))
+  fi
+  read -r iface uuid hidden <<< "${JOINS[$pick]}"
   (
     flock -n 9 || exit 75
     # The scans take a while, and the same scan can make NetworkManager join by
@@ -338,9 +346,11 @@ restart_services() {
   if [ "$SERVICES_AT" -ge 0 ] && [ $((now - SERVICES_AT)) -lt "$SERVICES_WAIT" ]; then return 1; fi
   # Switched off or masked by somebody: theirs.
   timeout -k 1 10 systemctl --quiet is-enabled NetworkManager.service 2>/dev/null || return 1
-  # It may have connected since the tick began.
+  # It may have connected since the tick began, or be at it, or a hotspot,
+  # setup or update has started: a restart would cut that off.
   read_devices
-  if online; then return 1; fi
+  if online || blocked >/dev/null; then return 1; fi
+  if [ "$NM_OK" = yes ] && wifi_busy; then return 1; fi
   (
     flock -n 9 || exit 75
     log "offline for $(( (now - OFFLINE_SINCE) / 60 )) min and $reason; restarting the network services"

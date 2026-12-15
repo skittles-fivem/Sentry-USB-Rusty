@@ -150,6 +150,13 @@ reset_world; nm_bound=wlan0; minutes 20; quiet_calls 'tied to the other interfac
 reset_world; nm_hidden=yes scan_wlan1='Cafe\n'; minutes 20
 [[ $(count up) == 2 && ! -s $LOG_FILE && $(services) == 0 ]] || fail "hidden network: $(count up) tries"
 
+#    Nor does another network that keeps refusing hide it, whenever that began.
+for first in 0 1; do
+  reset_world; nm_hidden=yes profiles="$HOME_ID:802-11-wireless:yes\n$OTHER_ID:802-11-wireless:yes\n" scan_wlan0='Cafe\n' scan_wlan1='Cafe\n'
+  devices='wlan1:wifi:disconnected\n'; minutes "$first"; scan_wlan1='other\n'; minutes 40
+  [[ $(count 'up wlan1 1') == 4 ]] || fail "hidden network next to a refusing one: $(count 'up wlan1 1') tries"
+done
+
 # 4. NetworkManager stops answering: restarted after 5 minutes, and later again
 #    only after 30, 60, ... minutes. Never while the connection works.
 reset_world; echo no > "$work/nm"; minutes 5; [[ $(services) == 0 ]] || fail 'services restarted too early'
@@ -182,6 +189,11 @@ reset_world; minutes 15; scan_wlan0='' scan_wlan1=''; minutes 90; [[ $(services)
 #    Connected in the last moment: nothing is restarted.
 reset_world; minutes 14; on_up="echo 'wlan0:wifi:connected' > '$work/devices'"; minutes 1
 [[ $(services) == 0 ]] || fail 'services restarted although connected by now'
+#    Nor when the last join was overtaken by a hotspot, setup, or NetworkManager.
+for what in 'mkdir -p "$S/class/net/ap0"' ': > "$work/SENTRYUSB_SETUP_STARTED"' "echo 'wlan0:wifi:connecting (configuring)' > '$work/devices'"; do
+  reset_world; minutes 14; on_up=$what; minutes 1
+  [[ $(count up) == 15 && $(services) == 0 ]] || fail "services restarted during: $what"
+done
 #    Switched off in the settings: joins only.
 reset_world; echo 'export WIFI_LINK_WATCHDOG=no' > "$work/sentryusb.conf"; : > "$R/sentryusb_wifi_link.wedged"; minutes 120
 [[ $(services) == 0 && $(restarts) == 0 && $(count up) == 120 ]] || fail 'WIFI_LINK_WATCHDOG=no'
