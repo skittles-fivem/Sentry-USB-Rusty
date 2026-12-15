@@ -126,7 +126,7 @@ reset_world; printf '{\n  "mode": "auto"\n}' > "$D/sentryusb_away_mode.json"; ou
 reset_world; printf '{\n  "remaining_sec": 300\n}' > "$D/sentryusb_away_mode.json"; out_of_the_way 'Away Mode timer'
 reset_world; : > "$work/SENTRYUSB_SETUP_STARTED"; out_of_the_way setup
 reset_world; : > "$T/sentryusb-update.lock"
-echo "1: FLOCK  ADVISORY  WRITE 42 $(stat -c '%Hd %Ld %i' "$T/sentryusb-update.lock" | { read -r a b c; printf '%02x:%02x:%s' "$a" "$b" "$c"; }) 0 EOF" > "$P/locks"
+echo "1: FLOCK  ADVISORY  WRITE 42 $(python3 -c 'import os, sys; s = os.stat(sys.argv[1]); print("%02x:%02x:%d" % (os.major(s.st_dev), os.minor(s.st_dev), s.st_ino))' "$T/sentryusb-update.lock") 0 EOF" > "$P/locks"
 out_of_the_way update
 reset_world; mkdir "$D/wifi-firmware"; echo '{"state": "running"}' > "$D/wifi-firmware/state.json"; out_of_the_way 'firmware job'
 #    A timer that ran out and a finished setup are no reason.

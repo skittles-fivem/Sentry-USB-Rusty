@@ -287,7 +287,7 @@ reset_world; travel=yes; blocked 'travel mode'
 grep -q 'Travel Mode is on; not recovering' "$work/log" || fail 'travel note'
 reset_world; : > "$work/SENTRYUSB_SETUP_STARTED"; blocked setup
 reset_world
-read -r major minor inode < <(stat -c '%Hd %Ld %i' "$work/update.lock")
+read -r major minor inode < <(python3 -c 'import os, sys; s = os.stat(sys.argv[1]); print(os.major(s.st_dev), os.minor(s.st_dev), s.st_ino)' "$work/update.lock")
 key=$(printf '%02x:%02x:%s' "$major" "$minor" "$inode")
 echo "1: FLOCK  ADVISORY  WRITE 4242 $key 0 EOF" > "$work/locks"
 blocked update
