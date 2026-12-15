@@ -35,7 +35,12 @@ travel_mode_pace() { travel_waits=$((travel_waits + 1)); }
 wait_for_archive_to_be_unreachable() { departure_waits=$((departure_waits + 1)); }
 archive_cancel_requested() { [[ $cancel == 1 ]]; }
 archive_cancel_cleanup() { :; }
-away_mode_active() { return 1; }
+away_mode_active() { [[ ${away:-0} == 1 ]]; }
+# The Wi-Fi side of the wait: no real radio; the backstop only counts.
+nmcli() { :; }
+iw() { return 1; }
+backstops=0
+wifi_station_backstop() { backstops=$((backstops + 1)); return 1; }
 archive_clips() {
   attempts=$((attempts + 1))
   attempt_was_retry=$ARCHIVE_RETRY_ATTEMPT
@@ -50,6 +55,7 @@ sleep() {
     # One dropped probe, then the network is back.
     blip) if [[ $reachable == 1 ]]; then reachable=0; else reachable=1; during_sleep=''; fi ;;
     reconnect_after_60) if (( SECONDS > 60 )); then reachable=1; fi ;;
+    reconnect_after_200) if (( SECONDS > 200 )); then reachable=1; fi ;;
     manual) touch "$work/archive_is_reachable" ;;
     travel) travel=1 ;;
   esac
@@ -216,5 +222,17 @@ run_archive_cycle
 [[ $ARCHIVE_CYCLE_FAILED == 1 && -f "$work/disconnected" ]]
 wait_after_archive_cycle
 [[ $slept == 60 && $ARCHIVE_HOME_RETRY_PENDING == 1 ]]
+
+# While waiting for home, the Wi-Fi backstop runs about once a minute (not in
+# the first minute), and never while Away Mode holds the radio.
+reset
+SECONDS=0 reachable=0 during_sleep=reconnect_after_200 backstops=0
+wait_for_archive_to_be_reachable
+[[ $backstops == 3 ]]
+reset
+SECONDS=0 reachable=0 during_sleep=reconnect_after_200 backstops=0 away=1
+wait_for_archive_to_be_reachable
+[[ $backstops == 0 ]]
+away=0
 
 echo 'PASS: failed transfers retry with capped backoff, brief Wi-Fi drops keep retries quiet, a full archive server pauses retries; success, cancellation, departure, manual sync and Travel Mode retain their behavior'

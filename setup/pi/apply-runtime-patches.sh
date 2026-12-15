@@ -2162,6 +2162,122 @@ connection.auth-retries = 0'
     return 0
 }
 
+# ── Saved Wi-Fi networks never look never-joined after a restart ────────
+#
+# /var/lib/NetworkManager is a tmpfs on Sentry USB (fix-readonly-networking.sh,
+# make-root-fs-readonly.sh), so NetworkManager's "timestamps" file, its record
+# of when each saved network was last joined, is gone after every restart and
+# every saved network looks never joined. When joining a never-joined network
+# times out (a car arriving home on a weak signal), NetworkManager asks for a
+# new password instead of retrying the saved one; with nobody to ask it fails
+# "no-secrets" and stops joining that network by itself until something
+# re-arms it. connection.auth-retries = 0 (above) does not change that.
+#
+# A small script, run by NetworkManager.service before it starts, gives every
+# saved Wi-Fi client network that has no time yet the time 1 (long ago). Times
+# NetworkManager wrote itself stay. The file is GLib key-file text: a
+# [timestamps] group with one "<connection uuid>=<seconds since 1970>" line per
+# connection. Takes effect from the next start of NetworkManager (a restart);
+# until then archiveloop's backstop joins the saved network when it is in range.
+apply_nm_timestamps() {
+    local nm_dir=${SENTRYUSB_NM_DIR:-/etc/NetworkManager}
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local helper=${SENTRYUSB_SBIN_DIR:-/usr/local/sbin}/sentryusb-nm-timestamps
+    local dropin=$systemd_dir/NetworkManager.service.d/sentryusb-timestamps.conf
+    local want_helper want_dropin
+    if [ ! -d "$nm_dir" ]; then
+        log "nm-timestamps: NetworkManager not in use"
+        return 0
+    fi
+    want_helper=$(cat <<'NMTIMESTAMPS'
+#!/bin/sh
+# Managed by Sentry USB. NetworkManager.service runs this before it starts.
+# /var/lib/NetworkManager is a tmpfs, so NetworkManager's record of when each
+# saved network was last joined is gone after a restart and every saved
+# network looks never joined. Joining a never-joined network that times out
+# makes NetworkManager ask for a new password, and with nobody to ask it stops
+# joining that network. This gives each saved Wi-Fi client network without a
+# time the time 1 (long ago); times NetworkManager wrote stay.
+umask 077
+file=${SENTRYUSB_NM_TIMESTAMPS:-/var/lib/NetworkManager/timestamps}
+dirs=${SENTRYUSB_NM_PROFILE_DIRS:-/etc/NetworkManager/system-connections /run/NetworkManager/system-connections /usr/lib/NetworkManager/system-connections}
+uuids=$(
+  for dir in $dirs; do
+    for profile in "$dir"/*.nmconnection; do
+      [ -f "$profile" ] || continue
+      awk '
+        { sub(/\r$/, "") }
+        /^[ \t]*[#;]/ { next }
+        /^[ \t]*\[/ { section = $0; gsub(/^[ \t]*\[|\][ \t]*$/, "", section); next }
+        {
+          i = index($0, "="); if (!i) next
+          key = substr($0, 1, i - 1); value = substr($0, i + 1)
+          gsub(/^[ \t]+|[ \t]+$/, "", key); gsub(/^[ \t]+|[ \t]+$/, "", value)
+          if (section == "connection" && key == "uuid") uuid = value
+          if (section == "connection" && key == "type") type = value
+          if ((section == "wifi" || section == "802-11-wireless") && key == "mode") mode = value
+        }
+        END {
+          if ((type == "wifi" || type == "802-11-wireless") && mode != "ap" && uuid ~ /^[0-9A-Fa-f-]+$/) print uuid
+        }' "$profile" 2>/dev/null
+    done
+  done | sort -u
+)
+[ -n "$uuids" ] || exit 0
+mkdir -p "${file%/*}" 2>/dev/null || exit 0
+old=$file
+[ -f "$old" ] || old=/dev/null
+awk -v want="$uuids" '
+  function add(k) { for (k in need) if (need[k]) { print k "=1"; need[k] = 0 } }
+  BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) if (w[i] != "") need[w[i]] = 1 }
+  { sub(/\r$/, "") }
+  /^[ \t]*\[/ {
+    if (group) add()
+    group = ($0 ~ /^[ \t]*\[timestamps\][ \t]*$/)
+    if (group) seen = 1
+    print; next
+  }
+  group {
+    i = index($0, "=")
+    if (i) {
+      key = substr($0, 1, i - 1); value = substr($0, i + 1)
+      if (key in need) { if (value + 0 > 0) need[key] = 0; else next }
+    }
+  }
+  { print }
+  END { if (!seen) print "[timestamps]"; add() }
+' "$old" > "$file.sentryusb-new" 2>/dev/null || { rm -f "$file.sentryusb-new"; exit 0; }
+if cmp -s "$file.sentryusb-new" "$file"; then
+  rm -f "$file.sentryusb-new"
+else
+  mv -f "$file.sentryusb-new" "$file" || rm -f "$file.sentryusb-new"
+fi
+exit 0
+NMTIMESTAMPS
+)
+    want_dropin='# Managed by Sentry USB: saved Wi-Fi networks never look never-joined
+# after a restart (/var/lib/NetworkManager is a tmpfs).
+[Service]
+ExecStartPre=-/usr/local/sbin/sentryusb-nm-timestamps'
+    if [ "$(cat "$helper" 2>/dev/null)" = "$want_helper" ] && [ -x "$helper" ] \
+        && [ "$(cat "$dropin" 2>/dev/null)" = "$want_dropin" ]; then
+        log "nm-timestamps: already current"
+        return 0
+    fi
+    if ! with_root_rw _nm_timestamps_write; then
+        err "nm-timestamps: failed to write $helper or $dropin (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    log "nm-timestamps: saved Wi-Fi networks count as joined before after every restart (from the next one)"
+}
+
+# The part of the patch above that writes; shares its variables.
+_nm_timestamps_write() {
+    write_text_file "$helper" "$want_helper" && chmod 755 "$helper" \
+        && write_text_file "$dropin" "$want_dropin"
+}
+
 # ── Optional /mutable bind mounts in fstab (all boards) ─────────────────
 #
 # Setups from v3.13.0 to v3.14.3 wrote the /var/lib/bluetooth and
@@ -3256,6 +3372,7 @@ run_patch apply_server_stop_timeout
 run_patch apply_ble_nonfatal_adv
 run_patch apply_stuck_guard
 run_patch apply_time_sync
+run_patch apply_nm_timestamps
 run_patch apply_ble_adv_helper
 run_patch apply_eatt_disable
 run_patch apply_backingfiles_bfq

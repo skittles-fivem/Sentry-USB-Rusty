@@ -144,6 +144,48 @@ list off. Now:
 once per version, or a notice with a button while something is unsaved. Pages from
 test.61 or older need one reload by hand.
 
+**Wi-Fi rejoins home after a drive.** Owner on test.61: after driving and coming
+back home the Pi did not reconnect by itself. Read-only trace in
+`/c/sentry-usb-pi-tools/wifi-trace.md`. Changed:
+
+- `/var/lib/NetworkManager` is a tmpfs, so after every start each saved network
+  looked never joined, and a weak first join then asks for a new password, fails
+  "no-secrets" and NetworkManager stops trying. The runtime patch
+  `apply_nm_timestamps` installs `/usr/local/sbin/sentryusb-nm-timestamps`, run by a
+  NetworkManager.service drop-in (`ExecStartPre`) before NetworkManager starts: it
+  gives every saved Wi-Fi client profile without a time the time 1 in
+  `/var/lib/NetworkManager/timestamps` (`[timestamps]`, `<uuid>=<seconds>`). Times
+  NetworkManager wrote stay. From the next restart on.
+- Backstop in archiveloop while waiting for the archive: about once a minute, when
+  no hotspot is up and nothing blocks (Travel Mode, setup, update, first 2 minutes),
+  the client interface (found as the link watchdog finds it) is "disconnected" and a
+  saved network is in its scan list, `nmcli --wait 30 connection up` for that
+  profile. No disconnect, no adapter reset, not in the watchdog's backoff; skipped
+  while a recovery holds the lock.
+- Link watchdog: an adapter that scans and sees networks, none saved, is out of
+  range even right after a kernel fault, so nothing is reset while driving away.
+  mac80211's "authentication/association ... timed out", "Connection to AP ... lost"
+  and deauthenticated/disassociated lines no longer count as adapter faults.
+- `wifi_cycle` no longer runs `nmcli device disconnect wlan0` / `device connect
+  wlan0`: after removing ap0 it brings the saved profile up on the real client
+  interface.
+- Left: automatic Away Mode still needs two fresh GPS fixes at home to drop the
+  hotspot (stale GPS keeps it up). Leaving it when the home network shows in a scan
+  was not done: with ap0 up the radio is pinned to the hotspot's channel and may
+  not see the home network, and scanning would disturb the hotspot.
+- Not verified on a Pi: the NetworkManager version trixie ships (the
+  "never joined asks for new secrets" rule and the timestamps file format are from
+  upstream NetworkManager), and whether the owner's profiles live in
+  `/etc/NetworkManager/system-connections` or `/run/NetworkManager/system-connections`
+  (netplan); the script reads both.
+
+To check on the Pi (read-only): `cat /var/lib/NetworkManager/timestamps` lists each
+saved Wi-Fi profile's uuid right after a restart; `systemctl cat NetworkManager`
+shows `sentryusb-timestamps.conf`; `grep -a 'Wi-Fi: ' /mutable/archiveloop.log | tail`
+shows the backstop's joins; `grep -a 'Wi-Fi link watchdog' /mutable/archiveloop.log |
+tail -20` shows "no saved network is in range; not recovering" after leaving home,
+not "step 2" or "step 3".
+
 **No command limits unless the owner sets one** (contract v1.3.5, Sentry Mate
 `fb89857`): see "Car control: other open items" below and Q126.
 

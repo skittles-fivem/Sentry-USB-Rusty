@@ -27,6 +27,8 @@ Usually the Pi's Wi-Fi link dropped while the USB drive to the car kept working.
 
 Sentry USB checks the Wi-Fi link every 30 seconds, on the built-in Wi-Fi or a USB adapter. After about 2 minutes without a working link it tries to recover, but only when the problem looks like the adapter and not the network being out of range: your saved network is visible but won't connect, the adapter can't scan or has vanished, or it is connected but can't reach the router. Away from home it does nothing. It reconnects first. If that doesn't help, it resets a USB adapter and its USB port, then reloads the adapter's driver; on the built-in Wi-Fi it resets the Wi-Fi chip instead. It waits at least 10 minutes between attempts and never restarts the Pi. If a step hangs inside the driver, it stops trying until the next restart. Each step is logged in `/mutable/archiveloop.log` (search for `Wi-Fi link watchdog`), and the diagnostics from the last attempt are in `/mutable/wifi-health-latest.txt`. To turn it off, add `export WIFI_LINK_WATCHDOG=no` to `sentryusb.conf`.
 
+Back home after a drive, if your saved network is in range but the Pi is not connected, Sentry USB asks for it to be joined about once a minute (search `/mutable/archiveloop.log` for `Wi-Fi: `). Nothing to set up.
+
 **Try:**
 
 1.  Plug a USB Wi-Fi adapter into a **USB 2** (black) port. USB 3 ports interfere with 2.4 GHz Wi-Fi, and some drivers say so in the kernel log.

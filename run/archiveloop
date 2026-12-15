@@ -1714,27 +1714,20 @@ function wifi_cycle () {
     return
   fi
 
-  log "Tearing down ap0 to free radio for wlan0 reconnect..."
+  log "Tearing down ap0 to free the radio for the Wi-Fi client..."
   nmcli con down SENTRYUSB_AP 2>/dev/null || true
   iw dev ap0 del 2>/dev/null || true
   sleep 2
 
-  # Disconnect and reconnect wlan0
-  nmcli device disconnect wlan0 2>/dev/null || true
-  sleep 2
-  nmcli device connect wlan0 2>/dev/null || true
-
-  # Wait up to 30 seconds for wlan0 to connect
-  local i
-  for i in $(seq 1 30); do
-    local state
-    state=$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | grep "^wlan0:" | cut -d: -f2) || true
-    if [ "${state:-}" = "connected" ]; then
-      log "wlan0 reconnected after ${i}s"
-      break
-    fi
-    sleep 1
-  done
+  # Bring the saved client connection up on the real client interface (a
+  # USB adapter may not be wlan0). Never disconnect it first: a disconnect
+  # stops NetworkManager from joining by itself until something re-arms it.
+  local rc=0
+  wifi_station_nudge fresh || rc=$?
+  case $rc in
+    0) log "$WIFI_STATION_IF reconnected" ;;
+    2) log "$WIFI_STATION_IF did not reconnect yet; trying again while waiting for the archive" ;;
+  esac
 
   # Recreate ap0 and bring the AP back ONLY while an Away Mode session is
   # active. In normal mode the whole point of the cycle is to remove ap0 so
@@ -1752,7 +1745,7 @@ function wifi_cycle () {
 
 function wait_for_archive_to_be_reachable () {
   log "Waiting for archive to be reachable..."
-  local scan_counter=0
+  local scan_counter=0 next_join=$((SECONDS + 60))
   local -r unreachable_since=$SECONDS
   while true
   do
@@ -1787,6 +1780,12 @@ function wait_for_archive_to_be_reachable () {
       if (( scan_counter % 300 == 0 )) && iw dev ap0 info &>/dev/null; then
         log "Archive still unreachable after ${scan_counter}s, cycling WiFi..."
         wifi_cycle
+      fi
+      # A saved network in range but the client is not even trying: ask
+      # NetworkManager to join it, about once a minute.
+      if [ "$SECONDS" -ge "$next_join" ]; then
+        wifi_station_backstop || true
+        next_join=$((SECONDS + 60))
       fi
     else
       # Away Mode: skip all scanning, AP has exclusive radio access
@@ -7202,10 +7201,13 @@ function wifi_link_unescape {
 # True when NetworkManager has a Wi-Fi client (not hotspot) connection that
 # connects by itself. Sets WIFI_LINK_BOUND_IF when such a connection is
 # tied to one interface, and WIFI_LINK_SSIDS to their network names (kept
-# in memory only, never logged).
+# in memory only, never logged). WIFI_LINK_CLIENT_UUIDS, _SSIDS and _IFS
+# list the same connections side by side (the interface empty when the
+# connection is not tied to one).
 function wifi_link_client_configured {
   local uuid type autoconnect settings mode bound ssid found=1
   WIFI_LINK_BOUND_IF='' WIFI_LINK_SSIDS=()
+  WIFI_LINK_CLIENT_UUIDS=() WIFI_LINK_CLIENT_SSIDS=() WIFI_LINK_CLIENT_IFS=()
   while IFS=: read -r uuid type autoconnect; do
     if [ "$type" != 802-11-wireless ] || [ "$autoconnect" != yes ]; then continue; fi
     settings=$(timeout -k 1 5 nmcli -g 802-11-wireless.mode,connection.interface-name,802-11-wireless.ssid connection show uuid "$uuid" 2>/dev/null) || continue
@@ -7214,7 +7216,11 @@ function wifi_link_client_configured {
     ssid=$(printf '%s\n' "$settings" | sed -n 3p)
     [ "$mode" != ap ] || continue
     found=0
-    if [ -n "$ssid" ]; then WIFI_LINK_SSIDS+=("$(wifi_link_unescape "$ssid")"); fi
+    if [ -n "$ssid" ]; then
+      ssid=$(wifi_link_unescape "$ssid")
+      WIFI_LINK_SSIDS+=("$ssid")
+      WIFI_LINK_CLIENT_UUIDS+=("$uuid") WIFI_LINK_CLIENT_SSIDS+=("$ssid") WIFI_LINK_CLIENT_IFS+=("$bound")
+    fi
     if [ -n "$bound" ] && [ "$bound" != ap0 ] && [ -z "$WIFI_LINK_BOUND_IF" ]; then
       WIFI_LINK_BOUND_IF=$bound
     fi
@@ -7263,17 +7269,22 @@ function wifi_link_scan {
 # home most of the time). $1 interface, $2 why the last check failed,
 # $3 now, $4 time of the adapter's last kernel fault. Sets
 # WIFI_LINK_EVIDENCE either way; fails when nothing points at a fault.
+# The out-of-range check comes before the kernel fault: driving away logs
+# timeouts and errors too, and an adapter that scans and sees networks,
+# none of them saved, is simply away from home whatever it logged.
 function wifi_link_fault_evidence {
-  local iface=$1 why=$2 now=$3 hint=$4 list line ssid other
+  local iface=$1 why=$2 now=$3 hint=$4 list line ssid other fresh=no
   WIFI_LINK_EVIDENCE=''
   case $why in
     'not associated'|'no working link') ;;
     *) WIFI_LINK_EVIDENCE=$why; return 0 ;;   # missing, or associated without IPv4 or gateway
   esac
-  if [ $((now - hint)) -le 300 ]; then WIFI_LINK_EVIDENCE='the adapter logged a fault'; return 0; fi
+  [ $((now - hint)) -gt 300 ] || fresh=yes
   case $(wifi_link_nm_state "$iface" || true) in
     unavailable) WIFI_LINK_EVIDENCE='NetworkManager reports it unavailable'; return 0 ;;
-    unmanaged) WIFI_LINK_EVIDENCE='NetworkManager does not manage it'; return 1 ;;
+    unmanaged)
+      if [ "$fresh" = yes ]; then WIFI_LINK_EVIDENCE='the adapter logged a fault'; return 0; fi
+      WIFI_LINK_EVIDENCE='NetworkManager does not manage it'; return 1 ;;
   esac
   if ! list=$(wifi_link_scan "$iface"); then
     WIFI_LINK_EVIDENCE='it cannot scan for networks'; return 0
@@ -7289,8 +7300,9 @@ function wifi_link_fault_evidence {
     done <<< "$list"
   fi
   if [ -n "$list" ]; then WIFI_LINK_EVIDENCE='no saved network is in range'; return 1; fi
-  # Nothing at all in range: suspicious only when another Wi-Fi interface
-  # does see networks.
+  # Nothing at all in range: suspicious after a fault from the adapter, or
+  # when another Wi-Fi interface does see networks.
+  if [ "$fresh" = yes ]; then WIFI_LINK_EVIDENCE='the adapter logged a fault and sees no networks'; return 0; fi
   for other in $(wifi_link_interfaces); do
     [ "$other" != "$iface" ] || continue
     if [ -n "$(timeout -k 1 10 nmcli -t -f SSID device wifi list --rescan no ifname "$other" 2>/dev/null)" ]; then
@@ -7753,6 +7765,13 @@ function wifi_link_observe_kernel {
     *) return 1 ;;
   esac
   case $lower in *brcmfmac*) return 1 ;; esac
+  # mac80211's own lines when the network fades (the car drives away, or
+  # a weak signal) say nothing about the adapter.
+  case $lower in
+    *": authentication with "*" timed out"*|*": association with "*" timed out"*|*": connection to ap "*" lost"*|\
+    *": deauthenticated from "*"(reason: "*|*": disassociated from "*"(reason: "*|*": deauthenticating from "*"(reason: "*)
+      return 1 ;;
+  esac
   if [ $((now - ${WIFI_LINK_STATE_READ:--1000})) -ge 60 ]; then
     wifi_link_state_load
     WIFI_LINK_STATE_READ=$now
@@ -7833,6 +7852,87 @@ function wifi_link_tick {
   [ "$WIFI_LINK_EVIDENCE" = "$why" ] || why="$why; $WIFI_LINK_EVIDENCE"
   wifi_recovery_guarded wifi_link_recover "$target" "$elapsed" "$why" || true
   wifi_link_reset_streak
+}
+
+# The saved client connection to bring up on $1, given the network names it
+# sees ($2, one per line as nmcli -t prints them): the first one in range
+# that is not tied to another interface. Needs wifi_link_client_configured.
+function wifi_station_profile_in_range {
+  local iface=$1 list=$2 line i
+  [ "${#WIFI_LINK_CLIENT_UUIDS[@]}" -gt 0 ] || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    line=$(wifi_link_unescape "$line")
+    for i in "${!WIFI_LINK_CLIENT_UUIDS[@]}"; do
+      [ "${WIFI_LINK_CLIENT_SSIDS[$i]}" = "$line" ] || continue
+      [ -z "${WIFI_LINK_CLIENT_IFS[$i]}" ] || [ "${WIFI_LINK_CLIENT_IFS[$i]}" = "$iface" ] || continue
+      printf '%s\n' "${WIFI_LINK_CLIENT_UUIDS[$i]}"
+      return 0
+    done
+  done <<< "$list"
+  return 1
+}
+
+# Asks NetworkManager to bring saved connection $2 up on $1 and waits up to
+# 30 s. Nothing is disconnected first. It takes the Wi-Fi recovery lock, so
+# it never runs during a recovery (75 then), but it neither waits for nor
+# adds to the recovery cooldown and backoff.
+function wifi_station_join {
+  local iface=$1 uuid=$2
+  (
+    flock -n 9 || exit 75
+    timeout -k 2 35 nmcli --wait 30 connection up uuid "$uuid" ifname "$iface" >/dev/null 2>&1
+  ) 9>"$(wifi_link_runtime)/sentryusb_wifi_watchdog.lock"
+}
+
+# When the Wi-Fi client interface (found as the link watchdog finds it) is
+# plainly disconnected and a saved network is in its scan list, bring that
+# connection up. $1: "cached" uses NetworkManager's last scan, "fresh" scans
+# first. Sets WIFI_STATION_IF. Returns 0 joined, 2 tried and failed, 75 a
+# recovery holds the lock, 1 nothing to do. A connection in progress (any
+# state but "disconnected") is left alone.
+function wifi_station_nudge {
+  local list uuid rc=0
+  WIFI_STATION_IF=''
+  command -v nmcli >/dev/null 2>&1 || return 1
+  wifi_link_state_load
+  wifi_link_client_configured || return 1
+  WIFI_STATION_IF=$(wifi_link_target) || return 1
+  [ "$(wifi_link_nm_state "$WIFI_STATION_IF" || true)" = disconnected ] || return 1
+  if [ "$1" = fresh ]; then
+    list=$(wifi_link_scan "$WIFI_STATION_IF") || return 1
+  else
+    list=$(timeout -k 1 10 nmcli -t -f SSID device wifi list --rescan no ifname "$WIFI_STATION_IF" 2>/dev/null) || return 1
+  fi
+  uuid=$(wifi_station_profile_in_range "$WIFI_STATION_IF" "$list") || return 1
+  wifi_station_join "$WIFI_STATION_IF" "$uuid" || rc=$?
+  case $rc in
+    0|75) return "$rc" ;;
+    *) return 2 ;;
+  esac
+}
+
+# Backstop while waiting for home. NetworkManager can stop trying a saved
+# network until something re-arms it (a join that timed out on a weak
+# signal can end in "no-secrets"). Not while a hotspot is up or anything
+# else blocks Wi-Fi changes (Travel Mode, setup, an update), nor in the
+# first 2 minutes after boot. The caller paces it to about once a minute.
+function wifi_station_backstop {
+  local rc=0
+  [ "$(wifi_watchdog_uptime)" -ge "${WIFI_STATION_BOOT_GRACE:-120}" ] || return 1
+  if wifi_link_block_reason >/dev/null; then return 1; fi
+  wifi_station_nudge cached || rc=$?
+  case $rc in
+    0)
+      log "Wi-Fi: $WIFI_STATION_IF was not connected with a saved network in range; it joined after asking NetworkManager"
+      WIFI_STATION_TRIES=0 ;;
+    2)
+      WIFI_STATION_TRIES=$(( ${WIFI_STATION_TRIES:-0} + 1 ))
+      if [ "$WIFI_STATION_TRIES" -le 3 ] || [ $((WIFI_STATION_TRIES % 30)) -eq 0 ]; then
+        log "Wi-Fi: a saved network is in range but $WIFI_STATION_IF does not connect; asking NetworkManager to join it failed (attempt $WIFI_STATION_TRIES); trying again in a minute"
+      fi ;;
+  esac
+  return "$rc"
 }
 
 function wifilinkchecker {
