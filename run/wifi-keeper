@@ -14,10 +14,12 @@
 #     30 minutes at the earliest, an hour, two, four.
 #  3. Restart the Pi, the last resort, only when something shows that the
 #     adapter or its driver is at fault (restart_evidence) and never because
-#     no network is in range. After 45 minutes without any link, with the car
-#     not writing to its drive for 10 minutes and nothing else running
-#     (restart_blocked). At most two in a row without Wi-Fi working in between,
-#     and after one the next needs 6 hours of running time.
+#     no network is in range, or one in range that cannot be joined: that is
+#     as likely a changed password or a weak signal. After 45 minutes without
+#     any link, with the car not writing to its drive for 10 minutes and
+#     nothing else running (restart_blocked). At most two in a row without
+#     Wi-Fi working in between, and after one the next needs 6 hours of
+#     running time.
 #
 # Adapter resets are the link watchdog's (run/archiveloop); both use the same
 # lock. This script makes no iw or ip call: those can hang for good on a stuck
@@ -66,7 +68,7 @@ enabled() { case $(setting WIFI_LINK_WATCHDOG) in [Nn][Oo]|[Ff][Aa][Ll][Ss][Ee]|
 travel_mode() { case $(setting TRAVEL_MODE_ENABLED) in [Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|1|[Oo][Nn]) return 0 ;; esac; return 1; }
 
 reset_state() {
-  REASON='' OFFLINE_SINCE=-1 ONLINE_SINCE=-1 TRIES=0 JOIN_FAILS=0 SERVICES_BAD_SINCE=-1 LOCK_BUSY_SINCE=-1
+  REASON='' JOIN_FAILED=no OFFLINE_SINCE=-1 ONLINE_SINCE=-1 TRIES=0 JOIN_FAILS=0 SERVICES_BAD_SINCE=-1 LOCK_BUSY_SINCE=-1
   SERVICES_AT=-1 SERVICES_FIRST=-1 SERVICES_WAIT=1800 ADAPTER_GONE_SINCE=-1 QUIET_SINCE=-1 WRITTEN='' NOTED='' TICKS=0
   declare -gA BOUND_MISSING=()
 }
@@ -89,6 +91,8 @@ read_devices() {
 }
 wifi_in_state() { grep -E "^[^:]+:wifi:($1)" <<< "$DEVICES" | grep -v '^ap0:' | cut -d: -f1; }
 wifi_connected() { [ -n "$(wifi_in_state connected)" ]; }
+# Connected, or NetworkManager is at it.
+wifi_busy() { [ -n "$(wifi_in_state connect)" ]; }
 
 # Without NetworkManager's word: a default route over an interface that is up,
 # whose router answers a ping or at least an address lookup.
@@ -212,9 +216,13 @@ blocked() {
 # ── 1. Join ─────────────────────────────────────────────────────────────────
 
 # JOINS: every "interface uuid" that could be tried now, best first.
+# IN_RANGE: whether a saved network shows in a scan; "unknown" when none does
+# but an interface gave no list, or none can scan (a stuck adapter, or one
+# just reset).
 find_joins() {
   local iface list line i last now=$1
-  JOINS=()
+  JOINS=() IN_RANGE=no
+  [ -n "$(wifi_in_state disconnected)" ] || IN_RANGE=unknown
   last=$(known iface)
   for i in "${!UUIDS[@]}"; do
     if [ -n "${BOUND[$i]}" ] && [ ! -e "$SYS_DIR/class/net/${BOUND[$i]}" ]; then
@@ -226,12 +234,13 @@ find_joins() {
   for iface in $(wifi_in_state disconnected | awk -v last="$last" '$0 == last {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}'); do
     # NetworkManager may refuse a scan right after another one.
     list=$(timeout -k 1 25 nmcli -t -f SSID device wifi list --rescan auto ifname "$iface" 2>/dev/null ||
-      timeout -k 1 10 nmcli -t -f SSID device wifi list --rescan no ifname "$iface" 2>/dev/null) || continue
+      timeout -k 1 10 nmcli -t -f SSID device wifi list --rescan no ifname "$iface" 2>/dev/null) || list=''
+    [ -n "$list" ] || [ "$IN_RANGE" = yes ] || IN_RANGE=unknown
     while IFS= read -r line; do
       [ -n "$line" ] || continue
       line=$(unescape "$line")
       for i in "${!UUIDS[@]}"; do
-        [ "${SSIDS[$i]}" = "$line" ] && usable_on "$i" "$iface" "$now" && add_join "$iface ${UUIDS[$i]}"
+        [ "${SSIDS[$i]}" = "$line" ] && usable_on "$i" "$iface" "$now" && IN_RANGE=yes && add_join "$iface ${UUIDS[$i]}"
       done
     done <<< "$list"
     # A hidden network never shows its name: just try it now and then.
@@ -256,13 +265,24 @@ usable_on() {
   [ -n "$since" ] && [ $(($3 - since)) -ge 300 ]
 }
 
+# JOIN_FAILS: failed joins in a row with a saved network in range. Starts over
+# when none is in range any more, not while NetworkManager tries by itself in
+# between or a scan shows nothing at all.
 join() {
   local now=$1 iface uuid hidden rc=0 i
+  # Its own attempt is not cut short.
+  if wifi_busy; then return 1; fi
   find_joins "$now"
-  if [ "${#JOINS[@]}" -eq 0 ]; then JOIN_FAILS=0; return 1; fi
+  [ "$IN_RANGE" != no ] || JOIN_FAILS=0
+  [ "${#JOINS[@]}" -gt 0 ] || return 1
   read -r iface uuid hidden <<< "${JOINS[$((TRIES % ${#JOINS[@]}))]}"
   (
     flock -n 9 || exit 75
+    # The scans take a while, and the same scan can make NetworkManager join by
+    # itself: asking again would drop that connection. Look once more.
+    read_devices 9>&-
+    [ "$NM_OK" = yes ] && ! wifi_busy && wifi_in_state disconnected | grep -qxF "$iface" || exit 76
+    if blocked >/dev/null; then exit 76; fi
     for i in "${!UUIDS[@]}"; do
       [ "${UUIDS[$i]}" = "$uuid" ] && [ -n "${BOUND[$i]}" ] && [ "${BOUND[$i]}" != "$iface" ] || continue
       # In NetworkManager's memory only: gone after a restart.
@@ -276,11 +296,12 @@ join() {
       log "$iface was not connected; it joined a saved network after asking NetworkManager"
       TRIES=0 JOIN_FAILS=0 ;;
     75) ;;   # a recovery of the link watchdog is at work
+    76) return 0 ;;   # nothing to do any more
     *)
       TRIES=$((TRIES + 1))
       # Not known to be in range at all.
-      if [ -n "$hidden" ]; then JOIN_FAILS=0; return 1; fi
-      JOIN_FAILS=$((JOIN_FAILS + 1))
+      if [ -n "$hidden" ]; then return 1; fi
+      JOIN_FAILS=$((JOIN_FAILS + 1)) JOIN_FAILED=yes
       if [ "$JOIN_FAILS" -le 3 ] || [ $((JOIN_FAILS % 30)) -eq 0 ]; then
         log "a saved network is in range but $iface does not connect (attempt $JOIN_FAILS); trying again in a minute"
       fi ;;
@@ -305,7 +326,7 @@ services_reason() {
   if [ "$SERVICES_BAD_SINCE" -ge 0 ] && [ $((now - SERVICES_BAD_SINCE)) -ge 300 ]; then
     REASON='NetworkManager calls the Wi-Fi unavailable'
     [ "$NM_OK" = yes ] || REASON='NetworkManager does not answer'
-  elif [ "$JOIN_FAILS" -ge 15 ]; then
+  elif [ "$JOIN_FAILED" = yes ] && [ "$JOIN_FAILS" -ge 15 ]; then
     REASON="a saved network in range could not be joined $JOIN_FAILS times in a row"
   else
     return 1
@@ -317,6 +338,9 @@ restart_services() {
   if [ "$SERVICES_AT" -ge 0 ] && [ $((now - SERVICES_AT)) -lt "$SERVICES_WAIT" ]; then return 1; fi
   # Switched off or masked by somebody: theirs.
   timeout -k 1 10 systemctl --quiet is-enabled NetworkManager.service 2>/dev/null || return 1
+  # It may have connected since the tick began.
+  read_devices
+  if online; then return 1; fi
   (
     flock -n 9 || exit 75
     log "offline for $(( (now - OFFLINE_SINCE) / 60 )) min and $reason; restarting the network services"
@@ -340,16 +364,16 @@ restart_services() {
 
 # ── 3. Restart the Pi ───────────────────────────────────────────────────────
 
-# What shows that the adapter or its driver is at fault, not the place.
+# What shows that the adapter or its driver is at fault, not the place. Failed
+# joins do not: a changed password or a weak signal looks the same, and the link
+# watchdog resets the adapter for those.
 restart_evidence() {
   local now=$1
   if [ -e "$RUN_DIR/sentryusb_wifi_link.wedged" ]; then echo 'the Wi-Fi driver hangs'
   elif [ "$LOCK_BUSY_SINCE" -ge 0 ] && [ $((now - LOCK_BUSY_SINCE)) -ge 1800 ]; then echo 'a Wi-Fi recovery step hangs'
   elif [ "$ADAPTER_GONE_SINCE" -ge 0 ] && [ $((now - ADAPTER_GONE_SINCE)) -ge 1800 ]; then echo 'the Wi-Fi adapter has disappeared'
-  elif [ "$SERVICES_FIRST" -ge 0 ] && [ $((now - SERVICES_FIRST)) -ge 300 ]; then
-    if [ "$SERVICES_BAD_SINCE" -ge 0 ]; then echo 'restarting the network services did not help'
-    elif [ "$JOIN_FAILS" -ge 30 ]; then echo "a saved network in range could not be joined $JOIN_FAILS times in a row"
-    else return 1; fi
+  elif [ "$SERVICES_BAD_SINCE" -ge 0 ] && [ $((now - SERVICES_BAD_SINCE)) -ge 600 ] && [ "$SERVICES_FIRST" -ge 0 ] && [ $((now - SERVICES_FIRST)) -ge 300 ]; then
+    echo 'restarting the network services did not help'
   else return 1; fi
 }
 
@@ -424,6 +448,9 @@ restart_pi() {
   if reason=$(restart_blocked "$now"); then
     note "still offline ($why); the Pi would be restarted, but $reason"; return 1
   fi
+  # It may have connected since the tick began.
+  read_devices
+  if online; then return 1; fi
   # Counted before, or a Pi that forgets would restart for ever.
   if ! write_restarts $((count + 1)); then
     note "still offline ($why); not restarting the Pi: the restart could not be recorded"; return 1
@@ -449,6 +476,7 @@ settle_online() {
 tick() {
   local now online=no
   now=$(uptime_now)
+  JOIN_FAILED=no
   TICKS=$((TICKS + 1))
   read_devices
   if online; then

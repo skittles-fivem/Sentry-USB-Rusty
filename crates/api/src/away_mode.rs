@@ -201,6 +201,9 @@ const CONFIRM_TICKS: u8 = 2;
 /// a saved Wi-Fi network by itself, and how often it looks again.
 const UNCLEAR_BEFORE_LOOK: Duration = Duration::from_secs(5 * 60);
 const LOOK_EVERY: Duration = Duration::from_secs(30 * 60);
+/// No new scan or join starts later than this into a look. Both have their own
+/// limits, so the hotspot is back after two minutes at most.
+const LOOK_FOR: Duration = Duration::from_secs(75);
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct FlagData {
@@ -493,12 +496,53 @@ fn client_ssid(shown: &str) -> Option<String> {
     (mode != "ap" && !ssid.is_empty()).then(|| ssid.to_string())
 }
 
-/// Whether a scan (`nmcli -t -f SSID device wifi list`) shows one of `saved`.
-fn sees_saved_network(scan: &str, saved: &[String]) -> bool {
-    scan.lines().any(|seen| saved.iter().any(|ssid| ssid == seen))
+/// A saved network that connects by itself.
+struct SavedNetwork {
+    uuid: String,
+    ssid: String,
 }
 
-async fn saved_networks() -> Vec<String> {
+/// The saved networks a scan (`nmcli -t -f SSID device wifi list`) shows.
+fn saved_in_scan<'a>(scan: &str, saved: &'a [SavedNetwork]) -> Vec<&'a SavedNetwork> {
+    saved.iter().filter(|network| scan.lines().any(|seen| seen == network.ssid)).collect()
+}
+
+/// Looks for a saved network and joins it; true only once Wi-Fi is really
+/// connected. Being seen is not enough: the signal may be too weak or the
+/// password wrong, and then the hotspot is the only way to the Pi. It asks for
+/// the join itself, because run/wifi-keeper keeps out while Away Mode is on.
+async fn look_and_join(
+    saved: &[SavedNetwork],
+    wanted: impl Fn() -> bool,
+    scan: impl AsyncFn() -> String,
+    join: impl AsyncFn(String),
+    connected: impl AsyncFn() -> bool,
+) -> bool {
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < LOOK_FOR {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let shown = scan().await;
+        // NetworkManager may have joined by itself.
+        if connected().await {
+            return true;
+        }
+        for network in saved_in_scan(&shown, saved) {
+            if !wanted() || start.elapsed() >= LOOK_FOR {
+                break;
+            }
+            join(network.uuid.clone()).await;
+            if connected().await {
+                return true;
+            }
+        }
+        if !wanted() {
+            break;
+        }
+    }
+    false
+}
+
+async fn saved_networks() -> Vec<SavedNetwork> {
     let limit = Duration::from_secs(5);
     let Ok(shown) = sentryusb_shell::run_with_timeout(limit, "nmcli", &["-t", "-f", "UUID,TYPE,AUTOCONNECT", "connection", "show"]).await else {
         return Vec::new();
@@ -507,14 +551,14 @@ async fn saved_networks() -> Vec<String> {
     for uuid in autoconnect_wifi_uuids(&shown) {
         let fields = "802-11-wireless.mode,802-11-wireless.ssid";
         if let Ok(shown) = sentryusb_shell::run_with_timeout(limit, "nmcli", &["-g", fields, "connection", "show", "uuid", uuid]).await {
-            saved.extend(client_ssid(&shown));
+            saved.extend(client_ssid(&shown).map(|ssid| SavedNetwork { uuid: uuid.to_string(), ssid }));
         }
     }
     saved
 }
 
-/// Takes the hotspot down for up to a minute and looks for a saved network.
-/// Seen: this is home, the hotspot stays off. Not seen: it comes back on.
+/// Takes the hotspot down for a minute or two and looks for a saved network.
+/// Joined: the hotspot stays off. Otherwise it comes back on.
 /// Only while nobody uses the hotspot; returns whether it looked.
 async fn look_for_home(my_epoch: u64) -> bool {
     // Not known counts as used.
@@ -534,49 +578,62 @@ async fn look_for_home(my_epoch: u64) -> bool {
         }
         inner.ap_generation
     };
-    away_mode_log("Automatic: no clear GPS position and nobody on the hotspot — turning it off for a minute to look for a saved WiFi network");
+    away_mode_log("Automatic: no clear GPS position and nobody on the hotspot — turning it off for a minute or two to look for a saved WiFi network");
     let _ = stop_ap().await;
-    let mut found = false;
-    for _ in 0..5 {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let scan = sentryusb_shell::run_with_timeout(
+    let joined = look_and_join(
+        &saved,
+        || mgr().lock().unwrap().ap_generation == generation,
+        async || sentryusb_shell::run_with_timeout(
             Duration::from_secs(15), "nmcli", &["-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes"],
-        ).await;
-        found = scan.is_ok_and(|scan| sees_saved_network(&scan, &saved)) || station_connected().await;
-        if found {
-            break;
-        }
-    }
+        ).await.unwrap_or_default(),
+        async |uuid: String| {
+            let _ = sentryusb_shell::run_with_timeout(
+                Duration::from_secs(35), "nmcli", &["--wait", "30", "connection", "up", "uuid", &uuid],
+            ).await;
+        },
+        station_connected,
+    ).await;
     let mut inner = mgr().lock().unwrap();
     // Someone switched the mode meanwhile: their request is waiting its turn.
     if inner.ap_generation != generation {
         return true;
     }
-    finish_home_look(&mut inner, found);
+    finish_home_look(&mut inner, joined);
     drop(inner);
     drop(operation);
     true
 }
 
-fn finish_home_look(inner: &mut Inner, found: bool) {
-    if found {
+fn finish_home_look(inner: &mut Inner, joined: bool) {
+    if joined {
         inner.last_is_home = Some(true);
         inner.pending_is_home = None;
         inner.pending_count = 0;
         remove_flag_file();
         // Again: NetworkManager's script may have brought it up on joining.
         request_ap_stop(inner);
-        away_mode_log("Automatic: a saved WiFi network is in range — the hotspot stays off");
-        info!("[away-mode] auto: saved network in range → AP off");
+        away_mode_log("Automatic: joined a saved WiFi network — the hotspot stays off");
+        info!("[away-mode] auto: joined a saved network → AP off");
     } else {
         request_ap_start(inner);
-        away_mode_log("Automatic: no saved WiFi network in range — starting AP again");
+        away_mode_log("Automatic: could not join a saved WiFi network — starting AP again");
     }
 }
 
+/// Whether a hotspot that failed to start is due again. That takes a fresh,
+/// still-away fix, or (`after_look`) that the Pi itself turned a working hotspot
+/// off to look for home: one failed start must not cost the hotspot then.
+fn ap_retry_due(inner: &Inner, candidate: Option<bool>, after_look: bool, now: Instant) -> bool {
+    (candidate == Some(false) || candidate.is_none() && after_look)
+        && inner.last_is_home == Some(false)
+        && inner.ap_phase == ApPhase::Off
+        && inner.retry_at.is_some_and(|at| now >= at)
+}
+
 /// Evaluates one geofence tick and toggles the AP only after a confirmed flip.
+/// `looked`: this watcher has turned the hotspot off to look for home before.
 /// True while the hotspot is on and GPS says neither home nor away.
-async fn auto_eval_tick(my_epoch: u64) -> bool {
+async fn auto_eval_tick(my_epoch: u64, looked: bool) -> bool {
     let fix = read_gps_fix();
     let (home_lat, home_lon, radius_m) = read_away_geofence();
 
@@ -587,6 +644,9 @@ async fn auto_eval_tick(my_epoch: u64) -> bool {
         }
         _ => None,
     };
+
+    // Without GPS, a Pi that got onto Wi-Fi meanwhile needs no hotspot.
+    let after_look = looked && candidate.is_none() && !station_connected().await;
 
     // Commit and schedule the toggle under one lock to serialize mode changes.
     let mut inner = mgr().lock().unwrap();
@@ -614,11 +674,7 @@ async fn auto_eval_tick(my_epoch: u64) -> bool {
             away_mode_log("Automatic: away from home — starting AP");
             info!("[away-mode] auto: away → AP on");
         }
-    } else if candidate == Some(false) && inner.last_is_home == Some(false)
-        && inner.ap_phase == ApPhase::Off
-        && inner.retry_at.is_some_and(|at| Instant::now() >= at)
-    {
-        // Retry only with a fresh, still-away fix, and back off after failures.
+    } else if ap_retry_due(&inner, candidate, after_look, Instant::now()) {
         write_auto_flag_file();
         request_ap_start(&mut inner);
     }
@@ -641,7 +697,7 @@ fn spawn_auto_watcher(stop: std::sync::Arc<Notify>, my_epoch: u64) {
                 }
             }
             check_running_ap().await;
-            let held = auto_eval_tick(my_epoch).await;
+            let held = auto_eval_tick(my_epoch, look.last.is_some()).await;
             if look.due(held, Instant::now()) && look_for_home(my_epoch).await {
                 look.last = Some(Instant::now());
             }
@@ -1609,10 +1665,67 @@ mod tests {
         assert_eq!(client_ssid("\nhome\n").as_deref(), Some("home"));
         assert_eq!(client_ssid("ap\nhotspot\n"), None);
         assert_eq!(client_ssid("infrastructure\n\n"), None);
-        let saved = vec!["home\\:5G".to_string()];
-        assert!(sees_saved_network("\nNeighbour\nhome\\:5G\n", &saved));
-        assert!(!sees_saved_network("\nNeighbour\nhome\n", &saved));
-        assert!(!sees_saved_network("", &saved));
+        let saved = [network("u1", "home\\:5G"), network("u4", "work")];
+        let seen = |scan: &str| saved_in_scan(scan, &saved).iter().map(|n| n.uuid.clone()).collect::<Vec<_>>();
+        assert_eq!(seen("\nNeighbour\nhome\\:5G\n"), ["u1"]);
+        assert!(seen("\nNeighbour\nhome\n").is_empty());
+        assert!(seen("").is_empty());
+    }
+
+    fn network(uuid: &str, ssid: &str) -> SavedNetwork {
+        SavedNetwork { uuid: uuid.into(), ssid: ssid.into() }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hotspot_stays_off_only_for_a_network_really_joined() {
+        use std::cell::{Cell, RefCell};
+        let saved = [network("u1", "home"), network("u2", "guest")];
+        // What is in range, which one can be joined, whether the look is still
+        // wanted; what came out and which joins were asked for.
+        let look = async |scan: &'static str, works: &'static str, wanted: bool| {
+            let (on, asked) = (Cell::new(false), RefCell::new(Vec::new()));
+            let start = tokio::time::Instant::now();
+            let joined = look_and_join(
+                &saved,
+                || wanted,
+                async || scan.to_string(),
+                async |uuid: String| {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    on.set(uuid == works);
+                    asked.borrow_mut().push(uuid);
+                },
+                async || on.get(),
+            ).await;
+            assert!(start.elapsed() <= Duration::from_secs(120), "the hotspot was off for {:?}", start.elapsed());
+            (joined, asked.into_inner())
+        };
+        // Seen, but the join fails every time.
+        let (joined, asked) = look("home\n", "", true).await;
+        assert!(!joined && !asked.is_empty());
+        assert_eq!(look("home\nguest\n", "u2", true).await, (true, vec!["u1".to_string(), "u2".to_string()]));
+        assert_eq!(look("Neighbour\n", "u1", true).await, (false, vec![]));
+        // The mode was changed meanwhile.
+        assert_eq!(look("home\n", "u1", false).await, (false, vec![]));
+        // NetworkManager joined by itself: left alone.
+        assert!(look_and_join(&saved, || true, async || "home\n".into(), async |_| panic!("asked again"), async || true).await);
+    }
+
+    #[test]
+    fn a_hotspot_turned_off_to_look_for_home_is_started_again_without_gps() {
+        let mut inner = starting_session("auto");
+        assert!(finish_ap_start(&mut inner, 7, Err("ap0 not ready".into())));
+        let (now, later) = (Instant::now(), Instant::now() + Duration::from_secs(61));
+        assert!(ap_retry_due(&inner, None, true, later));
+        assert!(!ap_retry_due(&inner, None, true, now), "no back-off");
+        // Without a look only a fresh away fix starts it again.
+        assert!(!ap_retry_due(&inner, None, false, later));
+        assert!(ap_retry_due(&inner, Some(false), false, later));
+        assert!(!ap_retry_due(&inner, Some(true), true, later));
+        inner.last_is_home = Some(true);
+        assert!(!ap_retry_due(&inner, None, true, later), "the look found home");
+        inner.last_is_home = Some(false);
+        inner.ap_phase = ApPhase::On;
+        assert!(!ap_retry_due(&inner, None, true, later));
     }
 
     #[test]

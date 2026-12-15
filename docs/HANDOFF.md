@@ -211,17 +211,21 @@ no longer depends on what archiveloop is doing.
   archiveloop nor the web server; makes no `iw`/`ip` call, those can hang with the
   driver). Once a minute, only while no Wi-Fi is connected:
   1. Join: every disconnected Wi-Fi interface is scanned and a saved network in range
-     brought up; a failed one goes to the back of the queue; a hidden one is tried
-     every 10 minutes. Also in Travel Mode, during an archive, after a setup that
+     brought up, unless NetworkManager is connecting or connected by then, or a
+     hotspot, setup or update started (looked up again right before); a failed one
+     goes to the back of the queue; a hidden one is tried every 10 minutes. Also in Travel Mode, during an archive, after a setup that
      stopped with an error. A network tied to an interface missing for 5 minutes may
      use another one until the next restart (NetworkManager's memory only).
   2. Restart wpa_supplicant and NetworkManager: no answer, or all Wi-Fi "unavailable",
-     for 5 minutes, or 15 failed joins in a row. Again after 30 min, 1 h, 2 h, 4 h.
+     for 5 minutes, or 15 failed joins in a row (not reset by NetworkManager trying by
+     itself in between or by an empty scan; reset when a scan shows no saved network).
+     Again after 30 min, 1 h, 2 h, 4 h.
   3. Restart the Pi, last resort, after 45 min offline and only with a fault shown:
      driver hung (`/run/sentryusb_wifi_link.wedged`), a recovery holding the lock for
      30 min, the USB adapter that used to work gone for 30 min, services restarted
-     without help, or 30 failed joins in a row with the network in range. Never for
-     "out of range". Not with the car writing in the last 10 min, a driving gear, a
+     without help. Never for "out of range", nor for a network in range that can't be
+     joined: a changed password or weak signal looks the same, and the link watchdog
+     already resets the adapter for it. Not with the car writing in the last 10 min, a driving gear, a
      hotspot, Travel Mode, unfinished setup, update, health hold, snapshot, disk check
      or archive (that one for 2 h at most). At most two in a row until Wi-Fi worked for
      10 min; after one the next needs 6 h uptime. Counted in
@@ -239,10 +243,12 @@ no longer depends on what archiveloop is doing.
   up for good after five quick ends.
 - Automatic Away Mode: with the hotspot on, no clear GPS position for 5 minutes (a fix
   counts for 15) and nobody connected to the hotspot, the server turns it off for up to
-  a minute and looks for a saved network. Seen: the hotspot stays off. Not seen: back
-  on, next look after 30 minutes. The timer mode is never touched.
+  two minutes, looks for a saved network and joins it. Connected: the hotspot stays
+  off. Not seen or not joined: back on, next look after 30 minutes; if that start
+  fails it is repeated without a GPS fix too, unless Wi-Fi has connected by then. The timer mode is never touched.
 
-Still open: broken adapter or no power, changed password, router off, signal too weak;
+Still open: an adapter that sees the network but never joins it, even after the
+resets (no Pi restart, see above); broken adapter or no power, changed password, router off, signal too weak;
 a hidden network saved without "hidden"; `autoconnect=no`; the Away Mode timer (up to
 24 h) and automatic Away Mode while a device stays on the hotspot; connected to another
 saved network at home (a working connection is never dropped); a hung driver while

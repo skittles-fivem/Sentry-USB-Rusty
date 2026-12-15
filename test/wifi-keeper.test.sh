@@ -46,7 +46,7 @@ systemctl() {
 nmcli() {
   [[ $(cat "$work/nm") == yes ]] || return 124
   case "$*" in
-    '-t -f DEVICE,TYPE,STATE device') printf '%b' "$devices" ;;
+    '-t -f DEVICE,TYPE,STATE device') if [[ -e $work/devices ]]; then printf '%b' "$(cat "$work/devices")"; else printf '%b' "$devices"; fi ;;
     '-t -f UUID,TYPE,AUTOCONNECT connection show') printf '%b' "$profiles" ;;
     '-g 802-11-wireless.mode,connection.interface-name,802-11-wireless.ssid,802-11-wireless.hidden connection show uuid '*)
       case $6 in
@@ -54,22 +54,22 @@ nmcli() {
         "$OTHER_ID") printf 'infrastructure\n\nother\nno\n' ;;
         *) printf 'ap\nap0\nhotspot\nno\n' ;;
       esac ;;
-    '-t -f SSID device wifi list --rescan '*) local v="scan_${10}"; [[ ${!v} != fail ]] || return 1; printf '%b' "${!v}" ;;
-    '--wait 30 connection up '*) call "up ${*: -1} ${6:0:1}"; [[ $join_ok == yes ]] ;;
+    '-t -f SSID device wifi list --rescan '*) eval "$on_scan"; local v="scan_${10}"; [[ ${!v} != fail ]] || return 1; printf '%b' "${!v}" ;;
+    '--wait 30 connection up '*) call "up ${*: -1} ${6:0:1}"; eval "$on_up"; [[ $join_ok == yes ]] ;;
     'connection modify '*) call "nmcli $*" ;;
     'radio wifi on') ;;
     *) fail "unexpected: nmcli $*" ;;
   esac
 }
 reset_world() {
-  rm -rf "$S" "$P" "$R" "$D" "$T" "$work/calls" "$work/sentryusb.conf" "$work/profiles" "$work"/SENTRYUSB_*
+  rm -rf "$S" "$P" "$R" "$D" "$T" "$work/calls" "$work/devices" "$work/sentryusb.conf" "$work/profiles" "$work"/SENTRYUSB_*
   mkdir -p "$S/class/net/wlan0/wireless" "$S/class/net/wlan1/wireless" "$P/net" "$P/77" "$R" "$D" "$T" "$work/profiles"
   mkdir -p "$S/devices/usb2/2-1"; ln -s ../../../devices/usb2/2-1 "$S/class/net/wlan1/device"
   printf 'iface=wlan1\nusb=/sys/devices/usb2/2-1\nid=37ad:0104\n' > "$D/sentryusb_wifi_link.state"
   printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\n' > "$P/net/route"
   : > "$P/locks"; echo yes > "$work/nm"; echo 'write_bytes: 5000' > "$P/77/io"
   printf '[connection]\ntype=wifi\n' > "$work/profiles/home.nmconnection"
-  mounted=yes gateway=no storage_pid=77 snapshot=no nm_enabled=yes services_heal=no join_ok=no nm_bound='' nm_hidden=no
+  mounted=yes gateway=no storage_pid=77 snapshot=no nm_enabled=yes services_heal=no join_ok=no nm_bound='' nm_hidden=no on_scan='' on_up=''
   devices='wlan0:wifi:disconnected\nwlan1:wifi:disconnected\neth0:ethernet:unavailable\nap0:wifi:connected\n'
   profiles="$HOME_ID:802-11-wireless:yes\n33333333-3333-3333-3333-333333333333:802-11-wireless:yes\n"
   scan_wlan0='Cafe\n' scan_wlan1='Cafe\nho\\:me\n'
@@ -108,6 +108,14 @@ reset_world; join_ok=yes; rm -rf "$S/class/net/wlan1"; devices='wlan0:wifi:disco
 # 2. A working connection, one in progress, or a reason to keep out: nothing.
 reset_world; devices='wlan0:wifi:disconnected\nwlan1:wifi:connected\n'; minutes 70; quiet_calls connected
 reset_world; devices='wlan1:wifi:connecting (getting IP configuration)\n'; minutes 10; quiet_calls connecting
+#    The scan made NetworkManager join, or start to, or the hotspot, setup or
+#    an update started meanwhile: the new state counts, not the old one.
+for state in connected 'connecting (configuring)'; do
+  reset_world; on_scan="echo 'wlan0:wifi:disconnected\\nwlan1:wifi:$state\\n' > '$work/devices'"; minutes 1; quiet_calls "$state since the scan"
+  reset_world; on_scan="echo 'wlan0:wifi:$state\\nwlan1:wifi:disconnected\\n' > '$work/devices'"; minutes 1; quiet_calls "the other interface $state since the scan"
+done
+reset_world; on_scan='mkdir -p "$S/class/net/ap0"'; minutes 1; quiet_calls 'hotspot since the scan'
+reset_world; on_scan=': > "$work/SENTRYUSB_SETUP_STARTED"'; minutes 1; quiet_calls 'setup since the scan'
 reset_world; scan_wlan1='Cafe\n'; minutes 120; quiet_calls 'out of range'
 reset_world; scan_wlan0='' scan_wlan1=''; minutes 120; quiet_calls 'no networks at all'
 reset_world; profiles=''; minutes 70; quiet_calls 'no saved network'
@@ -161,6 +169,19 @@ reset_world; devices='wlan1:wifi:unavailable\n'; minutes 6; [[ $(services) == 1 
 #    Joins that keep failing: after 15, and few lines in the log.
 reset_world; minutes 14; [[ $(services) == 0 ]] || fail 'services restarted before 15 failed joins'
 minutes 1; [[ $(services) == 1 && $(grep -c 'does not connect' "$LOG_FILE") == 3 ]] || fail 'failed joins'
+#    In between NetworkManager tries by itself, or the adapter was just reset
+#    and sees nothing: still counted on.
+reset_world; trying='wlan0:wifi:disconnected\nwlan1:wifi:connecting (configuring)\n' idle=$devices seen=$scan_wlan1
+for ((n = 1; n <= 14; n++)); do devices=$idle scan_wlan0='Cafe\n' scan_wlan1=$seen; minutes 1; devices=$trying; minutes 1; devices=$idle scan_wlan1='' scan_wlan0=''; minutes 1; done
+[[ $(count up) == 14 && $(services) == 0 ]] || fail 'counted more than the failed joins'
+scan_wlan1=$seen; minutes 1; [[ $(services) == 1 ]] || fail 'the count of failed joins was lost in between'
+#    Gone out of range: starts over, and what was counted restarts nothing.
+reset_world; minutes 14; scan_wlan1='Cafe\n'; minutes 1; scan_wlan1='ho\\:me\n'; minutes 14
+[[ $(services) == 0 ]] || fail 'failed joins of an earlier stop counted'
+reset_world; minutes 15; scan_wlan0='' scan_wlan1=''; minutes 90; [[ $(services) == 1 ]] || fail 'services restarted with nothing in range'
+#    Connected in the last moment: nothing is restarted.
+reset_world; minutes 14; on_up="echo 'wlan0:wifi:connected' > '$work/devices'"; minutes 1
+[[ $(services) == 0 ]] || fail 'services restarted although connected by now'
 #    Switched off in the settings: joins only.
 reset_world; echo 'export WIFI_LINK_WATCHDOG=no' > "$work/sentryusb.conf"; : > "$R/sentryusb_wifi_link.wedged"; minutes 120
 [[ $(services) == 0 && $(restarts) == 0 && $(count up) == 120 ]] || fail 'WIFI_LINK_WATCHDOG=no'
@@ -173,6 +194,8 @@ grep -q 'offline for 45 min (the Wi-Fi driver hangs); restarting the Pi' "$LOG_F
 #    Never for being away, or a place without any network (2 above), nor when
 #    Wi-Fi works over the other interface.
 wedged; devices='wlan0:wifi:connected\n'; minutes 60; [[ $(restarts) == 0 ]] || fail 'restarted a connected Pi'
+wedged; scan_wlan1='ho\\:me\n'; minutes 45; on_up="echo 'wlan0:wifi:connected' > '$work/devices'"; minutes 1
+[[ $(restarts) == 0 ]] || fail 'restarted although connected by now'
 #    Not while anything else goes on.
 stays_up() { local name=$1; minutes "${2:-50}"; [[ $(restarts) == 0 ]] || fail "restarted: $name"; }
 wedged; i=0; minutes_writing() { for ((i = 0; i < $1; i++)); do echo "write_bytes: $((i * 2000000))" > "$P/77/io"; minutes 1; done; }
@@ -207,13 +230,13 @@ reset_world; echo 0 > "$D/sentryusb_wifi_restarts"; clock=30000; devices='wlan1:
 [[ ! -e $D/sentryusb_wifi_restarts ]] || fail 'the count is kept for ever'
 
 # 6. What else leads to a restart: the adapter disappeared, NetworkManager
-#    dead or the home network refused although the services were restarted, a
-#    recovery that never ends.
+#    dead although the services were restarted, a recovery that never ends.
+#    Not a home network that refuses the Pi: more likely a changed password.
 reset_world; rm -rf "$S/class/net/wlan1"; devices='wlan0:wifi:disconnected\n'; minutes 46
 [[ $(restarts) == 1 ]] && grep -q 'adapter has disappeared' "$LOG_FILE" || fail 'adapter gone'
 reset_world; rm "$D/sentryusb_wifi_link.state"; rm -rf "$S/class/net/wlan1"; scan_wlan0=''; devices='wlan0:wifi:disconnected\n'; minutes 70; quiet_calls 'never had an adapter'
 reset_world; echo no > "$work/nm"; minutes 60; [[ $(restarts) -ge 1 ]] || fail 'dead NetworkManager'
-reset_world; minutes 47; [[ $(restarts) == 1 ]] || fail 'home in range but refused'
+reset_world; clock=30000; minutes 600; [[ $(restarts) == 0 && ! -e $D/sentryusb_wifi_restarts && $(services) -ge 2 ]] || fail 'restarted for a network that refuses the Pi'
 reset_world; scan_wlan1=''; exec 8> "$R/sentryusb_wifi_watchdog.lock"; flock -n 8; minutes 46; exec 8>&-
 [[ $(restarts) == 1 ]] && grep -q 'recovery step hangs' "$LOG_FILE" || fail 'recovery that never ends'
 #    It makes no iw or ip call: they hang with the driver.
