@@ -49,7 +49,7 @@ import {
   fToInput,
   formatAge,
   formatCoords,
-  formatTempC,
+  formatReadingC,
   formatTempF,
   formatUnixClock,
   gearText,
@@ -1485,8 +1485,8 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
                 {status.packTempMinC == null
                   ? "No reading yet"
                   : <>
-                      {formatTempC(status.packTempMinC, tempF)} coldest
-                      {status.packTempMaxC != null && <> · {formatTempC(status.packTempMaxC, tempF)} warmest</>}
+                      {formatReadingC(status.packTempMinC, tempF)} coldest
+                      {status.packTempMaxC != null && <> · {formatReadingC(status.packTempMaxC, tempF)} warmest</>}
                       {status.tempAgeSecs != null && <span className="text-slate-500"> · {formatAge(status.tempAgeSecs)}{status.canLive ? "" : " (car asleep)"}</span>}
                     </>}
               </dd>
