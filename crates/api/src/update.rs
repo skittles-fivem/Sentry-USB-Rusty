@@ -180,11 +180,8 @@ pub(crate) async fn start_install(
             Ok(msg) => {
                 // A successful explicit manual update supersedes a failed
                 // automatic attempt; its outcome queue remains independent.
-                if let Err(e) = crate::auto_update::superseded_by_manual_install(std::path::Path::new("/opt/sentryusb"),
-                    &crate::update_attempt::current_path(), &crate::update_attempt::StartCounter::system()).await {
-                    crate::update_log::status(&hub, serde_json::json!({"status":"error", "error":format!("Installed files but could not clear superseded recovery state: {e}")}));
-                    return;
-                }
+                clear_superseded(std::path::Path::new("/opt/sentryusb"), &crate::update_attempt::current_path(),
+                    &crate::update_attempt::StartCounter::system()).await;
                 // The upload is installed; what the startup migration needs
                 // from it is already beside the programs.
                 if let Origin::File(staged) = &origin {
@@ -214,6 +211,18 @@ pub(crate) async fn start_install(
     });
 
     (StatusCode::OK, Json(serde_json::json!({"status": "started"})))
+}
+
+/// The record of an earlier automatic update is bookkeeping: if it can't be
+/// removed (a full or read-only data drive), the new files are installed all
+/// the same, so the Pi still restarts. The next start settles the record.
+async fn clear_superseded(root: &std::path::Path, record: &std::path::Path, counter: &crate::update_attempt::StartCounter) {
+    let clearing = crate::auto_update::superseded_by_manual_install(root, record, counter);
+    match tokio::time::timeout(std::time::Duration::from_secs(20), clearing).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("The record of an earlier automatic update could not be removed, restarting anyway: {e:#}"),
+        Err(_) => tracing::warn!("The record of an earlier automatic update could not be removed, restarting anyway: the card does not answer"),
+    }
 }
 
 /// A restart that did not happen: on the page if it still listens, and as a
@@ -1579,6 +1588,22 @@ fn cached_update_in(cache: &serde_json::Value, current: &str, prerelease_channel
 #[cfg(test)]
 mod developer_build_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_old_record_that_cannot_be_removed_does_not_stop_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("attempt.json");
+        let counter = crate::update_attempt::StartCounter::beside(&record);
+        // A folder in its place can't be removed as a file.
+        std::fs::create_dir(&record).unwrap();
+        assert!(crate::auto_update::superseded_by_manual_install(dir.path(), &record, &counter).await.is_err());
+        clear_superseded(dir.path(), &record, &counter).await;
+        // Nor does anything between the install and the restart give up.
+        let source = include_str!("update.rs");
+        let after = source.split_once("let result = self_update(&hub, &origin).await;").unwrap().1;
+        let until_restart = after.split_once("crate::update_restart::restart(").unwrap().0;
+        assert!(!until_restart.contains("return"));
+    }
 
     #[tokio::test]
     async fn a_restart_that_did_not_happen_is_told_on_the_page_and_as_a_notification() {
