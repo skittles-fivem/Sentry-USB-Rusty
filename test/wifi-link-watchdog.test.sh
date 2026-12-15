@@ -45,6 +45,7 @@ PORT=devices/platform/scb/xhci/usb2/2-0:1.0/usb2-port1
 export WIFI_SYSFS=$S
 WIFI_WATCHDOG_RUNTIME_DIR=$work/run
 WIFI_WATCHDOG_DIAGNOSTICS=$work/diag.txt
+WIFI_LINK_SAVED_STATE=$work/saved.state
 WIFI_LINK_CONFIGS=$work/sentryusb.conf
 WIFI_LINK_SETUP_MARKERS=$work/SENTRYUSB_SETUP_STARTED
 WIFI_LINK_UPDATE_LOCK=$work/update.lock
@@ -90,6 +91,7 @@ ip() {
     "-4 route show default")
       if [[ $eth_route == yes ]]; then echo 'default via 10.0.0.1 dev eth0 proto dhcp metric 100'; fi
       if up wlan1; then echo 'default via 192.168.1.1 dev wlan1 proto dhcp metric 600'; fi ;;
+    "-4 neigh show 192.168.1.1 dev wlan1") [[ -z $neighbour ]] || echo "192.168.1.1 dev wlan1 $neighbour" ;;
     *) return 0 ;;
   esac
 }
@@ -170,10 +172,10 @@ timeout() {
 reset_world() {
   build_tree
   rm -rf "$work/run" "$work/calls" "$work/log" "$work/diag.txt" "$work/SENTRYUSB_SETUP_STARTED" "$work/SENTRYUSB_SETUP_FINISHED" \
-    "$work/sentryusb.conf" "$work/healed" "$work/flock_busy"
+    "$work/SENTRYUSB_SETUP_ERROR" "$work/saved.state" "$work/sentryusb.conf" "$work/healed" "$work/flock_busy"
   mkdir -p "$work/run"; : > "$work/locks"; : > "$work/update.lock"
   up_wlan1=yes gw_wlan1=yes up_wlan0=no gw_wlan0=no
-  eth_route=no eth_ok=no arping_ok=no arping_kind=iputils away=no travel=no no_iw=no hang=no
+  neighbour='' eth_route=no eth_ok=no arping_ok=no arping_kind=iputils away=no travel=no no_iw=no hang=no
   heal=never chip_reset_result=0 nm_bound='' nm_ssid=secret-home WIFI_LINK_WRITE_LIMIT=20
   scan_wlan1='Neighbour\nsecret-home\n' scan_wlan0='Neighbour\nsecret-home\n'
   nm_states='wlan0:wifi:disconnected\nwlan1:wifi:disconnected\neth0:ethernet:unavailable\n'
@@ -414,18 +416,18 @@ add_wlan2() {
 }
 #    The field case right after boot: idle built-in wlan0, a USB adapter
 #    that never came up, an unbound profile: the USB adapter is recovered.
-reset_world; rm -f "$work/run/sentryusb_wifi_link.state"; WIFI_LINK_IF=''; up_wlan1=no
+reset_world; rm -f "$work/run/sentryusb_wifi_link.state" "$work/saved.state"; WIFI_LINK_IF=''; up_wlan1=no
 mock_clock=2000; tick 6
 [[ $(recoveries) == 1 ]] && grep -q 'step 2: resetting USB device 2-1 (37ad:0104)' "$work/log" || fail 'the only USB adapter not recovered'
-reset_world; add_wlan2; rm -f "$work/run/sentryusb_wifi_link.state"; WIFI_LINK_IF=''; up_wlan1=no
+reset_world; add_wlan2; rm -f "$work/run/sentryusb_wifi_link.state" "$work/saved.state"; WIFI_LINK_IF=''; up_wlan1=no
 mock_clock=2000; tick 6
 [[ $(recoveries) == 0 ]] || fail 'acted with an ambiguous interface'
 grep -q 'unclear which Wi-Fi interface' "$work/log" || fail 'ambiguity note'
-reset_world; add_wlan2; rm -f "$work/run/sentryusb_wifi_link.state"; WIFI_LINK_IF=''; up_wlan1=no
+reset_world; add_wlan2; rm -f "$work/run/sentryusb_wifi_link.state" "$work/saved.state"; WIFI_LINK_IF=''; up_wlan1=no
 nm_states='wlan0:wifi:disconnected\nwlan1:wifi:disconnected\nwlan2:wifi:connecting (configuring)\n'; scan_wlan2='secret-home\n'
 mock_clock=2000; tick 6
 [[ $(recoveries) == 1 ]] && calls | grep -q 'device connect wlan2' || fail 'the interface NetworkManager is connecting not recovered'
-reset_world; add_wlan2; WIFI_LINK_IF=''; rm -f "$work/run/sentryusb_wifi_link.state"; up_wlan1=no; nm_bound=wlan1; mock_clock=2000; tick 6
+reset_world; add_wlan2; WIFI_LINK_IF=''; rm -f "$work/run/sentryusb_wifi_link.state" "$work/saved.state"; up_wlan1=no; nm_bound=wlan1; mock_clock=2000; tick 6
 [[ $(recoveries) == 1 ]] && calls | grep -q 'device connect wlan1' || fail 'bound interface not recovered'
 
 # 10. A gateway that never answered ping (ICMP dropped) can't fail the
@@ -592,45 +594,52 @@ reset_world; mkdir -p "$USBDEV/2-1:1.1" "$S/bus/usb/drivers/btusb"; echo ff > "$
 ln -s "$S/bus/usb/drivers/btusb" "$USBDEV/2-1:1.1/driver"
 [[ $(wifi_link_usb_reset_allowed "$USBDEV" rtw89_8922au) == *Bluetooth* ]] || fail 'btusb-bound vendor interface allowed'
 
-# 18. The backstop while waiting for home: the client is plainly
-#     disconnected and a saved network is in its scan list, so NetworkManager
-#     is asked to join it on the real client interface. Nothing disconnected
-#     or reset, the recovery backoff ignored and left alone.
-joins() { calls | grep -c '^nmcli --wait 30 connection up uuid 11111111-1111-1111-1111-111111111111 ifname wlan1$' || true; }
-reset_world; tick 2; drop; heal=reconnect
-echo "$((mock_clock + 3000)) 2400" > "$work/run/sentryusb_wifi_link.backoff"
-wifi_station_backstop || fail 'backstop did not join'
-[[ $(joins) == 1 ]] || fail "backstop calls: $(calls | grep -v '^ping' | tr '\n' '|')"
-! calls | grep -q 'disconnect\|device connect\|^tee\|rmmod\|chip-reset' || fail 'backstop disconnected or reset something'
-[[ $(cat "$work/run/sentryusb_wifi_link.backoff") == "$((mock_clock + 3000)) 2400" ]] || fail 'backstop touched the backoff'
-grep -q 'it joined after asking NetworkManager' "$work/log" || fail 'backstop join not logged'
-! grep -q 'secret-home' "$work/log" || fail 'network name in the log'
-#     Nothing to do: not in range, a connection in progress, connected, a
-#     profile tied to another interface, early boot, or another recovery
-#     holding the lock.
-none() { local name=$1; [[ $(joins) == 0 ]] || fail "backstop joined: $name"; }
-reset_world; tick 2; drop; scan_wlan1='Neighbour\n'; wifi_station_backstop && fail 'joined out of range'; none 'out of range'
-reset_world; tick 2; drop; nm_states='wlan1:wifi:connecting (configuring)\n'; wifi_station_backstop || true; none connecting
-reset_world; tick 2; drop; nm_states='wlan1:wifi:connected\n'; wifi_station_backstop || true; none connected
-reset_world; tick 2; drop; nm_bound=wlan0; wifi_station_backstop || true; none 'tied to wlan0'
-reset_world; tick 2; drop; mock_clock=60; wifi_station_backstop || true; none 'early boot'
-reset_world; tick 2; drop; : > "$work/flock_busy"; rc=0; wifi_station_backstop || rc=$?
-[[ $rc == 75 ]] || fail "lock busy rc $rc"; none 'lock busy'
-#     Never with a hotspot, in Away Mode, Travel Mode, setup or an update.
-reset_world; tick 2; drop; mkdir -p "$S/class/net/ap0"; wifi_station_backstop || true; none hotspot
-reset_world; tick 2; drop; away=yes; wifi_station_backstop || true; none 'away mode'
-reset_world; tick 2; drop; travel=yes; wifi_station_backstop || true; none 'travel mode'
-reset_world; tick 2; drop; : > "$work/SENTRYUSB_SETUP_STARTED"; wifi_station_backstop || true; none setup
-#     Without a remembered interface it finds the client the way the
-#     watchdog does (here the only USB adapter, not the idle wlan0).
-reset_world; rm -f "$work/run/sentryusb_wifi_link.state"; up_wlan1=no heal=reconnect
-wifi_station_backstop || fail 'backstop without a remembered interface'
-[[ $(joins) == 1 ]] || fail 'backstop did not pick the USB adapter'
-#     A join that fails is logged a few times, then only now and then.
-reset_world; tick 2; drop
-WIFI_STATION_TRIES=0
-for ((i = 0; i < 10; i++)); do wifi_station_backstop && fail 'a failed join succeeded'; done
-[[ $(joins) == 10 && $(grep -c 'asking NetworkManager to join it failed' "$work/log") == 3 ]] || fail 'failed joins not paced in the log'
+# 18. Connected but dead while the backoff holds the resets back: only
+#     step 1, every 5 minutes, and nothing for a link that is not there.
+reset_world; tick 2; gw_wlan1=no; tick 5
+[[ $(recoveries) == 1 ]] || fail 'dead gateway not recovered'
+: > "$work/calls"; echo "$((mock_clock + 3000)) 2400" > "$work/run/sentryusb_wifi_link.backoff"
+tick 45
+n=$(calls | grep -c '^nmcli --wait 30 connection up') || true
+[[ $n -ge 3 && $n -le 5 ]] || fail "$n reconnects while waiting for the backoff"
+! calls | grep -q '^tee\|rmmod\|chip-reset' || fail 'reset inside the backoff'
+[[ $(cat "$work/run/sentryusb_wifi_link.backoff") == *' 2400' ]] || fail 'a reconnect touched the backoff'
+reset_world; tick 2; drop; tick 5; : > "$work/calls"; tick 15
+[[ -z $(calls | grep -v '^ping') ]] || fail 'reconnect of a link that is not connected'
+#     A router that never answered since the start, not even the address
+#     lookup: dead, not a router that drops pings.
+reset_world; gw_wlan1=no neighbour=FAILED; tick 6
+[[ $(recoveries) == 1 ]] && grep -q 'gateway not answering' "$work/log" || fail 'dead link after a restart counted as working'
+reset_world; gw_wlan1=no neighbour='lladdr aa:bb:cc:dd:ee:ff STALE'; tick 20
+[[ $(recoveries) == 0 ]] || fail 'a router that drops pings counted as dead'
+#     No networks at all for half an hour: the adapter is taken for deaf.
+reset_world; tick 2; drop; scan_wlan1='' scan_wlan0=''; tick 60
+[[ $(recoveries) == 0 ]] || fail 'empty scans acted too early'
+tick 12; [[ $(recoveries) == 1 ]] && grep -q 'no networks at all for 30 minutes' "$work/log" || fail 'deaf adapter not recovered'
+reset_world; tick 2; drop; scan_wlan0=''
+for ((i = 0; i < 8; i++)); do scan_wlan1=''; tick 20; scan_wlan1='Neighbour\n'; tick 5; done
+[[ $(recoveries) == 0 ]] || fail 'a place with few networks counted as a deaf adapter'
+#     The adapter is known after a restart too: one that is missing since
+#     then gets its port reset.
+reset_world; tick 2; rm -rf "$work/run"; mkdir "$work/run"; cp "$work/saved.state" "$work/kept"
+reset_world; mv "$work/kept" "$work/saved.state"; wifi_link_init
+drop; rm "$S/class/net/wlan1"; rm -rf "$USBDEV"; nm_states='wlan0:wifi:disconnected\n'; tick 5
+grep -q 'the USB adapter 2-1 (37ad:0104) is no longer on the USB bus' "$work/log" || fail 'adapter missing since the start'
+#     It came back under another name: that one is recovered.
+reset_world; tick 2; drop; mv "$S/class/net/wlan1" "$S/class/net/wlan5"; WIFI_LINK_HEALTHY_SINCE=-1
+[[ $(wifi_link_target) == wlan5 ]] || fail "renamed adapter: $(wifi_link_target)"
+#     A setup that stopped with an error does not block for ever.
+reset_world; : > "$work/SENTRYUSB_SETUP_STARTED"; : > "$work/SENTRYUSB_SETUP_ERROR"; tick 2; drop; tick 5
+[[ $(recoveries) == 1 ]] || fail 'a failed setup blocked recovery'
+#     Both Wi-Fi watchdogs are started again when they end, less and less often.
+eval "$(awk '/^function keep_running / {keep=1} keep {print} keep && /^}/ {exit}' "$root/run/archiveloop" | tr -d '\r')"
+grep -qx 'keep_running wifichecker &' "$root/run/archiveloop" && grep -qx 'keep_running wifilinkchecker &' "$root/run/archiveloop" || fail 'Wi-Fi watchdogs not supervised'
+reset_world
+( runs=0
+  dies() { exit 137; }
+  sleep() { echo "$1" >> "$work/calls"; runs=$((runs + 1)); [[ $runs -lt 4 ]] || exit 0; }
+  keep_running dies )
+[[ $(calls | tr '\n' ' ') == '10 20 40 80 ' ]] || fail "supervision: $(calls | tr '\n' ' ')"
 
 # 19. wifi_cycle (a hotspot left over while waiting for home) removes it and
 #     brings the saved connection up on the real client interface; it never
@@ -646,4 +655,4 @@ reset_world; tick 2; drop; nm_states='wlan1:wifi:connecting (need-auth)\n'; : > 
 wifi_cycle
 [[ $(calls | grep -v '^ping' | tr '\n' '|') == 'nmcli con down SENTRYUSB_AP|' ]] || fail 'wifi_cycle disturbed a connection in progress'
 
-echo 'Wi-Fi link watchdog: healthy, short failure, ladder order, backoff, blocks, USB/gadget/Bluetooth safety, interface choice, ICMP, kernel-hint, out-of-range, no-iw, hang, lock and gone-from-bus checks passed'
+echo 'Wi-Fi link watchdog: healthy, short failure, ladder order, backoff, blocks, USB/gadget/Bluetooth safety, interface choice, ICMP, kernel-hint, out-of-range, no-iw, hang, lock, gone-from-bus, dead-link, deaf-adapter and supervision checks passed'

@@ -156,7 +156,8 @@ back home the Pi did not reconnect by itself. Read-only trace in
   gives every saved Wi-Fi client profile without a time the time 1 in
   `/var/lib/NetworkManager/timestamps` (`[timestamps]`, `<uuid>=<seconds>`). Times
   NetworkManager wrote stay. From the next restart on.
-- Backstop in archiveloop while waiting for the archive: about once a minute, when
+- (Moved to run/wifi-keeper after test.63, see below.) Backstop in archiveloop while
+  waiting for the archive: about once a minute, when
   no hotspot is up and nothing blocks (Travel Mode, setup, update, first 2 minutes),
   the client interface (found as the link watchdog finds it) is "disconnected" and a
   saved network is in its scan list, `nmcli --wait 30 connection up` for that
@@ -169,10 +170,9 @@ back home the Pi did not reconnect by itself. Read-only trace in
 - `wifi_cycle` no longer runs `nmcli device disconnect wlan0` / `device connect
   wlan0`: after removing ap0 it brings the saved profile up on the real client
   interface.
-- Left: automatic Away Mode still needs two fresh GPS fixes at home to drop the
-  hotspot (stale GPS keeps it up). Leaving it when the home network shows in a scan
-  was not done: with ap0 up the radio is pinned to the hotspot's channel and may
-  not see the home network, and scanning would disturb the hotspot.
+- The time only helps when joining takes too long. When the link drops during the
+  password exchange NetworkManager asks for a new password whatever the time says
+  (from its source): only asking it to join again helps then.
 - Not verified on a Pi: the NetworkManager version trixie ships (the
   "never joined asks for new secrets" rule and the timestamps file format are from
   upstream NetworkManager), and whether the owner's profiles live in
@@ -201,6 +201,59 @@ answer wrongly later is believed until the comparison once online.
 Also left: with the saved time ahead of the true one and no internet at all, several
 local time servers that agree stay left out too, not only a single one (the 3 minutes
 count only while online). Control refuses commands until the Pi has been online.
+
+## After test.63
+
+**Wi-Fi always comes back when the network is usable** (not run on a Pi yet). Joining
+no longer depends on what archiveloop is doing.
+
+- `run/wifi-keeper`, service `sentryusb-wifi-keeper` (own process; needs neither
+  archiveloop nor the web server; makes no `iw`/`ip` call, those can hang with the
+  driver). Once a minute, only while no Wi-Fi is connected:
+  1. Join: every disconnected Wi-Fi interface is scanned and a saved network in range
+     brought up; a failed one goes to the back of the queue; a hidden one is tried
+     every 10 minutes. Also in Travel Mode, during an archive, after a setup that
+     stopped with an error. A network tied to an interface missing for 5 minutes may
+     use another one until the next restart (NetworkManager's memory only).
+  2. Restart wpa_supplicant and NetworkManager: no answer, or all Wi-Fi "unavailable",
+     for 5 minutes, or 15 failed joins in a row. Again after 30 min, 1 h, 2 h, 4 h.
+  3. Restart the Pi, last resort, after 45 min offline and only with a fault shown:
+     driver hung (`/run/sentryusb_wifi_link.wedged`), a recovery holding the lock for
+     30 min, the USB adapter that used to work gone for 30 min, services restarted
+     without help, or 30 failed joins in a row with the network in range. Never for
+     "out of range". Not with the car writing in the last 10 min, a driving gear, a
+     hotspot, Travel Mode, unfinished setup, update, health hold, snapshot, disk check
+     or archive (that one for 2 h at most). At most two in a row until Wi-Fi worked for
+     10 min; after one the next needs 6 h uptime. Counted in
+     `/mutable/sentryusb_wifi_restarts` before the restart; no count, no restart.
+  `WIFI_LINK_WATCHDOG=no` leaves only 1. Installed by the update
+  (`apply_wifi_keeper`), setup and `configure.sh`; runs from the next boot.
+- Link watchdog (archiveloop): a gateway that doesn't answer the address lookup either
+  is dead even if it never answered since the start; while the backoff holds the resets
+  back, a connected but dead link is connected again every 5 minutes; 30 minutes
+  without any network in the scan counts as an adapter fault; the adapter is remembered
+  in `/mutable/sentryusb_wifi_link.state`, so one missing since the start is recovered
+  too, and one that came back under another name is found; a failed setup no longer
+  blocks it. Both Wi-Fi workers are started again when they end.
+- `sentryusb-archive.service`: `StartLimitIntervalSec=0`, `RestartSec=5`. systemd gave
+  up for good after five quick ends.
+- Automatic Away Mode: with the hotspot on, no clear GPS position for 5 minutes (a fix
+  counts for 15) and nobody connected to the hotspot, the server turns it off for up to
+  a minute and looks for a saved network. Seen: the hotspot stays off. Not seen: back
+  on, next look after 30 minutes. The timer mode is never touched.
+
+Still open: broken adapter or no power, changed password, router off, signal too weak;
+a hidden network saved without "hidden"; `autoconnect=no`; the Away Mode timer (up to
+24 h) and automatic Away Mode while a device stays on the hotspot; connected to another
+saved network at home (a working connection is never dropped); a hung driver while
+Sentry Mode keeps the car writing, or after two restarts without success; an adapter
+that scans without error but stays deaf after its resets (it can't be told from a place
+without Wi-Fi, so no restart); connected but dead after all resets (looks like a router
+fault, so no restart); a leftover hotspot interface takes 5 to 30 minutes to go.
+
+To check on the Pi: `systemctl status sentryusb-wifi-keeper`;
+`grep -a 'Wi-Fi: ' /mutable/archiveloop.log | tail`; whether a restart cuts power to the
+USB adapter (if not, it may not cure a hung one).
 
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network

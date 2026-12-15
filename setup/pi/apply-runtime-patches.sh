@@ -2278,6 +2278,64 @@ _nm_timestamps_write() {
         && write_text_file "$dropin" "$want_dropin"
 }
 
+# ── Wi-Fi keeper (run/wifi-keeper) ───────────────────────────────────────
+#
+# Asks NetworkManager to join a saved network that is in range while Wi-Fi is
+# not connected, whatever the archive loop is doing; restarts the network
+# services, and as a last resort the Pi, when only that can help. The script
+# itself comes with the other archive scripts (apply_archive_runtime). Same
+# text as WIFI_KEEPER_SERVICE in crates/setup/src/system.rs. Enabled when first
+# installed; switched off later it stays off. Runs from the next boot (an
+# update ends in one).
+apply_wifi_keeper() {
+    local nm_dir=${SENTRYUSB_NM_DIR:-/etc/NetworkManager}
+    local unit=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}/sentryusb-wifi-keeper.service
+    local want='[Unit]
+Description=Sentry USB Wi-Fi keeper (rejoins saved networks by itself)
+ConditionPathExists=/root/bin/wifi-keeper
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /root/bin/wifi-keeper
+Restart=on-failure
+RestartSec=10
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target'
+    if [ ! -d "$nm_dir" ]; then
+        log "wifi-keeper: NetworkManager not in use"
+        return 0
+    fi
+    if [ -L "$unit" ]; then
+        log "wifi-keeper: the service is masked — leaving it alone"
+        return 0
+    fi
+    if [ "$(cat "$unit" 2>/dev/null)" = "$want" ]; then
+        log "wifi-keeper: service already current"
+        return 0
+    fi
+    local is_new=no
+    [ -f "$unit" ] || is_new=yes
+    if ! with_root_rw _wifi_keeper_write; then
+        err "wifi-keeper: could not install $unit (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    log "wifi-keeper: installed; runs from the next boot"
+}
+
+# The part of the patch above that writes; shares its variables.
+_wifi_keeper_write() {
+    write_text_file "$unit" "$want" || return 1
+    if [ "$is_new" = yes ] && ! systemctl enable sentryusb-wifi-keeper.service 2>/dev/null; then
+        # Without its link it would never start: install it again next time.
+        rm -f "$unit" 2>/dev/null || true
+        return 1
+    fi
+}
+
 # ── Optional /mutable bind mounts in fstab (all boards) ─────────────────
 #
 # Setups from v3.13.0 to v3.14.3 wrote the /var/lib/bluetooth and
@@ -2602,7 +2660,9 @@ apply_swap_file_removed() {
 # unmounted, with a bounded stop. Once the loop has stopped it also takes the
 # drives back from the car (ExecStopPost): the USB gadget keeps the disk
 # images open, which kept /backingfiles from being unmounted, so the footage
-# partition was left for the next boot to recover. Same text as ARCHIVE_SERVICE in
+# partition was left for the next boot to recover. However often the loop ends,
+# it is started again (StartLimitIntervalSec=0): systemd used to give up after
+# five quick ends, and the car had no drive. Same text as ARCHIVE_SERVICE in
 # crates/setup/src/system.rs. A unit someone has edited (another ExecStart)
 # is left alone.
 apply_archive_service_shutdown() {
@@ -2613,12 +2673,14 @@ DefaultDependencies=no
 After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount
 Conflicts=shutdown.target
 Before=shutdown.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
 ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh
 Restart=always
+RestartSec=5
 TimeoutStopSec=25
 
 [Install]
@@ -3373,6 +3435,7 @@ run_patch apply_ble_nonfatal_adv
 run_patch apply_stuck_guard
 run_patch apply_time_sync
 run_patch apply_nm_timestamps
+run_patch apply_wifi_keeper
 run_patch apply_ble_adv_helper
 run_patch apply_eatt_disable
 run_patch apply_backingfiles_bfq

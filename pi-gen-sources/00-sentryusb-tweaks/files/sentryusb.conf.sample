@@ -612,11 +612,17 @@ export TEMPERATURE_POSTARCHIVE=true
 # the adapter's driver (for the built-in Wi-Fi: resets the Wi-Fi chip, as
 # the existing Wi-Fi watchdog does), stopping as soon as the link works
 # again. Away from home it does nothing. It waits 10 minutes before trying
-# again, doubling up to an hour, never reboots the Pi, and does nothing
+# again, doubling up to an hour, and does nothing
 # while the Away Mode hotspot or Travel Mode is on, during setup or an
 # update, in the first 5 minutes after boot, or while a wired connection
 # works. The steps are in /mutable/archiveloop.log and the last diagnostics
-# in /mutable/wifi-health-latest.txt. Uncomment to turn it off.
+# in /mutable/wifi-health-latest.txt.
+# If that does not help either, SentryUSB restarts the Pi's network services,
+# and as a last resort the Pi: only when the adapter or its driver is at fault
+# (never because you are away from home), after 45 minutes without a network,
+# with the car not writing to its drive for 10 minutes and nothing else
+# running, and at most twice in a row. Uncomment to turn all of this off; a
+# saved network in range is then still joined by itself.
 # export WIFI_LINK_WATCHDOG=no
 
 # Stuck-Pi recovery. A Pi can have power and still be dead: the card or drive

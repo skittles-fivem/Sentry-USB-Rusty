@@ -22,6 +22,7 @@ shellcheck --exclude=SC1091 \
            ./run/system-temperature.sh \
            ./run/temperature_monitor \
            ./run/waitforidle \
+           ./run/wifi-keeper \
            ./test/install-pi-safety.test.sh \
            ./test/sentryusb-pick-binary.test.sh \
            ./test/ble-setup-recovery.test.sh \

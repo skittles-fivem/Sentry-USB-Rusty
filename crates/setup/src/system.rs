@@ -469,7 +469,8 @@ fn sed_delete_line_matching<F: Fn(&str) -> bool>(path: &str, pred: F) -> Result<
 /// over Bluetooth, which must not hold up a restart. Once the loop has
 /// stopped, `ExecStopPost` takes the drives back from the car: the USB gadget
 /// keeps the disk images open, which kept /backingfiles from being unmounted
-/// and left the footage partition for the next boot to recover.
+/// and left the footage partition for the next boot to recover. However often
+/// the loop ends, systemd starts it again.
 /// apply_archive_service_shutdown in setup/pi/apply-runtime-patches.sh
 /// writes the same text on units that are already set up.
 pub(crate) const ARCHIVE_SERVICE: &str = r#"[Unit]
@@ -478,12 +479,14 @@ DefaultDependencies=no
 After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount
 Conflicts=shutdown.target
 Before=shutdown.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
 ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh
 Restart=always
+RestartSec=5
 TimeoutStopSec=25
 
 [Install]
@@ -574,6 +577,34 @@ OOMScoreAdjust=-900
 [Install]
 WantedBy=multi-user.target
 "#;
+
+/// Rejoins saved Wi-Fi networks by itself (run/wifi-keeper), whatever state
+/// the archive loop and the web server are in. apply_wifi_keeper in
+/// setup/pi/apply-runtime-patches.sh and setup/pi/configure.sh write the same
+/// text.
+pub(crate) const WIFI_KEEPER_SERVICE: &str = r#"[Unit]
+Description=Sentry USB Wi-Fi keeper (rejoins saved networks by itself)
+ConditionPathExists=/root/bin/wifi-keeper
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /root/bin/wifi-keeper
+Restart=on-failure
+RestartSec=10
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
+"#;
+
+/// Installs and enables the Wi-Fi keeper; it starts with the next boot.
+pub async fn install_wifi_keeper() -> Result<()> {
+    std::fs::write("/etc/systemd/system/sentryusb-wifi-keeper.service", WIFI_KEEPER_SERVICE)?;
+    let _ = sentryusb_shell::run("systemctl", &["daemon-reload"]).await;
+    let _ = sentryusb_shell::run("systemctl", &["enable", "sentryusb-wifi-keeper.service"]).await;
+    Ok(())
+}
 
 /// Installs and enables the stuck-Pi recovery; it starts with the next boot.
 pub async fn install_stuck_guard() -> Result<()> {
@@ -1270,6 +1301,24 @@ mod hardware_watchdog_tests {
             assert_eq!(read("system/poweroff.target.d/99-sentryusb.conf"), POWEROFF_TARGET_DROPIN);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod wifi_keeper_service_tests {
+    use super::WIFI_KEEPER_SERVICE;
+
+    #[test]
+    fn the_wifi_keeper_service_is_the_same_everywhere_and_does_not_depend_on_the_archive_loop() {
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        let legacy = include_str!("../../../setup/pi/configure.sh");
+        assert!(patch.contains(WIFI_KEEPER_SERVICE.trim_end()), "apply-runtime-patches.sh has another unit text");
+        assert!(legacy.contains(WIFI_KEEPER_SERVICE), "configure.sh has another unit text");
+        for other in ["sentryusb-archive", "sentryusb.service", "mutable.mount", "backingfiles", "FailureAction", "StartLimitAction"] {
+            assert!(!WIFI_KEEPER_SERVICE.contains(other), "{other}");
+        }
+        // The script it runs is installed by setup and by every update.
+        assert!(crate::scripts::archive_runtime_scripts().iter().any(|(name, text)| *name == "wifi-keeper" && text.contains("tick()")));
     }
 }
 
