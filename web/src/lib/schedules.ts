@@ -336,6 +336,11 @@ export function formatTempC(c: number, useF: boolean): string {
   return formatTempF(cToF(c), useF)
 }
 
+/** A battery reading from the car, with one decimal (the car gives 0.5 °C steps). */
+export function formatReadingC(c: number, useF: boolean): string {
+  return useF ? `${cToF(c).toFixed(1)}°F` : `${c.toFixed(1)}°C`
+}
+
 /**
  * What a typed temperature means in °F, the unit the Pi stores. Whole
  * degrees either way, so a value typed in °C round-trips to what was typed.
@@ -570,7 +575,7 @@ export function winterStateText(status: WinterStatus, useF: boolean, locale?: st
     case "done": return "Done for today"
     case "outside-window": return "Outside time window"
     case "waiting":
-      return status.packTempMinC == null ? "Waiting" : `Waiting (battery ${formatTempC(status.packTempMinC, useF)})`
+      return status.packTempMinC == null ? "Waiting" : `Waiting (battery ${formatReadingC(status.packTempMinC, useF)})`
     case "heating":
       return status.heatingSince == null ? "Heating" : `Heating since ${formatUnixClock(status.heatingSince, locale)}`
     case "cooldown": return "Cooling down"

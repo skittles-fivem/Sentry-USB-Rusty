@@ -165,7 +165,8 @@ test("Bluetooth not ready points to pairing in Settings", async () => {
 test("winter settings wait for Save and send only what changed", async () => {
   const page = await mount(call => call.method === "PUT" ? Response.json(WINTER) : undefined)
   try {
-    assert.match(page.container.textContent ?? "", /Waiting \(battery 52°F\)/)
+    assert.match(page.container.textContent ?? "", /Waiting \(battery 51.8°F\)/)
+    assert.match(page.container.textContent ?? "", /51.8°F coldest · 55.4°F warmest/)
     assert.equal(page.button("Save")!.disabled, true)
     const low = page.container.querySelector<HTMLInputElement>('[aria-label="Heat when below"]')!
     assert.equal(low.value, "40")
