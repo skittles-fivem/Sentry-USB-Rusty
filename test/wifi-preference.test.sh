@@ -246,7 +246,7 @@ reset_world usb; travel=yes; blocked 'travel mode'
 reset_world usb; : > "$work/SENTRYUSB_SETUP_STARTED"; blocked setup
 reset_world usb; echo '{"state":"running"}' > "$work/firmware-state.json"; blocked firmware
 reset_world usb
-read -r major minor inode < <(stat -c '%Hd %Ld %i' "$work/update.lock")
+read -r major minor inode < <(python3 -c 'import os, sys; s = os.stat(sys.argv[1]); print(os.major(s.st_dev), os.minor(s.st_dev), s.st_ino)' "$work/update.lock")
 printf '1: FLOCK  ADVISORY  WRITE 4242 %02x:%02x:%s 0 EOF\n' "$major" "$minor" "$inode" > "$work/locks"
 blocked update
 #    The preferred adapter failing during the hotspot: still no switching.
