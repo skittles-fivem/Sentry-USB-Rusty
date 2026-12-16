@@ -243,16 +243,24 @@ pub async fn save_setup_config(
         let recorded = record_filesystem_change(config_path, &body)?;
         let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         let written = sentryusb_config::write_file(config_path, &body);
+        let mut followups = Vec::new();
         match &written {
-            Ok(()) => apply_kernel_settings(&body),
+            Ok(()) => {
+                apply_kernel_settings(&body);
+                followups = apply_wifi_preference(&body);
+            }
             Err(_) => recorded.into_iter().for_each(|r| r.undo()),
         }
-        written
+        written.map(|()| followups)
     })
     .await
     .unwrap_or_else(|e| Err(anyhow::anyhow!("config write task failed: {e}")));
     match written {
-        Ok(()) => {
+        Ok(followups) => {
+            for command in followups {
+                let args: Vec<&str> = command[1..].iter().map(String::as_str).collect();
+                let _ = sentryusb_shell::run_with_timeout(std::time::Duration::from_secs(10), &command[0], &args).await;
+            }
             // HOME_ASSISTANT_ENABLED applies as soon as it is saved.
             crate::integration::reload_setting(&s.auth);
             apply_saved_hostname(hostname).await;
@@ -491,6 +499,93 @@ fn kernel_setting_writes(body: &std::collections::HashMap<String, String>) -> Ve
             (value != "default" && plain).then(|| (*path, value.to_string()))
         })
         .collect()
+}
+
+/// Preferred Wi-Fi adapter: writes or removes the NetworkManager connection
+/// default (sentryusb_setup::wifi_preference). Called with root writable.
+/// Returns the commands to run afterwards (see [`wifi_preference_followups`]).
+fn apply_wifi_preference(body: &std::collections::HashMap<String, String>) -> Vec<Vec<String>> {
+    use sentryusb_setup::wifi_preference as pref;
+    let standby = std::fs::read_to_string(pref::STATE_FILE).ok().and_then(|t| pref::standby_in_state(&t));
+    apply_wifi_preference_at(body, std::path::Path::new(pref::NM_CONF), &pref::adapters(), standby)
+}
+
+pub(crate) fn apply_wifi_preference_at(
+    body: &std::collections::HashMap<String, String>,
+    nm_conf: &std::path::Path,
+    adapters: &[sentryusb_setup::wifi_preference::Adapter],
+    standby: Option<String>,
+) -> Vec<Vec<String>> {
+    use sentryusb_setup::wifi_preference as pref;
+    let wanted = pref::Preference::parse(body.get(pref::SETTING).map(String::as_str));
+    let changed = match pref::apply_nm_conf_at(nm_conf, wanted, adapters) {
+        Ok(changed) => {
+            if changed {
+                info!("Preferred Wi-Fi adapter: {} (NetworkManager connection default updated)", wanted.as_str());
+            }
+            changed
+        }
+        Err(e) => {
+            tracing::warn!("Preferred Wi-Fi adapter: could not update {}: {e}", nm_conf.display());
+            false
+        }
+    };
+    wifi_preference_followups(changed, wanted, standby)
+}
+
+/// After a save: NetworkManager reloads a changed connection default (it
+/// applies from the next activation; archiveloop does the switching), and
+/// Automatic lets a backup archiveloop held on standby connect by itself
+/// again at once, even while archiveloop is not running to undo it.
+pub(crate) fn wifi_preference_followups(
+    nm_changed: bool,
+    wanted: sentryusb_setup::wifi_preference::Preference,
+    standby: Option<String>,
+) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    if nm_changed {
+        out.push(["nmcli", "general", "reload", "conf"].map(String::from).to_vec());
+    }
+    if wanted == sentryusb_setup::wifi_preference::Preference::Auto {
+        if let Some(iface) = standby {
+            out.push(vec!["nmcli".into(), "device".into(), "set".into(), iface, "autoconnect".into(), "yes".into()]);
+        }
+    }
+    out
+}
+
+/// At startup: the NetworkManager connection default matches the saved
+/// setting even when sentryusb.conf was edited by hand, restored, or written
+/// by setup (otherwise only a save from the web UI writes it). The root file
+/// system is made writable only when the file must change.
+pub async fn reconcile_wifi_preference() {
+    use sentryusb_setup::wifi_preference as pref;
+    let changed = tokio::task::spawn_blocking(|| {
+        let wanted = pref::current();
+        let adapters = pref::adapters();
+        let path = std::path::Path::new(pref::NM_CONF);
+        if pref::nm_conf_current(path, wanted, &adapters) {
+            return false;
+        }
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        match pref::apply_nm_conf_at(path, wanted, &adapters) {
+            Ok(changed) => {
+                if changed {
+                    info!("Preferred Wi-Fi adapter: {} (NetworkManager connection default brought in line with sentryusb.conf)", wanted.as_str());
+                }
+                changed
+            }
+            Err(e) => {
+                tracing::warn!("Preferred Wi-Fi adapter: could not update {}: {e}", pref::NM_CONF);
+                false
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if changed {
+        let _ = sentryusb_shell::run_with_timeout(std::time::Duration::from_secs(10), "nmcli", &["general", "reload", "conf"]).await;
+    }
 }
 
 fn apply_kernel_settings(body: &std::collections::HashMap<String, String>) {
@@ -1349,6 +1444,52 @@ pub async fn preflight(
             req_gb, avail_gb, need_gb,
         ),
     })))
+}
+
+#[cfg(test)]
+mod wifi_preference_tests {
+    use super::*;
+    use sentryusb_setup::wifi_preference::{Adapter, Preference};
+
+    fn adapters() -> Vec<Adapter> {
+        vec![
+            Adapter { name: "wlan0".into(), usb: false, driver: Some("brcmfmac".into()) },
+            Adapter { name: "wlan1".into(), usb: true, driver: Some("rtw89_8922au".into()) },
+        ]
+    }
+
+    fn body(value: &str) -> std::collections::HashMap<String, String> {
+        [("PREFERRED_WIFI_ADAPTER".to_string(), value.to_string())].into()
+    }
+
+    #[test]
+    fn saving_writes_or_removes_the_connection_default_and_reloads_networkmanager() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("conf.d/sentryusb-wifi-preference.conf");
+        let reload = vec!["nmcli".to_string(), "general".into(), "reload".into(), "conf".into()];
+        // USB preferred: the built-in driver's connections get the backup metric.
+        assert_eq!(apply_wifi_preference_at(&body("usb"), &conf, &adapters(), None), vec![reload.clone()]);
+        let text = std::fs::read_to_string(&conf).unwrap();
+        assert!(text.contains("match-device=driver:brcmfmac") && text.contains("ipv4.route-metric=700"));
+        // Saving again (another settings page): nothing changes, no reload.
+        assert!(apply_wifi_preference_at(&body("usb"), &conf, &adapters(), None).is_empty());
+        // Built-in preferred: the other Wi-Fi devices are the backup.
+        assert_eq!(apply_wifi_preference_at(&body("builtin"), &conf, &adapters(), None), vec![reload.clone()]);
+        assert!(std::fs::read_to_string(&conf).unwrap().contains("match-device=type:wifi,except:driver:brcmfmac"));
+        // Automatic removes it, and a backup held on standby may connect again
+        // at once (also while archiveloop is not running to undo it).
+        assert_eq!(apply_wifi_preference_at(&body("auto"), &conf, &adapters(), Some("wlan0".into())),
+            vec![reload, ["nmcli", "device", "set", "wlan0", "autoconnect", "yes"].map(String::from).to_vec()]);
+        assert!(!conf.exists());
+        assert!(apply_wifi_preference_at(&body(""), &conf, &adapters(), None).is_empty());
+    }
+
+    #[test]
+    fn a_standby_is_released_only_for_automatic() {
+        assert!(wifi_preference_followups(false, Preference::Usb, Some("wlan0".into())).is_empty());
+        assert!(wifi_preference_followups(false, Preference::Builtin, Some("wlan1".into())).is_empty());
+        assert_eq!(wifi_preference_followups(false, Preference::Auto, Some("wlan1".into())).len(), 1);
+    }
 }
 
 #[cfg(test)]

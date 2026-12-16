@@ -40,9 +40,11 @@ pub(super) async fn arm_shutdown_receipt(a: &Attempt) -> Result<()> {
 const SHUTDOWN_RECEIPT: &str = r#"import json,os,pathlib,subprocess
 p=pathlib.Path(ATTEMPT_FILE)
 a=json.loads(p.read_text())
-jobs=subprocess.check_output(['systemctl','list-jobs','--no-legend','--no-pager'],text=True)
-if a['phase']!='awaiting_reboot' or not any(len(j.split())>=3 and j.split()[1:3]==['reboot.target','start'] for j in jobs.splitlines()): raise SystemExit(0)
 boot=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+try: forced=pathlib.Path('/run/sentryusb-reboot-forced').read_text().split()==['reboot',boot]
+except OSError: forced=False
+jobs='' if forced else subprocess.check_output(['systemctl','list-jobs','--no-legend','--no-pager'],text=True)
+if a['phase']!='awaiting_reboot' or not (forced or any(len(j.split())>=3 and j.split()[1:3]==['reboot.target','start'] for j in jobs.splitlines())): raise SystemExit(0)
 if boot!=a['boot_id']: raise SystemExit(0)
 receipt=p.with_name(a['id']+'.shutdown.json')
 temp=receipt.with_suffix('.new')
@@ -319,13 +321,22 @@ mod tests {
         let p = d.path().join("attempt.json");
         let boot = d.path().join("boot-id");
         std::fs::write(&boot, "old-boot\n").unwrap();
-        for (phase, origin, jobs, expected) in [
-            ("awaiting_reboot", "old-boot", "12 reboot.target start waiting", true),
-            ("awaiting_reboot", "old-boot", "", false),
-            ("installing", "old-boot", "12 reboot.target start waiting", false),
-            ("awaiting_reboot", "other-boot", "12 reboot.target start waiting", false),
-            ("awaiting_reboot", "old-boot", "12 shutdown.target start waiting", false),
+        let forced = d.path().join("reboot-forced");
+        // A forced reboot (crate::power: `systemctl reboot --force` or the
+        // guard) has no reboot.target job; its marker for this boot counts.
+        for (phase, origin, jobs, marker, expected) in [
+            ("awaiting_reboot", "old-boot", "12 reboot.target start waiting", None, true),
+            ("awaiting_reboot", "old-boot", "", None, false),
+            ("installing", "old-boot", "12 reboot.target start waiting", None, false),
+            ("awaiting_reboot", "other-boot", "12 reboot.target start waiting", None, false),
+            ("awaiting_reboot", "old-boot", "12 shutdown.target start waiting", None, false),
+            ("awaiting_reboot", "old-boot", "", Some("reboot old-boot\n"), true),
+            ("awaiting_reboot", "old-boot", "", Some("reboot earlier-boot\n"), false),
+            ("awaiting_reboot", "old-boot", "", Some("poweroff old-boot\n"), false),
+            ("installing", "old-boot", "", Some("reboot old-boot\n"), false),
         ] {
+            let _ = std::fs::remove_file(&forced);
+            if let Some(m) = marker { std::fs::write(&forced, m).unwrap(); }
             let mut a = Attempt::new(origin, "cycle", "v1.0.0", "v2.0.0");
             a.phase = phase.into();
             std::fs::write(&p, serde_json::to_vec(&a).unwrap()).unwrap();
@@ -334,9 +345,10 @@ mod tests {
             let script = SHUTDOWN_RECEIPT
                 .replace("ATTEMPT_FILE", &serde_json::to_string(&p).unwrap())
                 .replace("'/proc/sys/kernel/random/boot_id'", &serde_json::to_string(&boot).unwrap())
+                .replace("'/run/sentryusb-reboot-forced'", &serde_json::to_string(&forced).unwrap())
                 .replace("subprocess.check_output(['systemctl','list-jobs','--no-legend','--no-pager'],text=True)", &serde_json::to_string(jobs).unwrap());
             assert!(std::process::Command::new("python3").current_dir(d.path()).args(["-c", &script]).status().unwrap().success());
-            assert_eq!(receipt.exists(), expected, "{phase}, {origin}, {jobs}");
+            assert_eq!(receipt.exists(), expected, "{phase}, {origin}, {jobs}, {marker:?}");
         }
     }
     #[test]

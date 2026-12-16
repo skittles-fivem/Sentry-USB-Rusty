@@ -1,5 +1,6 @@
 import type { ReactNode } from "react"
 import { useState } from "react"
+import { RowSegmented } from "@/components/settings/rows/RowControls"
 import { RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { Pill } from "@/components/ui/Pill"
 import { Row } from "@/components/ui/StatusTile"
@@ -8,6 +9,15 @@ import { useSetting } from "@/lib/settings/configDraft"
 import { fieldClass } from "./fieldStyles"
 
 type Adapter = NonNullable<PiStatus["wifi_adapters"]>[number]
+
+/** USB or built-in: from the Pi's own classification, else the old name rule. */
+function adapterKind(adapter: Adapter): "usb" | "builtin" {
+  return adapter.kind ?? (adapter.device === "wlan0" ? "builtin" : "usb")
+}
+
+function adapterLabel(adapter: Adapter): string {
+  return adapterKind(adapter) === "usb" ? "USB Wi-Fi" : "Internal Wi-Fi"
+}
 
 function Details({ children }: { children: ReactNode }) {
   return <div className="grid max-w-md gap-x-6 gap-y-0.5 sm:grid-cols-2">{children}</div>
@@ -18,7 +28,7 @@ function AdapterDetails({ adapter }: { adapter: Adapter }) {
     <div>
       <div className="flex items-center gap-2">
         <span className="t-xs font-medium text-slate-300">
-          {adapter.device === "wlan0" ? "Internal Wi-Fi" : "USB Wi-Fi"} ({adapter.device})
+          {adapterLabel(adapter)} ({adapter.device})
         </span>
         <Pill kind={adapter.connected ? "accent" : "slate"}>{adapter.connected ? "Connected" : "Not connected"}</Pill>
       </div>
@@ -55,6 +65,88 @@ export function WifiRow({ status }: { status: PiStatus | null }) {
     <SettingRow id="wifi" label="Wi-Fi" hint="Wi-Fi is configured during SD card imaging" below={below}>
       {/* Each adapter listed below says whether it is connected. */}
       {status && !adapters?.length && <Pill kind={connected ? "accent" : "slate"}>{connected ? "Connected" : "Not connected"}</Pill>}
+    </SettingRow>
+  )
+}
+
+type WifiPreference = "auto" | "usb" | "builtin"
+
+const PREFERENCE_OPTIONS: { value: WifiPreference; label: string }[] = [
+  { value: "auto", label: "Automatic" },
+  { value: "usb", label: "USB adapter" },
+  { value: "builtin", label: "Internal Wi-Fi" },
+]
+
+/** The saved value as archiveloop reads it (aliases and unknown values included). */
+function normalizeWifiPreference(value: string | undefined): WifiPreference {
+  const v = (value ?? "").trim().replace(/^["']|["']$/g, "").toLowerCase()
+  if (v === "usb") return "usb"
+  if (v === "builtin" || v === "built-in" || v === "internal") return "builtin"
+  return "auto"
+}
+
+function sinceText(unixSeconds: number): string {
+  if (!unixSeconds) return ""
+  const minutes = Math.max(0, Math.round((Date.now() / 1000 - unixSeconds) / 60))
+  if (minutes < 1) return " (just now)"
+  if (minutes < 120) return ` (${minutes} min ago)`
+  return ` (${Math.round(minutes / 60)} h ago)`
+}
+
+/**
+ * Which Wi-Fi adapter carries the Pi's connection when it has a USB adapter
+ * and its own internal Wi-Fi. Shown on every Pi with Wi-Fi, so it can be set
+ * while the USB adapter is unplugged or has dropped off USB (it applies once
+ * both are present; with one adapter archiveloop leaves everything alone).
+ */
+export function WifiPreferenceRow({ status }: { status: PiStatus | null }) {
+  const setting = useSetting("PREFERRED_WIFI_ADAPTER")
+  const adapters = (status?.wifi_adapters ?? []).filter((adapter) => adapter.device !== "ap0")
+  const saved = normalizeWifiPreference(setting.value)
+  const kinds = new Set(adapters.map(adapterKind))
+  const both = kinds.has("usb") && kinds.has("builtin")
+  if (adapters.length === 0 && saved === "auto") return null
+
+  const pref = status?.wifi_preference
+  const notes: ReactNode[] = []
+  // What carries the traffic: the default route archiveloop saw, which may
+  // be Ethernet; without its report, the connected Wi-Fi adapter.
+  const routed = pref?.in_use ? adapters.find((adapter) => adapter.device === pref.in_use) : undefined
+  if (routed) {
+    notes.push(<span key="use">In use now: {adapterLabel(routed)} ({routed.device})</span>)
+  } else if (pref?.in_use) {
+    notes.push(<span key="use">In use now: {pref.in_use.startsWith("wl") ? pref.in_use : `Ethernet (${pref.in_use})`}</span>)
+  } else {
+    const connected = adapters.find((adapter) => adapter.connected)
+    if (connected) notes.push(<span key="use">In use now: {adapterLabel(connected)} ({connected.device})</span>)
+  }
+  if (saved !== "auto" && pref?.setting === saved && pref.backup_active && pref.reason && pref.in_use === pref.backup) {
+    notes.push(
+      <span key="backup" className="text-amber-300">
+        Backup in use: {pref.reason}{sinceText(pref.since)}.
+        {pref.preferred && ` It moves back after the ${pref.setting === "usb" ? "USB adapter" : "internal Wi-Fi"} has worked for ${Math.round(pref.window_seconds / 60)} min.`}
+      </span>,
+    )
+  }
+  if (saved !== "auto" && pref?.note && pref.note !== "only one Wi-Fi adapter") notes.push(<span key="note">{pref.note}.</span>)
+  if (!both) {
+    const missing = pref?.usb_missing && pref.usb_adapter ? ` The USB adapter was last seen on ${pref.usb_adapter} and is not on USB now.` : ""
+    notes.push(
+      <span key="one">
+        Only one Wi-Fi adapter is present now.{missing} The setting applies when a USB adapter and the internal Wi-Fi are both there.
+      </span>,
+    )
+  }
+  if (both && saved === "auto") {
+    notes.push(<span key="hint">Choose USB adapter to make it the main connection, with the internal Wi-Fi as backup.</span>)
+  }
+
+  return (
+    <SettingRow id="wifi-preference" settingKey="PREFERRED_WIFI_ADAPTER" label="Preferred Wi-Fi adapter"
+      hint={saved === "auto" ? "Automatic: whichever adapter connects first" : "The other adapter takes over only when this one is missing or cannot be brought back"}
+      below={notes.length > 0 && <div className="t-sm grid gap-0.5 text-slate-400">{notes}</div>}>
+      <RowSegmented<WifiPreference> label="Preferred Wi-Fi adapter" options={PREFERENCE_OPTIONS} value={saved}
+        disabled={!setting.ready} onChange={(next) => setting.set(next)} />
     </SettingRow>
   )
 }

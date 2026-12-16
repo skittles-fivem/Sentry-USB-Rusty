@@ -33,6 +33,24 @@ struct WifiAdapter {
     rx_bps: u64,
     tx_bps: u64,
     rate_state: &'static str,
+    /// "usb" for a USB adapter, "builtin" otherwise (SDIO, PCIe, platform).
+    kind: &'static str,
+}
+
+/// "usb" or "builtin" from the interface's resolved sysfs device path.
+fn wifi_adapter_kind(class_net: &std::path::Path, device: &str) -> &'static str {
+    match std::fs::canonicalize(class_net.join(device).join("device")) {
+        Ok(p) if sentryusb_setup::wifi_preference::is_usb_device_path(&p) => "usb",
+        _ => "builtin",
+    }
+}
+
+/// archiveloop's preferred-adapter status (Settings > Network), passed
+/// through as written; None when the file is missing or not an object.
+fn read_wifi_preference(path: &std::path::Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    value.is_object().then_some(value)
 }
 
 /// Read association state through nl80211, including Wi-Fi 7 MLO output.
@@ -351,6 +369,9 @@ struct PiStatus {
     /// Archive work is running (copying, uploading, verifying). Sentry
     /// Manager holds queued updates and reboots until this is false.
     archiving: bool,
+    /// Preferred Wi-Fi adapter status from archiveloop, when it has written one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wifi_preference: Option<serde_json::Value>,
 }
 
 pub async fn get_status(
@@ -419,6 +440,7 @@ pub async fn get_status(
     (s.cpu_percent, s.disk_io) = tokio::join!(cpu_usage::get(), disk_io::get());
     // Live, not cached: a few small tmpfs reads, no archive I/O.
     s.archiving = crate::drives_handler::archive_work_running();
+    s.wifi_preference = read_wifi_preference(std::path::Path::new(sentryusb_setup::wifi_preference::STATUS_FILE));
 
     (StatusCode::OK, Json(serde_json::to_value(s).unwrap_or_default()))
 }
@@ -461,6 +483,7 @@ fn status_fs_snapshot() -> PiStatus {
         storage_health: ManagedStorageHealth::unknown(),
         device_suffix: read_device_suffix(),
         archiving: false,
+        wifi_preference: None,
     };
 
     s.storage_health = managed_storage_health();
@@ -535,7 +558,12 @@ async fn compute_network_info() -> CachedNetwork {
         .filter_map(|entry| entry.file_name().into_string().ok()).collect();
     devices.sort();
     for wifi_dev in devices {
-        let mut adapter = WifiAdapter { device: wifi_dev.clone(), rate_state: "disconnected", ..Default::default() };
+        let mut adapter = WifiAdapter {
+            device: wifi_dev.clone(),
+            rate_state: "disconnected",
+            kind: wifi_adapter_kind(std::path::Path::new("/sys/class/net"), &wifi_dev),
+            ..Default::default()
+        };
         if !iface_is_up(&wifi_dev) {
             info.wifi_adapters.push(adapter);
             continue;
@@ -857,6 +885,37 @@ fn scan_snapshots(base: &std::path::Path) -> SnapshotScan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_adapters_are_classed_usb_or_built_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let class = dir.path().join("class/net");
+        std::fs::create_dir_all(&class).unwrap();
+        for (name, dev) in [("wlan0", "soc/mmc1/mmc1:0001:1"), ("wlan1", "xhci/usb1/1-1/1-1.2/1-1.2:1.0")] {
+            let d = dir.path().join("devices").join(dev);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::create_dir_all(class.join(name)).unwrap();
+            std::os::unix::fs::symlink(&d, class.join(name).join("device")).unwrap();
+        }
+        assert_eq!(wifi_adapter_kind(&class, "wlan0"), "builtin");
+        assert_eq!(wifi_adapter_kind(&class, "wlan1"), "usb");
+        assert_eq!(wifi_adapter_kind(&class, "gone"), "builtin");
+    }
+
+    #[test]
+    fn wifi_preference_status_is_passed_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pref.json");
+        assert!(read_wifi_preference(&path).is_none());
+        std::fs::write(&path, r#"{"setting":"usb","preferred":"wlan1","backup":"wlan0","in_use":"wlan0","backup_active":true,"reason":"wlan1 disappeared","since":1765000000}"#).unwrap();
+        let v = read_wifi_preference(&path).unwrap();
+        assert_eq!(v["setting"], "usb");
+        assert_eq!(v["backup_active"], true);
+        std::fs::write(&path, "garbage").unwrap();
+        assert!(read_wifi_preference(&path).is_none());
+        std::fs::write(&path, "[1]").unwrap();
+        assert!(read_wifi_preference(&path).is_none());
+    }
 
     #[test]
     fn throughput_reads_are_identical_and_do_not_consume_sample() {

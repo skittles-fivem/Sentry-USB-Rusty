@@ -522,7 +522,14 @@ fn spawn_auto_watcher(stop: std::sync::Arc<Notify>, my_epoch: u64) {
 }
 
 /// Finds the active or first managed Wi-Fi client device, excluding `ap0`.
+/// With a preferred Wi-Fi adapter set (Settings > Network), the hotspot goes
+/// on the built-in adapter: its radio is free while it is the backup on
+/// standby, and a USB adapter may not run a hotspot beside its station.
 async fn find_wlan_device() -> Option<String> {
+    use sentryusb_setup::wifi_preference as pref;
+    if let Some(dev) = pref::hotspot_parent(pref::current(), &pref::adapters()) {
+        return Some(dev);
+    }
     for cmd in [
         "nmcli -t -f TYPE,DEVICE c show --active | grep 802-11-wireless | grep -v ':ap0$' | cut -c17- | head -n1",
         "nmcli -t -f DEVICE,TYPE device status | grep ':wifi$' | grep -v '^ap0:' | cut -d: -f1 | head -n1",

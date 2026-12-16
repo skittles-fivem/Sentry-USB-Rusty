@@ -12,21 +12,24 @@ use sentryusb_ble_health::{
 use crate::router::AppState;
 
 /// POST /api/system/reboot
+///
+/// Goes through the bounded path (crate::power): a guard forces the reboot if
+/// a hung stop holds it up, and the shutdown log records how far it got.
 pub async fn reboot() -> (StatusCode, Json<serde_json::Value>) {
-    tokio::spawn(async { let _ = sentryusb_shell::run("reboot", &[]).await; });
+    tokio::spawn(async {
+        if let Err(e) = crate::power::request_reboot("Reboot button in the web UI").await {
+            tracing::error!("reboot: {e:#}");
+        }
+    });
     crate::json_ok()
 }
 
-/// Starts shutdown asynchronously, trying commands supported by different images.
+/// Starts shutdown asynchronously through the same bounded path as reboot.
 pub async fn shutdown() -> (StatusCode, Json<serde_json::Value>) {
     tokio::spawn(async {
-        if sentryusb_shell::run("poweroff", &[]).await.is_ok() {
-            return;
+        if let Err(e) = crate::power::request_poweroff("Shut down button in the web UI").await {
+            tracing::error!("poweroff: {e:#}");
         }
-        if sentryusb_shell::run("shutdown", &["-h", "now"]).await.is_ok() {
-            return;
-        }
-        let _ = sentryusb_shell::run("systemctl", &["poweroff"]).await;
     });
     crate::json_ok()
 }

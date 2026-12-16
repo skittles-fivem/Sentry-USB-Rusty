@@ -617,7 +617,38 @@ export TEMPERATURE_POSTARCHIVE=true
 # update, in the first 5 minutes after boot, or while a wired connection
 # works. The steps are in /mutable/archiveloop.log and the last diagnostics
 # in /mutable/wifi-health-latest.txt. Uncomment to turn it off.
+# Before resetting a USB adapter or its port it finds the adapter where it is
+# now (it can come back on another port, e.g. at USB 2 speed after a USB 3
+# drop-out, which is logged); it never resets a port the adapter is not on,
+# always re-enables a port it disabled, and does nothing while the adapter is
+# not on USB at all.
 # export WIFI_LINK_WATCHDOG=no
+
+# Preferred Wi-Fi adapter (Settings > Network > Connection), for a Pi with a
+# USB Wi-Fi adapter and its own built-in Wi-Fi:
+#   auto     NetworkManager decides (default; also for a missing or unknown value)
+#   usb      the USB adapter carries the connection; the built-in Wi-Fi is the
+#            backup
+#   builtin  the opposite
+# Both adapters may connect at boot; the backup's connections get a higher
+# route metric (/etc/NetworkManager/conf.d/sentryusb-wifi-preference.conf,
+# written when the setting is saved from the web UI and checked against this
+# file each time the web server starts), and once the preferred
+# adapter has worked for a minute the backup is put on standby (NetworkManager
+# autoconnect off for that device until the next boot). The backup takes over
+# when the preferred adapter is missing, when the Wi-Fi link watchdog could
+# not bring it back, or after 5 minutes without a working link while the
+# backup sees a saved network (not when the car is simply out of range); it
+# moves back
+# once the preferred adapter has worked for 5 minutes (twice as long after
+# each switch within an hour, up to an hour). No switching while the hotspot,
+# Travel Mode, setup or an update is on. Each switch is logged in
+# /mutable/archiveloop.log ("Preferred Wi-Fi adapter"). Read at every check,
+# so a change made here takes effect within 30 seconds (the route metric file
+# follows at the next start of the web server). When the Wi-Fi checks stop
+# (archiveloop stopped), the backup may connect by itself again.
+# With only one Wi-Fi adapter present the setting does nothing.
+# export PREFERRED_WIFI_ADAPTER=auto
 
 # Uncomment if you want to use different vm/cpu parameters.
 # Leave commented to use SentryUSB's defaults, or set to 'default'

@@ -36,6 +36,30 @@ export interface DiskIo {
   write_total_bytes: number
 }
 
+/** archiveloop's /run/sentryusb_wifi_pref.json (Settings > Network). */
+export interface WifiPreferenceStatus {
+  setting: "auto" | "usb" | "builtin"
+  /** The adapter the setting prefers, empty when none of that kind is present. */
+  preferred: string
+  backup: string
+  /** The interface carrying the default route now. */
+  in_use: string
+  /** The backup carries the link because of `reason`. */
+  backup_active: boolean
+  /** The backup Sentry USB put on standby, if any. */
+  standby: string
+  reason: string
+  /** Unix seconds when the backup took over. */
+  since: number
+  /** Why nothing switches now (hotspot, Travel Mode, ...), or "only one Wi-Fi adapter". */
+  note: string
+  /** Where the USB adapter was last seen, e.g. "1-1.2 (USB 2)". */
+  usb_adapter: string
+  usb_missing: boolean
+  /** How long the preferred adapter must work before it is used again. */
+  window_seconds: number
+}
+
 export interface PiStatus {
   cpu_temp: string
   /** CPU busy share across all cores since the previous status poll, 0–100; absent when unreadable. */
@@ -68,7 +92,11 @@ export interface PiStatus {
     rx_bps: number
     tx_bps: number
     rate_state: string
+    /** "usb" for a USB adapter, "builtin" for the board's own Wi-Fi. */
+    kind?: "usb" | "builtin"
   }>
+  /** The preferred Wi-Fi adapter switch, as archiveloop last reported it. */
+  wifi_preference?: WifiPreferenceStatus
   wifi_ssid: string
   wifi_strength: string
   wifi_ip: string

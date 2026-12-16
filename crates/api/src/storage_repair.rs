@@ -1513,8 +1513,8 @@ async fn run_repair(
     // probe and USB enable wait for the reboot.
     tokio::time::sleep(REBOOT_COUNTDOWN).await;
     tracing::info!("[storage-repair] repair complete — rebooting");
-    let r = run_capture(t, "reboot", &[]).await;
-    if !r.ok {
+    if let Err(e) = crate::power::request_reboot("drive filesystem repaired").await {
+        let r = CmdResult { ok: false, code: -1, output: format!("{e:#}"), stdout: String::new(), stderr: String::new() };
         log.cmd("reboot", "reboot", &r);
         fail_repair(&hub, &mut log, &device, true,
             "The repair succeeded, but the Pi couldn't reboot itself. Reboot it from Settings to reconnect the drive.", None).await;

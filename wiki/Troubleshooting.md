@@ -31,6 +31,20 @@ Sentry USB checks the Wi-Fi link every 30 seconds, on the built-in Wi-Fi or a US
 
 1.  Plug a USB Wi-Fi adapter into a **USB 2** (black) port. USB 3 ports interfere with 2.4 GHz Wi-Fi, and some drivers say so in the kernel log.
 2.  If the adapter keeps dropping, use the built-in Wi-Fi or another adapter.
+3.  Choose **Settings → Network & Remote Access → Connection → Preferred Wi-Fi adapter**. With **USB adapter**, the internal Wi-Fi is a backup: it takes over when the adapter is missing or the watchdog can't bring it back, and hands the connection back once the adapter has worked for a while. Being out of range of your saved networks doesn't count. The row shows which adapter is in use and why the backup is on. **Automatic** (the default) leaves the choice to NetworkManager. You can choose it even while the USB adapter is unplugged or has dropped off USB; it applies once both adapters are there.
+
+If the log says the adapter *moved* (for example `from 2-2 (USB 3) to 1-1.2 (USB 2)`) or *is not on USB*, the adapter dropped off the bus. That points at power or the cable/port: try a powered USB hub or another port.
+
+## The Pi did not come back after a restart
+
+A restart can hang while shutting down, for example on a Wi-Fi driver stuck in the kernel or a network share whose server is gone. Sentry USB now bounds every step:
+
+- Services get at most 30 seconds to stop. This applies to every service on the Pi, not only Sentry USB's (systemd's default is 90 seconds).
+- A restart that is still stuck after 3 minutes is forced.
+- The hardware watchdog restarts the Pi if systemd's final phase (stopping what is left, unmounting) takes over 2 minutes.
+- After that, the kernel shuts the devices down. The hardware watchdog is already off at that point, so a last guard restarts the Pi directly if it is still up 90 seconds later.
+- A restart from the web UI is also forced after about 2½ minutes if it has not happened.
+ How far each shutdown got is written to `/mutable/shutdown.log`. After the next boot, `/mutable/archiveloop.log` shows its last line (`Previous shutdown last reached`), or says that nothing was recorded after the previous boot (a power cut or a crash). The diagnostics bundle includes the log.
 
 ## sentryusb.local stops resolving during setup
 

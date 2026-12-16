@@ -183,7 +183,7 @@ pub(crate) async fn start_install(
                 }));
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-                match sentryusb_shell::run("reboot", &[]).await {
+                match crate::power::request_reboot("update installed").await {
                     Ok(_) => {
                         let e = await_reboot().await;
                         hub.broadcast("update_status", serde_json::json!({"status":"error", "error":e.to_string()}));

@@ -520,6 +520,9 @@ Type=simple
 Environment=MALLOC_ARENA_MAX=2
 ExecStart=/opt/sentryusb/sentryusb --port 80
 ExecStopPost=-/opt/sentryusb/sentryusb status-led-restore
+# Bounded stop: the graceful drain waits on open clients, and a reboot
+# must never wait on it for long (also a runtime drop-in on older units).
+TimeoutStopSec=20
 Restart=always
 RestartSec=5
 StandardOutput=journal

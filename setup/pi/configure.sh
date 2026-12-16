@@ -852,7 +852,8 @@ Before=shutdown.target
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
-ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh
+ExecStopPost=-/usr/bin/timeout -k 2 15 /bin/bash /root/bin/disable_gadget.sh
+ExecStopPost=-/usr/bin/timeout -k 1 2 /opt/sentryusb/sentryusb shutdown-trace note archive service stopped; drive release step finished or timed out
 Restart=always
 TimeoutStopSec=25
 

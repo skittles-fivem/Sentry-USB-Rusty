@@ -114,6 +114,29 @@ function log_boot_reason () {
   log "Boot reason: power_reset=$(od -An -tx1 /proc/device-tree/chosen/power/power_reset 2>/dev/null | tr -d ' \n' || true) throttled=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2 || true)"
 }
 
+# Once per boot: the last line the previous shutdown wrote to the shutdown
+# log (see crates/api/src/power.rs), so a reboot that hung shows where. Each
+# boot then adds a "boot <id>" line: when that is still the last line at the
+# next boot, nothing was recorded after it (a power cut, the usual way a car
+# Pi goes off, or a crash), and a line from an earlier service restart is
+# not passed off as the previous shutdown.
+function log_previous_shutdown () {
+  local f=${SHUTDOWN_LOG:-/mutable/shutdown.log} marker=${SHUTDOWN_LOG_MARKER:-/run/sentryusb-previous-shutdown-logged}
+  local last='' boot=''
+  [ -e "$marker" ] && return 0
+  : > "$marker" 2> /dev/null || true
+  if [ -s "$f" ]; then
+    last=$(tail -n 1 "$f" 2> /dev/null) || last=''
+    if [[ $last =~ ^([0-9-]+\ [0-9:]+)\ up=[0-9.]+s\ boot\  ]]; then
+      log "Previous shutdown: nothing recorded after the boot at ${BASH_REMATCH[1]} (power cut or crash?)"
+    elif [ -n "$last" ]; then
+      log "Previous shutdown last reached: $last"
+    fi
+  fi
+  read -r boot < "${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 2> /dev/null || boot=''
+  shutdown_note "boot ${boot:-unknown}"
+}
+
 function log_errors_on_exit {
   log "archiveloop exited with code $1. Recent errors follow"
   # The unit is sentryusb-archive (see crates/setup install_archive_service);
@@ -189,7 +212,23 @@ boot_uptime_probe system_temperature_sourced
 # awake_start and awake_stop still kills the nudge loop instead of
 # leaving it nudging the car every 5 minutes for the rest of the trip.
 # It also ends the boot CPU boost if the service stops inside that window.
-trap 'status_led_archive fault; archive_cycle_end; clear_archive_status; { ! declare -F apply_cpu_governor > /dev/null || apply_cpu_governor; } || true; rm -f "${WWW_MEDIA_HOLD:-/run/sentryusb-media-held}" 2>/dev/null || true; /root/bin/awake_stop || true' EXIT
+# Every step is bounded: at shutdown this trap runs inside the unit's
+# 25 s stop, and a Bluetooth call that hangs must not hold up a restart.
+# The shutdown log (/mutable/shutdown.log) gets a line at the start and the
+# end, so a reboot that hangs later shows how far it got.
+# The lines say whether the system is shutting down or only the service
+# stops or restarts (a crash restart, setup, an update), so the next boot's
+# "Previous shutdown last reached" never passes one off as the other.
+function shutdown_note () {
+  timeout -k 1 2 /opt/sentryusb/sentryusb shutdown-trace note "$*" > /dev/null 2>&1 || true
+}
+function shutdown_why () {
+  case $(timeout -k 1 2 systemctl is-system-running 2> /dev/null) in
+    stopping) echo 'system shutting down' ;;
+    *) echo 'service stop or restart, not a shutdown' ;;
+  esac
+}
+trap 'SHUTDOWN_WHY=$(shutdown_why); shutdown_note "archiveloop: stopping ($SHUTDOWN_WHY)"; status_led_archive fault; archive_cycle_end; clear_archive_status; { ! declare -F apply_cpu_governor > /dev/null || apply_cpu_governor; } || true; rm -f "${WWW_MEDIA_HOLD:-/run/sentryusb-media-held}" 2>/dev/null || true; timeout -k 2 10 /root/bin/awake_stop || true; shutdown_note "archiveloop: stopped ($SHUTDOWN_WHY)"' EXIT
 
 # Reason passed to awake_start so nudge log lines show what is keeping the car awake.
 export KEEP_AWAKE_REASON=Archive
@@ -6901,7 +6940,7 @@ function wifi_link_init {
   WIFI_LINK_STREAK=0 WIFI_LINK_FIRST_FAIL=0 WIFI_LINK_NOTED='' WIFI_LINK_SCAN_AFTER=0
   WIFI_LINK_HEALTHY_SINCE=-1 WIFI_LINK_GW_OK='' WIFI_LINK_FAIL_REASON='' WIFI_LINK_EVIDENCE=''
   WIFI_LINK_HEALTHY_IF='' WIFI_LINK_REASONS='' WIFI_LINK_BOUND_IF='' WIFI_LINK_ARPING=''
-  WIFI_LINK_NEXT=0 WIFI_LINK_BACKOFF=600
+  WIFI_LINK_NEXT=0 WIFI_LINK_BACKOFF=600 WIFI_LINK_FREE_UUID=''
   WIFI_LINK_SSIDS=()
   declare -gA WIFI_LINK_RX=()
   file="$(wifi_link_runtime)/sentryusb_wifi_link.gateway"
@@ -6910,6 +6949,41 @@ function wifi_link_init {
     [[ $WIFI_LINK_GW_OK =~ ^[0-9.]{7,15}$ ]] || WIFI_LINK_GW_OK=''
   fi
   wifi_link_state_load
+  WIFI_LINK_A_NOTED='' WIFI_LINK_STUCK_NOTED=' ' WIFI_LINK_LOCATED='' WIFI_LINK_LOCATE_WHY=''
+  WIFI_PREF_TARGET=''
+  wifi_link_seed_gone
+  # A port an earlier run disabled and was killed before re-enabling.
+  wifi_link_port_restore
+}
+
+# The USB devices whose disconnect the kernel logged with no new device under
+# that name since, from the whole kernel log of this boot: wifichecker only
+# sees messages from its own start on (dmesg -W), and a USB 3 drop-out during
+# boot (2-2 falling back to USB 2 as 1-1.2) happens before that. Entries the
+# kernel log no longer mentions (its ring wrapped) are kept.
+function wifi_link_seed_gone {
+  local gone kernel
+  gone="$(wifi_link_runtime)/sentryusb_wifi_link.gone"
+  kernel=$(timeout -k 1 5 dmesg 2>/dev/null) || return 0
+  [ -n "$kernel" ] || return 0
+  (
+    printf '%s\n' "$kernel" | awk -v old="$gone" '
+      BEGIN { while ((getline line < old) > 0) { split(line, f, " "); if (f[1] != "") kept[f[1]] = f[2] } }
+      {
+        l = tolower($0)
+        if (!match(l, /usb [0-9]+-[0-9.]+: (usb disconnect|new )/)) next
+        seg = substr(l, RSTART + 4, RLENGTH - 4); split(seg, a, ":"); name = a[1]
+        t = 0
+        if (match($0, /^\[ *[0-9]+/)) { tt = substr($0, RSTART + 1, RLENGTH - 1); gsub(/ /, "", tt); t = tt + 0 }
+        seen[name] = 1
+        if (index(seg, "usb disconnect")) gone[name] = t; else delete gone[name]
+      }
+      END {
+        for (n in kept) if (!(n in seen)) print n, kept[n]
+        for (n in gone) print n, gone[n]
+      }' > "$gone.seed" && mv -f "$gone.seed" "$gone"
+  ) 2>/dev/null || true
+  return 0
 }
 
 # Read fresh on each check, like travel_mode_active, so the setting takes
@@ -6935,9 +7009,18 @@ function wifi_link_runtime {
 # Boot-scoped memory of the interface that last had a working link, its USB
 # device, driver and connection, so recovery still knows what to reset
 # after the adapter's interface vanished.
+#
+# The USB adapter's identity is kept apart (usb_* keys, WIFI_LINK_A_*): the
+# built-in Wi-Fi taking over as the working link must not make the watchdog
+# forget which USB device the adapter is. Its path is only a hint: before any
+# reset the adapter is located again (wifi_link_locate_adapter), because it
+# can re-enumerate elsewhere (USB 3 port 2-2 falling back to USB 2 as 1-1.2)
+# while a stuck teardown leaves the old node behind.
 function wifi_link_state_load {
   local key value file
   WIFI_LINK_IF='' WIFI_LINK_USB='' WIFI_LINK_ID='' WIFI_LINK_MODULE='' WIFI_LINK_DRIVER='' WIFI_LINK_UUID=''
+  WIFI_LINK_A_IF='' WIFI_LINK_A_ID='' WIFI_LINK_A_SERIAL='' WIFI_LINK_A_MAC='' WIFI_LINK_A_PATH='' WIFI_LINK_A_SPEED=''
+  WIFI_LINK_A_DRIVER='' WIFI_LINK_A_MODULE=''
   file="$(wifi_link_runtime)/sentryusb_wifi_link.state"
   [ -r "$file" ] || return 0
   while IFS='=' read -r key value; do
@@ -6948,8 +7031,30 @@ function wifi_link_state_load {
       module) [[ $value =~ ^[A-Za-z0-9_]+$ ]] && WIFI_LINK_MODULE=$value ;;
       driver) [[ $value =~ ^[A-Za-z0-9_.-]+$ ]] && WIFI_LINK_DRIVER=$value ;;
       uuid) [[ $value =~ ^[0-9a-fA-F-]{36}$ ]] && WIFI_LINK_UUID=$value ;;
+      usb_if) [[ $value =~ ^[A-Za-z0-9_.-]{1,15}$ ]] && WIFI_LINK_A_IF=$value ;;
+      usb_id) [[ $value =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] && WIFI_LINK_A_ID=$value ;;
+      usb_serial) [[ $value =~ ^[A-Za-z0-9_.:-]{1,64}$ ]] && WIFI_LINK_A_SERIAL=$value ;;
+      usb_mac) [[ $value =~ ^[0-9a-f:]{17}$ ]] && WIFI_LINK_A_MAC=$value ;;
+      usb_path) [[ $value == /* ]] && WIFI_LINK_A_PATH=$value ;;
+      usb_speed) [[ $value =~ ^[0-9.]{1,6}$ ]] && WIFI_LINK_A_SPEED=$value ;;
+      usb_driver) [[ $value =~ ^[A-Za-z0-9_.-]+$ ]] && WIFI_LINK_A_DRIVER=$value ;;
+      usb_module) [[ $value =~ ^[A-Za-z0-9_]+$ ]] && WIFI_LINK_A_MODULE=$value ;;
     esac
   done < "$file"
+  return 0
+}
+
+function wifi_link_state_save {
+  local file
+  file="$(wifi_link_runtime)/sentryusb_wifi_link.state"
+  (
+    umask 077
+    printf 'iface=%s\nusb=%s\nid=%s\nmodule=%s\ndriver=%s\nuuid=%s\n' \
+      "$WIFI_LINK_IF" "$WIFI_LINK_USB" "$WIFI_LINK_ID" "$WIFI_LINK_MODULE" "$WIFI_LINK_DRIVER" "$WIFI_LINK_UUID"
+    printf 'usb_if=%s\nusb_id=%s\nusb_serial=%s\nusb_mac=%s\nusb_path=%s\nusb_speed=%s\nusb_driver=%s\nusb_module=%s\n' \
+      "$WIFI_LINK_A_IF" "$WIFI_LINK_A_ID" "$WIFI_LINK_A_SERIAL" "$WIFI_LINK_A_MAC" "$WIFI_LINK_A_PATH" "$WIFI_LINK_A_SPEED" \
+      "$WIFI_LINK_A_DRIVER" "$WIFI_LINK_A_MODULE"
+  ) > "$file.tmp" 2>/dev/null && mv -f "$file.tmp" "$file" 2>/dev/null || true
   return 0
 }
 
@@ -6961,7 +7066,7 @@ function wifi_link_usb_id {
 }
 
 function wifi_link_remember {
-  local iface=$1 usb='' id='' module='' driver='' uuid='' file
+  local iface=$1 usb='' id='' module='' driver='' uuid=''
   usb=$(wifi_link_usb_device "$iface") || usb=''
   if [ -n "$usb" ]; then id=$(wifi_link_usb_id "$usb") || id=''; fi
   module=$(wifi_link_module "$iface") || module=''
@@ -6969,12 +7074,158 @@ function wifi_link_remember {
   uuid=$(timeout -k 1 5 nmcli -g GENERAL.CON-UUID device show "$iface" 2>/dev/null) || uuid=''
   [[ $uuid =~ ^[0-9a-fA-F-]{36}$ ]] || uuid=''
   WIFI_LINK_IF=$iface WIFI_LINK_USB=$usb WIFI_LINK_ID=$id WIFI_LINK_MODULE=$module WIFI_LINK_DRIVER=$driver WIFI_LINK_UUID=$uuid
-  file="$(wifi_link_runtime)/sentryusb_wifi_link.state"
-  (
-    umask 077
-    printf 'iface=%s\nusb=%s\nid=%s\nmodule=%s\ndriver=%s\nuuid=%s\n' "$iface" "$usb" "$id" "$module" "$driver" "$uuid" > "$file.tmp" &&
-      mv -f "$file.tmp" "$file"
-  ) 2>/dev/null || true
+  if [ -n "$usb" ] && [ -n "$id" ]; then
+    wifi_link_adapter_seen "$iface" "$usb"
+  fi
+  wifi_link_state_save
+  return 0
+}
+
+# Records the USB adapter's identity from its live interface.
+function wifi_link_adapter_seen {
+  local iface=$1 usb=$2 mac=''
+  read -r mac 2>/dev/null < "${WIFI_SYSFS:-/sys}/class/net/$iface/address" || mac=''
+  [[ $mac =~ ^[0-9a-f:]{17}$ ]] || mac=''
+  WIFI_LINK_A_IF=$iface
+  WIFI_LINK_A_ID=$(wifi_link_usb_id "$usb") || WIFI_LINK_A_ID=''
+  WIFI_LINK_A_SERIAL=$(wifi_link_usb_serial "$usb")
+  [ -z "$mac" ] || WIFI_LINK_A_MAC=$mac
+  WIFI_LINK_A_PATH=$usb
+  WIFI_LINK_A_SPEED=$(cat "$usb/speed" 2>/dev/null) || WIFI_LINK_A_SPEED=''
+  [[ $WIFI_LINK_A_SPEED =~ ^[0-9.]{1,6}$ ]] || WIFI_LINK_A_SPEED=''
+  WIFI_LINK_A_DRIVER=$(wifi_link_driver "$iface") || WIFI_LINK_A_DRIVER=''
+  WIFI_LINK_A_MODULE=$(wifi_link_module "$iface") || WIFI_LINK_A_MODULE=''
+}
+
+function wifi_link_usb_serial {
+  local serial=''
+  read -r serial 2>/dev/null < "$1/serial" || serial=''
+  [[ $serial =~ ^[A-Za-z0-9_.:-]{1,64}$ ]] || serial=''
+  printf '%s\n' "$serial"
+}
+
+# "2-2 (USB 3)" for log lines.
+function wifi_link_usb_where {
+  local name=${1##*/} speed=${2:-} label=''
+  case $speed in
+    5000|10000|20000) label='USB 3' ;;
+    480) label='USB 2' ;;
+    12|1.5) label='USB 1' ;;
+  esac
+  if [ -n "$label" ]; then printf '%s (%s)\n' "$name" "$label"; else printf '%s\n' "$name"; fi
+}
+
+# True when a USB device node is a leftover of a disconnect that has not
+# finished (a driver stuck in its disconnect path keeps the node, and even
+# its network interface, around): its port reports "not attached", or the
+# kernel logged its disconnect and no new device under that name since.
+function wifi_link_usb_stale {
+  local usb=$1 name=${1##*/} port state='' gone
+  if port=$(readlink -f "$usb/port" 2>/dev/null) && [ -r "$port/state" ]; then
+    read -r state 2>/dev/null < "$port/state" || state=''
+    [ "$state" != 'not attached' ] || return 0
+  fi
+  gone="$(wifi_link_runtime)/sentryusb_wifi_link.gone"
+  [ -r "$gone" ] && grep -q "^$name " "$gone" 2>/dev/null
+}
+
+# Where the remembered USB adapter is now: its live interface (same
+# permanent MAC) first, else the one USB device with its vendor:product
+# (and serial, when it has one) that is bound to its driver and is not a
+# leftover (one without its driver only when it is the only candidate: the
+# driver crashed or is not loaded). Sets WIFI_LINK_LOCATED to the device path
+# (no subshell, so WIFI_LINK_LOCATE_WHY survives). Fails, setting
+# WIFI_LINK_LOCATE_WHY (missing, ambiguous) when there is not exactly one.
+function wifi_link_locate_adapter {
+  local sys=${WIFI_SYSFS:-/sys} iface mac usb dev intf bound count=0 unbound='' nunbound=0 pick=''
+  WIFI_LINK_LOCATE_WHY='' WIFI_LINK_LOCATED=''
+  [ -n "$WIFI_LINK_A_ID" ] || { WIFI_LINK_LOCATE_WHY=unknown; return 1; }
+  if [ -n "$WIFI_LINK_A_MAC" ]; then
+    for iface in $(wifi_link_interfaces); do
+      read -r mac 2>/dev/null < "$sys/class/net/$iface/address" || continue
+      [ "$mac" = "$WIFI_LINK_A_MAC" ] || continue
+      usb=$(wifi_link_usb_device "$iface") || continue
+      wifi_link_usb_stale "$usb" && continue
+      [ "$(wifi_link_usb_id "$usb" || true)" = "$WIFI_LINK_A_ID" ] || continue
+      WIFI_LINK_LOCATED=$usb
+      return 0
+    done
+  fi
+  for dev in "$sys"/bus/usb/devices/*; do
+    [[ ${dev##*/} =~ ^[0-9]+-[0-9.]+$ ]] || continue
+    usb=$(readlink -f "$dev") || continue
+    [ "$(wifi_link_usb_id "$usb" || true)" = "$WIFI_LINK_A_ID" ] || continue
+    if [ -n "$WIFI_LINK_A_SERIAL" ] && [ "$(wifi_link_usb_serial "$usb")" != "$WIFI_LINK_A_SERIAL" ]; then continue; fi
+    wifi_link_usb_stale "$usb" && continue
+    bound=no
+    for intf in "$usb/${usb##*/}":*; do
+      [ -e "$intf/driver" ] || continue
+      if [ -z "$WIFI_LINK_A_DRIVER" ] || [ "$(basename "$(readlink -f "$intf/driver")")" = "$WIFI_LINK_A_DRIVER" ]; then bound=yes; fi
+    done
+    if [ "$bound" = yes ]; then
+      pick=$usb count=$((count + 1))
+    else
+      unbound=$usb nunbound=$((nunbound + 1))
+    fi
+  done
+  if [ "$count" -eq 1 ]; then WIFI_LINK_LOCATED=$pick; return 0; fi
+  if [ "$count" -gt 1 ]; then WIFI_LINK_LOCATE_WHY=ambiguous; return 1; fi
+  if [ "$nunbound" -eq 1 ]; then WIFI_LINK_LOCATED=$unbound; return 0; fi
+  if [ "$nunbound" -gt 1 ]; then WIFI_LINK_LOCATE_WHY=ambiguous; return 1; fi
+  WIFI_LINK_LOCATE_WHY=missing
+  return 1
+}
+
+# Each check: notice the adapter moving (another port, another speed),
+# leaving USB, coming back, and nodes left behind by a stuck disconnect.
+# Keeps /run/sentryusb_wifi_link.missing while the adapter is not on USB.
+function wifi_link_track_adapter {
+  local now=$1 usb speed missing name since gone line
+  missing="$(wifi_link_runtime)/sentryusb_wifi_link.missing"
+  gone="$(wifi_link_runtime)/sentryusb_wifi_link.gone"
+  if [ -r "$gone" ]; then
+    while read -r name since; do
+      [[ $name =~ ^[0-9]+-[0-9.]+$ && $since =~ ^[0-9]+$ ]] || continue
+      [ $((now - since)) -ge 60 ] || continue
+      [[ $WIFI_LINK_STUCK_NOTED != *" $name "* ]] || continue
+      [ -e "${WIFI_SYSFS:-/sys}/bus/usb/devices/$name" ] || continue
+      WIFI_LINK_STUCK_NOTED="$WIFI_LINK_STUCK_NOTED$name "
+      log "Wi-Fi link watchdog: USB device $name is still present $((now - since)) s after its USB disconnect; its driver may be stuck in the kernel (not resetting it)"
+      ( printf '%s %s\n' "$name" "$now" >> "$(wifi_link_runtime)/sentryusb_wifi_link.stuck" ) 2>/dev/null || true
+    done < "$gone"
+  fi
+  [ -n "$WIFI_LINK_A_ID" ] || return 0
+  if wifi_link_locate_adapter; then
+    usb=$WIFI_LINK_LOCATED
+    speed=$(cat "$usb/speed" 2>/dev/null) || speed=''
+    [[ $speed =~ ^[0-9.]{1,6}$ ]] || speed=''
+    if [ -e "$missing" ]; then
+      rm -f "$missing" 2>/dev/null || true
+      log "Wi-Fi link watchdog: USB Wi-Fi adapter $WIFI_LINK_A_ID is back on USB at $(wifi_link_usb_where "$usb" "$speed")"
+    elif [ -n "$WIFI_LINK_A_PATH" ] && { [ "$usb" != "$WIFI_LINK_A_PATH" ] || [ "$speed" != "$WIFI_LINK_A_SPEED" ]; }; then
+      log "Wi-Fi link watchdog: USB Wi-Fi adapter moved from $(wifi_link_usb_where "$WIFI_LINK_A_PATH" "$WIFI_LINK_A_SPEED") to $(wifi_link_usb_where "$usb" "$speed")"
+    fi
+    WIFI_LINK_A_NOTED=''
+    if [ "$usb" != "$WIFI_LINK_A_PATH" ] || [ "$speed" != "$WIFI_LINK_A_SPEED" ]; then
+      WIFI_LINK_A_PATH=$usb WIFI_LINK_A_SPEED=$speed
+      wifi_link_state_save
+    fi
+    return 0
+  fi
+  case $WIFI_LINK_LOCATE_WHY in
+    missing)
+      if [ "$WIFI_LINK_A_NOTED" != missing ]; then
+        WIFI_LINK_A_NOTED=missing
+        log "Wi-Fi link watchdog: USB Wi-Fi adapter $WIFI_LINK_A_ID is not on USB (last seen $(wifi_link_usb_where "${WIFI_LINK_A_PATH:-unknown}" "$WIFI_LINK_A_SPEED")); not resetting anything until it is back"
+      fi
+      line="${WIFI_LINK_A_ID} ${WIFI_LINK_A_PATH##*/} ${WIFI_LINK_A_SPEED}"
+      [ "$(cat "$missing" 2>/dev/null)" = "$line" ] || ( printf '%s\n' "$line" > "$missing" ) 2>/dev/null || true ;;
+    ambiguous)
+      if [ "$WIFI_LINK_A_NOTED" != ambiguous ]; then
+        WIFI_LINK_A_NOTED=ambiguous
+        log "Wi-Fi link watchdog: more than one USB device looks like the Wi-Fi adapter $WIFI_LINK_A_ID; not resetting either"
+      fi ;;
+  esac
   return 0
 }
 
@@ -7087,10 +7338,15 @@ function wifi_link_healthy {
 
 # Any working Wi-Fi link, the last known one first. Sets
 # WIFI_LINK_HEALTHY_IF, or WIFI_LINK_REASONS (|iface=reason...) on failure.
+# With a preferred adapter set (WIFI_PREF_TARGET, from wifi_pref_tick) only
+# that one counts: the backup carrying the link must not stop the watchdog
+# from recovering the adapter the user wants.
 function wifi_link_find_healthy {
-  local iface seen=' '
+  local iface seen=' ' list
   WIFI_LINK_HEALTHY_IF='' WIFI_LINK_REASONS=''
-  for iface in ${WIFI_LINK_IF:+"$WIFI_LINK_IF"} $(wifi_link_interfaces); do
+  list="${WIFI_LINK_IF:+$WIFI_LINK_IF }$(wifi_link_interfaces)"
+  [ -z "${WIFI_PREF_TARGET:-}" ] || list=$WIFI_PREF_TARGET
+  for iface in $list; do
     [[ $seen != *" $iface "* ]] || continue
     seen="$seen$iface "
     if wifi_link_healthy "$iface"; then
@@ -7126,9 +7382,17 @@ function wifi_link_unescape {
 # connects by itself. Sets WIFI_LINK_BOUND_IF when such a connection is
 # tied to one interface, and WIFI_LINK_SSIDS to their network names (kept
 # in memory only, never logged).
+# With $1 (an interface), only connections that interface may use count: not
+# tied to another interface or another MAC address and, unless $2 is "any",
+# not active on another device (taking one would drop the link that device
+# carries). WIFI_LINK_FREE_UUID is then the first such connection.
 function wifi_link_client_configured {
-  local uuid type autoconnect settings mode bound ssid found=1
-  WIFI_LINK_BOUND_IF='' WIFI_LINK_SSIDS=()
+  local only=${1:-} which=${2:-free} uuid type autoconnect settings mode bound ssid found=1 mac='' pmac dev active=''
+  WIFI_LINK_BOUND_IF='' WIFI_LINK_SSIDS=() WIFI_LINK_FREE_UUID=''
+  if [ -n "$only" ]; then
+    read -r mac 2>/dev/null < "${WIFI_SYSFS:-/sys}/class/net/$only/address" || mac=''
+    active=$(timeout -k 1 5 nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null) || active=''
+  fi
   while IFS=: read -r uuid type autoconnect; do
     if [ "$type" != 802-11-wireless ] || [ "$autoconnect" != yes ]; then continue; fi
     settings=$(timeout -k 1 5 nmcli -g 802-11-wireless.mode,connection.interface-name,802-11-wireless.ssid connection show uuid "$uuid" 2>/dev/null) || continue
@@ -7136,6 +7400,17 @@ function wifi_link_client_configured {
     bound=$(printf '%s\n' "$settings" | sed -n 2p)
     ssid=$(printf '%s\n' "$settings" | sed -n 3p)
     [ "$mode" != ap ] || continue
+    if [ -n "$only" ]; then
+      [ -z "$bound" ] || [ "$bound" = "$only" ] || continue
+      pmac=$(timeout -k 1 5 nmcli -g 802-11-wireless.mac-address connection show uuid "$uuid" 2>/dev/null) || pmac=''
+      pmac=$(wifi_link_unescape "$pmac")
+      [ -z "$pmac" ] || [ "${pmac,,}" = "${mac,,}" ] || continue
+      if [ "$which" != any ]; then
+        dev=$(printf '%s\n' "$active" | awk -F: -v u="$uuid" '$1 == u {print $2; exit}')
+        [ -z "$dev" ] || [ "$dev" = "$only" ] || continue
+      fi
+      [ -n "$WIFI_LINK_FREE_UUID" ] || WIFI_LINK_FREE_UUID=$uuid
+    fi
     found=0
     if [ -n "$ssid" ]; then WIFI_LINK_SSIDS+=("$(wifi_link_unescape "$ssid")"); fi
     if [ -n "$bound" ] && [ "$bound" != ap0 ] && [ -z "$WIFI_LINK_BOUND_IF" ]; then
@@ -7151,6 +7426,7 @@ function wifi_link_client_configured {
 # Wi-Fi adapter. With several and no way to tell, nothing is recovered.
 function wifi_link_target {
   local list candidate pick='' count=0
+  if [ -n "${WIFI_PREF_TARGET:-}" ]; then printf '%s\n' "$WIFI_PREF_TARGET"; return 0; fi
   if [ -n "$WIFI_LINK_IF" ]; then printf '%s\n' "$WIFI_LINK_IF"; return 0; fi
   if [ -n "$WIFI_LINK_BOUND_IF" ]; then printf '%s\n' "$WIFI_LINK_BOUND_IF"; return 0; fi
   list=$(wifi_link_interfaces)
@@ -7333,6 +7609,15 @@ function wifi_link_capture {
 
 function wifi_link_reconnect {
   local iface=$1 out=${LOG_FILE:-/dev/null}
+  # A preferred adapter only ever gets a connection that is free for it
+  # (wifi_link_client_configured): "connection up" of one active on the
+  # backup, or a "device connect" that picks it, would take the working
+  # backup's link away.
+  if [ -n "${WIFI_PREF_TARGET:-}" ]; then
+    [ -n "${WIFI_LINK_FREE_UUID:-}" ] || return 1
+    timeout -k 2 35 nmcli --wait 30 connection up uuid "$WIFI_LINK_FREE_UUID" ifname "$iface" >> "$out" 2>&1
+    return
+  fi
   if [ -n "$WIFI_LINK_UUID" ] &&
      timeout -k 2 35 nmcli --wait 30 connection up uuid "$WIFI_LINK_UUID" ifname "$iface" >> "$out" 2>&1; then
     return 0
@@ -7393,7 +7678,9 @@ function wifi_link_wait_interface {
     for candidate in $(wifi_link_interfaces); do
       if [ -n "$usb" ]; then
         cusb=$(wifi_link_usb_device "$candidate") || continue
-        [ "$cusb" = "$usb" ] || { [ -n "$id" ] && [ "$(wifi_link_usb_id "$cusb" || true)" = "$id" ]; } || continue
+        ! wifi_link_usb_stale "$cusb" || continue
+        [ "$cusb" = "$usb" ] || { [ -n "$id" ] && [ "$(wifi_link_usb_id "$cusb" || true)" = "$id" ] &&
+          { [ -z "$WIFI_LINK_A_SERIAL" ] || [ "$(wifi_link_usb_serial "$cusb")" = "$WIFI_LINK_A_SERIAL" ]; }; } || continue
       else
         [ "$candidate" = "$iface" ] || continue
       fi
@@ -7474,13 +7761,29 @@ function wifi_link_usb_port {
   fi
 }
 
-# Disable and re-enable the adapter's USB port: a real disconnect, which
-# also brings back an adapter that dropped off the bus. Only the port of
-# the remembered adapter: either the adapter still sits there (and passed
-# wifi_link_usb_reset_allowed) or the port is empty.
+# The hub port a USB device is plugged into, from the device's own "port"
+# link (string arithmetic on the path only for kernels without the link).
+function wifi_link_device_port {
+  local usb=$1 port
+  if [ -e "$usb/port" ]; then
+    port=$(readlink -f "$usb/port") || return 1
+    printf '%s\n' "$port"
+    return 0
+  fi
+  wifi_link_usb_port "$usb"
+}
+
+# Disable and re-enable the adapter's USB port: a real disconnect. Only a
+# port confirmed to hold the adapter now: the device is still there, is the
+# same device (vendor:product, serial), is not a leftover of a disconnect,
+# and its port link names this port. The port is recorded before it is
+# disabled and re-enabled however this ends (failure, a hung write, the
+# loop being stopped: wifi_link_port_restore runs from the exit trap and at
+# the next start), so a port is never left disabled.
 function wifi_link_port_reset {
-  local iface=$1 usb=$2 port
-  if ! port=$(wifi_link_usb_port "$usb") || [ ! -f "$port/disable" ]; then
+  local iface=$1 usb=$2 port record id
+  record="$(wifi_link_runtime)/sentryusb_wifi_link.port-disabled"
+  if ! port=$(wifi_link_device_port "$usb") || [ ! -f "$port/disable" ]; then
     log "Wi-Fi link watchdog: the USB port of ${usb##*/} can't be reset"
     return 1
   fi
@@ -7488,21 +7791,56 @@ function wifi_link_port_reset {
     log "Wi-Fi link watchdog: not resetting USB port ${port##*/}: it is on the USB gadget controller"
     return 1
   fi
+  id=$(wifi_link_usb_id "$usb") || id=''
+  if [ -z "$id" ] || { [ -n "$WIFI_LINK_A_ID" ] && [ "$id" != "$WIFI_LINK_A_ID" ]; } ||
+     { [ -n "$WIFI_LINK_A_SERIAL" ] && [ "$(wifi_link_usb_serial "$usb")" != "$WIFI_LINK_A_SERIAL" ]; } ||
+     wifi_link_usb_stale "$usb" ||
+     { [ -e "$usb/port" ] && [ "$(readlink -f "$usb/port")" != "$port" ]; }; then
+    log "Wi-Fi link watchdog: not resetting USB port ${port##*/}: the adapter is not on it now"
+    return 1
+  fi
   log "Wi-Fi link watchdog: step 2: disabling and re-enabling USB port ${port##*/}"
+  if ! { printf '%s\n' "$port" > "$record.tmp" && mv -f "$record.tmp" "$record"; } 2>/dev/null; then
+    log "Wi-Fi link watchdog: could not record USB port ${port##*/} before disabling it; not resetting it"
+    return 1
+  fi
   if ! wifi_link_write "$port/disable" 1; then
     log "Wi-Fi link watchdog: could not disable USB port ${port##*/}"
+    wifi_link_port_restore now || true
     return 1
   fi
   sleep 3
-  if ! wifi_link_write "$port/disable" 0; then
-    [ ! -e "$(wifi_link_runtime)/sentryusb_wifi_link.wedged" ] || return 1
-    sleep 1
-    if ! wifi_link_write "$port/disable" 0; then
-      log "Wi-Fi link watchdog: could not re-enable USB port ${port##*/}"
-      return 1
-    fi
+  if ! wifi_link_port_restore now; then
+    log "Wi-Fi link watchdog: could not re-enable USB port ${port##*/}; trying again at the next check"
+    return 1
   fi
   wifi_link_bring_back "$iface" "$usb" 'USB port reset'
+}
+
+# Re-enables the port recorded by wifi_link_port_reset, if any (two tries,
+# each bounded). The record stays when it fails, so the next check tries again.
+function wifi_link_port_restore {
+  local record port
+  record="$(wifi_link_runtime)/sentryusb_wifi_link.port-disabled"
+  [ -r "$record" ] || return 0
+  read -r port < "$record" || port=''
+  if [[ $port != /* ]] || [ ! -f "$port/disable" ]; then
+    rm -f "$record" 2>/dev/null || true
+    return 0
+  fi
+  # Already enabled (someone else re-enabled it): nothing to do. Right
+  # after the reset ($1 = now) it is written regardless.
+  if [ "${1:-}" != now ] && [ "$(cat "$port/disable" 2>/dev/null)" = 0 ]; then
+    rm -f "$record" 2>/dev/null || true
+    return 0
+  fi
+  if WIFI_LINK_WRITE_LIMIT=${WIFI_LINK_RESTORE_LIMIT:-10} wifi_link_write "$port/disable" 0 ||
+     { sleep 1; WIFI_LINK_WRITE_LIMIT=${WIFI_LINK_RESTORE_LIMIT:-10} wifi_link_write "$port/disable" 0; }; then
+    rm -f "$record" 2>/dev/null || true
+    return 0
+  fi
+  log "Wi-Fi link watchdog: could not re-enable USB port ${port##*/}"
+  return 1
 }
 
 # Only the interface's own driver, when nothing else needs it. Prints why not.
@@ -7576,27 +7914,36 @@ function wifi_link_recover {
     log "Wi-Fi link watchdog: step 1 skipped: $iface is missing"
   fi
 
+  # Never a remembered path on trust: the live interface's own device (when
+  # it is not a leftover of a disconnect), else the adapter located again
+  # by vendor:product, serial and driver (wifi_link_locate_adapter).
   usb=$(wifi_link_usb_device "$iface") || usb=''
-  if [ -z "$usb" ] && [ "$iface" = "$WIFI_LINK_IF" ] && [ -n "$WIFI_LINK_USB" ]; then
-    if [ ! -f "$WIFI_LINK_USB/idVendor" ]; then
-      usb=$WIFI_LINK_USB present=no
-    elif [ "$(wifi_link_usb_id "$WIFI_LINK_USB" || true)" = "$WIFI_LINK_ID" ]; then
-      usb=$WIFI_LINK_USB
+  if [ -n "$usb" ] && wifi_link_usb_stale "$usb"; then
+    log "Wi-Fi link watchdog: $iface still sits on ${usb##*/}, which the kernel has disconnected; looking for the adapter elsewhere"
+    usb=''
+  fi
+  if [ -z "$usb" ] && [ -n "$WIFI_LINK_A_ID" ] && { [ "$iface" = "$WIFI_LINK_A_IF" ] || [ "$iface" = "$WIFI_LINK_IF" ]; }; then
+    if wifi_link_locate_adapter; then
+      usb=$WIFI_LINK_LOCATED
+      [ "$usb" = "$WIFI_LINK_A_PATH" ] || log "Wi-Fi link watchdog: the USB adapter is now at ${usb##*/} (was ${WIFI_LINK_A_PATH##*/})"
     else
-      log "Wi-Fi link watchdog: another USB device now sits where the adapter was; not resetting it"
+      usb='' present=no
     fi
   fi
   driver=$(wifi_link_driver "$iface") || driver=''
   [ -n "$driver" ] || [ "$iface" != "$WIFI_LINK_IF" ] || driver=$WIFI_LINK_DRIVER
+  [ -n "$driver" ] || [ "$present" != no ] || driver=$WIFI_LINK_A_DRIVER
   module=$(wifi_link_module "$iface") || module=''
   [ -n "$module" ] || [ "$iface" != "$WIFI_LINK_IF" ] || module=$WIFI_LINK_MODULE
+  [ -n "$module" ] || [ "$present" != no ] || module=$WIFI_LINK_A_MODULE
 
-  if [ -z "$usb" ]; then
+  if [ "$present" = no ]; then
+    # Nothing to reset: an empty port or a node a stuck disconnect left
+    # behind is never cycled. The built-in Wi-Fi can carry the link
+    # meanwhile (Preferred Wi-Fi adapter), and each check looks for it.
+    log "Wi-Fi link watchdog: step 2 skipped: the USB adapter ${WIFI_LINK_A_ID:-} is not on USB ($WIFI_LINK_LOCATE_WHY; last seen $(wifi_link_usb_where "${WIFI_LINK_A_PATH:-unknown}" "$WIFI_LINK_A_SPEED"))"
+  elif [ -z "$usb" ]; then
     log "Wi-Fi link watchdog: step 2 skipped: $iface is not a USB adapter"
-  elif [ "$present" = no ]; then
-    log "Wi-Fi link watchdog: the USB adapter ${usb##*/} (${WIFI_LINK_ID:-unknown id}) is no longer on the USB bus"
-    if wifi_link_port_reset "$iface" "$usb"; then return 0; fi
-    wifi_link_wedged && return 1
   elif reason=$(wifi_link_usb_reset_allowed "$usb" "$driver"); then
     log "Wi-Fi link watchdog: step 2: resetting USB device ${usb##*/} ($(wifi_link_usb_id "$usb" || echo unknown id))"
     if wifi_link_usb_reset "$usb"; then
@@ -7612,7 +7959,8 @@ function wifi_link_recover {
     log "Wi-Fi link watchdog: step 2 skipped: not resetting USB device ${usb##*/}: $reason"
   fi
 
-  if [ -n "$usb" ] && [ ! -f "$usb/idVendor" ]; then
+  if { [ "$present" = no ] || { [ -n "$usb" ] && [ ! -f "$usb/idVendor" ]; }; } &&
+     ! { [ -n "$module" ] && [ ! -d "$sys/module/$module" ]; }; then
     log "Wi-Fi link watchdog: step 3 skipped: the USB adapter is still not on the USB bus; reloading its driver can't bring it back"
   elif [[ $module == brcmfmac* ]]; then
     if [ "$iface" != wlan0 ]; then
@@ -7650,6 +7998,9 @@ function wifi_link_recover {
   fi
 
   wifi_link_wedged && return 1
+  # The ladder ran to its end: the preferred-adapter switch may now let the
+  # backup adapter carry the link (wifi_pref_tick).
+  ( printf '%s %s\n' "$(wifi_watchdog_uptime)" "$iface" > "$(wifi_link_runtime)/sentryusb_wifi_link.exhausted" ) 2>/dev/null || true
   wifi_link_backoff_read
   log "Wi-Fi link watchdog: $iface still has no working link; next attempt in $(( (WIFI_LINK_NEXT - $(wifi_watchdog_uptime) + 59) / 60 )) min at the earliest"
   return 1
@@ -7670,7 +8021,18 @@ function wifi_link_reset_streak {
 # adapter's driver, or its USB device disconnecting, shortens the wait to 2
 # failed checks; it never starts a recovery on its own.
 function wifi_link_observe_kernel {
-  local line=$1 now=$2 lower=${1,,} usbname
+  local line=$1 now=$2 lower=${1,,} usbname gone
+  # USB disconnects and new devices, for wifi_link_usb_stale: a node whose
+  # disconnect never finished must not be taken for the adapter.
+  if [[ $lower =~ usb\ ([0-9]+-[0-9.]+):\ (usb\ disconnect|new\ ) ]]; then
+    gone="$(wifi_link_runtime)/sentryusb_wifi_link.gone"
+    usbname=${BASH_REMATCH[1]}
+    (
+      { grep -v "^$usbname " "$gone" 2>/dev/null || true; } > "$gone.tmp"
+      [[ ${BASH_REMATCH[2]} == new* ]] || printf '%s %s\n' "$usbname" "$now" >> "$gone.tmp"
+      mv -f "$gone.tmp" "$gone"
+    ) 2>/dev/null || true
+  fi
   case $lower in
     *fail*|*timeout*|*timed\ out*|*error*|*crash*|*disconnect*) ;;
     *) return 1 ;;
@@ -7680,7 +8042,8 @@ function wifi_link_observe_kernel {
     wifi_link_state_load
     WIFI_LINK_STATE_READ=$now
   fi
-  usbname=${WIFI_LINK_USB##*/}
+  usbname=${WIFI_LINK_A_PATH:-$WIFI_LINK_USB}
+  usbname=${usbname##*/}
   if [[ $lower == *rtw89* || $lower == *rtw88* ]] ||
      { [ -n "$WIFI_LINK_MODULE" ] && [[ $line == *"$WIFI_LINK_MODULE"* ]]; } ||
      { [ -n "$WIFI_LINK_IF" ] && [[ $line == *" $WIFI_LINK_IF:"* ]]; } ||
@@ -7694,10 +8057,12 @@ function wifi_link_observe_kernel {
 function wifi_link_tick {
   local now reason target why elapsed hint=-1000 need=5 span=120
   now=$(wifi_watchdog_uptime)
+  wifi_link_port_restore || true
   if ! wifi_link_watchdog_enabled || ! command -v nmcli >/dev/null 2>&1; then
     wifi_link_reset_streak
     return 0
   fi
+  wifi_link_track_adapter "$now"
   if wifi_link_find_healthy; then
     if [ "$WIFI_LINK_HEALTHY_SINCE" -lt 0 ] || [ "$WIFI_LINK_HEALTHY_IF" != "$WIFI_LINK_IF" ]; then
       wifi_link_remember "$WIFI_LINK_HEALTHY_IF"
@@ -7709,7 +8074,20 @@ function wifi_link_tick {
     return 0
   fi
   WIFI_LINK_HEALTHY_SINCE=-1
-  if [ "$now" -lt "${WIFI_LINK_BOOT_GRACE:-300}" ] || wifi_link_wired_healthy || ! wifi_link_client_configured; then
+  if [ "$now" -lt "${WIFI_LINK_BOOT_GRACE:-300}" ] || wifi_link_wired_healthy; then
+    wifi_link_reset_streak
+    return 0
+  fi
+  # With a preferred adapter, only networks that adapter may use count (the
+  # scan below looks for those, and step 1 connects one of them). A network
+  # tied to the backup, or the only one and in use there, is not the
+  # preferred adapter's to take: the preferred-adapter switch owns that case
+  # (its shared-network trial), and the working backup is left alone.
+  if ! wifi_link_client_configured "${WIFI_PREF_TARGET:-}"; then
+    if [ -n "${WIFI_PREF_TARGET:-}" ] && wifi_link_client_configured; then
+      wifi_link_note "pref-noprofile $WIFI_PREF_TARGET" "no working link on $WIFI_PREF_TARGET, but it has no saved network of its own that is free (the other adapter uses it); not recovering"
+      return 0
+    fi
     wifi_link_reset_streak
     return 0
   fi
@@ -7728,6 +8106,12 @@ function wifi_link_tick {
   fi
   if ! target=$(wifi_link_target); then
     wifi_link_note ambiguous 'no working Wi-Fi link, but it is unclear which Wi-Fi interface should carry it; not recovering'
+    return 0
+  fi
+  # The USB adapter is not on USB at all: nothing to reset (logged once by
+  # wifi_link_track_adapter). Only a driver that is not loaded is worth one try.
+  if [ "$target" = "$WIFI_LINK_A_IF" ] && [ "$WIFI_LINK_A_NOTED" = missing ] && [ ! -e "${WIFI_SYSFS:-/sys}/class/net/$target" ] &&
+     { [ -z "$WIFI_LINK_A_MODULE" ] || [ -d "${WIFI_SYSFS:-/sys}/module/$WIFI_LINK_A_MODULE" ]; }; then
     return 0
   fi
   why=${WIFI_LINK_REASONS#*|"$target"=}
@@ -7760,11 +8144,389 @@ function wifi_link_tick {
 
 function wifilinkchecker {
   echo -n wifilinkchecker > /proc/self/comm
+  # A USB port this loop disabled is re-enabled however it stops, and a
+  # backup it put on standby may connect by itself again: nothing would
+  # bring the backup back while archiveloop is down (stopped by setup or a
+  # repair, a crash loop), and the preferred adapter dropping then would
+  # leave the Pi with no Wi-Fi. A quick restart puts it on standby again.
+  trap 'wifi_link_port_restore || true; wifi_pref_exit || true' EXIT
+  trap 'exit 143' TERM
   wifi_link_init
+  wifi_pref_init
   while true; do
+    wifi_pref_tick || true
     wifi_link_tick || true
     sleep "${WIFI_LINK_INTERVAL:-30}"
   done
+}
+
+# Preferred Wi-Fi adapter (Settings > Network; PREFERRED_WIFI_ADAPTER in
+# sentryusb.conf, read fresh each check): auto (default: NetworkManager
+# decides, nothing here acts), usb or builtin. Only with at least one USB
+# and one built-in (SDIO/PCIe/platform) Wi-Fi adapter; anything else is a
+# no-op that undoes what this did. The other kind is the backup.
+#
+# Nothing is held back at boot: both adapters connect with their own
+# profiles, and a NetworkManager connection default written when the setting
+# is saved (/etc/NetworkManager/conf.d/sentryusb-wifi-preference.conf, route
+# metric 700 for the backup) makes the preferred one carry the traffic from
+# its first connection. Once the preferred adapter has worked for 3 checks
+# over a minute, the backup is put on standby: `nmcli device set <backup>
+# autoconnect no` and a disconnect. Runtime only, so a reboot undoes it.
+# The backup takes over again (autoconnect yes, connect) when the preferred
+# adapter is missing (at once), when the link watchdog ran its whole
+# recovery ladder without success, when its driver hung in the kernel, when
+# it failed within a minute of taking over, or after 5 minutes without a
+# working link. Moving back needs the preferred adapter healthy for a while:
+# 5 minutes, doubling for each switch within an hour (up to an hour), back
+# to 5 after 6 stable hours. A working backup is never dropped for an
+# adapter that has not shown it works, and nothing changes while the hotspot,
+# Travel Mode, setup, an update or a firmware operation is on. Every switch
+# is logged with its reason; /run/sentryusb_wifi_pref.json feeds the web UI.
+function wifi_pref_init {
+  WIFI_PREF_OK_COUNT=0 WIFI_PREF_OK_SINCE=-1 WIFI_PREF_BAD_SINCE=-1 WIFI_PREF_TARGET=''
+  WIFI_PREF_STANDBY='' WIFI_PREF_DEMOTED_AT=-100000 WIFI_PREF_PROMOTED_AT=-100000 WIFI_PREF_WINDOW=300
+  WIFI_PREF_REASON='' WIFI_PREF_REASON_SINCE=0 WIFI_PREF_MOVE_AFTER=0 WIFI_PREF_STATUS='' WIFI_PREF_PROMOTIONS=0
+  WIFI_PREF_NOTED='' WIFI_PREF_SCAN_AFTER=0
+  local key value file
+  file="$(wifi_link_runtime)/sentryusb_wifi_pref.state"
+  [ -r "$file" ] || return 0
+  while IFS='=' read -r key value; do
+    case $key in
+      standby) [[ $value =~ ^[A-Za-z0-9_.-]{1,15}$ ]] && WIFI_PREF_STANDBY=$value ;;
+      demoted_at) [[ $value =~ ^-?[0-9]+$ ]] && WIFI_PREF_DEMOTED_AT=$value ;;
+      promoted_at) [[ $value =~ ^-?[0-9]+$ ]] && WIFI_PREF_PROMOTED_AT=$value ;;
+      window) [[ $value =~ ^[0-9]+$ ]] && WIFI_PREF_WINDOW=$value ;;
+      promotions) [[ $value =~ ^[0-9]+$ ]] && WIFI_PREF_PROMOTIONS=$value ;;
+    esac
+  done < "$file"
+  return 0
+}
+
+function wifi_pref_save {
+  local file
+  file="$(wifi_link_runtime)/sentryusb_wifi_pref.state"
+  { printf 'standby=%s\ndemoted_at=%s\npromoted_at=%s\nwindow=%s\npromotions=%s\n' "$WIFI_PREF_STANDBY" \
+      "$WIFI_PREF_DEMOTED_AT" "$WIFI_PREF_PROMOTED_AT" "$WIFI_PREF_WINDOW" "$WIFI_PREF_PROMOTIONS" > "$file.tmp" &&
+    mv -f "$file.tmp" "$file"; } 2>/dev/null || true
+}
+
+# auto, usb or builtin; anything else (missing, empty, unknown) is auto.
+function wifi_pref_mode {
+  local conf val
+  for conf in ${WIFI_LINK_CONFIGS:-/root/sentryusb.conf /boot/firmware/sentryusb.conf /boot/sentryusb.conf}; do
+    [ -f "$conf" ] || continue
+    # shellcheck source=/dev/null
+    val=$( set +eu; unset PREFERRED_WIFI_ADAPTER; . "$conf" >/dev/null 2>&1; printf '%s' "${PREFERRED_WIFI_ADAPTER:-}" )
+    case "${val,,}" in
+      usb) echo usb ;;
+      builtin|built-in|internal) echo builtin ;;
+      *) echo auto ;;
+    esac
+    return 0
+  done
+  echo auto
+}
+
+function wifi_pref_nm_state {
+  timeout -k 1 5 nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | awk -F: -v d="$1" '$1 == d {print $3; exit}'
+}
+
+function wifi_pref_uptime_ok {
+  [ "$1" -ge "${WIFI_PREF_MIN_UPTIME:-60}" ]
+}
+
+# Puts back a backup this put on standby. $1 why.
+function wifi_pref_release {
+  local why=$1 iface=$WIFI_PREF_STANDBY
+  [ -n "$iface" ] || return 0
+  WIFI_PREF_STANDBY=''
+  wifi_pref_save
+  timeout -k 1 10 nmcli device set "$iface" autoconnect yes >/dev/null 2>&1 || true
+  if [ -e "${WIFI_SYSFS:-/sys}/class/net/$iface" ]; then
+    timeout -k 2 35 nmcli --wait 30 device connect "$iface" >/dev/null 2>&1 || true
+  fi
+  log "Preferred Wi-Fi adapter: $iface is no longer on standby ($why)"
+}
+
+# On exit of the loop: a standby backup may connect by itself again (no
+# waiting for it here; NetworkManager connects it).
+function wifi_pref_exit {
+  local iface=${WIFI_PREF_STANDBY:-}
+  [ -n "$iface" ] || return 0
+  WIFI_PREF_STANDBY=""
+  wifi_pref_save
+  timeout -k 1 3 nmcli device set "$iface" autoconnect yes >/dev/null 2>&1 || true
+  log "Preferred Wi-Fi adapter: $iface is no longer on standby (the Wi-Fi checks stopped)"
+}
+
+# The backup takes over. $1 backup, $2 why, $3 now.
+function wifi_pref_promote {
+  local backup=$1 why=$2 now=$3
+  WIFI_PREF_STANDBY=''
+  # Switching back within an hour of the last move: wait twice as long
+  # next time before moving back again (5, 10, 20, 40, 60 min).
+  if [ $((now - WIFI_PREF_DEMOTED_AT)) -lt 3600 ] && [ "$WIFI_PREF_PROMOTIONS" -gt 0 ]; then
+    WIFI_PREF_WINDOW=$((WIFI_PREF_WINDOW * 2))
+    [ "$WIFI_PREF_WINDOW" -le 3600 ] || WIFI_PREF_WINDOW=3600
+  fi
+  WIFI_PREF_PROMOTED_AT=$now WIFI_PREF_PROMOTIONS=$((WIFI_PREF_PROMOTIONS + 1))
+  WIFI_PREF_REASON=$why WIFI_PREF_REASON_SINCE=$(date +%s)
+  wifi_pref_save
+  timeout -k 1 10 nmcli device set "$backup" autoconnect yes >/dev/null 2>&1 || true
+  timeout -k 2 35 nmcli --wait 30 device connect "$backup" >/dev/null 2>&1 || true
+  log "Preferred Wi-Fi adapter: using $backup as backup: $why"
+}
+
+# The preferred adapter carries the link; the backup goes on standby.
+# $1 preferred, $2 backup, $3 why, $4 now.
+function wifi_pref_demote {
+  local preferred=$1 backup=$2 why=$3 now=$4
+  WIFI_PREF_STANDBY=$backup WIFI_PREF_DEMOTED_AT=$now WIFI_PREF_REASON='' WIFI_PREF_REASON_SINCE=0
+  wifi_pref_save
+  timeout -k 1 10 nmcli device set "$backup" autoconnect no >/dev/null 2>&1 || true
+  timeout -k 2 15 nmcli device disconnect "$backup" >/dev/null 2>&1 || true
+  log "Preferred Wi-Fi adapter: $preferred $why; $backup on standby"
+}
+
+# The interface of the default route with the lowest metric (the one
+# carrying the traffic), from `ip -4 route show default` on stdin.
+function wifi_pref_route_dev {
+  awk '$1 == "default" {
+      dev = ""; metric = 0
+      for (i = 2; i < NF; i++) { if ($i == "dev") dev = $(i + 1); if ($i == "metric") metric = $(i + 1) + 0 }
+      if (dev != "" && (best == "" || metric < bestm)) { best = dev; bestm = metric }
+    } END { if (best != "") print best }'
+}
+
+function wifi_pref_status {
+  local setting=$1 preferred=$2 backup=$3 note=$4 in_use file text where='' missing=false iface
+  in_use=$(timeout -k 1 2 ip -4 route show default 2>/dev/null | wifi_pref_route_dev) || in_use=''
+  if [ -n "$WIFI_LINK_A_PATH" ]; then where=$(wifi_link_usb_where "$WIFI_LINK_A_PATH" "$WIFI_LINK_A_SPEED"); fi
+  # Missing only while no USB Wi-Fi interface is there either: right after a
+  # port reset the marker can outlive the adapter's return by a check.
+  if [ -e "$(wifi_link_runtime)/sentryusb_wifi_link.missing" ]; then
+    missing=true
+    for iface in $(wifi_link_interfaces); do
+      if wifi_link_usb_device "$iface" >/dev/null; then missing=false; break; fi
+    done
+  fi
+  text=$(printf '{"setting":"%s","preferred":"%s","backup":"%s","in_use":"%s","backup_active":%s,"standby":"%s","reason":"%s","since":%s,"note":"%s","usb_adapter":"%s","usb_missing":%s,"window_seconds":%s}' \
+    "$setting" "$preferred" "$backup" "$in_use" \
+    "$([ -n "$WIFI_PREF_REASON" ] && [ -n "$backup" ] && echo true || echo false)" "$WIFI_PREF_STANDBY" \
+    "${WIFI_PREF_REASON//\"/\'}" "${WIFI_PREF_REASON_SINCE:-0}" "${note//\"/\'}" "${where//\"/}" \
+    "$missing" "$WIFI_PREF_WINDOW")
+  [ "$text" != "$WIFI_PREF_STATUS" ] || return 0
+  WIFI_PREF_STATUS=$text
+  file="$(wifi_link_runtime)/sentryusb_wifi_pref.json"
+  { printf '%s\n' "$text" > "$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || true
+}
+
+function wifi_pref_marker_time {
+  local t=''
+  [ -r "$1" ] || return 1
+  read -r t _ < "$1" || true
+  [[ $t =~ ^[0-9]+$ ]] || t=0
+  printf '%s\n' "$t"
+}
+
+function wifi_pref_tick {
+  local now mode iface usb_ifs='' builtin_ifs='' preferred='' backup='' reason why exhausted
+  local pref_kind auto state uuid bound
+  now=$(wifi_watchdog_uptime)
+  mode=$(wifi_pref_mode)
+  WIFI_PREF_TARGET=''
+  if ! command -v nmcli >/dev/null 2>&1; then return 0; fi
+  # Proof of a working preferred adapter only counts from checks in a row
+  # that reach the health test below; every early return starts it over.
+  local ok_count=$WIFI_PREF_OK_COUNT ok_since=$WIFI_PREF_OK_SINCE bad_since=$WIFI_PREF_BAD_SINCE
+  WIFI_PREF_OK_COUNT=0 WIFI_PREF_OK_SINCE=-1 WIFI_PREF_BAD_SINCE=-1
+  if [ "$mode" = auto ]; then
+    wifi_pref_release 'the preferred Wi-Fi adapter is back to Automatic'
+    WIFI_PREF_REASON=''
+    wifi_pref_status auto '' '' ''
+    return 0
+  fi
+  for iface in $(wifi_link_interfaces); do
+    if wifi_link_usb_device "$iface" >/dev/null; then usb_ifs="$usb_ifs $iface"; else builtin_ifs="$builtin_ifs $iface"; fi
+  done
+  usb_ifs=${usb_ifs# } builtin_ifs=${builtin_ifs# }
+  if [ "$mode" = usb ]; then
+    pref_kind='USB adapter'
+    # The adapter the watchdog knows first, else the first USB one.
+    if [ -n "$WIFI_LINK_A_IF" ] && [[ " $usb_ifs " == *" $WIFI_LINK_A_IF "* ]]; then preferred=$WIFI_LINK_A_IF; else preferred=${usb_ifs%% *}; fi
+    backup=${builtin_ifs%% *}
+  else
+    pref_kind='built-in Wi-Fi'
+    preferred=${builtin_ifs%% *}
+    backup=${usb_ifs%% *}
+  fi
+  if [ -z "$backup" ]; then
+    # Only one kind of adapter: nothing to choose (Pi Zero 2 W, one adapter).
+    wifi_pref_release 'only one kind of Wi-Fi adapter is present'
+    WIFI_PREF_REASON=''
+    wifi_pref_status "$mode" "$preferred" '' 'only one Wi-Fi adapter'
+    return 0
+  fi
+  if [ -z "$preferred" ]; then
+    # The preferred kind is missing: the backup is all there is.
+    if [ "$mode" = usb ] && [ -n "$WIFI_LINK_A_ID" ]; then
+      why="the USB adapter is not on USB (last seen $(wifi_link_usb_where "${WIFI_LINK_A_PATH:-unknown}" "$WIFI_LINK_A_SPEED"))"
+    else
+      why="no $pref_kind is present"
+    fi
+    if [ -n "$WIFI_PREF_STANDBY" ] || [ "$WIFI_PREF_REASON" != "$why" ]; then
+      if [ -n "$WIFI_PREF_STANDBY" ]; then
+        wifi_pref_promote "$WIFI_PREF_STANDBY" "$why" "$now"
+      else
+        WIFI_PREF_REASON=$why WIFI_PREF_REASON_SINCE=$(date +%s)
+        log "Preferred Wi-Fi adapter: using $backup as backup: $why"
+      fi
+    fi
+    wifi_pref_status "$mode" '' "$backup" ''
+    return 0
+  fi
+  WIFI_PREF_TARGET=$preferred
+  # A standby on an interface that is now the preferred one (setting
+  # flipped): undo it first.
+  if [ -n "$WIFI_PREF_STANDBY" ] && [ "$WIFI_PREF_STANDBY" != "$backup" ]; then
+    wifi_pref_release 'the preferred Wi-Fi adapter changed'
+  fi
+  if reason=$(wifi_link_block_reason) || reason=$(wifi_pref_firmware_busy); then
+    wifi_pref_status "$mode" "$preferred" "$backup" "no switching: $reason"
+    return 0
+  fi
+  if wifi_link_healthy "$preferred"; then
+    WIFI_PREF_OK_COUNT=$((ok_count + 1)) WIFI_PREF_OK_SINCE=$ok_since
+    [ "$ok_count" -gt 0 ] || WIFI_PREF_OK_SINCE=$now
+  else
+    WIFI_PREF_BAD_SINCE=$bad_since
+    [ "$bad_since" -ge 0 ] || WIFI_PREF_BAD_SINCE=$now
+  fi
+  if [ "$WIFI_PREF_STANDBY" = "$backup" ]; then
+    if [ "$WIFI_PREF_OK_COUNT" -gt 0 ]; then
+      # Keep it on standby across a re-created interface (firmware reload)
+      # and an explicit connect (the hotspot's Wi-Fi cycle reconnects wlan0).
+      auto=$(timeout -k 1 5 nmcli -g GENERAL.AUTOCONNECT device show "$backup" 2>/dev/null) || auto=''
+      state=$(wifi_pref_nm_state "$backup") || state=''
+      if [ "$auto" = yes ] || [[ $state == connected* ]]; then
+        timeout -k 1 10 nmcli device set "$backup" autoconnect no >/dev/null 2>&1 || true
+        timeout -k 2 15 nmcli device disconnect "$backup" >/dev/null 2>&1 || true
+      fi
+      # Six stable hours: the next move back waits 5 minutes again.
+      if [ "$WIFI_PREF_WINDOW" -gt 300 ] && [ $((now - WIFI_PREF_DEMOTED_AT)) -ge 21600 ]; then
+        WIFI_PREF_WINDOW=300 WIFI_PREF_PROMOTIONS=0
+        wifi_pref_save
+      fi
+      wifi_pref_status "$mode" "$preferred" "$backup" ''
+      return 0
+    fi
+    why=''
+    # The time limits below are about a link that fails, not a car away from
+    # home: they count only while the backup sees a saved network it may use
+    # (looked at every 2 minutes). Out of range the clock starts again, and
+    # again when a saved network comes back in range, so coming home gives
+    # the preferred adapter its full time to reconnect first.
+    if [ "$WIFI_PREF_BAD_SINCE" -ge 0 ] && [ $((now - WIFI_PREF_BAD_SINCE)) -ge 120 ] && [ "$now" -ge "$WIFI_PREF_SCAN_AFTER" ] &&
+       [ -e "${WIFI_SYSFS:-/sys}/class/net/$preferred" ]; then
+      WIFI_PREF_SCAN_AFTER=$((now + 120))
+      if ! wifi_pref_sees_known "$backup"; then
+        if [ "$WIFI_PREF_NOTED" != "out-of-range $backup" ]; then
+          WIFI_PREF_NOTED="out-of-range $backup"
+          log "Preferred Wi-Fi adapter: $preferred has no working link, but $backup sees no saved network either (out of range?); keeping $backup on standby"
+        fi
+        WIFI_PREF_BAD_SINCE=$now
+      elif [ "$WIFI_PREF_NOTED" = "out-of-range $backup" ]; then
+        WIFI_PREF_NOTED=''
+        WIFI_PREF_BAD_SINCE=$now
+      fi
+    fi
+    exhausted=$(wifi_pref_marker_time "$(wifi_link_runtime)/sentryusb_wifi_link.exhausted") || exhausted=-1
+    if [ ! -e "${WIFI_SYSFS:-/sys}/class/net/$preferred" ]; then
+      why="$preferred disappeared"
+    elif wifi_link_wedged; then
+      why="the driver of $preferred hung in the kernel"
+    elif [ "$exhausted" -ge "$WIFI_PREF_DEMOTED_AT" ]; then
+      why="the link watchdog could not bring $preferred back"
+    elif [ $((now - WIFI_PREF_DEMOTED_AT)) -le 90 ]; then
+      why="$preferred failed within a minute of taking over"
+    elif [ $((now - WIFI_PREF_BAD_SINCE)) -ge "${WIFI_PREF_FAIL_SECONDS:-300}" ]; then
+      why="$preferred has had no working link for $(( (now - WIFI_PREF_BAD_SINCE) / 60 )) min"
+    elif ! wifi_link_watchdog_enabled && [ $((now - WIFI_PREF_BAD_SINCE)) -ge 120 ]; then
+      why="$preferred has no working link and the link watchdog is off"
+    fi
+    if [ -n "$why" ]; then
+      wifi_pref_promote "$backup" "$why" "$now"
+    fi
+    wifi_pref_status "$mode" "$preferred" "$backup" ''
+    return 0
+  fi
+  # The backup is free. Move to the preferred adapter once it has shown it
+  # works: 3 checks over a minute after boot, the return window after a
+  # switch to the backup.
+  local need=60
+  [ "$WIFI_PREF_PROMOTIONS" -eq 0 ] || need=$WIFI_PREF_WINDOW
+  if [ "$WIFI_PREF_OK_COUNT" -ge 3 ] && [ $((now - WIFI_PREF_OK_SINCE)) -ge "$need" ] && wifi_pref_uptime_ok "$now"; then
+    if [ "$WIFI_PREF_PROMOTIONS" -eq 0 ]; then
+      wifi_pref_demote "$preferred" "$backup" "($pref_kind) works" "$now"
+    else
+      wifi_pref_demote "$preferred" "$backup" "($pref_kind) has worked for $(( (now - WIFI_PREF_OK_SINCE) / 60 )) min" "$now"
+    fi
+    wifi_pref_status "$mode" "$preferred" "$backup" ''
+    return 0
+  fi
+  # The preferred adapter is present but idle while the backup holds the
+  # only profile it could use (an unbound profile the backup took first at
+  # boot): try that profile on the preferred adapter once per window, and
+  # give it straight back if it does not work there.
+  if [ "$WIFI_PREF_OK_COUNT" -eq 0 ] && [ "$now" -ge "$WIFI_PREF_MOVE_AFTER" ] && wifi_pref_uptime_ok "$now" &&
+     [ "$WIFI_PREF_BAD_SINCE" -ge 0 ] && [ $((now - WIFI_PREF_BAD_SINCE)) -ge 60 ]; then
+    state=$(wifi_pref_nm_state "$preferred") || state=''
+    uuid=$(timeout -k 1 5 nmcli -g GENERAL.CON-UUID device show "$backup" 2>/dev/null) || uuid=''
+    bound=''
+    [ -z "$uuid" ] || bound=$(timeout -k 1 5 nmcli -g connection.interface-name connection show uuid "$uuid" 2>/dev/null) || bound=''
+    # The trial drops the working link for up to about two minutes, so only
+    # when the preferred adapter at least sees that network (choosing the
+    # adapter in Settings is the consent to try it), and it is logged.
+    if [ "$state" = disconnected ] && [[ $uuid =~ ^[0-9a-fA-F-]{36}$ ]] && [ -z "$bound" ] && wifi_link_healthy "$backup" &&
+       wifi_pref_sees_known "$preferred"; then
+      WIFI_PREF_MOVE_AFTER=$((now + WIFI_PREF_WINDOW))
+      log "Preferred Wi-Fi adapter: $preferred has no network of its own while $backup uses a shared one; trying it on $preferred (the Wi-Fi link drops for up to 2 min)"
+      if timeout -k 2 35 nmcli --wait 30 connection up uuid "$uuid" ifname "$preferred" >/dev/null 2>&1 && wifi_link_verify "$preferred" 45; then
+        wifi_pref_demote "$preferred" "$backup" "($pref_kind) works with the shared network" "$now"
+      else
+        timeout -k 2 35 nmcli --wait 30 connection up uuid "$uuid" ifname "$backup" >/dev/null 2>&1 ||
+          timeout -k 2 35 nmcli --wait 30 device connect "$backup" >/dev/null 2>&1 || true
+        log "Preferred Wi-Fi adapter: $preferred could not use it; back on $backup (next try in $((WIFI_PREF_WINDOW / 60)) min)"
+      fi
+    fi
+  fi
+  wifi_pref_status "$mode" "$preferred" "$backup" ''
+}
+
+# Whether $1 sees a saved Wi-Fi network it may use (connected or not).
+function wifi_pref_sees_known {
+  local iface=$1 list line ssid
+  wifi_link_client_configured "$iface" any || return 1
+  [ "${#WIFI_LINK_SSIDS[@]}" -gt 0 ] || return 1
+  list=$(wifi_link_scan "$iface") || return 1
+  while IFS= read -r line; do
+    line=$(wifi_link_unescape "$line")
+    [ -n "$line" ] || continue
+    for ssid in "${WIFI_LINK_SSIDS[@]}"; do
+      [ "$line" != "$ssid" ] || return 0
+    done
+  done <<< "$list"
+  return 1
+}
+
+# A Wi-Fi firmware switch is running (Settings > Wi-Fi firmware).
+function wifi_pref_firmware_busy {
+  local state=${WIFI_PREF_FIRMWARE_STATE:-/mutable/wifi-firmware/state.json} updated
+  grep -q '"state"[[:space:]]*:[[:space:]]*"running"' "$state" 2>/dev/null || return 1
+  updated=$(stat -c %Y "$state" 2>/dev/null) || updated=0
+  [ $(( $(date +%s) - updated )) -lt 900 ] || return 1
+  echo 'a Wi-Fi firmware change is running'
 }
 
 function set_sys_param() {
@@ -7850,6 +8612,7 @@ log "Starting archiveloop at $(awk '{print $1}' /proc/uptime) seconds uptime..."
 boot_mark archiveloop_start
 log_boot_uptime_probes
 log_boot_reason &
+log_previous_shutdown || true
 
 set_sys_param /proc/sys/vm/dirty_background_bytes DIRTY_BACKGROUND_BYTES 65536
 set_sys_param /proc/sys/vm/dirty_ratio DIRTY_RATIO 80

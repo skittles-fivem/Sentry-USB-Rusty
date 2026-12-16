@@ -39,6 +39,12 @@ build_tree() {
   ln -s "$sdio/net/wlan0" "$S/class/net/wlan0"
   ln -s "$S/devices/platform/eth/net/eth0" "$S/class/net/eth0"
   ln -s "$S/devices/platform/soc/fe980000.usb/udc/fe980000.usb" "$S/class/udc/fe980000.usb"
+  # The USB bus view, the device's own port link, its serial and speed.
+  mkdir -p "$S/bus/usb/devices"
+  ln -s "$usbdev" "$S/bus/usb/devices/2-1"
+  ln -s "../2-0:1.0/usb2-port1" "$usbdev/port"
+  echo 5000 > "$usbdev/speed"; echo 00e04c000001 > "$usbdev/serial"
+  echo ac:a7:f1:e7:d8:8c > "$intf/net/wlan1/address"
 }
 USBDEV=$S/devices/platform/scb/xhci/usb2/2-1
 PORT=devices/platform/scb/xhci/usb2/2-0:1.0/usb2-port1
@@ -118,6 +124,8 @@ nmcli() {
         *) return 10 ;;
       esac ;;
     "-t -f DEVICE,TYPE,STATE device") printf '%b' "$nm_states" ;;
+    "-t -f UUID,DEVICE connection show --active") printf '%b' "$nm_active" ;;
+    "-g 802-11-wireless.mac-address connection show uuid "*) [[ $6 != 11111111-1111-1111-1111-111111111111 ]] || printf '%s\n' "${nmcli_mac:-}" ;;
     "-t -f SSID device wifi list --rescan "*" ifname "*)
       local v="scan_${10}"
       [[ ${!v:-} != fail ]] || return 10
@@ -152,6 +160,8 @@ modprobe() {
 dmesg() {
   echo '[ 1.0] rtw89_8922au_git 2-1:1.0: 2.4 GHz performance may be better in a USB 2 port'
   echo '[ 1.1] usb 2-1: USB disconnect, device number 3'
+  echo '[ 1.15] usb 2-1: new SuperSpeed USB device number 5 using xhci_hcd'
+  if [[ -n ${boot_dmesg:-} ]]; then printf '%b' "$boot_dmesg"; fi
   echo '[ 1.2] dwc2 fe980000.usb: bound driver configfs-gadget.g1'
   echo '[ 1.3] usb 2-10: new SuperSpeed USB device number 4 using xhci_hcd'
 }
@@ -173,7 +183,7 @@ reset_world() {
   mkdir -p "$work/run"; : > "$work/locks"; : > "$work/update.lock"
   up_wlan1=yes gw_wlan1=yes up_wlan0=no gw_wlan0=no
   eth_route=no eth_ok=no arping_ok=no arping_kind=iputils away=no travel=no no_iw=no hang=no
-  heal=never chip_reset_result=0 nm_bound='' nm_ssid=secret-home WIFI_LINK_WRITE_LIMIT=20
+  boot_dmesg="" nm_active="" heal=never chip_reset_result=0 nm_bound='' nm_ssid=secret-home WIFI_LINK_WRITE_LIMIT=20
   scan_wlan1='Neighbour\nsecret-home\n' scan_wlan0='Neighbour\nsecret-home\n'
   nm_states='wlan0:wifi:disconnected\nwlan1:wifi:disconnected\neth0:ethernet:unavailable\n'
   profiles='11111111-1111-1111-1111-111111111111:802-11-wireless:yes\n22222222-2222-2222-2222-222222222222:802-11-wireless:yes\n'
@@ -538,23 +548,23 @@ grep -q 'another recovery is in progress' "$work/log" || fail 'lock contention n
 tick 4; [[ $(recoveries) == 0 ]] || fail 'retried before a new streak'
 tick 1; [[ $(recoveries) == 1 ]] || fail 'no attempt after the lock was free'
 
-# 16. The adapter dropped off the USB bus: its port is reset; the driver is
-#     not reloaded while it stays gone.
-reset_world; tick 2; drop; rm "$S/class/net/wlan1"; rm -rf "$USBDEV"; heal=portreset
-tee() {
-  local value; value=$(cat)
-  call "tee ${1#"$S"/} $value"
-  [[ $1 == "$S/$PORT/disable" ]] || call "BAD: wrote to $1"
-  if [[ $value == 0 && $heal == portreset ]]; then build_tree; heal_now; fi
-}
-tick 5
-grep -q 'the USB adapter 2-1 (37ad:0104) is no longer on the USB bus' "$work/log" || fail 'gone-from-bus log'
-[[ $(calls | grep '^tee' | tr '\n' '|') == "tee $PORT/disable 1|tee $PORT/disable 0|" ]] || fail 'port not reset'
-grep -q 'wlan1 works again after the USB port reset' "$work/log" || fail 'not healed by the port reset'
-! grep -q 'not a USB adapter' "$work/log" || fail 'misleading USB log'
-reset_world; tick 2; drop; rm "$S/class/net/wlan1"; rm -rf "$USBDEV"; heal=never; tick 5
-grep -q 'step 3 skipped: the USB adapter is still not on the USB bus' "$work/log" || fail 'reload while gone'
-! calls | grep -q 'rmmod\|modprobe' || fail 'driver touched while the adapter is gone'
+# 16. The adapter dropped off the USB bus: logged once with where it was
+#     last, nothing is reset (no empty port cycled, no driver reload) over
+#     many checks, the missing state is kept for the preferred-adapter
+#     switch, and its return is noticed.
+reset_world; tick 2; drop; rm "$S/class/net/wlan1"; rm -rf "$USBDEV"; heal=never
+tick 40
+[[ $(grep -c 'USB Wi-Fi adapter 37ad:0104 is not on USB (last seen 2-1 (USB 3))' "$work/log") == 1 ]] || fail 'missing adapter not logged once'
+! calls | grep -q '^tee\|rmmod\|modprobe' || fail 'reset something while the adapter is gone'
+[[ $(recoveries) == 0 ]] || fail 'recovery ladder ran on a missing adapter'
+[[ $(cat "$work/run/sentryusb_wifi_link.missing") == '37ad:0104 2-1 5000' ]] || fail 'missing state'
+build_tree; tick 1
+grep -q 'USB Wi-Fi adapter 37ad:0104 is back on USB at 2-1 (USB 3)' "$work/log" || fail 'return not logged'
+[[ ! -e $work/run/sentryusb_wifi_link.missing ]] || fail 'missing state kept after the return'
+#     Gone, with its driver no longer loaded: one driver load is allowed.
+reset_world; tick 2; drop; rm "$S/class/net/wlan1"; rm -rf "$USBDEV" "$S/module/rtw89_8922au_git"; heal=never; tick 5
+[[ $(calls | grep -c '^modprobe rtw89_8922au_git') == 1 ]] || fail 'driver not loaded once for a missing adapter'
+! calls | grep -q '^tee' || fail 'port touched for a missing adapter'
 define_tee
 #     Port paths, and no port reset on the gadget controller.
 [[ $(wifi_link_usb_port /s/usb2/2-1) == /s/usb2/2-0:1.0/usb2-port1 ]] || fail 'root hub port path'
@@ -568,4 +578,178 @@ reset_world; mkdir -p "$USBDEV/2-1:1.1" "$S/bus/usb/drivers/btusb"; echo ff > "$
 ln -s "$S/bus/usb/drivers/btusb" "$USBDEV/2-1:1.1/driver"
 [[ $(wifi_link_usb_reset_allowed "$USBDEV" rtw89_8922au) == *Bluetooth* ]] || fail 'btusb-bound vendor interface allowed'
 
-echo 'Wi-Fi link watchdog: healthy, short failure, ladder order, backoff, blocks, USB/gadget/Bluetooth safety, interface choice, ICMP, kernel-hint, out-of-range, no-iw, hang, lock and gone-from-bus checks passed'
+# 18. A stale remembered path: the adapter fell back from USB 3 (2-1) to
+#     USB 2 behind the hub (1-1.2) while the 2-1 node lingers after its
+#     disconnect (a stuck teardown). The move is logged once, and the reset
+#     and the port act on 1-1.2 and 1-1-port2, never on 2-1 or usb2-port1.
+move_adapter() {   # $1 yes: leave the old node behind (stuck teardown)
+  local new=$S/devices/platform/scb/xhci/usb1/1-1/1-1.2 hubport=$S/devices/platform/scb/xhci/usb1/1-1/1-1:1.0/1-1-port2
+  local intf=$new/1-1.2:1.0
+  mkdir -p "$intf/net" "$hubport"; echo 0 > "$hubport/disable"
+  echo 37ad > "$new/idVendor"; echo 0104 > "$new/idProduct"; echo 1 > "$new/authorized"; echo 00 > "$new/bDeviceClass"
+  echo 480 > "$new/speed"; echo 00e04c000001 > "$new/serial"; echo ff > "$intf/bInterfaceClass"
+  ln -s ../1-1:1.0/1-1-port2 "$new/port"
+  ln -s "$S/bus/usb/drivers/rtw89_8922au" "$intf/driver"
+  ln -s "$new" "$S/bus/usb/devices/1-1.2"
+  rm -f "$S/class/net/wlan1"
+  if [[ $1 == yes ]]; then
+    wifi_link_observe_kernel '[ 2000.0] usb 2-1: USB disconnect, device number 3' "$mock_clock" || true
+  else
+    rm -rf "$USBDEV"; rm -f "$S/bus/usb/devices/2-1"
+  fi
+  wifi_link_observe_kernel '[ 2001.0] usb 1-1.2: new high-speed USB device number 5 using xhci_hcd' "$mock_clock" || true
+  mv "$USBDEV/2-1:1.0/net/wlan1" "$intf/net/wlan1" 2>/dev/null || mkdir -p "$intf/net/wlan1/wireless"
+  ln -sfn ../.. "$intf/net/wlan1/device"; echo ac:a7:f1:e7:d8:8c > "$intf/net/wlan1/address"
+  ln -s "$intf/net/wlan1" "$S/class/net/wlan1"
+}
+NEWDEV=$S/devices/platform/scb/xhci/usb1/1-1/1-1.2
+NEWPORT=devices/platform/scb/xhci/usb1/1-1/1-1:1.0/1-1-port2
+moved_tee() {
+  tee() {
+    local value; value=$(cat)
+    call "tee ${1#"$S"/} $value"
+    [[ $1 == "$NEWDEV/authorized" || $1 == "$S/$NEWPORT/disable" ]] || call "BAD: wrote to ${1#"$S"/}"
+    [[ $value != 0 || $heal != portreset || $1 != */disable ]] || heal_now
+  }
+}
+reset_world; tick 2; move_adapter yes; tick 3
+[[ $(grep -c 'USB Wi-Fi adapter moved from 2-1 (USB 3) to 1-1.2 (USB 2)' "$work/log") == 1 ]] || fail 'move not logged once'
+grep -q '^usb_path=.*/1-1/1-1.2$' "$work/run/sentryusb_wifi_link.state" && grep -q '^usb_speed=480$' "$work/run/sentryusb_wifi_link.state" || fail 'move not remembered'
+drop; heal=portreset; moved_tee; tick 5
+[[ $(recoveries) == 1 ]] || fail 'no recovery after the move'
+got=$(calls | grep '^tee' | tr '\n' '|')
+[[ $got == "tee ${NEWDEV#"$S"/}/authorized 0|tee ${NEWDEV#"$S"/}/authorized 1|tee $NEWPORT/disable 1|tee $NEWPORT/disable 0|" ]] || fail "moved ladder: $got"
+grep -q 'step 2: resetting USB device 1-1.2 (37ad:0104)' "$work/log" || fail 'reset not on the new device'
+! grep -q 'resetting USB device 2-1\|usb2-port1' "$work/log" || fail 'acted on the stale 2-1'
+#     The lingering 2-1 node is reported once as stuck after a minute.
+grep -q 'USB device 2-1 is still present [0-9]* s after its USB disconnect; its driver may be stuck' "$work/log" || fail 'stuck node not reported'
+[[ $(grep -c 'USB device 2-1 is still present' "$work/log") == 1 ]] || fail 'stuck node reported more than once'
+[[ -s $work/run/sentryusb_wifi_link.stuck ]] || fail 'no stuck hint'
+define_tee
+
+# 19. The interface of a node the kernel has disconnected (its port says
+#     "not attached") is not reset; the adapter is looked for elsewhere.
+reset_world; tick 2; drop
+echo 'not attached' > "$S/devices/platform/scb/xhci/usb2/2-0:1.0/usb2-port1/state"
+tick 5
+! calls | grep -q '^tee' || fail 'reset a disconnected node'
+grep -q 'wlan1 still sits on 2-1, which the kernel has disconnected' "$work/log" || fail 'stale live node not logged'
+
+# 20. No action on a device that only looks like the adapter: the same
+#     vendor:product with another serial at the remembered place.
+reset_world; tick 2; drop; rm "$S/class/net/wlan1"; rm -rf "$USBDEV/2-1:1.0/net"
+echo 00e04c999999 > "$USBDEV/serial"; tick 5
+! calls | grep -q '^tee' || fail 'reset a device with another serial'
+grep -q 'is not on USB' "$work/log" || fail 'other serial not treated as missing'
+#     Two candidates and no live interface: neither is reset.
+reset_world; tick 2; move_adapter no; mkdir -p "$USBDEV/2-1:1.0"
+rm -f "$S/bus/usb/devices/2-1"; ln -s "$USBDEV" "$S/bus/usb/devices/2-1"
+echo 37ad > "$USBDEV/idVendor"; echo 0104 > "$USBDEV/idProduct"; echo 00e04c000001 > "$USBDEV/serial"
+ln -sfn "$S/bus/usb/drivers/rtw89_8922au" "$USBDEV/2-1:1.0/driver"
+rm -f "$S/class/net/wlan1"; drop; tick 5
+! calls | grep -q '^tee' || fail 'reset one of two look-alikes'
+grep -q 'more than one USB device looks like the Wi-Fi adapter' "$work/log" || fail 'ambiguity not logged'
+#     A port whose device is not the adapter is never disabled.
+reset_world; tick 2; echo 0bda > "$USBDEV/idVendor"
+wifi_link_port_reset wlan1 "$USBDEV" && fail 'port reset for another device'
+grep -q 'not resetting USB port usb2-port1: the adapter is not on it now' "$work/log" || fail 'foreign port log'
+! calls | grep -q '^tee' || fail 'foreign port touched'
+#     The same vendor:product but another serial, passed straight in.
+reset_world; tick 2; [[ $WIFI_LINK_A_SERIAL == 00e04c000001 ]] || fail 'serial not remembered'
+echo 00e04c999999 > "$USBDEV/serial"
+wifi_link_port_reset wlan1 "$USBDEV" && fail 'port reset for a device with another serial'
+! calls | grep -q '^tee' || fail 'port of a device with another serial touched'
+#     The device became a leftover between the USB reset and the port reset
+#     (its disconnect logged, no new device since): the port is not disabled.
+reset_world; tick 2
+wifi_link_observe_kernel '[ 2000.0] usb 2-1: USB disconnect, device number 3' "$mock_clock" || true
+wifi_link_port_reset wlan1 "$USBDEV" && fail 'port reset for a leftover node'
+grep -q 'not resetting USB port usb2-port1: the adapter is not on it now' "$work/log" || fail 'leftover port log'
+! calls | grep -q '^tee' || fail 'port of a leftover node touched'
+#     And the reset goes ahead for the confirmed device itself.
+reset_world; tick 2; heal=portreset
+wifi_link_port_reset wlan1 "$USBDEV" || fail 'port reset refused for the confirmed adapter'
+[[ $(calls | grep '^tee' | tr '\n' '|') == "tee $PORT/disable 1|tee $PORT/disable 0|" ]] || fail "confirmed port reset: $(calls)"
+heal=never
+
+# 21. A port is always re-enabled: when the bring-back fails, when the
+#     re-enable write hangs (recorded, retried at the next check), and after
+#     the loop was killed with the port disabled (record found at start).
+reset_world; tick 2; drop; heal=never; tick 5
+calls | grep -q "^tee $PORT/disable 0" || fail 'port not re-enabled after a failed bring-back'
+[[ ! -e $work/run/sentryusb_wifi_link.port-disabled ]] || fail 'port record left after re-enable'
+reset_world
+echo "$S/$PORT" > "$work/run/sentryusb_wifi_link.port-disabled"; echo 1 > "$S/$PORT/disable"
+tee() { local value; value=$(cat); call "tee ${1#"$S"/} $value"; printf '%s\n' "$value" > "$1"; }
+wifi_link_init
+[[ $(calls | tr '\n' '|') == "tee $PORT/disable 0|" ]] || fail "port not re-enabled at start: $(calls)"
+[[ $(cat "$S/$PORT/disable") == 0 && ! -e $work/run/sentryusb_wifi_link.port-disabled ]] || fail 'restore at start'
+#     The re-enable hangs: the record stays and the next check writes it again.
+reset_world; tick 2
+echo "$S/$PORT" > "$work/run/sentryusb_wifi_link.port-disabled"; echo 1 > "$S/$PORT/disable"
+define_tee; hang=yes WIFI_LINK_RESTORE_LIMIT=1
+wifi_link_port_restore && fail 'a hung re-enable reported success'
+[[ -e $work/run/sentryusb_wifi_link.port-disabled ]] || fail 'record dropped after a hung re-enable'
+hang=no; rm -f "$work/run/sentryusb_wifi_link.wedged"
+tee() { local value; value=$(cat); call "tee ${1#"$S"/} $value"; printf '%s\n' "$value" > "$1"; }
+: > "$work/calls"; tick 1
+calls | grep -q "^tee $PORT/disable 0" || fail 'next check did not re-enable the port'
+[[ ! -e $work/run/sentryusb_wifi_link.port-disabled ]] || fail 'record kept after the retry'
+#     The loop is stopped while the port is disabled: its exit trap re-enables it.
+reset_world; tick 2
+echo "$S/$PORT" > "$work/run/sentryusb_wifi_link.port-disabled"; echo 1 > "$S/$PORT/disable"
+( trap 'wifi_link_port_restore || true' EXIT; exit 0 )
+[[ $(cat "$S/$PORT/disable") == 0 ]] || fail 'exit trap did not re-enable the port'
+grep -q "trap 'wifi_link_port_restore || true; wifi_pref_exit || true' EXIT" "$root/run/archiveloop" || fail 'wifilinkchecker has no exit trap'
+define_tee
+
+# 22. With a preferred adapter (WIFI_PREF_TARGET) and a working backup, only
+#     networks the preferred adapter may use count, and step 1 never takes
+#     the backup's connection away.
+#     a. The only saved network is tied to the built-in Wi-Fi (netplan's
+#        "netplan-wlan0-*"): nothing is reset, and that is said once.
+reset_world; tick 2; up_wlan0=yes gw_wlan0=yes nm_bound=wlan0; WIFI_PREF_TARGET=wlan1; drop; tick 20
+[[ $(recoveries) == 0 ]] || fail 'recovered an adapter that has no network of its own'
+! calls | grep -q '^tee\|^rmmod\|^nmcli' || fail "acted without a network of its own: $(calls | grep -v '^ping')"
+[[ $(grep -c 'wlan1, but it has no saved network of its own that is free' "$work/log") == 1 ]] || fail 'no-profile note not logged once'
+#     b. One unbound network, in use on the built-in Wi-Fi: not taken from it.
+reset_world; tick 2; up_wlan0=yes gw_wlan0=yes; WIFI_PREF_TARGET=wlan1
+nm_active='11111111-1111-1111-1111-111111111111:wlan0\n'; drop; tick 20
+[[ $(recoveries) == 0 ]] || fail 'recovery would take the shared network from the working backup'
+! calls | grep -q 'connection up\|device connect' || fail 'moved the shared network off the backup'
+#     c. A network of its own (free): recovered, step 1 connects exactly that
+#        one on the preferred adapter, never a "device connect" that could
+#        pick the backup's.
+#        The connection remembered from earlier (WIFI_LINK_UUID) is the one
+#        the backup uses now: never that one.
+reset_world; tick 2; up_wlan0=yes gw_wlan0=yes; WIFI_PREF_TARGET=wlan1
+WIFI_LINK_UUID=33333333-3333-3333-3333-333333333333
+nm_active='33333333-3333-3333-3333-333333333333:wlan0\n'; drop; heal=reconnect; tick 5
+[[ $(recoveries) == 1 ]] || fail 'preferred adapter with its own network not recovered'
+[[ $(calls | grep '^nmcli' | tr '\n' '|') == 'nmcli --wait 30 connection up uuid 11111111-1111-1111-1111-111111111111 ifname wlan1|' ]] || fail "step 1 with a preference: $(calls | grep '^nmcli')"
+#     d. A network tied to another MAC address is not the preferred adapter's.
+reset_world; tick 2; up_wlan0=yes gw_wlan0=yes; WIFI_PREF_TARGET=wlan1
+nmcli_mac='aa:bb:cc:00:00:01'; drop; tick 20
+[[ $(recoveries) == 0 ]] || fail 'recovered with only a network tied to another MAC'
+nmcli_mac='AC\:A7\:F1\:E7\:D8\:8C'; drop; tick 5
+[[ $(recoveries) == 1 ]] || fail 'a network tied to its own MAC (escaped, upper case) did not count'
+nmcli_mac=''; WIFI_PREF_TARGET=''
+
+# 23. A USB disconnect that happened before archiveloop started (the boot's
+#     USB 3 drop-out) is known from the kernel log: the leftover node is not
+#     taken for the adapter, even on a kernel without the port state file.
+reset_world; tick 2
+boot_dmesg='[    9.5] usb 2-1: USB disconnect, device number 3\n'
+wifi_link_init
+grep -q '^2-1 9$' "$work/run/sentryusb_wifi_link.gone" || fail "boot disconnect not seeded: $(cat "$work/run/sentryusb_wifi_link.gone" 2>/dev/null)"
+wifi_link_usb_stale "$USBDEV" || fail 'leftover from before the start not recognised'
+#     A later "new device" under the name clears it; entries the kernel log no
+#     longer mentions are kept.
+echo '3-1 5' >> "$work/run/sentryusb_wifi_link.gone"
+boot_dmesg='[    9.5] usb 2-1: USB disconnect, device number 3\n[   10.0] usb 2-1: new high-speed USB device number 6\n'
+wifi_link_init
+! grep -q '^2-1 ' "$work/run/sentryusb_wifi_link.gone" || fail 'reconnected device still recorded as gone'
+grep -q '^3-1 5$' "$work/run/sentryusb_wifi_link.gone" || fail 'older entry dropped'
+boot_dmesg=''
+
+echo 'Wi-Fi link watchdog: healthy, short failure, ladder order, backoff, blocks, USB/gadget/Bluetooth safety, interface choice, ICMP, kernel-hint, out-of-range, no-iw, hang, lock, gone-from-bus, moved, stale, look-alike, port-restore, preferred-adapter networks and boot-time disconnect checks passed'

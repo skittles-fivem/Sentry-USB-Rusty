@@ -334,6 +334,9 @@ Type=simple
 ExecStartPre=/usr/local/bin/sentryusb-pick-binary
 ExecStart=/opt/sentryusb/sentryusb-current --port 80
 ExecStopPost=-/opt/sentryusb/sentryusb-current status-led-restore
+# Bounded stop: the graceful drain waits on open clients, and a reboot
+# must never wait on it for long (also a runtime drop-in on older units).
+TimeoutStopSec=20
 Restart=always
 RestartSec=5
 Environment=RUST_LOG=info

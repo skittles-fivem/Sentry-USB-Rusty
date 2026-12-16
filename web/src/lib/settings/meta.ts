@@ -141,6 +141,10 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   // ── Network & Remote Access ──
   // The Pi takes the new name when it is saved (apply_saved_hostname).
   SENTRYUSB_HOSTNAME: live("network", "Hostname"),
+  // Read fresh by archiveloop; saving also writes NetworkManager's route-metric default.
+  PREFERRED_WIFI_ADAPTER: live("network", "Preferred Wi-Fi adapter", {
+    values: { auto: "Automatic", usb: "USB adapter", builtin: "Internal Wi-Fi" },
+  }),
   // Read-only: the access point is on while AP_SSID is set.
   _AP_ENABLED: setup("network", "Wi-Fi access point", {
     derive: (data) => (data.AP_SSID ? "true" : "false"),

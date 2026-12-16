@@ -353,6 +353,9 @@ pub async fn configure_archive(env: &SetupEnv, emitter: &SetupEmitter) -> Result
     install_archive_scripts(archive_system, emitter)?;
 
     crate::system::install_archive_service()?;
+    if let Err(e) = crate::system::install_bounded_shutdown() {
+        emitter.progress(&format!("WARNING: could not install the bounded shutdown settings: {e}"));
+    }
     let _ = sentryusb_shell::run("systemctl", &["daemon-reload"]).await;
     let _ = sentryusb_shell::run("systemctl", &["enable", "sentryusb-archive.service"]).await;
 

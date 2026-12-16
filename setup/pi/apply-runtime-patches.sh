@@ -412,36 +412,268 @@ apply_backingfiles_bfq() {
     return 0
 }
 
-# ── systemd hardware watchdog (all boards) ──────────────────────────────
+# ── systemd hardware watchdog and bounded reboot (all boards) ───────────
 #
 # journald on these installs is volatile, so a full kernel hang leaves the
 # car with a dead drive indefinitely AND destroys the evidence. With the
 # hardware watchdog armed, a hung kernel becomes a ~15s reboot and the
 # gadget re-presents ~90s later. 15s is within the BCM283x/BCM2712
-# watchdog hardware maximum (~15.9s). Userspace-only wedges don't trip
-# this (systemd itself pets the watchdog) — it is strictly kernel-hang
-# protection.
+# watchdog hardware maximum (~15.9s).
+#
+# The drop-in used to be 10-sentryusb-watchdog.conf. systemd applies
+# system.conf drop-ins in file-name order across /etc and /usr/lib, so
+# Raspberry Pi's /usr/lib/systemd/system.conf.d/40-rpi-enable-watchdog.conf
+# (RuntimeWatchdogSec=1m) was read after it and won: the 15s never took
+# effect. 99- sorts last; the old file is removed.
+#
+# A reboot could also hang for good ("I clicked reboot and it never came
+# back"): systemd waits 30 min for reboot.target, and once the services are
+# down systemd-shutdown (killing what is left, final unmounts) runs with the
+# watchdog set to RebootWatchdogSec, 10 min by default. Now:
+#   RebootWatchdogSec=2min       systemd-shutdown's phase ends in a reset
+#                                after 2 min at most
+#   DefaultTimeoutStopSec=30s    no unit stop waits the default 90 s; this is
+#                                system-wide (Samba, NetworkManager and the
+#                                rest get 30 s instead of 90 s too)
+#   reboot/poweroff.target JobTimeoutSec=3min with the -force action
+# The kernel's device shutdown after that (where a USB Wi-Fi driver stuck in
+# its disconnect path blocks for ever) is not covered by the watchdog: the
+# Pi's watchdog driver stops it in the reboot notifier. apply_bounded_stops
+# installs the final guard hook for that.
+# Same text as WATCHDOG_DROPIN, REBOOT_TARGET_DROPIN and POWEROFF_TARGET_DROPIN
+# in crates/setup/src/system.rs. RebootWatchdogSec is also set on the running
+# systemd (busctl), so the reboot that follows this update is covered; the
+# rest arms at the next boot. Deliberately no `systemctl daemon-reexec`:
+# this script runs mid-OTA, and re-executing PID 1 then adds risk.
 apply_hardware_watchdog() {
-    local dropin_dir=/etc/systemd/system.conf.d
-    local dropin=$dropin_dir/10-sentryusb-watchdog.conf
-    local want='[Manager]
-RuntimeWatchdogSec=15'
-
-    if [ -f "$dropin" ] && [ "$(cat "$dropin" 2>/dev/null)" = "$want" ]; then
-        log "watchdog: drop-in already current"
+    local conf_dir=${SENTRYUSB_SYSTEM_CONF_DIR:-/etc/systemd/system.conf.d}
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local old=$conf_dir/10-sentryusb-watchdog.conf
+    local watchdog reboot_dropin poweroff_dropin
+    watchdog=$(cat <<'WATCHDOG_EOF'
+# Managed by Sentry USB. Named 99- so it is read after Raspberry Pi's
+# 40-rpi-enable-watchdog.conf: system.conf drop-ins apply in file-name order.
+[Manager]
+RuntimeWatchdogSec=15
+RebootWatchdogSec=2min
+DefaultTimeoutStopSec=30s
+WATCHDOG_EOF
+)
+    reboot_dropin=$(cat <<'REBOOT_EOF'
+# Managed by Sentry USB: a reboot held up by a hung stop is forced through.
+[Unit]
+JobTimeoutSec=3min
+JobTimeoutAction=reboot-force
+REBOOT_EOF
+)
+    poweroff_dropin=$(cat <<'POWEROFF_EOF'
+# Managed by Sentry USB: a power-off held up by a hung stop is forced through.
+[Unit]
+JobTimeoutSec=3min
+JobTimeoutAction=poweroff-force
+POWEROFF_EOF
+)
+    local -a paths=("$conf_dir/99-sentryusb-watchdog.conf" "$systemd_dir/reboot.target.d/99-sentryusb.conf" "$systemd_dir/poweroff.target.d/99-sentryusb.conf")
+    local -a texts=("$watchdog" "$reboot_dropin" "$poweroff_dropin")
+    local i todo=no
+    for i in 0 1 2; do
+        [ "$(cat "${paths[$i]}" 2>/dev/null)" = "${texts[$i]}" ] || todo=yes
+    done
+    [ -e "$old" ] && todo=yes
+    if [ "$todo" = no ]; then
+        log "watchdog: drop-ins already current"
         return 0
     fi
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
-    mkdir -p "$dropin_dir" 2>/dev/null || true
-    if printf '%s\n' "$want" > "$dropin" 2>/dev/null; then
-        # Deliberately no `systemctl daemon-reexec` here: this script runs
-        # mid-OTA, and re-executing PID 1 (and arming a 15s hardware
-        # watchdog) at that moment adds risk for zero benefit — these boxes
-        # reboot at least daily (car power), so the watchdog arms at the
-        # next boot.
-        log "watchdog: RuntimeWatchdogSec=15 installed (arms at next boot)"
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    local failed=""
+    for i in 0 1 2; do
+        if mkdir -p "$(dirname "${paths[$i]}")" 2>/dev/null \
+            && printf '%s\n' "${texts[$i]}" > "${paths[$i]}.sentryusb-new" 2>/dev/null \
+            && mv -f "${paths[$i]}.sentryusb-new" "${paths[$i]}" 2>/dev/null; then
+            :
+        else
+            rm -f "${paths[$i]}.sentryusb-new" 2>/dev/null || true
+            failed="$failed ${paths[$i]}"
+        fi
+    done
+    # Only once the new name is in place, so the Pi is never left with none.
+    if [ -z "$failed" ]; then
+        rm -f "$old" 2>/dev/null || failed="$failed (could not remove $old)"
+    fi
+    if [ "$ro_before" = yes ]; then
+        sync -f / 2>/dev/null || true
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    # The reboot that ends this update gets the 2-minute bound already.
+    timeout 5 busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+        org.freedesktop.systemd1.Manager RebootWatchdogUSec t 120000000 >/dev/null 2>&1 || true
+    if [ -n "$failed" ]; then
+        err "watchdog: could not write$failed (read-only fs?)"
+        return 1
+    fi
+    log "watchdog: RuntimeWatchdogSec=15 (arms at next boot), RebootWatchdogSec=2min, stops bounded, reboot/poweroff forced after 3 min"
+    return 0
+}
+
+# ── Bounded service stops and the shutdown trace ────────────────────────
+#
+# Each Sentry USB unit's stop is bounded, so a reboot never waits on one:
+#   sentryusb.service              20 s (its graceful drain waits on clients)
+#   sentryusb-ble(-adv).service    10 s
+#   mnt-archive / mnt-musicarchive unmounted forcibly and lazily within 20 s:
+#                                  a CIFS/NFS share whose server is gone
+#                                  (Wi-Fi already down) blocked the unmount
+# Drop-ins for units that do not exist are ignored by systemd, so they are
+# written on every Pi. The trace unit (sentryusb-shutdown-trace.service,
+# crates/api/src/power.rs) is started by reboot/poweroff/halt.target and
+# writes how far a shutdown gets to /mutable/shutdown.log; installed only
+# when the binary has the subcommand.
+# The final guard (/usr/lib/systemd/system-shutdown/sentryusb-final-guard)
+# runs as systemd-shutdown's last step, right before the reboot() call, and
+# leaves a detached timer that restarts through sysrq when the kernel's
+# device shutdown hangs (the hardware watchdog is already stopped then).
+# Same text as crates/setup/src/system.rs.
+apply_bounded_stops() {
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local binary=${SENTRYUSB_BINARY:-/opt/sentryusb/sentryusb}
+    local hook_dir=${SENTRYUSB_SHUTDOWN_HOOK_DIR:-/usr/lib/systemd/system-shutdown}
+    local mount_dropin server_dropin ble_dropin trace_unit final_guard
+    mount_dropin=$(cat <<'MOUNT_EOF'
+# Managed by Sentry USB: an unreachable share must not hold up a shutdown.
+[Mount]
+TimeoutSec=20s
+ForceUnmount=yes
+LazyUnmount=yes
+MOUNT_EOF
+)
+    server_dropin=$(cat <<'SERVER_EOF'
+# Managed by Sentry USB: bounded stop, so a restart never waits on it.
+[Service]
+TimeoutStopSec=20
+SERVER_EOF
+)
+    ble_dropin=$(cat <<'BLE_EOF'
+# Managed by Sentry USB: bounded stop, so a restart never waits on it.
+[Service]
+TimeoutStopSec=10
+BLE_EOF
+)
+    trace_unit=$(cat <<'TRACE_EOF'
+[Unit]
+Description=Sentry USB: record how far a shutdown gets (/mutable/shutdown.log)
+DefaultDependencies=no
+ConditionPathIsMountPoint=/mutable
+
+[Service]
+Type=simple
+ExecStart=/opt/sentryusb/sentryusb shutdown-trace watch
+TimeoutStopSec=3
+
+[Install]
+WantedBy=reboot.target poweroff.target halt.target
+TRACE_EOF
+)
+    final_guard=$(cat <<'GUARD_EOF'
+#!/bin/sh
+# Managed by Sentry USB. systemd-shutdown runs this after the final unmount,
+# just before it asks the kernel to reboot or power off. The kernel then
+# shuts every device down, and a driver stuck there (a USB Wi-Fi driver in
+# its disconnect path) hangs the Pi for good: the hardware watchdog is
+# already stopped at that point. So this starts a detached timer and exits
+# at once: if the Pi is still up 90 s later, sysrq restarts (or powers off)
+# the kernel directly, skipping the device shutdown. Everything is unmounted
+# or read-only by now, so nothing is lost.
+case "$1" in
+    reboot) key=b ;;
+    poweroff) key=o ;;
+    *) exit 0 ;;
+esac
+trigger=${SENTRYUSB_SYSRQ_TRIGGER:-/proc/sysrq-trigger}
+delay=${SENTRYUSB_FINAL_GUARD_SECONDS:-90}
+[ -w "$trigger" ] || exit 0
+timer='sleep "$1"; echo "$2" > "$3"'
+if command -v setsid > /dev/null 2>&1; then
+    setsid sh -c "$timer" sentryusb-final-guard "$delay" "$key" "$trigger" < /dev/null > /dev/null 2>&1 &
+else
+    sh -c "$timer" sentryusb-final-guard "$delay" "$key" "$trigger" < /dev/null > /dev/null 2>&1 &
+fi
+exit 0
+GUARD_EOF
+)
+    local -a paths=(
+        "$systemd_dir/mnt-archive.mount.d/99-sentryusb-stop.conf"
+        "$systemd_dir/mnt-musicarchive.mount.d/99-sentryusb-stop.conf"
+        "$systemd_dir/sentryusb.service.d/99-sentryusb-stop.conf"
+        "$systemd_dir/sentryusb-ble.service.d/99-sentryusb-stop.conf"
+        "$systemd_dir/sentryusb-ble-adv.service.d/99-sentryusb-stop.conf"
+        "$hook_dir/sentryusb-final-guard")
+    local -a texts=("$mount_dropin" "$mount_dropin" "$server_dropin" "$ble_dropin" "$ble_dropin" "$final_guard")
+    local trace=no
+    if [ -x "$binary" ] && "$binary" --help 2>/dev/null | grep -q 'shutdown-trace'; then
+        trace=yes
+        paths+=("$systemd_dir/sentryusb-shutdown-trace.service")
+        texts+=("$trace_unit")
+    fi
+    local i t todo=no
+    for i in "${!paths[@]}"; do
+        [ "$(cat "${paths[$i]}" 2>/dev/null)" = "${texts[$i]}" ] || todo=yes
+    done
+    if [ "$trace" = yes ]; then
+        for t in reboot poweroff halt; do
+            [ -L "$systemd_dir/$t.target.wants/sentryusb-shutdown-trace.service" ] || todo=yes
+        done
+    fi
+    [ -x "$hook_dir/sentryusb-final-guard" ] || todo=yes
+    if [ "$todo" = no ]; then
+        log "bounded-stops: already current"
+        return 0
+    fi
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    local failed=""
+    for i in "${!paths[@]}"; do
+        if mkdir -p "$(dirname "${paths[$i]}")" 2>/dev/null \
+            && printf '%s\n' "${texts[$i]}" > "${paths[$i]}.sentryusb-new" 2>/dev/null \
+            && chmod "$([ "${paths[$i]}" = "$hook_dir/sentryusb-final-guard" ] && echo 755 || echo 644)" "${paths[$i]}.sentryusb-new" 2>/dev/null \
+            && mv -f "${paths[$i]}.sentryusb-new" "${paths[$i]}" 2>/dev/null; then
+            :
+        else
+            rm -f "${paths[$i]}.sentryusb-new" 2>/dev/null || true
+            failed="$failed ${paths[$i]}"
+        fi
+    done
+    if [ "$trace" = yes ]; then
+        for t in reboot poweroff halt; do
+            mkdir -p "$systemd_dir/$t.target.wants" 2>/dev/null \
+                && ln -sfn "$systemd_dir/sentryusb-shutdown-trace.service" "$systemd_dir/$t.target.wants/sentryusb-shutdown-trace.service" 2>/dev/null \
+                || failed="$failed $t.target.wants"
+        done
+    fi
+    if [ "$ro_before" = yes ]; then
+        sync -f / 2>/dev/null || true
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    if [ -n "$failed" ]; then
+        err "bounded-stops: could not write$failed (read-only fs?)"
+        return 1
+    fi
+    if [ "$trace" = yes ]; then
+        log "bounded-stops: service and share stops bounded, final guard installed; shutdowns traced to /mutable/shutdown.log"
     else
-        err "watchdog: failed to write $dropin (read-only fs? check remountfs_rw)"
+        log "bounded-stops: service and share stops bounded, final guard installed (binary has no shutdown trace yet)"
     fi
     return 0
 }
@@ -2248,7 +2480,8 @@ Before=shutdown.target
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
-ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh
+ExecStopPost=-/usr/bin/timeout -k 2 15 /bin/bash /root/bin/disable_gadget.sh
+ExecStopPost=-/usr/bin/timeout -k 1 2 /opt/sentryusb/sentryusb shutdown-trace note archive service stopped; drive release step finished or timed out
 Restart=always
 TimeoutStopSec=25
 
@@ -2557,6 +2790,7 @@ run_patch apply_archive_service_shutdown
 run_patch apply_boot_services_off
 run_patch apply_boot_priority_dropins
 run_patch apply_server_unit_trim
+run_patch apply_bounded_stops
 
 # Future patches that must survive an OTA update get appended here. Each
 # one self-checks board / precondition / marker so the whole script stays

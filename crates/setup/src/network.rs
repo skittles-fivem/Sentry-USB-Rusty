@@ -539,6 +539,11 @@ fn first_wifi_device(output: &str) -> Option<&str> {
 /// managed wifi device — a Pi being set up over Ethernet with WiFi
 /// configured-but-disconnected would otherwise fail AP setup entirely.
 async fn find_wifi_device() -> Result<String> {
+    // With a preferred Wi-Fi adapter set, the hotspot lives on the built-in
+    // adapter (crate::wifi_preference::hotspot_parent).
+    if let Some(dev) = crate::wifi_preference::hotspot_parent(crate::wifi_preference::current(), &crate::wifi_preference::adapters()) {
+        return Ok(dev);
+    }
     for _ in 0..5 {
         let output = sentryusb_shell::run(
             "bash",

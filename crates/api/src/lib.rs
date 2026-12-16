@@ -7,6 +7,7 @@ pub mod router;
 pub mod drives_handler;
 pub mod status;
 pub mod system;
+pub mod power;
 pub mod system_packages;
 pub mod files;
 pub mod lock_chime;

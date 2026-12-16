@@ -10,7 +10,7 @@ Settings is split into nine areas. Each area shows a one-line summary of how it'
 |------|--------------|
 | **Footage & Archive** | Which clips are archived and where they go, the drives the car sees, storage space, health and repair, and **Archive now** |
 | **Car** | Bluetooth pairing and car data, keeping the car awake, power for a Pi on the 12V outlet, and the home location |
-| **Network & Remote Access** | Wi-Fi and Ethernet status, the Pi's hostname, the WiFi hotspot, Away Mode, Travel Mode and Sentry Cloud |
+| **Network & Remote Access** | Wi-Fi and Ethernet status, the preferred Wi-Fi adapter (with a USB adapter), the Pi's hostname, the WiFi hotspot, Away Mode, Travel Mode and Sentry Cloud |
 | **Notifications** | Where notifications go and which events you hear about |
 | **Integrations** | Home Assistant, and community wraps and lock chimes |
 | **Display & Units** | The measurement system, temperature, distance and tire pressure units, tire pressure ranges, the time zone, and the holiday theme in December |

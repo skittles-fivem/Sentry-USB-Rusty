@@ -49,6 +49,8 @@ RestartSec=5
 # Lower CPU and (under bfq) I/O priority so archiveloop hands the car its
 # drive first at boot. Same as the boot-priority.conf runtime drop-in.
 Nice=10
+# Bounded stop, so a reboot never waits on it.
+TimeoutStopSec=10
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sentryusb-ble

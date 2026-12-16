@@ -1,7 +1,7 @@
 import { lazy, Suspense, useState } from "react"
 import CloudPairingSection from "@/components/CloudPairingSection"
 import { AwayModeRows } from "@/components/settings/areas/network/AwayModeRows"
-import { EthernetRow, HostnameRow, WifiRow } from "@/components/settings/areas/network/ConnectionRows"
+import { EthernetRow, HostnameRow, WifiPreferenceRow, WifiRow } from "@/components/settings/areas/network/ConnectionRows"
 import { HotspotRows } from "@/components/settings/areas/network/HotspotRows"
 import { TravelModeRows } from "@/components/settings/areas/network/TravelModeRows"
 import { AreaActions, RowButton, SettingsBlock, SettingsGroup } from "@/components/settings/rows/SettingsRows"
@@ -25,6 +25,7 @@ export default function NetworkArea() {
 
       <SettingsGroup title="Connection">
         <WifiRow status={status} />
+        <WifiPreferenceRow status={status} />
         <EthernetRow status={status} />
         <HostnameRow />
       </SettingsGroup>

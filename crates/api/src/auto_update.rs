@@ -369,7 +369,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
         attempt.phase = "awaiting_reboot".into();
         update_attempt::save(&update_attempt::current_path(), &attempt)?;
         state.hub.broadcast("update_status", serde_json::json!({"status":"restarting"}));
-        sentryusb_shell::run("reboot", &[]).await?;
+        crate::power::request_reboot("automatic update installed").await?;
         // Keep admission closed until shutdown; if reboot never happens, report
         // failure instead of leaving an everlasting in-progress state. A slow
         // shutdown must not mark the attempt failed: the receipt helper and

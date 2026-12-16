@@ -143,7 +143,7 @@ setup 'conservative ondemand performance'
 CPU_GOVERNOR=conservative
 boost_cpu_governor_for_boot
 (
-  status_led_archive() { :; }; archive_cycle_end() { :; }; clear_archive_status() { :; }
+  status_led_archive() { :; }; archive_cycle_end() { :; }; clear_archive_status() { :; }; shutdown_note() { :; }; shutdown_why() { echo test; }
   trap_body=${trap_line#trap \'}; trap_body=${trap_body%\' EXIT}
   trap_body=${trap_body//\/root\/bin\/awake_stop/true}
   eval "trap '$trap_body' EXIT"

@@ -5,6 +5,8 @@ import { MemoryRouter } from "react-router-dom"
 import { Window } from "happy-dom"
 import { configDraft, resetConfigDraftForTests } from "../../../../lib/settings/configDraft.ts"
 import { HotspotRows } from "./HotspotRows.tsx"
+import { WifiPreferenceRow } from "./ConnectionRows.tsx"
+import type { PiStatus } from "../../../../lib/api.ts"
 import { TravelModeRows } from "./TravelModeRows.tsx"
 import IntegrationsArea from "../../../../pages/settings/areas/IntegrationsArea.tsx"
 
@@ -176,3 +178,104 @@ test("the Network area draws its groups, and a ?travel=1 link is handled", async
   assert.equal(h.switchFor("Wi-Fi access point").checked, true)
   assert.ok(handled >= 1)
 }))
+
+function wifiStatus(extra: Partial<PiStatus>): PiStatus {
+  const adapter = (device: string, kind: "usb" | "builtin", connected: boolean) => ({
+    device, kind, connected, ssid: "", ip: "", freq: "", strength: "", rx_bps: 0, tx_bps: 0, rate_state: "disconnected",
+  })
+  return {
+    wifi_adapters: [adapter("wlan0", "builtin", true), adapter("wlan1", "usb", false)],
+    ...extra,
+  } as unknown as PiStatus
+}
+
+test("the preferred Wi-Fi adapter shows with two adapters, saves the choice and explains a backup", async () => harness(
+  { PREFERRED_WIFI_ADAPTER: "usb" }, {}, () => ({}),
+  async (h) => {
+    const status = wifiStatus({
+      wifi_preference: {
+        setting: "usb", preferred: "", backup: "wlan0", in_use: "wlan0", backup_active: true, standby: "",
+        reason: "the USB adapter is not on USB (last seen 1-1.2 (USB 2))", since: 0, note: "", usb_adapter: "1-1.2 (USB 2)",
+        usb_missing: true, window_seconds: 300,
+      },
+    })
+    await h.render(createElement(WifiPreferenceRow, { status }))
+    const pressed = h.container.querySelector('[aria-label="Preferred Wi-Fi adapter"] button[aria-pressed="true"]')
+    assert.equal(pressed?.textContent, "USB adapter")
+    assert.ok(h.text().includes("In use now: Internal Wi-Fi (wlan0)"))
+    assert.ok(h.text().includes("Backup in use: the USB adapter is not on USB (last seen 1-1.2 (USB 2))"))
+
+    const auto = [...h.container.querySelectorAll("button")].find((button) => button.textContent === "Automatic")!
+    await act(async () => auto.click())
+    await h.settle()
+    assert.equal(configDraft.getState().draft.PREFERRED_WIFI_ADAPTER, "auto")
+  },
+))
+
+test("the preferred Wi-Fi adapter shows with one adapter (USB off the bus) and can be set to USB", async () => harness(
+  {}, {}, () => ({}),
+  async (h) => {
+    // The owner's case: the USB adapter dropped off USB, only wlan0 is left,
+    // and the setting is still Automatic. It must be possible to pick USB now.
+    const one = wifiStatus({
+      wifi_preference: {
+        setting: "auto", preferred: "", backup: "", in_use: "wlan0", backup_active: false, standby: "", reason: "",
+        since: 0, note: "", usb_adapter: "2-2 (USB 3)", usb_missing: true, window_seconds: 300,
+      },
+    })
+    one.wifi_adapters = one.wifi_adapters!.slice(0, 1)
+    await h.render(createElement(WifiPreferenceRow, { status: one }))
+    assert.ok(h.text().includes("Preferred Wi-Fi adapter"))
+    assert.ok(h.text().includes("Only one Wi-Fi adapter is present now. The USB adapter was last seen on 2-2 (USB 3) and is not on USB now."))
+    const usb = [...h.container.querySelectorAll("button")].find((button) => button.textContent === "USB adapter")!
+    assert.ok(!usb.disabled)
+    await act(async () => usb.click())
+    await h.settle()
+    assert.equal(configDraft.getState().draft.PREFERRED_WIFI_ADAPTER, "usb")
+    // Both adapters back: the one-adapter note goes away.
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({}) }))
+    assert.ok(!h.text().includes("Only one Wi-Fi adapter"))
+  },
+))
+
+test("the preferred Wi-Fi adapter names Ethernet and shows the backup note only while the backup carries the traffic", async () => harness(
+  { PREFERRED_WIFI_ADAPTER: "usb" }, {}, () => ({}),
+  async (h) => {
+    const pref = {
+      setting: "usb" as const, preferred: "wlan1", backup: "wlan0", in_use: "eth0", backup_active: true, standby: "",
+      reason: "wlan1 has had no working link for 5 min", since: 0, note: "", usb_adapter: "1-1.2 (USB 2)",
+      usb_missing: false, window_seconds: 300,
+    }
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({ wifi_preference: pref }) }))
+    assert.ok(h.text().includes("In use now: Ethernet (eth0)"))
+    assert.ok(!h.text().includes("In use now: Internal Wi-Fi"))
+    assert.ok(!h.text().includes("Backup in use"))
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({ wifi_preference: { ...pref, in_use: "wlan1" } }) }))
+    assert.ok(h.text().includes("In use now: USB Wi-Fi (wlan1)"))
+    assert.ok(!h.text().includes("Backup in use"))
+  },
+))
+
+test("with both adapters and Automatic, the row suggests the USB adapter", async () => harness(
+  {}, {}, () => ({}),
+  async (h) => {
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({}) }))
+    assert.ok(h.text().includes("Choose USB adapter to make it the main connection"))
+    const pressed = h.container.querySelector('[aria-label="Preferred Wi-Fi adapter"] button[aria-pressed="true"]')
+    assert.equal(pressed?.textContent, "Automatic")
+    // No Wi-Fi at all (and Automatic): nothing to choose.
+    const none = wifiStatus({})
+    none.wifi_adapters = []
+    await h.render(createElement(WifiPreferenceRow, { status: none }))
+    assert.ok(!h.text().includes("Preferred Wi-Fi adapter"))
+  },
+))
+
+test("an alias saved by hand selects the matching choice", async () => harness(
+  { PREFERRED_WIFI_ADAPTER: "built-in" }, {}, () => ({}),
+  async (h) => {
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({}) }))
+    const pressed = h.container.querySelector('[aria-label="Preferred Wi-Fi adapter"] button[aria-pressed="true"]')
+    assert.equal(pressed?.textContent, "Internal Wi-Fi")
+  },
+))

@@ -16,6 +16,7 @@ pub mod system;
 #[allow(clippy::unnecessary_map_or)]
 pub mod archive;
 pub mod network;
+pub mod wifi_preference;
 pub mod readonly;
 pub mod scripts;
 pub mod archive_runtime;

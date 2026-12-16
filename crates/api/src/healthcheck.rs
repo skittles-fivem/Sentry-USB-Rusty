@@ -731,6 +731,10 @@ const DIAGNOSTICS_SCRIPT: &str = r#"{
   timeout 2 tail -500 /mutable/kernel.log 2>&1 || echo "no persistent kernel history available"
   echo ""
 
+  echo "====== shutdown log: how far recent reboots got (last 100) ======"
+  timeout 2 tail -100 /mutable/shutdown.log 2>&1 || echo "no shutdown log yet"
+  echo ""
+
   echo "====== BLE heartbeat history (last 120) ======"
   timeout 2 tail -120 /mutable/sentryusb-ble.log 2>&1 || echo "no BLE heartbeat history available"
   echo ""

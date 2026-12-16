@@ -89,6 +89,29 @@ enum Command {
     /// the secret key goes into the GitHub secret SENTRYUSB_RELEASE_SIGNING_KEY,
     /// the public key into the repository variable SENTRYUSB_RELEASE_PUBKEY.
     ReleaseKeyGenerate,
+    /// The shutdown trace in /mutable/shutdown.log: `watch` runs from the start
+    /// of a shutdown (sentryusb-shutdown-trace.service), `note` adds one line.
+    ShutdownTrace {
+        #[command(subcommand)]
+        action: ShutdownTraceAction,
+    },
+    /// Forces a requested reboot (or power-off) that has not happened after
+    /// a few minutes; started in its own transient unit by the web server.
+    RebootGuard {
+        #[arg(long)]
+        poweroff: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ShutdownTraceAction {
+    /// Record pending systemd jobs and kernel messages until /mutable goes away.
+    Watch,
+    /// Append one line (bounded by the caller with `timeout`).
+    Note {
+        #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -190,6 +213,10 @@ async fn main() {
     };
 
     sentryusb_api::device_reporting::spawn();
+
+    // The Preferred Wi-Fi adapter's NetworkManager default follows the saved
+    // setting, also after a hand edit or a restored config.
+    tokio::spawn(sentryusb_api::setup::reconcile_wifi_preference());
 
     // Run startup migration in background
     tokio::spawn(async {
@@ -692,6 +719,16 @@ async fn run_subcommand(cmd: Command) -> i32 {
                 Ok(()) => 0,
                 Err(error) => { eprintln!("archive runtime refresh: {error:#}"); 1 },
             }
+        }
+        Command::ShutdownTrace { action: ShutdownTraceAction::Watch } => {
+            tokio::task::spawn_blocking(sentryusb_api::power::trace_main).await.unwrap_or(1)
+        }
+        Command::ShutdownTrace { action: ShutdownTraceAction::Note { text } } => {
+            sentryusb_api::power::note_main(&text.join(" "))
+        }
+        Command::RebootGuard { poweroff } => {
+            let action = if poweroff { sentryusb_api::power::PowerAction::PowerOff } else { sentryusb_api::power::PowerAction::Reboot };
+            tokio::task::spawn_blocking(move || sentryusb_api::power::guard_main(action)).await.unwrap_or(1)
         }
         Command::Gadget { action } => run_gadget(action).await,
         Command::Snapshot { action } => run_snapshot(action).await,
