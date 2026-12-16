@@ -78,6 +78,8 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     if !am_root() {
         bail!("Setup must run as root");
     }
+    // Setup stops services and formats drives: no stuck-Pi restart meanwhile.
+    let _hold = sentryusb_config::health_hold::take("setup", sentryusb_config::health_hold::MAX);
 
     // The STARTED/FINISHED markers (and several early phases) live on the
     // boot partition (/sentryusb). On a re-run of an already-read-only
@@ -250,6 +252,11 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
 
     update_image_fstab_entries().await?;
     initialize_drive_directories().await?;
+
+    // A hung Pi, or a restart that hangs, ends in a restart by itself.
+    if let Err(e) = crate::system::install_hardware_watchdog(std::path::Path::new("/etc/systemd")) {
+        emitter.progress(&format!("WARNING: could not set up the hardware watchdog: {e:#}"));
+    }
 
     // Archive configuration.
     if env.get_bool("CONFIGURE_ARCHIVING", true) {

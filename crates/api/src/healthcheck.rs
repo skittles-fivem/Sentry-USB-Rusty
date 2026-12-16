@@ -596,10 +596,12 @@ fn diagnostics_download_response(report: String) -> axum::response::Response {
             (axum::http::header::CONTENT_DISPOSITION, filename),
             (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
         ],
-        sanitize_diagnostics(&report),
+        report,
     ).into_response()
 }
 
+/// The report for every way it leaves the Pi: the view, the download, and the
+/// file that `/api/logs/diagnostics` serves.
 async fn gather_diagnostics(state: DiagnosticsState) -> anyhow::Result<String> {
     let capture_time = chrono::Utc::now().to_rfc3339();
     let script = sentryusb_shell::run_with_timeout(
@@ -624,7 +626,8 @@ async fn gather_diagnostics(state: DiagnosticsState) -> anyhow::Result<String> {
         }
     };
     let (report, status) = tokio::join!(script, status);
-    Ok(format!("{}\n====== UI status sample (capture started {capture_time}; may be cached) ======\n{status}\n", report?))
+    let report = format!("{}\n====== UI status sample (capture started {capture_time}; may be cached) ======\n{status}\n", report?);
+    Ok(tokio::task::spawn_blocking(move || sanitize_diagnostics(&report)).await?)
 }
 
 /// Inline diagnostics gathering script.
@@ -727,12 +730,20 @@ const DIAGNOSTICS_SCRIPT: &str = r#"{
   done < <(printf '%s\n' /mutable/gadget_stall_*.log | sort -r | head -3)
   echo ""
 
+  echo "====== stuck-Pi recovery (last 30) ======"
+  timeout 2 tail -30 /mutable/sentryusb-recovery.log 2>/dev/null || echo "no restarts recorded"
+  # Those that could not be written to /mutable.
+  timeout 2 tail -30 /root/sentryusb-recovery.log 2>/dev/null || true
+  echo ""
+
   echo "====== persistent kernel history (last 500) ======"
   timeout 2 tail -500 /mutable/kernel.log 2>&1 || echo "no persistent kernel history available"
   echo ""
 
   echo "====== shutdown log: how far recent reboots got (last 100) ======"
   timeout 2 tail -100 /mutable/shutdown.log 2>&1 || echo "no shutdown log yet"
+  echo "====== update log (last 200) ======"
+  timeout 2 tail -200 /mutable/sentryusb-update.log 2>&1 || echo "no update log available"
   echo ""
 
   echo "====== BLE heartbeat history (last 120) ======"
@@ -854,11 +865,10 @@ const DIAGNOSTICS_SCRIPT: &str = r#"{
 pub async fn get_diagnostics() -> impl IntoResponse {
     match std::fs::read_to_string("/tmp/diagnostics.txt") {
         Ok(data) => {
-            let cleaned = sanitize_diagnostics(&data);
             (
                 StatusCode::OK,
                 [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                cleaned,
+                data,
             )
         }
         Err(_) => (
@@ -869,15 +879,17 @@ pub async fn get_diagnostics() -> impl IntoResponse {
     }
 }
 
+/// People post the report: no colour and control codes, nothing that names the
+/// car, no credentials.
 fn sanitize_diagnostics(raw: &str) -> String {
-    let ansi_re = regex::Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").unwrap();
-    let cleaned = ansi_re.replace_all(raw, "");
-
-    // Preserve text formatting controls only.
-    cleaned
+    let cleaned: String = crate::update_log::COLOURS
+        .replace_all(raw, "")
         .chars()
+        // Preserve text formatting controls only.
         .filter(|&c| c == '\t' || c == '\n' || c == '\r' || c >= '\x20')
-        .collect()
+        .collect();
+    // By line: an unclosed quote after `token:` hides no more than its line.
+    cleaned.split('\n').map(crate::update_log::without_private_data).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
@@ -886,7 +898,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_download_is_a_timestamped_uncached_text_attachment() {
-        let response = super::diagnostics_download_response("fresh USB capture\n\x1b[31mconfigured\x1b[0m\x00".into());
+        let response = super::diagnostics_download_response("fresh USB capture\nconfigured".into());
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let headers = response.headers();
         assert_eq!(headers[axum::http::header::CONTENT_TYPE], "text/plain; charset=utf-8");
@@ -896,6 +908,38 @@ mod tests {
         assert!(disposition.ends_with("-UTC.txt\""));
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], b"fresh USB capture\nconfigured");
+    }
+
+    #[test]
+    fn the_report_names_no_car_and_stays_useful() {
+        // Made-up values, in the forms the report's sections hold them.
+        let raw = "fresh \x1b[31mUSB\x1b[0m capture\x00\n\
+            expecting beacon name S0123456789abcdefC\n\
+            peer=AA:BB:CC:\x1b[1mDD:EE:FF scan_rssi=-60\n\
+            /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF for 1FAKEVNN000000001\n\
+            {\"error\":\"verb=lock vin=1FA\u{2026}0001\"}\n\
+            token: \"unclosed\n\
+            password:\n";
+        assert_eq!(super::sanitize_diagnostics(raw), "fresh USB capture\n\
+            expecting beacon name [car]\n\
+            peer=[address] scan_rssi=-60\n\
+            /org/bluez/hci0/dev_[address] for [VIN]\n\
+            {\"error\":\"verb=lock vin=[hidden]\"}\n\
+            token: \"[redacted]\n\
+            password:\n");
+        // What the other sections are read for.
+        let useful = "Mon Dec 14 10:11:12 2026: Copied SavedClips/2026-12-14_10-11-12/2026-12-14_10-11-12-front.mp4\n\
+            Dec 14 10:11:12 raspberrypi kernel: usb 1-1.2: new high-speed USB device number 3 using xhci_hcd\n\
+            [Mon Dec 14 10:11:12 2026] sd 0:0:0:0: [sda] 1953525168 512-byte logical blocks: (1.00 TB/932 GiB)\n\
+            [   12.345678] pcieport 0000:00:00.0: AER: Corrected error received\n\
+            size_bytes=68719476736 mtime_epoch=1765707072 modified=2026-12-14 10:11:12.123456789 +0000\n\
+            PARTUUID=0a1b2c3d-02 /dev/disk/by-uuid/0a1b2c3d-1111-2222-3333-444455556666 xfs rw,noatime 0 0\n\
+            \u{25cf} mutable.mount - /mutable\n     Active: active (mounted) since Mon 2026-12-14 10:11:12 UTC\n\
+            Invocation: 0123456789abcdef0123456789abcdef\n\
+            kernel: 00000000 00000000 ffffffc008a1b2c3 x29: ffffffc00a1b2c30\n\
+            Started systemd-ask-password-wall.path - Forward Password Requests to Wall Directory Watch.\n\
+            \"cam_last_write_secs\": 12,\n";
+        assert_eq!(super::sanitize_diagnostics(useful), useful);
     }
 
     #[test]

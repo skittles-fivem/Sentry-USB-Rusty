@@ -8,7 +8,7 @@
 //! has run once, future boots will self-heal automatically.
 //!
 //! Gated by a marker file (`/opt/sentryusb/.migrated-<version>`) so it runs
-//! at most once per installed version. Never touches user setup configuration.
+//! at most once per install of a version: every installer removes the marker. Never touches user setup configuration.
 //!
 //! The files come from the source of the installed version: downloaded from
 //! GitHub by tag for a release, staged with the programs by an automatic
@@ -18,6 +18,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use sentryusb_api::update_attempt::{StartCounter, StartupPlan};
 use tracing::{info, warn};
 
 const VERSION_FILE: &str = "/opt/sentryusb/version";
@@ -25,6 +26,9 @@ const MIGRATE_DIR: &str = "/opt/sentryusb";
 #[cfg(test)]
 const MIGRATE_REPO: &str = "Sentry-Six/Sentry-USB-Rusty";
 const MIGRATE_BRANCH: &str = "main";
+/// The source an automatic update stages with the programs.
+const AUTOMATIC_SOURCE: &str = "/opt/sentryusb/auto-update-source.tar.gz";
+const RUNTIME_PATCHES: &str = "/usr/local/bin/sentryusb-apply-runtime-patches";
 const REPAIR_TOOL_SELECTOR: &str = include_str!("../../../run/xfs-repair-tool.py");
 
 /// Optional upgrade preparation, separate from the required migration's
@@ -88,6 +92,27 @@ async fn finish_migration(
     true
 }
 
+/// Runs the runtime patches after the migration script. False when the
+/// migration must not count as done: an automatic update is complete only with
+/// its patches, also when it is finished after an interruption. The next start
+/// or a later archive then repairs it. Otherwise a failure is only logged.
+async fn patches_allow_completion(script: &str, plan: StartupPlan) -> bool {
+    if !Path::new(script).exists() {
+        info!("[migrate] runtime-patches script not present (pre-bootstrap install) — skipping; OTA path will populate it");
+        return true;
+    }
+    match sentryusb_api::runtime_patches::run(script).await {
+        Ok(()) => {
+            info!("[migrate] runtime-patches re-applied post-migration");
+            true
+        }
+        Err(e) => {
+            warn!("[migrate] runtime-patches post-migration run failed: {e} — BLE pairing may be broken on Rock 4C+");
+            !matches!(plan, StartupPlan::Verify | StartupPlan::Finish)
+        }
+    }
+}
+
 pub async fn run_startup_migration() -> bool {
     // Skip in dev mode (no version file, or explicit "dev")
     let current_version = match tokio::fs::read_to_string(VERSION_FILE).await {
@@ -98,36 +123,101 @@ pub async fn run_startup_migration() -> bool {
         return false;
     }
 
-    let automatic = match sentryusb_api::update_attempt::load(&sentryusb_api::update_attempt::current_path()) {
-        Ok(Some(a)) if !a.terminal() => {
-            if a.phase != "awaiting_reboot" || a.target != current_version { return false; }
-            if let Err(e) = sentryusb_api::auto_update::prepare_startup_verification() {
-                warn!("Automatic update did not complete an expected shutdown: {e:#}");
-                return false;
-            }
-            true
-        }
-        Ok(Some(a)) if a.phase != "verified" && a.target == current_version => {
-            warn!("Previous automatic update failed; not replaying its migration on a later boot");
-            return false;
-        }
-        Ok(_) => false,
-        Err(e) => { warn!("Cannot verify automatic update receipt: {e:#}"); return false; }
+    let marker_file = sentryusb_api::update_attempt::migration_marker(Path::new(MIGRATE_DIR), &current_version)
+        .to_string_lossy().into_owned();
+    let migrated = tokio::fs::metadata(&marker_file).await.is_ok();
+    // Hashes the running program and saves the count, so not on a worker thread.
+    let version = current_version.clone();
+    let plan = tokio::task::spawn_blocking(move || sentryusb_api::auto_update::startup_plan(&version, migrated)).await;
+    let plan = match plan {
+        Ok(StartupPlan::Skip) => return false,
+        Ok(plan) => plan,
+        Err(e) => { warn!("Cannot check the automatic update: {e}"); return false; }
     };
-    let marker_file = format!("{}/.migrated-{}", MIGRATE_DIR, current_version);
-    if !automatic && tokio::fs::metadata(&marker_file).await.is_ok() {
+    if plan.trusts_marker() && migrated {
         return true;
     }
+    run_planned_migration(StartCounter::system(), current_version, plan, marker_file).await
+}
 
-    info!("[migrate] Running startup migration for {}...", current_version);
-    // The script unlocks root itself once its download is in hand. Held so
-    // a settings save finishing meanwhile can't make root read-only under
-    // it, and so read-only comes back once the migration is done.
-    let _rw = sentryusb_config::rootfs::WritableRoot::hold_without_unlocking();
-    if !_rw.is_held() {
-        warn!("[migrate] read-only guard unavailable; migration deferred to the next boot");
-        return false;
+/// Runs `migration`, whose start is counted already, and ends the count once
+/// it has come to an end, even a bad one: a start cut off later is not its
+/// doing. The `download` before it changes nothing on the Pi, so a start cut
+/// off there is not counted; without its source the migration does not run,
+/// and the starts it did cut off stay counted.
+async fn run_counted(
+    counter: StartCounter, version: &str, download: Option<impl std::future::Future<Output = bool>>,
+    migration: impl std::future::Future<Output = bool>,
+) -> bool {
+    if let Some(download) = download {
+        let source = async { download.await.then_some(()) };
+        if counter.uncounted(version, source).await.is_none() { return false; }
     }
+    let done = migration.await;
+    match tokio::task::spawn_blocking(move || counter.clear()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("The start count could not be removed: {e:#}"),
+        Err(e) => warn!("The start count could not be removed: {e}"),
+    }
+    done
+}
+
+/// A downloaded source, unpacked in /tmp; removed when dropped.
+struct SourceDir(std::path::PathBuf);
+
+impl SourceDir {
+    /// One fixed name: what a killed server left there is replaced, not added to.
+    fn new() -> Self { Self("/tmp/sentryusb-source".into()) }
+}
+
+impl Drop for SourceDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+/// The wait before another try when `error` is the network's: a genuine 404
+/// on the tarball URL, a write permission error, or an archive-corrupt error
+/// isn't going to fix itself on a second try.
+fn retry_after(error: &str, attempt: u32, started: std::time::Instant) -> Option<Duration> {
+    let transient = error.contains("Could not resolve host")
+        || error.contains("Temporary failure in name resolution")
+        || error.contains("Connection timed out")
+        || error.contains("Network is unreachable");
+    let wait = transient.then(|| network_retry_delay(attempt, started.elapsed())).flatten()?;
+    warn!("[migrate] Startup migration attempt {attempt} hit a transient failure ({error}); retrying in {wait:?}");
+    Some(wait)
+}
+
+/// Downloads the source, retrying network failures with backoff for up to
+/// NETWORK_RETRY_WINDOW (see network_retry_delay). curl fails fast on `Could
+/// not resolve host: github.com` when DNS isn't ready yet, which is exactly
+/// the state we hit racing network-online.target at boot.
+///
+/// The `nss-lookup.target` dependency on the service unit is the primary
+/// fix; this is belt-and-suspenders for the edge case where the resolver
+/// comes up but its first query fails because the upstream DNS cache is cold.
+async fn download_source(script: &str, started: std::time::Instant) -> bool {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let error = match sentryusb_shell::run_with_timeout(Duration::from_secs(180), "bash", &["-c", script]).await {
+            Ok(_) => return true,
+            Err(e) => e.to_string(),
+        };
+        let Some(wait) = retry_after(&error, attempt, started) else {
+            warn!("[migrate] The source could not be downloaded; trying again at the next start: {error}");
+            return false;
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The migration of an installed version, whose start is counted already.
+async fn run_planned_migration(counter: StartCounter, current_version: String, plan: StartupPlan, marker_file: String) -> bool {
+    let (automatic, finish) = (plan == StartupPlan::Verify, plan == StartupPlan::Finish);
+    info!("[migrate] Running startup migration for {}...", current_version);
+    // After the retries: the last download and the last run of the script
+    // (180 s each) and the runtime patches (120 s, and a few to stop them).
+    let _hold = sentryusb_config::health_hold::take("migration", NETWORK_RETRY_WINDOW + Duration::from_secs(600));
 
     // Prefer the exact version tag; fall back to the tracking branch if missing.
     let script_ref = if current_version == "unknown" {
@@ -149,38 +239,52 @@ pub async fn run_startup_migration() -> bool {
     } else {
         sentryusb_api::update_file::kept_source(Path::new(MIGRATE_DIR), &current_version).filter(|p| p.is_file())
     };
+    let downloaded = SourceDir::new();
     let payload = match &kept_source {
-        _ if automatic => Payload::Automatic,
+        // The source staged with the programs, so this needs no network.
+        _ if automatic || (finish && Path::new(AUTOMATIC_SOURCE).is_file()) => Payload::Automatic,
         Some(source) => Payload::UpdateFile(source),
-        None => Payload::Download,
+        None => Payload::Downloaded(&downloaded.0),
     };
-    let script = migration_script_for_mode(&repo, &tarball_url, &script_ref, payload);
+    let started = std::time::Instant::now();
+    let fetch = download_script(&repo, &tarball_url, &downloaded.0);
+    let download = matches!(payload, Payload::Downloaded(_)).then(|| download_source(&fetch, started));
+    let script = build_migration_script(&repo, &script_ref, payload);
+    let migration = migrate(&counter, &current_version, plan, &marker_file, &script, started);
+    run_counted(counter.clone(), &current_version, download, migration).await
+}
 
-    // Retry network failures with backoff for up to NETWORK_RETRY_WINDOW (see
-    // network_retry_delay). The script itself
-    // fails fast on `curl: Could not resolve host: github.com` when DNS
-    // isn't ready yet — and that's exactly the state we hit racing
-    // network-online.target at boot. Every retry is a full script run;
+/// Runs the migration script, whose source is in hand, and what follows it.
+async fn migrate(
+    counter: &StartCounter, current_version: &str, plan: StartupPlan, marker_file: &str, script: &str, started: std::time::Instant,
+) -> bool {
+    // The script unlocks root itself. Held so a settings save finishing
+    // meanwhile can't make root read-only under it, and so read-only comes
+    // back once the migration is done.
+    let _rw = sentryusb_config::rootfs::WritableRoot::hold_without_unlocking();
+    if !_rw.is_held() {
+        warn!("[migrate] read-only guard unavailable; migration deferred to the next boot");
+        return false;
+    }
+
+    // A helper's download can still fail. Every retry is a full script run;
     // `set -e` + idempotent file writes mean re-running after a partial
     // success is safe (existing files get overwritten with identical
-    // bytes from the tarball).
-    //
-    // The `nss-lookup.target` dependency on the service unit is the
-    // primary fix; this is belt-and-suspenders for the edge case where
-    // the resolver comes up but its first query fails because the
-    // upstream DNS cache is cold.
-    let started = std::time::Instant::now();
+    // bytes from the source).
     let mut attempt = 0u32;
     let last_err = loop {
         attempt += 1;
         match sentryusb_shell::run_with_timeout(
             Duration::from_secs(180),
             "bash",
-            &["-c", &script],
+            &["-c", script],
         )
         .await
         {
-            Ok(_) => {
+            Ok(output) => {
+                for line in output.lines().filter(|l| !l.trim().is_empty()) {
+                    sentryusb_api::update_log::line("migrate", line);
+                }
                 // Re-apply runtime patches AFTER the migration. The migration
                 // script unconditionally rewrites /root/bin/sentryusb-ble.py
                 // from the upstream tarball — which silently undoes board-
@@ -192,22 +296,8 @@ pub async fn run_startup_migration() -> bool {
                 // every migration. Best-effort: a missing script just yields
                 // an info log — the OTA flow's bootstrap path will populate
                 // it on the next update.
-                if std::path::Path::new("/usr/local/bin/sentryusb-apply-runtime-patches").exists() {
-                    match sentryusb_shell::run_with_timeout(
-                        Duration::from_secs(30),
-                        "/usr/local/bin/sentryusb-apply-runtime-patches",
-                        &[],
-                    )
-                    .await
-                    {
-                        Ok(_) => info!("[migrate] runtime-patches re-applied post-migration"),
-                        Err(e) => { warn!(
-                            "[migrate] runtime-patches post-migration run failed: {} — BLE pairing may be broken on Rock 4C+",
-                            e
-                        ); if automatic { return false; } },
-                    }
-                } else {
-                    info!("[migrate] runtime-patches script not present (pre-bootstrap install) — skipping; OTA path will populate it");
+                if !patches_allow_completion(RUNTIME_PATCHES, plan).await {
+                    return false;
                 }
 
                 // Existing installations don't rerun setup after an update.
@@ -224,7 +314,7 @@ pub async fn run_startup_migration() -> bool {
                     refresh_tzdata(TZDATA_REFRESH, Duration::from_secs(600)).await;
                     tool
                 };
-                if !finish_migration(&marker_file, preparation).await {
+                if !finish_migration(marker_file, preparation).await {
                     return false;
                 }
                 // Root is still writable under the guard above. A source kept
@@ -236,21 +326,11 @@ pub async fn run_startup_migration() -> bool {
             }
             Err(e) => {
                 let msg = e.to_string();
-                // Only retry for transient failure signatures. A genuine
-                // 404 on the tarball URL, a write permission error, or
-                // an archive-corrupt error isn't going to fix itself on
-                // a second try, and we don't want to burn 30+ seconds
-                // on guaranteed-failing retries.
-                let transient = msg.contains("Could not resolve host")
-                    || msg.contains("Temporary failure in name resolution")
-                    || msg.contains("Connection timed out")
-                    || msg.contains("Network is unreachable");
-                if let Some(wait) = transient.then(|| network_retry_delay(attempt, started.elapsed())).flatten() {
-                    warn!(
-                        "[migrate] Startup migration attempt {} hit a transient failure ({}); retrying in {:?}",
-                        attempt, msg, wait
-                    );
-                    tokio::time::sleep(wait).await;
+                if let Some(wait) = retry_after(&msg, attempt, started) {
+                    let wait = async { tokio::time::sleep(wait).await; Some(()) };
+                    if counter.uncounted(current_version, wait).await.is_none() {
+                        return false;
+                    }
                     continue;
                 }
                 break msg;
@@ -291,8 +371,9 @@ fn network_retry_delay(attempt: u32, elapsed: Duration) -> Option<Duration> {
 /// Where the migration script gets the installed version's source.
 #[derive(Clone, Copy)]
 enum Payload<'a> {
-    /// Downloaded from GitHub: the version's tag, else the tracking branch.
-    Download,
+    /// Downloaded from GitHub and unpacked in this folder by
+    /// `download_script`: the version's tag, else the tracking branch.
+    Downloaded(&'a Path),
     /// Staged with the programs by the automatic update.
     Automatic,
     /// Kept from the zip by an install from a file; the path is
@@ -301,35 +382,42 @@ enum Payload<'a> {
     UpdateFile(&'a Path),
 }
 
-fn migration_script_for_mode(repo: &str, tarball_url: &str, release_ref: &str, payload: Payload) -> String {
-    let mut script = build_migration_script(repo, tarball_url, release_ref);
-    let local = match payload {
-        Payload::Download => None,
-        // The payload was validated/staged with the target binary. Never fetch
-        // main or resume a partial installation after an unexpected power cut.
-        Payload::Automatic => Some(("/opt/sentryusb/auto-update-source.tar.gz".to_string(), "SENTRYUSB_AUTOMATIC_UPDATE=1\n")),
-        // A build installed from a file has no tag on GitHub, and main is
-        // not its source.
-        Payload::UpdateFile(source) => Some((source.display().to_string(), "SENTRYUSB_UPDATE_FILE=1\n")),
-    };
-    if let Some((archive, flag)) = local {
-        let start = script.find("# Download repo tarball").unwrap();
-        let end = script[start..].find("# Unlock root only once").map(|n| n + start).unwrap();
-        script.replace_range(start..end, &format!("tar xzf {archive} --strip-components=1 -C \"$TMPDIR\"\n\n"));
-        script.insert_str(0, flag);
-    }
-
-    script
+/// Only fetches: the migration, which changes the system, runs once the
+/// source is in hand.
+fn download_script(repo: &str, tarball_url: &str, dir: &Path) -> String {
+    let dir = dir.display();
+    format!(
+        r#"set -e
+rm -rf "{dir}"
+mkdir -m 700 "{dir}"
+# Try the version tag first, fall back to the tracking branch
+if ! curl -fsSL "{tarball_url}" | tar xz --strip-components=1 -C "{dir}" 2>/dev/null; then
+  FALLBACK="https://github.com/{repo}/archive/{MIGRATE_BRANCH}.tar.gz"
+  curl -fsSL "$FALLBACK" | tar xz --strip-components=1 -C "{dir}" 2>/dev/null || exit 1
+fi
+"#
+    )
 }
 
-fn build_migration_script(repo: &str, tarball_url: &str, release_ref: &str) -> String {
+fn build_migration_script(repo: &str, release_ref: &str, payload: Payload) -> String {
+    let unpack = |archive: &Path| format!(
+        "TMPDIR=$(mktemp -d -p /tmp)\ntrap \"rm -rf $TMPDIR\" EXIT\ntar xzf {} --strip-components=1 -C \"$TMPDIR\"", archive.display());
+    let (flag, source) = match payload {
+        Payload::Downloaded(dir) => ("", format!("TMPDIR=\"{}\"", dir.display())),
+        // The payload was validated/staged with the target binary. Never fetch
+        // main or resume a partial installation after an unexpected power cut.
+        Payload::Automatic => ("SENTRYUSB_AUTOMATIC_UPDATE=1\n", unpack(Path::new(AUTOMATIC_SOURCE))),
+        // A build installed from a file has no tag on GitHub, and main is
+        // not its source.
+        Payload::UpdateFile(archive) => ("SENTRYUSB_UPDATE_FILE=1\n", unpack(archive)),
+    };
     let helper_release_base = if release_ref == MIGRATE_BRANCH {
         format!("https://github.com/{repo}/releases/latest/download")
     } else {
         format!("https://github.com/{repo}/releases/download/{release_ref}")
     };
     format!(
-        r#"set -e
+        r#"{flag}set -e
 
 # ── Migrate broken cttseraser FUSE fstab entry to bind mount ──
 # Installs that completed setup before the FUSE → bind-mount switch still
@@ -341,6 +429,7 @@ fn build_migration_script(repo: &str, tarball_url: &str, release_ref: &str) -> S
 # wizard rewrites the fstab on first run, but already-set-up installs
 # never re-run it, so they need this one-shot migration instead.
 # Idempotent: skipped entirely when no `mount.ctts#` entry exists.
+# A release fetched from GitHub gets here at its first start with internet.
 if grep -qE '^[^#]*mount\.ctts#' /etc/fstab 2>/dev/null; then
   /root/bin/remountfs_rw 2>/dev/null || mount -o remount,rw / 2>/dev/null || true
   # Strip the legacy entry AND any prior bind-mount line targeting the
@@ -362,14 +451,7 @@ if grep -qE '^[^#]*mount\.ctts#' /etc/fstab 2>/dev/null; then
   echo "migrate: replaced legacy mount.ctts# fstab entry with bind mount"
 fi
 
-TMPDIR=$(mktemp -d -p /tmp)
-trap "rm -rf $TMPDIR" EXIT
-
-# Download repo tarball — try version tag first, fall back to tracking branch
-if ! curl -fsSL "{tarball_url}" | tar xz --strip-components=1 -C "$TMPDIR" 2>/dev/null; then
-  FALLBACK="https://github.com/{repo}/archive/{branch}.tar.gz"
-  curl -fsSL "$FALLBACK" | tar xz --strip-components=1 -C "$TMPDIR" 2>/dev/null || exit 1
-fi
+{source}
 
 # Unlock root only once the release is here, so an offline boot stays read-only
 /root/bin/remountfs_rw 2>/dev/null || mount -o remount,rw / 2>/dev/null || true
@@ -751,10 +833,7 @@ fi
 rm -f /root/bin/tesla-control /root/bin/tesla-keygen \
       /usr/local/bin/tesla-control /usr/local/bin/tesla-keygen 2>/dev/null || true
 "#,
-        tarball_url = tarball_url,
-        repo = repo,
         helper_release_base = helper_release_base,
-        branch = MIGRATE_BRANCH,
         ap_dnsmasq_conf = sentryusb_setup::network::ap_profile::AP_DNSMASQ_CONF,
         ap_dnsmasq_contents = sentryusb_setup::network::ap_profile::AP_DNSMASQ_CONTENTS,
         hostapd_no_dns = sentryusb_setup::network::HOSTAPD_DNSMASQ_NO_DNS,
@@ -764,6 +843,9 @@ rm -f /root/bin/tesla-control /root/bin/tesla-keygen \
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_DOWNLOAD: Option<std::future::Ready<bool>> = None;
+    const SOURCE: &str = "/tmp/sentryusb-source-1";
 
     #[tokio::test]
     async fn required_migration_finishes_while_optional_preparation_is_pending() {
@@ -802,6 +884,120 @@ mod tests {
         }).await);
         tokio::task::yield_now().await;
         assert!(!started.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_start_counts_as_cut_off_until_its_migration_has_ended() {
+        use sentryusb_api::update_attempt::startup_plan;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sentryusb-count-{}-{nonce}", std::process::id()));
+        let counter = StartCounter::new(dir.join("count.json"), dir.join("other.json"));
+        let plan = || startup_plan(&dir.join("attempt.json"), &counter, "boot", || panic!("not asked"), "v2.0.0", false);
+        // Migrations that end, well or not, are run for as long as it takes.
+        for ok in [false, true].repeat(5) {
+            assert_eq!(plan(), StartupPlan::Ordinary);
+            assert_eq!(run_counted(counter.clone(), "v2.0.0", NO_DOWNLOAD, async { ok }).await, ok);
+            assert!(!dir.join("count.json").exists());
+        }
+        // Those that never come back are not.
+        let mut runs = 0;
+        while runs < 20 && plan() != StartupPlan::Skip {
+            runs += 1;
+            let cut_off = run_counted(counter.clone(), "v2.0.0", NO_DOWNLOAD, std::future::pending());
+            assert!(tokio::time::timeout(Duration::from_millis(20), cut_off).await.is_err());
+        }
+        assert_eq!(runs, 5);
+        assert!(counter.given_up("v2.0.0"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A download changes nothing on the Pi: the car may switch it off there
+    /// as often as it likes. The migration after it is limited as ever, also
+    /// with starts between that got no source.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_cut_off_while_the_source_downloads_is_not_counted() {
+        use sentryusb_api::update_attempt::startup_plan;
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sentryusb-download-{}-{nonce}", std::process::id()));
+        let (bin, source) = (dir.join("bin"), SourceDir(dir.join("source")));
+        std::fs::create_dir_all(dir.join("pack/release/run")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(dir.join("pack/release/run/archiveloop"), "new").unwrap();
+        assert!(std::process::Command::new("tar").arg("-czf").arg(dir.join("release.tar.gz")).arg("-C").arg(dir.join("pack"))
+            .arg("release").status().unwrap().success());
+        let script = format!("PATH={}:$PATH\n{}", bin.display(),
+            download_script(MIGRATE_REPO, "https://example.invalid/source.tar.gz", &source.0));
+        let curl = |does: String| {
+            std::fs::write(bin.join("curl"), format!("#!/bin/sh\n{does}\n")).unwrap();
+            std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let counter = StartCounter::new(dir.join("count.json"), dir.join("other.json"));
+        let plan = || startup_plan(&dir.join("attempt.json"), &counter, "boot", || panic!("not asked"), "v2.0.0", false);
+        type Migration = std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>;
+        let run = &|migration: Migration| run_counted(counter.clone(), "v2.0.0", Some(download_source(&script, std::time::Instant::now())), migration);
+        // Whether the migration was reached before the power went, `after` at the latest.
+        let cut_off = |after| async move {
+            let reached = std::rc::Rc::new(tokio::sync::Notify::new());
+            let ran = reached.clone();
+            let migration = Box::pin(async move { ran.notify_one(); std::future::pending().await });
+            tokio::select! {
+                _ = run(migration) => panic!("it came to an end"),
+                _ = reached.notified() => true,
+                _ = tokio::time::sleep(after) => false,
+            }
+        };
+
+        // The network is connected but dead.
+        curl("exec sleep 60".into());
+        for _ in 0..8 {
+            assert_eq!(plan(), StartupPlan::Ordinary);
+            assert!(!cut_off(Duration::from_millis(300)).await, "the migration ran without its source");
+        }
+        // It works now, and the migration brings the Pi down.
+        let mut runs = 0;
+        while runs < 20 && plan() != StartupPlan::Skip {
+            runs += 1;
+            curl(format!("exec cat {}", dir.join("release.tar.gz").display()));
+            assert!(cut_off(Duration::from_secs(60)).await);
+            assert_eq!(std::fs::read_to_string(source.0.join("run/archiveloop")).unwrap(), "new");
+            // No source at the next start: that forgets nothing.
+            if runs < 5 {
+                curl("exit 22".into());
+                assert_eq!(plan(), StartupPlan::Ordinary);
+                assert!(!run(Box::pin(async { panic!("the migration ran without its source") })).await);
+            }
+        }
+        assert_eq!(runs, 5);
+        assert!(counter.given_up("v2.0.0"));
+        drop(source);
+        assert!(!dir.join("source").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An interrupted update whose patches fail is not a success: it stays to
+    /// be finished at the next start, and is one only once they worked.
+    #[tokio::test]
+    async fn an_interrupted_update_is_not_finished_while_its_patches_fail() {
+        use sentryusb_api::update_attempt::Attempt;
+        for phase in ["awaiting_reboot", "verifying"] {
+            let mut a = Attempt::new("boot-1", "cycle", "v1.0.0", "v2.0.0");
+            a.phase = phase.into();
+            if phase == "verifying" { a.verifying_boot_id = "boot-2".into(); }
+            for boot in ["boot-3", "boot-4"] {
+                a.cut_off_starts = 1; // as the plan of each start records
+                let ok = patches_allow_completion("/bin/false", StartupPlan::Finish).await;
+                assert!(!ok && a.settle(boot, true, "v2.0.0", ok));
+                assert!(a.installed && !a.succeeded() && a.phase == "interrupted", "{phase} {boot}");
+            }
+            let ok = patches_allow_completion("/bin/true", StartupPlan::Finish).await;
+            assert!(ok && a.settle("boot-5", true, "v2.0.0", ok) && a.succeeded(), "{phase}");
+        }
+        assert!(!patches_allow_completion("/bin/false", StartupPlan::Verify).await);
+        // No automatic update waits for them, or there are none yet.
+        assert!(patches_allow_completion("/bin/false", StartupPlan::Ordinary).await);
+        assert!(patches_allow_completion("/nonexistent-patches", StartupPlan::Finish).await);
     }
 
     #[tokio::test]
@@ -862,7 +1058,7 @@ mod tests {
 
     #[test]
     fn automatic_migration_uses_cached_payload_and_preserves_manual_fallback() {
-        let automatic = migration_script_for_mode(MIGRATE_REPO, "https://example.invalid/release.tar.gz", "v0.0.0", Payload::Automatic);
+        let automatic = build_migration_script(MIGRATE_REPO, "v0.0.0", Payload::Automatic);
         assert!(automatic.starts_with("SENTRYUSB_AUTOMATIC_UPDATE=1\n"));
         assert!(automatic.contains("tar xzf /opt/sentryusb/auto-update-source.tar.gz"));
         assert!(!automatic.contains("https://example.invalid/release.tar.gz"));
@@ -872,10 +1068,12 @@ mod tests {
         use std::io::Write;
         child.stdin.take().unwrap().write_all(automatic.as_bytes()).unwrap();
         assert!(child.wait().unwrap().success());
-        let manual = migration_script_for_mode(MIGRATE_REPO, "https://example.invalid/release.tar.gz", "v0.0.0", Payload::Download);
+        let manual = build_migration_script(MIGRATE_REPO, "v0.0.0", Payload::Downloaded(Path::new(SOURCE)));
+        assert!(!manual.contains("curl -fsSL \"https://github.com/") && manual.contains("\nTMPDIR=\"/tmp/sentryusb-source-1\"\n"));
+        assert!(!manual.starts_with("SENTRYUSB_"));
+        let manual = download_script(MIGRATE_REPO, "https://example.invalid/release.tar.gz", Path::new(SOURCE));
         assert!(manual.contains("https://example.invalid/release.tar.gz"));
         assert!(manual.contains("FALLBACK="));
-        assert!(!manual.starts_with("SENTRYUSB_AUTOMATIC_UPDATE=1"));
     }
 
     #[test]
@@ -891,7 +1089,7 @@ mod tests {
         assert!(std::process::Command::new("tar").arg("-czf").arg(&kept).arg("-C").arg(root.join("pack"))
             .arg("sentryusb-2026.49.5d").status().unwrap().success());
 
-        let script = migration_script_for_mode(MIGRATE_REPO, "https://example.invalid/source.tar.gz", "2026.49.5d", Payload::UpdateFile(&kept));
+        let script = build_migration_script(MIGRATE_REPO, "2026.49.5d", Payload::UpdateFile(&kept));
         assert!(script.starts_with("SENTRYUSB_UPDATE_FILE=1\n"));
         // Nothing of this version is on GitHub: no tag, and main is not it.
         assert!(!script.contains("https://example.invalid/source.tar.gz"));
@@ -941,7 +1139,7 @@ mod tests {
         let carried: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
         assert!(carried.contains(&"run") && carried.contains(&"setup"), "{carried:?}");
 
-        let script = build_migration_script(MIGRATE_REPO, "https://example.invalid/source.tar.gz", "v0.0.0");
+        let script = build_migration_script(MIGRATE_REPO, "v0.0.0", Payload::Downloaded(Path::new(SOURCE)));
         let mut read = 0;
         for (at, _) in script.match_indices("$TMPDIR/") {
             let path = &script[at + "$TMPDIR/".len()..];
@@ -958,7 +1156,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_helper_the_update_file_did_not_carry_is_left_alone_without_a_download() {
-        let script = build_migration_script(MIGRATE_REPO, "https://example.invalid/source.tar.gz", "2026.49.5d");
+        let script = build_migration_script(MIGRATE_REPO, "2026.49.5d", Payload::Downloaded(Path::new(SOURCE)));
         let start = script.find("    for _name in sentryusb-tesla-telemetry sentryusb-ble-action; do").unwrap();
         let end = start + script[start..].find("\n    done").unwrap() + "\n    done".len();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -981,14 +1179,11 @@ mod tests {
     /// at runtime on every user's Pi. Render it and let bash parse it.
     #[test]
     fn migration_script_parses() {
-        let script = build_migration_script(MIGRATE_REPO,
-            "https://github.com/Sentry-Six/Sentry-USB-Rusty/archive/v0.0.0.tar.gz",
-            "v0.0.0",
-        );
+        let script = build_migration_script(MIGRATE_REPO, "v0.0.0", Payload::Downloaded(Path::new(SOURCE)));
         // Placeholders must all have been substituted.
-        assert!(!script.contains("{repo}"), "unsubstituted {{repo}}");
-        assert!(!script.contains("{branch}"), "unsubstituted {{branch}}");
-        assert!(!script.contains("{tarball_url}"), "unsubstituted {{tarball_url}}");
+        for name in ["{repo}", "{flag}", "{source}", "{helper_release_base}"] {
+            assert!(!script.contains(name), "unsubstituted {name}");
+        }
 
         let dir = std::env::temp_dir().join("sentryusb-migrate-test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1005,7 +1200,7 @@ mod tests {
     #[test]
     fn migration_installs_the_hotspot_dnsmasq_conf_for_existing_nm_profiles() {
         use sentryusb_setup::network::ap_profile::{AP_DNSMASQ_CONF, AP_DNSMASQ_CONTENTS};
-        let script = build_migration_script(MIGRATE_REPO, "https://example.invalid/source.tar.gz", "v0.0.0");
+        let script = build_migration_script(MIGRATE_REPO, "v0.0.0", Payload::Downloaded(Path::new(SOURCE)));
         let start = script.find("if nmcli -t con show SENTRYUSB_AP").unwrap();
         let end = start + script[start..].find("\nfi\n").unwrap() + "\nfi\n".len();
 
@@ -1032,11 +1227,11 @@ mod tests {
     fn root_is_unlocked_only_after_the_release_is_in_hand() {
         let kept = Path::new("/opt/sentryusb/update-file-source-2026.49.5d.tar.gz");
         for (payload, fetch) in [
-            (Payload::Download, "curl -fsSL"),
+            (Payload::Downloaded(Path::new(SOURCE)), "TMPDIR=\"/tmp/sentryusb-source-1\""),
             (Payload::Automatic, "tar xzf /opt/sentryusb/auto-update-source.tar.gz"),
             (Payload::UpdateFile(kept), "tar xzf /opt/sentryusb/update-file-source-2026.49.5d.tar.gz"),
         ] {
-            let script = migration_script_for_mode(MIGRATE_REPO, "https://example.invalid/source.tar.gz", "v0.0.0", payload);
+            let script = build_migration_script(MIGRATE_REPO, "v0.0.0", payload);
             let at = script.find(fetch).unwrap();
             let legacy = script.find("if grep -qE '^[^#]*mount\\.ctts#' /etc/fstab").unwrap();
             let legacy_end = legacy + script[legacy..].find("\nfi\n").unwrap();
@@ -1051,7 +1246,7 @@ mod tests {
 
     #[test]
     fn migration_stops_the_hostapd_dnsmasq_handing_out_dns_once() {
-        let script = build_migration_script(MIGRATE_REPO, "https://example.invalid/source.tar.gz", "v0.0.0");
+        let script = build_migration_script(MIGRATE_REPO, "v0.0.0", Payload::Downloaded(Path::new(SOURCE)));
         let start = script.find("if grep -qxF 'interface=lo,ap0' /etc/dnsmasq.conf").unwrap();
         let end = start + script[start..].find("\nfi\n").unwrap() + "\nfi\n".len();
 
@@ -1089,10 +1284,7 @@ mod tests {
 
     #[test]
     fn migration_script_repairs_dangling_aux_links() {
-        let script = build_migration_script(MIGRATE_REPO,
-            "https://github.com/Sentry-Six/Sentry-USB-Rusty/archive/v0.0.0.tar.gz",
-            "v0.0.0",
-        );
+        let script = build_migration_script(MIGRATE_REPO, "v0.0.0", Payload::Downloaded(Path::new(SOURCE)));
 
         assert!(
             script.contains("&& [ -x \"$_link\" ]") && script.contains("&& [ -x \"$_dest\" ]"),
@@ -1110,10 +1302,7 @@ mod tests {
 
     #[test]
     fn migration_downloads_helpers_from_the_installed_release() {
-        let script = build_migration_script(MIGRATE_REPO,
-            "https://github.com/Sentry-Six/Sentry-USB-Rusty/archive/v0.0.0.tar.gz",
-            "v0.0.0",
-        );
+        let script = build_migration_script(MIGRATE_REPO, "v0.0.0", Payload::Downloaded(Path::new(SOURCE)));
 
         assert!(
             script.contains(
@@ -1130,21 +1319,19 @@ mod tests {
     #[test]
     fn migration_uses_the_update_source_that_published_the_tag() {
         let fork = "skittles-fivem/Sentry-USB-Rusty";
-        let script = build_migration_script(fork,
-            "https://github.com/skittles-fivem/Sentry-USB-Rusty/archive/v4.98.1-test.1.tar.gz",
-            "v4.98.1-test.1",
-        );
+        let script = build_migration_script(fork, "v4.98.1-test.1", Payload::Downloaded(Path::new(SOURCE)));
         assert!(script.contains(
             "https://github.com/skittles-fivem/Sentry-USB-Rusty/releases/download/v4.98.1-test.1/$_name-$_suffix"));
-        assert!(script.contains("https://github.com/skittles-fivem/Sentry-USB-Rusty/archive/main.tar.gz"));
-        assert!(!script.contains("Sentry-Six/Sentry-USB-Rusty/"), "a fork tag must not be fetched from official");
+        let download = download_script(fork, "https://example.invalid/source.tar.gz", Path::new(SOURCE));
+        assert!(download.contains("https://github.com/skittles-fivem/Sentry-USB-Rusty/archive/main.tar.gz"));
+        assert!(!(script + &download).contains("Sentry-Six/Sentry-USB-Rusty/"), "a fork tag must not be fetched from official");
     }
 
     #[cfg(unix)]
     #[test]
     fn helper_repair_keeps_automatic_updates_offline_and_manual_updates_versioned() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let script = build_migration_script(MIGRATE_REPO, "https://example.invalid/source.tar.gz", "v1.2.3");
+        let script = build_migration_script(MIGRATE_REPO, "v1.2.3", Payload::Downloaded(Path::new(SOURCE)));
         let start = script.find("    for _name in sentryusb-tesla-telemetry sentryusb-ble-action; do").unwrap();
         let end = start + script[start..].find("\n    done").unwrap() + "\n    done".len();
         let loop_body = &script[start..end];

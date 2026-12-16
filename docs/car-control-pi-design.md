@@ -232,16 +232,17 @@ impl CarCodes {
 
 ```rust
 pub struct Caps { /* sliding windows of accept times, per bucket */ }
-pub enum Bucket { All, Wake, HonkFlash, Opening, Tier2, SEdit, WarmupTest }
-pub struct CapLimits { pub opening_per_h: u8 /* 0..=3, owner setting */ }
+pub enum Bucket { All, Opening, Tier2 }
+pub struct Limits { pub opening_per_h: Option<u32>, pub risky_per_h: Option<u32>, pub all_per_min: Option<u32> }
+                                                         // the owner's, None (no limit) by default (SPEC-Q126)
 impl Caps {
-    pub fn check(&self, buckets: &[Bucket], now_ms: u64, lim: &CapLimits) -> Result<(), Bucket>;
+    pub fn full(&self, buckets: &[Bucket], now_ms: u64, limits: &Limits) -> Option<Bucket>;
     pub fn record(&mut self, buckets: &[Bucket], now_ms: u64);
-    pub fn used(&self, b: Bucket, now_ms: u64) -> u32;   // access_used_hour = used(Opening)
+    pub fn used(&self, b: Bucket, now_ms: u64) -> usize;   // access_used_hour = used(Opening)
 }
-// All 10/min (every accepted envelope, system verbs included, SPEC-Q27), Wake 2/min,
-// HonkFlash 4/10 min, Opening 0..=3/h, Tier2 6/h, SEdit 30/h, WarmupTest 6/h.
-pub fn buckets(row: &Row, args: &Obj, tier: u8) -> Vec<Bucket>;
+// All per minute (every accepted envelope but the seven exempt commands, SPEC-Q126: ping, cancel, log-sync, lock,
+// trunk-stop, tonneau stop, warmup-test-stop), Opening and Tier2 per hour. Empty for the exempt ones.
+pub fn buckets(r: &Resolved) -> Vec<Bucket>;
 ```
 
 ### `state` (D.3, D.5, I.3 persistence)
@@ -436,7 +437,7 @@ pre-write hook (`None`); a missing `/mutable` makes `StateDir::new` fail and the
 
 | Path (under the root) | Owner | Content |
 |---|---|---|
-| `state.json`, `pairing.json`, `settings.json`, `carcodes.json`, `results/`, `unpair.pending` | piece 1 `Store` | |
+| `state.json`, `pairing.json`, `settings.json`, `limits.json`, `carcodes.json`, `results/`, `unpair.pending` | piece 1 `Store` | |
 | `pi.key` | piece 1 `PiKey` | 32-byte seed, 0600 |
 | `link.json` | piece 2 | `{"v":1,"url","user","pass","pin"}` (pin = 64 lowercase hex SPKI SHA-256 or absent), 0600, written with `fsutil::write_atomic` |
 | `conn.json` | piece 2 | `{"v":1,"last_conn":"<16 chars>"}`: the `conn` of the latest connection whose first status the broker acknowledged, read as `prev_conn` (D.7, I.7, SPEC-Q57) |
@@ -590,6 +591,7 @@ vehicle               Env::car (gear + gear_age_ms only, see P2.3)
 busy                  absent (no executor)
 last_seq              store.last_seq(sm_kid)
 access_used_hour      store.caps().used(Bucket::Opening, now)
+limits                settings.limits, always sent; a limit that is not set is left out (Q126)
 car_code_slots        carcodes.slots().len(); car_code_required: carcodes.required
 verbs                 system verbs only
 warmup, sched_ver     absent (S not shipped, see the questions file intro)
@@ -597,7 +599,7 @@ version               Env::version
 log_n                 log.head().n
 ```
 
-`status_fingerprint` is the payload with `n`, `pi_ms` and `gear_age_ms` left out; the service publishes when it
+`status_fingerprint` is the payload with `n`, `pi_ms` and the readings' ages left out; the service publishes when it
 differs from the last one sent on this connection (at most one per 2 s) and every 30 s regardless (C.1).
 
 ### Failures after the receipt and restarts (review fixes)
@@ -730,11 +732,12 @@ where marked.
   The link goes off first and back on with `Core::link_config()` afterwards, also when a write failed; the
   `unacked/` marks are forgotten (finals signed by the old key are never re-sent).
 - **Reset** (SPEC-Q64): only while the state cannot be opened (otherwise 409, use Unpair); `confirm:true`. Link
-  off, then `core::reset_state` removes `state.json`, `pairing.json`, `settings.json`, `carcodes.json`, the unpair
+  off, then `core::reset_state` removes `state.json`, `pairing.json`, `settings.json`, `limits.json`, `carcodes.json`, the unpair
   marker, `link.json`, `conn.json`, `results/*` and `unacked/*`; `pi.key` and `log/` stay, each renamed aside
   (`*.broken-<ms>`) only if it cannot be read. The state is opened again (unpaired, all off) and the reset is logged
   as `pair {what:"unpaired"}`. The service also tries to open a failed state again by itself every 60 s.
-- **Settings** (I.7): `master_on`, `groups` (only `Group::SWITCHABLE` names), `opening_per_h` 0..=3 through
+- **Settings** (I.7): `master_on`, `groups` (only `Group::SWITCHABLE` names), `limits` (`opening_per_h` and `risky_per_h`
+  0..=100, `all_per_min` 1..=100; a name left out stays, `null` is "No limit"; Q126) and `relock_s` 30..=300, through
   `store.set_settings`. Master on → off: append `kill {what:"master_off"}` (G.5; nothing to stop in this build).
   Status published at once (subject to the 2 s spacing).
 - **Car codes** (B.5): begin `{label}` (1..=32 chars) → `begin_enrol(label, getrandom 4 bytes, getrandom 20
@@ -770,7 +773,7 @@ All under `/api/carlink`, registered in `router.rs`. Every route:
 | `DELETE /api/carlink/pair` | `{confirm:true}` | `View` |
 | `PUT /api/carlink/link` | `{broker_url?, user?, pass?, spki_pin?}` (`spki_pin:""` removes it) | `View` |
 | `POST /api/carlink/pi-key` | `{confirm:true}` | `View` |
-| `PUT /api/carlink/settings` | `{master_on?, groups?: {<name>: bool}, opening_per_h?}` | `View` |
+| `PUT /api/carlink/settings` | `{master_on?, groups?: {<name>: bool}, limits?: {opening_per_h?, risky_per_h?, all_per_min?}, relock_s?, settings_rev?}` | `View` (see "The settings revision") |
 | `POST /api/carlink/car-codes` | `{label}` | `{token, slot, uri, secret, qr_svg}` (`qr_svg` rendered by `qr.rs`) |
 | `POST /api/carlink/car-codes/finish` | `{token, code}` | `View` |
 | `DELETE /api/carlink/car-codes/{slot}` | | `View` |
@@ -779,7 +782,7 @@ All under `/api/carlink`, registered in `router.rs`. Every route:
 | `GET /api/carlink/log/verify` | | `{ok, entries, error}` |
 
 Errors: `{"error": "<plain words>", "code": "<code>"}` with 400 `bad_request`, 401, 403 `login_required`, 409
-`conflict` / `clock_unsynced` / `not_paired`, 415, 500 `internal`, 503 `not_running`. Request bodies are parsed with
+`conflict` / `clock_unsynced` / `not_paired` / `stale`, 415, 500 `internal`, 503 `not_running`. Request bodies are parsed with
 `serde_json` into structs with `deny_unknown_fields`.
 
 As built (step B): the 401 is `unauthorized`, a cross-site change is 403 `cross_site`, a non-JSON change is 415
@@ -800,12 +803,13 @@ without a session comes before these routes and carries no `code`. The routes ar
                "last_status_ms":0,"last_req_ms":0,"last_ping_ms":0,"outbox":0,"outbox_dropped":0},
  "clock_synced":true,"control_on":false,
  "groups":[{"name":"charging","on":false},"… the 9 of Group::SWITCHABLE, in that order"],
- "opening_per_h":3,
+ "limits":{"opening_per_h":null,"risky_per_h":null,"all_per_min":null},
  "car_codes":{"required":false,"slots":[{"id":"cc-1a2b3c4d","label":"Anna","locked_until_ms":null}],"max":16},
  "verbs":["ping","cancel","log-sync","rotate-key"],
  "drops":{"count":0,"reasons":{}},
  "log":{"head_n":12},
- "vin_configured":true}
+ "vin_configured":true,
+ "settings_rev":"<32 hex>-4"}
 ```
 
 `state` is `"failed"` with `error` set when the service could not open its state; `paired`/`link` are `null` when
@@ -813,6 +817,45 @@ unpaired; `vin_matches` is `null` without a configured VIN and `false` when the 
 from the paired one (the page then says "The car's VIN changed since pairing. Pair again."). `connection.state` ∈
 `off` | `connecting` | `connected` | `error`. Times are the Pi's epoch ms. The password and car-code secrets are
 never in a `View`.
+
+### The settings revision
+
+So that an "on" that comes late never undoes a newer "off", the view carries `settings_rev`, the revision of the master
+switch, the groups, the limits and `relock_s`. It is null while the state is `failed`.
+
+- **What needs it.** `PUT /api/carlink/settings` sends back the `settings_rev` of the view the change was made on. With any
+  other value the Pi answers 409 `stale` "The settings changed in the meantime. Check what this page shows now, then try
+  again" and saves nothing. This holds for every change but a request that only turns the master switch or groups off: that
+  is always taken, with an old revision or none. A request that mixes an "off" with anything else needs the revision.
+- **A page without it** (test.61 and the builds before the revision): its "off" works; the rest gets 409 `stale` "This page is
+  from an older version. Reload it, then try again". To let it work as before would keep the late "on".
+- **What moves it** (`Core::settings_moved`): every accepted settings change, an "off" that changes nothing too (so an "on"
+  sent before it is stale), pairing, pairing again and unpair. It moves before the first write, so a change that fails half
+  way moved it as well. A refused request does not move it. Sentry Mate cannot change these settings: `rotate-key` keeps
+  them, so it moves nothing.
+- **Where it lives.** Only in memory, in `Core`: 128 random bits drawn at every open of the state, then a counter that only
+  goes up. A restart, the reset, a reopen after a failure, and a downgrade and back all open the state again, so they start
+  from a new random value and no value an old page still holds can come back. Nothing is written, so a file that is
+  restored, deleted or older cannot repeat one either.
+- **The answer** of a settings change is made under the lock that made the change, so it carries the change's own revision
+  and never that of a newer "off" from another page. It also carries `settings_rev_was`, the revision the change was made on
+  top of (only this answer has it). An "off" is taken on any revision, so without it a page could not see that another page
+  changed something in between, and would send an "on" from before that with the new revision.
+
+The page (`useChanges.ts`) sends its changes one after the other, each with the revision of the state shown at the press,
+moved on over the page's own changes only: from `settings_rev_was` to `settings_rev` of each answer, in whatever order the
+answers come. With another page's change in between the steps do not join, so the change gets the 409. A read is not used
+while a change waits. Master off goes out at once and takes back every
+"on" from before it; leaving the area takes back an "on" that was not sent. An "off" is sent a second time only when the
+first got no answer at all and nothing was switched since. After a failed change the page reads the state again; it never
+sends an "on" again by itself. To an older Pi, whose view has no `settings_rev`, it sends none.
+
+Tests: `an_on_that_comes_after_a_newer_off_is_refused`, `with_two_tabs_only_an_off_passes_on_old_settings`,
+`the_answer_to_a_change_names_the_revision_it_was_made_on_top_of`,
+`a_page_without_a_revision_can_only_turn_things_off`, `unpair_and_a_new_pairing_make_an_on_stale`,
+`a_restart_makes_every_old_page_stale_and_never_repeats_a_revision`, `an_answer_never_carries_the_revision_of_a_newer_off`,
+`a_change_that_fails_half_way_moves_the_revision_and_a_refused_one_does_not`, `a_reopened_or_reset_state_has_a_new_revision`,
+and the races in `CarlinkArea.test.tsx`.
 
 ## P2.10 The page: Settings > Sentry Mate control (step B)
 
@@ -845,9 +888,9 @@ Cards, top to bottom:
    stops any command at once. No code is needed to turn it off."), then one switch per group with the E.4 verb
    list as hint ("Charging: charge port, charging start and stop, charge limit and current", …; "Schedules: also
    shares the schedules with Sentry Mate, in a later update"), all default off, disabled while the master switch is
-   off; "Opening commands per hour" segmented 0 / 1 / 2 / 3 ("Unlock, frunk, trunk, doors, tonneau, windows vent,
-   sunroof, HomeLink and remote start. It can be lowered, never raised above 3."); and the line "The allow list is
-   a policy, not a lock: the Pi's key in the car is a full key."
+   off; the line "The allow list is
+   a policy, not a lock: the Pi's key in the car is a full key."; and a part **Limits** with "Opening commands per
+   hour", "Risky commands per hour" and "All commands per minute", each "No limit" or a number (Q126).
 5. **Car codes**: the switch "Require a car code for risky commands" (default off; disabled with "Add a person
    first" while there is no slot), the warning from B.6 when off, the slot list (label, id to give Sentry Mate's
    admin, "Locked until …") with Remove (the last one while the switch is on shows "Turn off Require a car code
@@ -1263,7 +1306,9 @@ gates `handle_action_request` applies today: BLE enabled, VIN set, session start
 op line to the main loop through a new `ActionRequest::Lease { ops: mpsc::Receiver<(Op, oneshot<Reply>)>, cancel }`
 variant. The main loop's arm runs `serve` until `bye`, EOF, 10 s idle or 150 s total, with no tick in between. A
 `cancel` line is handled in the socket task itself (sets the `AtomicBool`), so it takes effect while an op waits on
-the car. The existing one-line verbs are unchanged, except that one arriving while a lease runs is answered at
+the car. End of input with no `bye` (the caller is gone) sets it too, except for a heating stop already asked for: that
+one still goes out within its `not_after`. The existing one-line verbs are unchanged, except that one arriving while a
+lease runs is answered at
 once with `ERR busy: Sentry Mate car control is using the car, try again shortly` (the client reads it as
 `DaemonRejected` and does not go to direct BLE); it is never queued to run after the lease, when its client has
 already given up.
@@ -1405,6 +1450,8 @@ recomputed before each send. `accepted_mono` is taken when `Core` signs `accepte
     `Unknown`; the auto-wake is not counted, the `wake` verb's wake is, SPEC-Q65), `before`, `after` (keys only from
     `row.state_keys`), through `Core::finish_car` (P3.6). After a `done`, as `integration/control.rs` does today:
     `ble::invalidate_latest_sample()`, `charging::invalidate_latest_charge()` and `SIGUSR1` to the daemon.
+    The daemon holds that full poll (and any tick that comes due) back for 8 s after a lease that set the trunk or the
+    tonneau in motion, so a stop's lease is served at once; a stop that worked ends the hold.
 
 `cancel` while the action's send is already on the wire, or after it was answered OK, does not rewrite the outcome:
 a command the car ran ends `done` (SPEC-Q68); `cancelled` means no further send was made.
@@ -1433,7 +1480,8 @@ answers asleep; GVD reads are made only when the last BCS said awake.
 
 ### Auto-relock (I.6)
 
-- **Start:** a final `unlock` `done` (`ok` or `already`). Replaces any running relock watch. `window =
+- **Start:** a final `unlock` `done` (`ok` or `already`), or one that is not `done` but may have run (a written try
+  with no usable answer, `CarResult::may_have_run`). Replaces any running relock watch. `window =
   settings.relock_s` (new field in `carlink::state::Settings`, default 60, owner-adjustable 30..=300 on the Pi page,
   validated on load; not in SM's status).
 - **Every 5 s** until `t0 + window` (one short lease per poll): `bcs`; when BCS says awake, `read drive` in the same
@@ -1459,7 +1507,7 @@ answers asleep; GVD reads are made only when the last BCS said awake.
 
 ### Remote-start re-lock (I.6)
 
-- **Start:** a final `remote-start` `done`, also when a `cancel` naming it arrived after the car ran it
+- **Start:** a final `remote-start` `done`, or one that may have run (as the auto-relock), also when a `cancel` naming it arrived after the car ran it
   (SPEC-Q96). **Every 5 s for 120 s:** `bcs` + `read drive` (car is awake after remote
   start) and the gate file; any reading of D ends the watch. **At 120 s** without D: `lock` exactly as the relock
   above (no gate, reply checked, same retry rule) and a `relock {id: <remote-start id>, …}` entry. Ends early on
@@ -1517,6 +1565,22 @@ answers asleep; GVD reads are made only when the last BCS said awake.
   `user_present`, `bcs {locked, doors_open, frunk_open, trunk_open, charge_port_open, age_ms}` from `CarCache` (the
   newest BCS any lease made, kept 10 min), `gear`/`gear_age_ms` from the newer of the cache's drive reading and the
   gate file; `session {vcsec, infotainment}` from the last lease's `hello` (false when older than 5 min). Fills SPEC-Q49.
+- **`vehicle.state`** (optional, for D.7): `{"<key>":{"v":…,"age_ms":…}}`, one member per key some read gave.
+  `CarCache` keeps the newest reading of each kind, from a lease (`Observed`) or from the telemetry daemon's file
+  (`tesla_ble::carlink::readings`, loaded before each status check, without the core's lock); an older one never
+  replaces a newer one and a time later than now is ignored. The values are `verbs::state`'s, every `null` left out;
+  `tonneau_open` only for a Cybertruck (VIN position 4 is `C`). Ages are true ones from `Env::mono_ms`, with no
+  10 minute cut. Unpair and another VIN on the BLE key empty the cache, and no `state` goes out while that VIN is not
+  the paired car's. A status over the 6 KB cap is sealed again without `state` (logged once); the largest one, with
+  every key, is 5959 bytes. Agreed with Sentry Mate (Q124).
+- **`ble_why`, `sched_off`** (optional, top level, for D.7; Q124): one word each, left out when there is nothing to
+  say. `ble_why` goes out only with `ble` `error`: `telemetry_off` (Bluetooth telemetry is switched off on the Pi),
+  `no_answer_yet` (no answer from the car on record), `repair_required` (the car no longer accepts the Pi's key; it wins over the others),
+  `paused` (keep-awake or archiving holds the radio), `reconnecting` (the car could not be reached or the link
+  dropped; the Pi is retrying). It comes from the same answer of the health gate as `ble`, and is left out for a fault
+  that none of the words names. `sched_off` is `tz_unknown` while the Schedules switch is on but the Pi cannot name its
+  time zone, so only while `allow` has no `schedules`. `Status` refuses to be written otherwise; a word the reader
+  does not know is read as absent.
 - **Settings page:** "Lock again after unlock if no door opens within [60] s" (30..=300), and the Sentry hold line
   with its Release button.
 
@@ -1787,7 +1851,8 @@ line in `lib.rs` names the v1.2 contract and `f2ad7d8`.
   `user_present` check after a pass → `precondition` (move `remote_start_ok` in).
 - `DriveRead.speed: Option<f64>` = max(|speed|, |speed_float|) of the fields present; only exactly 0 is still;
   NaN/inf moving (Q70).
-- New `heat_stop(how, bcs, drive) -> HeatStop { Send, Release }`: `manual` always `send`; `climate`/`max` only when
+- (v1.3 and v1.3.4 changed this rule; see those sections below.)
+  New `heat_stop(how, bcs, drive) -> HeatStop { Send, Release }`: `manual` always `send`; `climate`/`max` only when
   BCS asleep or GVD.Drive `P`, else `release` (Q16, E.2 stop rule).
 - All times monotonic (`CLOCK_BOOTTIME`) in the doc comments and callers (Q37).
 
@@ -1795,7 +1860,9 @@ line in `lib.rs` names the v1.2 contract and `f2ad7d8`.
 - `carcode::verify`: the clock-step clamp first (a failure stamped > 900 s ahead re-stamped to now, a lock cut to
   ≤ now + 900 s, `last_step` never back); expose a `car_code(slot, code, now) -> slot_after` shape for the vector.
   `cc_rule(tier, cc, pi_switch)` helper for the `cc_rule` op.
-- Caps: counted only at accept for every accepted envelope, system verbs included; `cancel` counted, never refused;
+- Caps: counted only at accept, for every accepted envelope but the seven exempt commands (`ping`, `cancel`,
+  `log-sync`, `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`), which no limit refuses; no limit by default
+  (Q126);
   `access_used_hour` = accepted opening envelopes; I.4 clamp for cap stamps, `idem` records and id-cache `recv_ms`.
 
 **A9. I.3 (`src/check.rs`).** (Q22, Q23, Q25, Q26, Q27, Q39, Q43, I.3, `checks.json`)
@@ -1815,7 +1882,7 @@ line in `lib.rs` names the v1.2 contract and `f2ad7d8`.
   format is checked before args and tier); 16 `control_off` (ping/cancel/log-sync exempt) **and** while the BLE
   key's VIN does not match the paired `vin_h` (new `Local.vin_mismatch`, Q43); 17 `group_off`; 18 car code (verify
   whenever `cc` is present, used up even if a later step refuses; `car_code_needed` only with the switch on); 19 caps
-  (never `cancel`); 20 `duplicate_of`; 21 `busy`. Today a malformed field anywhere answers `bad_args` before
+  (never the seven exempt commands, Q126); 20 `duplicate_of`; 21 `busy`. Today a malformed field anywhere answers `bad_args` before
   `clock_unsynced`/`expired`; `Req::from_obj` must keep the parsed fields and the first bad one with its step.
 - A malformed `cc` counts nowhere (no failure, no lock; Q26). An `idem` is recorded only on accept (Q24).
 
@@ -1978,7 +2045,7 @@ line in `lib.rs` names the v1.2 contract and `f2ad7d8`.
 - Tracked test runs (`warmup-test-start`/`-stop`), joins, 30-min end, ends on unplug/leaving P/master off/unpair/
   cancel/stop flag (Q14, Q17); all S verbs listed in `verbs` only once shipped.
 - Heating gate for every automation start with the no-wake-loop rule (one wake per 10 min per occurrence), and
-  `park::heat_stop` for every stop (`climate`/`max` released out of P) in `winter_precondition.rs` and
+  `park::heat_stop` for every stop (`climate`/`max` released out of P, tried again when the gear can't be read) in `winter_precondition.rs` and
   `battery_heat.rs` (Q16; safety-relevant, worth doing as soon as piece 4 starts).
 - Edits that end a battery-heat run (not a rename) (Q15); data/snapshot write order (Q18); car-name normalisation
   and `unaddressable` in the read path (Q19); internal add rows' name write rule (Q20); `sched` `n`/`ver` resets
@@ -2016,6 +2083,9 @@ brackets.
 - A `once` verb is never resent after a send with no usable answer; a cancel after such a send ends `failed`
   ("…it may have happened"), not `cancelled` [`a_powered_motion_with_no_usable_answer_is_never_resent`,
   `a_cancel_after_a_send_with_no_answer_is_failed`].
+- After any send with no usable answer, every final that is not `done` ends its `msg` with "it may have happened"; its
+  status and code stay, and a later try that was not run or not sent does not clear it
+  [`the_last_try_after_a_send_with_no_answer_says_it_may_have_happened` and the three tests after it].
 - `sentry-off` while asleep: `done`/`already`, `before`/`after` `{sentry_on:false}`, nothing sent, hold kept; the hold
   is removed only when the command ended not done **and** nothing may have run
   [`sentry_off_while_asleep_is_already_with_nothing_sent`, `sentry_hold_set_kept_cleared`].
@@ -2101,14 +2171,14 @@ Owner rules that shape this piece (none may be weakened by an implementation cho
 - **Off by default.** Nothing is published and no S verb runs until the owner pairs, turns on the master switch and
   turns on the `schedules` group (and, for the two test verbs, `comfort`). The S verbs go through the normal I.3
   pipeline: only Sentry-Mate-signed envelopes, silent drops, a duplicate id gets the cached result, refused until
-  NTP-synced, and the I.4 caps (S edits 30/h, `warmup-test-start` 6/h, already in `caps.rs`).
+  NTP-synced, and the owner's I.4 limits (none by default, Q126).
 - **The Pi's existing features keep working unchanged** for an owner who never pairs: the Schedules page, Winter
   battery warm-up (Sentry Mate MQTT pack temperature, time window, keep in range / warm once, manual battery
   preconditioning by default, never falls back to Climate, stops on unplug or out of Park, 2 h cap, Test now) and
   battery-heat schedules (Run now, Stop, one-time, per-day times, start-below, target). Two changes are
   deliberate, because the spec now requires them for every heating start and stop the Pi sends, paired or not:
-  unknown gear never starts heating, and Climate or Max that the Pi started is released instead of stopped when the
-  car is not positively in Park (P4.11).
+  unknown gear never starts heating, and Climate or Max that the Pi started is released instead of stopped when a
+  good read shows that the car is not in Park (P4.11; a read that fails is tried again, v1.3.4).
 - **Car items:** Park gate on a fresh read, no BLE send started or retried after `exec_deadline_ms`, the car's
   reply decides the result, and the Pi never writes a car list it has not just read.
 - **Pi-only items** (`battery_heat`, `wu`): no BLE, any gear (driving included), applied in FIFO order from the
@@ -2526,8 +2596,8 @@ The routes and their JSON shapes stay. Each change additionally goes through the
 
 | Field | From |
 |---|---|
-| `state` | the warm-up `State`, mapped hyphen → underscore to `payload::WarmupState` (11 states, Q13), with these wire rules: `heating` whenever a warm-up or test heating is ours (so a test while the warm-up is off is `heating`, and `off` means warm-up off **and** no test); a heating start refused by the gate (`not_in_park` or `gear_unknown`) shows `not_in_park` for that occurrence until a later start passes or the occurrence ends; a broker that is not usable (`MqttState::Error`, or no URL) is `not_configured` on the wire (S.3 "never part of wu"), while the Pi page keeps its own `error` + `mqttDetail`; `error` only for a failed or refused heating command within `ERROR_SHOWN_SECS` |
-| `msg` | only with `error`: fixed text plus the car's own words, e.g. "The car refused manual battery preconditioning: <car reason>" or "The car did not answer". It never contains helper output, the broker URL, host, user or a path; it is sanitised and cut like D.6 `msg` (≤ 200) |
+| `state` | the warm-up `State`, mapped hyphen → underscore to `payload::WarmupState` (11 states, Q13), with these wire rules: `heating` whenever a warm-up or test heating is ours (so a test while the warm-up is off is `heating`, and `off` means warm-up off **and** no test); a heating start refused by the gate (`not_in_park` or `gear_unknown`) shows `not_in_park` for that occurrence until a later start passes or the occurrence ends; a broker that is not usable (`MqttState::Error`, or no URL) is `not_configured` on the wire (S.3 "never part of wu"), while the Pi page keeps its own `error` + `mqttDetail`; `error` only for a failed or refused heating command within `ERROR_SHOWN_SECS`; after a stop that gave up, `error` goes before all but `heating` (v1.3.4, Q125) |
+| `msg` | only with `error`: fixed text plus the car's own words, e.g. "The car refused to start battery heating: <car reason>", "The car did not answer when asked to start battery heating; it may have happened" or "Could not start battery heating" (never a helper verb). It never contains helper output, the broker URL, host, user or a path; it is sanitised and cut like D.6 `msg` (≤ 200) |
 | `test` | a tracked test run (P4.10) is going |
 | `how` | the method of the heating that is ours, only while `state` is `heating` |
 | `pack_min_dc` / `pack_max_dc` | `dc_from_c(Readings.min_c / max_c)` while `can_live`, else `null` (the warm-up only uses live readings) |
@@ -2584,7 +2654,7 @@ it is a one-shot send.
   flag).
 
 At the end, no further start is sent and the heating is stopped once through `heat::stop` (P4.11): `manual` is
-stopped, `climate`/`max` are released when not positively parked. A joined test only releases its claim and sends
+stopped, `climate`/`max` are released when a good read shows another gear than P. A joined test only releases its claim and sends
 no stop while the battery-heat run still holds `manual`. `Core::stop_flags`, the master-off path, unpair and
 `cancel` call `end_sm_tests`; the `kill` entry already lists the running id.
 
@@ -2605,9 +2675,9 @@ stop. It is used whether or not Sentry Mate is paired.
 ```rust
 pub(crate) enum HeatKey { Window(i32 /* local day */), BatteryHeat { id: u64, occurrence: Option<i32> }, Test(u64) }
 pub(crate) enum StartOutcome { Sent(Outcome, Option<String>), NotInPark, GearUnknown, NoWake /* limiter */, Busy }
-pub(crate) enum StopOutcome { Sent(Outcome, Option<String>), Released, NothingToStop }
+pub(crate) enum StopOutcome { Sent(Outcome, Option<String>), Released, Retry(String), GaveUp(String), NothingToStop, NotWanted }
 pub(crate) async fn start(how: How, key: HeatKey) -> StartOutcome;
-pub(crate) async fn stop(how: How) -> StopOutcome;
+pub(crate) async fn stop(how: How, owner: HeatOwner, last_try: bool, wanted: &dyn Fn() -> bool) -> StopOutcome;
 pub(crate) fn non_waking_gear(shift: Option<Shift>, at_mono: u64);   // CAN DI_gear, gate file, GVD read while awake
 ```
 
@@ -2632,10 +2702,11 @@ further wake for that key until `non_waking_gear` reports P after the failure, a
 **`stop`.** Not gated and never wakes.
 1. Take `ble_slot`; safety stops wait up to 30 s.
 2. `Op::Bcs`. If awake, GVD.Drive. Both reads must finish ≤ 2 s before the send.
-3. `park::heat_stop(how, bcs, drive)`:
+3. `park::heat_stop(how, bcs, drive, past_cap)`:
    - `Send`: send the off with `send_checked`.
    - `Release`: nothing is sent. The runner records the heating as no longer its own, and the page shows "Climate
      was left on because the car is not in Park".
+   - `Retry`, `GiveUp` (v1.3.4): the gear could not be read; see "v1.3.4" below.
    - `Nothing` (v1.3, Q105): BCS positively asleep, for every method. Nothing is sent (`NothingToStop`) and every
      heating on record ends (see "v1.3" below).
 
@@ -2646,6 +2717,7 @@ further wake for that key until `non_waking_gear` reports P after the failure, a
   `Test`).
 - `NotInPark`/`GearUnknown`: the pass records `State::NotInPark` and a `gate_refused` occurrence.
 - `Released`: `c.heating = None` with `last_action = "released"`. For warm-once, `ends_occurrence` still applies.
+- `Retry`: a failed stop (60 s hold, heating on record). `GaveUp`: `StopWhy::GaveUp` (v1.3.4 below).
 - The decide rules stay. `out_of_park` still triggers a safety stop on a current reading, but which stop
   (send/release) is now `heat_stop`'s.
 - The 20-min re-send is a `start` (gated). The method never falls back on its own: `MethodChange` happens only on
@@ -2768,7 +2840,7 @@ lease, fake car, `TestEnv` clocks) and the fake TLS broker of `tests.rs`, plus t
   - `warmup_test_stop_when_not_heating_is_already`.
 - **`heat_stop` wiring** (both runners, through `heat::stop` on the fake lease):
   - `out_of_park_stops_manual_and_releases_climate_and_max`;
-  - `gear_unknown_or_a_failed_drive_read_sends_the_manual_stop_and_releases_climate`;
+  - `an_unknown_gear_releases_climate_and_a_failed_read_does_not`;
   - `a_stop_never_wakes_the_car`;
   - every `park.json` `heat_stop` case replayed through `heat::stop`'s decision.
 - **Heating starts:**
@@ -2859,14 +2931,14 @@ gains the new ops through `run/` scripts, the matching `test/*.test.sh` are run.
 
 ## v1.3 (spec v1.3, Sentry Mate `3b4b18b`): vectors, sleeping-car stops, test-verb answers
 
-**Vectors (Q99 to Q101).** `crates/carlink/vectors/` is the v1.3 copy (1,387 cases and `SHA256SUMS`); `pi-extra/`
-stays the Pi's own (1,001 cases). The runner checks the copy three ways: `vectors_match_sha256sums` (each copied file
+**Vectors (Q99 to Q101).** `crates/carlink/vectors/` is the v1.3 copy (1,387 cases and `SHA256SUMS`; 1,405 since
+v1.3.4); `pi-extra/` stays the Pi's own (1,001 cases; 1,014 since v1.3.4). The runner checks the copy three ways: `vectors_match_sha256sums` (each copied file
 against SM's `SHA256SUMS`, nothing missing or extra), `vectors_match_source` (`tests/vectors.sha256`: the `SOURCE`
 commit and the hashes of every copied file, `SHA256SUMS` included) and, online, `tools/check-carlink-vectors.sh`
 (the bytes against the `SOURCE` commit, which must be on SM's `main`). Five `pi-extra/park.json` cases changed
 (`pi-extra/README.md` lists them).
 
-**`park::heat_stop` (Q105).** Three answers: `Nothing` for a positive ASLEEP read (any method, whatever an older
+**`park::heat_stop` (Q105; a read that fails: v1.3.4 below).** Three answers: `Nothing` for a positive ASLEEP read (any method, whatever an older
 drive read says), else `Send` for `manual`, else `Send` only on a P read and `Release` otherwise. A failed or UNKNOWN
 BCS read is not asleep. `heat::stop(how, owner)` returns `NothingToStop` and also ends the other feature's heating
 on record (`HeatOwner::Warmup` ends battery-heat runs, `HeatOwner::BatteryHeat` ends the warm-up's); each runner
@@ -3045,7 +3117,7 @@ save switches the warm-up on (`switched_on(was_on, now_on)`: it was off and is n
 Sentry Mate's `warmup-set` (`warmup_set_settings`, the saved setting against `on`), both after the config is written
 and the runtime reconfigured. A save that keeps it on, or only switches it off, changes nothing. No clock is read
 here, so the car's time never counts as synced (D.4 stays the one rule). Whether the off must come after the hold is
-`// SPEC-Q122` (any off-to-on save counts). The page's text for an unsynced hold adds "or until you switch the
+Q122, accepted as built (any off-to-on save counts). The page's text for an unsynced hold adds "or until you switch the
 warm-up off and on".
 
 **A Stop while a start is being sent.** `Runtime::in_flight` lists the warm-up starts being sent, each with its
@@ -3100,4 +3172,201 @@ no time limit runs out, one off), `a_test_start_counts_as_being_sent_before_its_
 `a_test_started_after_the_hold_keeps_its_re_sends`, `a_stop_takes_the_hold_before_it_gets_the_ble`. Web: the
 unsynced-hold text.
 
-**New question:** Q122 (does an off before the hold count for Q120's "off and then on", `// SPEC-Q122`).
+**Q122** (does an off before the hold count for Q120's "off and then on"): accepted as built. The page says "Heating
+may start now" when a save lifts a hold (`holdLifted` in the answer).
+
+## Review of f03e7a1 (heating commands)
+
+Sentry Mate's review (`docs/sentry-mate-review-f03e7a1.md`), all 11 items. Where this section and an older one
+differ, this one is right. Nothing on the wire changed.
+
+- **Three answers to a start (item 1).** `Outcome::Failed` now means "certainly not run"; `Outcome::Unknown` is "may
+  have run" (no usable answer once the frame may have been written). Right before the frame goes out the start saves
+  "may be heating" with its method (`winter_precondition::Maybe`, `battery_heat::Run::maybe_since`), so a power cut
+  in that moment leaves it too. It is taken back when the start certainly did not run. It ends with an off the car
+  accepted, a release, the car asleep, or a later accepted start of that method (heating on record from the first
+  try, for the 2 h cap). `decide_maybe`: the automation's own retry may resolve it; in every other case the runner
+  sends the off. It never shows as heating; the Pi page gets `maybeHeating`.
+- **A refused off does not end the mark (item 1).** A refusal does not prove that the car is not heating. The runner
+  asks again after `REFUSED_RETRY_SECS` (10 min), a time kept on the mark (`Maybe::off_after`, `Run::off_after`; not
+  saved, so a restart may ask at once), so it holds back no normal start. When the runner's start is held by its own
+  fresh reads (unplugged, out of Park) and the off that follows is refused, the next start waits `RETRY_SECS` as after
+  any held start, and no other off follows one before `off_after`: the readings decided on may be up to 15 min old,
+  and without this the two would repeat without a pause [`a_refused_off_after_a_held_start_does_not_loop`]. A Stop of the owner (the page's,
+  `warmup-test-stop`, for battery heat also an edit or a delete) ignores that time and always sends its off.
+  **Bound:** the first off of the runner that the car refuses once 2 h have passed since the start ends the mark,
+  with the cap's cooldown whatever its reason was (the cap, unplugged, out of Park); a refused Stop of the owner never
+  does. For battery heat it ends 2 h + 30 min after the start (`GIVE_UP_SECS`), as any run of it does, whatever the
+  schedule's limit is or was. This bound is the one difference from the review's item 1 (Q123, accepted). A refused off of confirmed heating is unchanged: the runner counts it
+  as stopped, a refused Stop of the owner leaves it on record with its end rules.
+  **Battery heat, a run that is over:** a run that was stopped, edited, or can no longer start ends when the car
+  refuses its off, as any run does, and leaves the mark on the schedule instead (`battery_heat::Left`, saved as
+  `maybeUntil`, which an older build ignores). So Run now and a due start begin at once, with their own full limit. The
+  off is sent again only when the schedule has no step of its own; a later start answered OK, an accepted off or the
+  car asleep ends the mark. The page gets `maybeHeating` with the ended run's status and shows Stop beside Run now. A
+  deleted schedule is kept, hidden, until the mark ends [`a_refused_off_of_a_stopped_run_blocks_no_other_run`].
+  [`a_refused_off_keeps_a_start_with_no_answer_until_the_cap`, `the_page_stop_ends_a_start_with_no_answer`,
+  `a_refused_stop_does_not_end_a_start_with_no_answer`, `a_run_never_ends_without_an_off_after_a_start_with_no_answer`]
+- **Commands in flight (items 2, 6, 7, 8).** `Runtime::in_flight` lists starts and offs (`InFlight`: number, owner,
+  held, ended, what it was decided on). A Stop waits for starts from before it; a "Start heating" waits for offs from
+  before it and for the runner's own, then plans again; so they never wait for each other. `start_wanted` has the
+  last word before the frame: a start decided before a Stop, a cancel or another run is not sent. A cancel while a
+  test's start is out marks it, and the test it records is ending from the start. A test start does not go out when
+  other heating went on record since its plan (it is planned again, mostly "already"); should two starts cross all
+  the same, the heating that lost its place on record stays as "may be heating" and gets its off.
+- **The wait is never made with the BLE in hand (item 8).** `exec::run_warmup`: wait, the shared manual turn, the
+  BLE, look again; if something began in between, give both back and wait again. The deadline and a cancel end it.
+- **The page (items 3, 7).** A command runs in its own task (`detached`): the server drops a handler when its
+  connection closes. "Start heating" waits at most 45 s for an off on its way, never with the manual turn in hand,
+  then 409.
+- **Held-back test (item 4).** `held_back` alone decides its re-sends, inside and outside the window.
+- **Saved owner (item 5).** The test's owner and command id are saved. A test an older version saved has neither: it
+  counts as Sentry Mate's, ended by cancel all, master off, unpair and the stop flag.
+- **Storage failure (item 9).** D.3's state ends Sentry Mate's test and blocks every heating start (`block_starts`);
+  stops go out. A paired Pi whose state does not open at start is in it too; an unpaired one is not. A failed write
+  of a page operation does not stop the service, so it blocks nothing. The whole change happens under the core's
+  lock, in this order: the failed state, the start block, the running command's stop, the link off, the outbox
+  empty, and last the end of the test (it waits for the disk). `retry_open` also switches the link back on under that
+  lock. So a reopen that was already waiting never has its link switched off, or a new test ended, by the failure
+  before it [`a_fatal_failure_switches_the_link_off_before_it_ends_the_test`].
+- **Re-send to a sleeping car (item 10).** `StartKind::Resend` sends nothing, wakes nothing and ends the heating.
+- **Cable (item 11).** `CP_chargeCablePresent` counts as a fallback only when it says "present".
+
+## Review of bcaef67a (heating and commands)
+
+- **Battery heat gives up 2 h + 30 min after the start, never without an off.** The bound no longer follows the
+  schedule's limit: a limit made shorter while heating used to look long over, and the run ended with no off. The run
+  ends at the bound only once an off was tried and did not get through (`Run::off_failed`, not saved; a Stop, an edit
+  or a delete clears it, so each still gets its own off), as an error with the reason `stop-failed`. A run, or what one
+  left (`Left::owed`), that looks hours old right after a restart therefore has its off tried first (30 min, see "Review of 4cff6b2"): the clock may have
+  jumped since it was saved. `maybeUntil` in the file now counts the full bound and says so (`maybeFull`); one that
+  test.59 or test.60 saved is lengthened at load
+  [`shortening_the_limit_while_heating_still_sends_the_off`,
+  `an_off_that_never_gets_through_ends_in_an_error_after_two_and_a_half_hours`,
+  `heating_that_looks_hours_old_after_a_restart_is_tried_for_half_an_hour`,
+  `a_saved_mark_of_an_older_version_gets_the_full_time`].
+- **No start without its saved mark.** The owner's last word before a start's frame is `heat::Ready`: go, no longer
+  wanted, or "may be heating" could not be saved. In the last case the mark is taken back, nothing is sent, and the
+  start counts as failed (tried again after `RETRY_SECS`) with "the Pi could not save its state (storage full or
+  read-only)". A run whose start window closes that way ends as an error with the reason `missed` and those words, not
+  as done. `warmup-test-start` ends `failed`/`internal` with it. `write_saved` says whether the state is on disk; a
+  failed write no longer counts as the newest one written [`a_full_disk_holds_back_every_start_and_no_stop`,
+  `a_full_disk_holds_back_starts_and_no_stop`, `a_test_start_whose_mark_cannot_be_saved_is_not_sent`].
+- **A full disk never blocks a stop.** Battery heat's Stop counts at once and is saved after it; a restart in between
+  still has the heating on file, with its end rules. A delete or an edit that cannot be saved is refused as before, but
+  the heating it would have ended is stopped, and the answer says both. The warm-up's Stop already worked this way.
+- **Re-lock after a command that may have run (I.6, agreed).** `job_done` starts the watch after `unlock` and
+  `remote-start` also when they did not end `done` but `may_have_run`
+  [`an_unlock_or_remote_start_that_may_have_run_is_locked_again`].
+- **`wake` and "it may have happened" (I.5).** See Q66. A helper that breaks
+  while the wake is out counts as one with no usable answer (`broken_send`): one attempt, and the car is looked at
+  again [`a_wake_with_no_answer_says_it_may_have_happened`,
+  `a_wake_whose_helper_breaks_is_a_send_with_no_answer`].
+- **A Climate or Max stop whose Park read fails** released the heating at that time; v1.3.4 changed the rule.
+
+## v1.3.4 (spec v1.3.4, Sentry Mate `f4c760f`): a heating stop that can't read the gear
+
+**The rule (E.2).** `park::heat_stop(how, bcs, drive, past_cap)` has two more answers, both only for `climate`/`max`
+and only when GVD.Drive could not be read: `Retry`, and `GiveUp` when `past_cap`. A good read of another gear (SNA,
+Invalid or absent too) still releases, asleep still ends the heating, and `manual` is always sent.
+
+**`heat::stop`.**
+- A failed BCS read takes no drive read, so a car that may be asleep is left alone. That is a read not taken: `Retry`.
+- One try per pass, no loop. No contact with the car at all (the lease does not open) is a read not taken too: `Retry`.
+  A busy BLE slot is a failed stop that says nothing about the gear.
+- Its argument is `last_try`, not `past_cap` alone: `GiveUp` needs the cap **and** earlier passes that could not read
+  the gear either. So a short Bluetooth failure at the cap never leaves the heating on; each try is a new connection.
+- A Climate or Max off is written at most 2 s after its P reading was taken (`not_after`). Later, both are read again.
+
+**The warm-up** (`winter_precondition.rs`), for its own offs, the end of a test (`end_sm_tests` and a `cancel`
+included) and offs sent again, for heating on record and for "may be heating":
+- `past_cap` is `Control::past_cap`: 2 h (`MAX_HEAT_SECS`) after the heating's own start, or the mark's, whichever is
+  earlier. Both are saved, so a restart does not begin the count again.
+- `last_try` is `Control::last_try`: past the cap, and the gear unread for 2 min or more (`GIVE_UP_AFTER_SECS`, the
+  third try in a row). Tries before the cap count. More than 5 min between two tries, an off that was written, a new
+  start and a restart of the service begin that count again; so the heating ends 2 to 3 min after the cap at the latest
+  when the first stop is the one at the cap.
+- `Retry` is a failed stop: the heating stays on record and the stop is due again after 60 s (`RETRY_SECS`). Nothing
+  is read in between. The error says that the Pi tries again every minute.
+- `GaveUp` ends the heating as `StopWhy::GaveUp`: no off, the 30 min rest after the cap, last action `gave-up`, and
+  state `error` with "The Pi could not confirm that the heating stopped, so climate may still be on. Check the car."
+  For 15 min that error goes before every state but `heating`, also with the warm-up off, the broker not usable or a
+  refused re-send (`gave_up_error`; Q125).
+- An error of a failed stop goes away once a stop or a start of that method went through, or the car is asleep
+  (`settle_error`): the page never says that the Pi is still trying after it has stopped.
+- The page's Stop answers 502. Before the cap it says that the gear could not be read, that nothing was sent, and to
+  press again: a user's Stop is not repeated by itself (S.3). The heating stays on record and the runner goes on with
+  its end rules. Past the cap it ends the heating as above.
+- `warmup-test-stop` goes through the executor's Park gate: `refused`/`gear_unknown`, nothing sent, the record kept.
+
+**Battery heat** is always `manual`, so its off goes out without a drive read and is never `Retry` or `GaveUp`. The two
+bounds do not meet: the 2 h cap of E.2 only decides about a gear that can't be read, while S.3's 2 h + 30 min
+(`GIVE_UP_SECS`, from the start, for every schedule) ends a run whose offs never got through.
+
+**"It may have happened" (I.5).** One case was missing: an S write with no usable answer, sent again and answered OK,
+which the read-back then does not find. Its `refused` now has the words as well.
+
+**`ble_why` (D.7, point 5).** `repair_required` now wins over `telemetry_off` too. A new pairing clears it, also while
+telemetry is off.
+
+**As they were:** the re-lock watch (point 4), `sched_off` (point 5), and `busy` (point 6): it is only
+answered before a command is accepted, so nothing was sent, and an `idem` is recorded only when one is accepted.
+
+Tests: `an_unknown_gear_releases_climate_and_a_failed_read_does_not`,
+`no_lease_is_a_read_not_taken`, `a_short_failure_at_the_cap_does_not_leave_the_heating_on`,
+`only_failed_reads_in_a_row_count_towards_giving_up`, `the_error_of_a_stop_that_gave_up_is_never_hidden`,
+`a_climate_off_never_goes_out_on_an_old_park_reading`,
+`a_stop_that_cannot_read_the_gear_is_sent_again_a_minute_later`,
+`a_gear_that_cannot_be_read_until_the_cap_ends_in_an_error`, `after_a_failed_read_the_next_look_decides`,
+`the_page_stop_says_that_the_gear_could_not_be_read`, `a_test_stop_that_cannot_read_the_gear_keeps_the_heating`.
+
+## Review of 4cff6b2 (heating)
+
+- **Heating read from the file is not given up at once.** Its times can look hours old only because the clock jumped.
+  A battery heat run or mark, and the warm-up's heating or mark, is therefore not given up before 30 min after the
+  start of the service that read it (`Loaded`, `LOADED_TRY_SECS`); until then the off is tried every 60 s, or every
+  10 min when the car refuses it. For the warm-up this concerns a Climate or Max stop that can't read the gear and a
+  refused off of "may be heating"; a failed `manual` off was never given up there. Restarts do not go on for ever:
+  every off of such heating is counted on disk before it goes out (`loadedOffs`, `maybeOffs`), and after 180 of them in
+  all, whatever the clock says, the Pi gives up. A Stop of the owner starts battery heat's count again. While the
+  storage can't be written the count can't be saved either, so then each restart has its own 30 min
+  [`heating_that_looks_hours_old_after_a_restart_is_tried_for_half_an_hour`,
+  `heating_that_looks_hours_old_after_a_restart_is_not_given_up_at_once`].
+- **What a battery heat run left ends as an error** (`stop-failed`, "check the car"), after another run that is on.
+- **No contact with the car for a start that can't be saved.** Every heating start asks `can_save` before its lease is
+  opened: the state file is really written, unless that worked in the last 5 min (`savable`). After a failed write
+  every try writes again, so starts come back within about a minute and a half of the storage. The check right before
+  the frame stays. In the warm-up such a start holds back starts only (`unsaved_until`), no stop
+  [`a_start_that_cannot_be_saved_never_contacts_the_car`, `a_start_that_cannot_be_saved_delays_no_stop`,
+  `a_disk_that_fills_up_during_the_reads_holds_the_frame_back`,
+  `the_storage_is_tested_before_a_start_but_not_every_time`].
+
+## No limits unless the owner sets one (Q126, owner's decision of 2026-12-14)
+
+The rules, the flood check and what a downgrade does are in Q126 of `docs/car-control-questions.md`. In the code:
+
+- `caps::Limits` (in `Settings`) holds the three limits. `Resolved::limited` is false for the seven commands no limit
+  refuses and none counts: `Resolved::first` (`cancel`, `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`), and
+  `ping` and `log-sync`. `caps::buckets` is empty for them.
+- `Caps` keeps the newest 1000 stamps of opening verbs and 100 of each other bucket. 100 is the largest limit, so a
+  dropped stamp never loosens one. Counters of the removed caps in an older `state.json` are read and dropped.
+- `settings.json` keeps the form of test.61 (`opening_per_h` 0..=3, 3 for "No limit"), as an older version that cannot
+  open the state also blocks every heating start. A risky or per-minute limit, or 3 and more openings, goes into
+  `limits.json` with the real master switch; `settings.json` then says `master_on:false`. The switch in `limits.json`
+  counts only with the very `settings.json` (its key order is one test.61 never writes) and SM key, so a crash between the two writes, or a
+  change by an older version, can only leave control off. "Reset Sentry Mate control" removes both files.
+- `Store::record_accept` writes nothing for `ping`, `cancel` and `log-sync`: they have no `idem` and count nowhere, so
+  their receipt is their only write of `state.json`. `IDEM_HARD` bounds the `idem` map. `CmdLog::oldest_n` reads one line.
+- Status: `payload::StatusLimits`, always sent (`"limits":{}` with none set). It is in the status fingerprint, so a
+  changed limit goes out at once (at most one status per 2 s). A status without it (an older build) still reads. The
+  largest status is now 6095 of 6144 bytes, with `state`.
+- API: the view has `limits: {opening_per_h, risky_per_h, all_per_min}`, a number or `null`. `PUT /api/carlink/settings`
+  takes the same object; a name that is left out stays, `null` removes the limit. A page of test.61 or older that sends
+  `opening_per_h` (its limit box; the rest of that page gets 409 `stale`, P2.9) gets 400 "This page is from an older version. Reload it, then set the limit again", and nothing of that
+  request is saved.
+
+Tests: `nothing_is_limited_by_default`, `limits_opening_risky_and_all`, `zero_openings_stays_blocked`,
+`exempt_commands_are_never_limited_and_never_counted`, `decide_with_caps_ok_false`, `an_accept_writes_only_what_it_has`,
+`status_limits`, `the_status_shows_the_limits_and_a_change_is_sent_at_once`, `settings_of_older_versions_are_read`, `limits_round_trip_and_an_older_version_fails_safe`,
+`what_an_older_version_changed_is_not_undone`, `a_crash_between_the_two_files_is_safe`, `limits_file_over_pairing_and_rotation`,
+`a_flood_keeps_the_counters_small`, `a_flood_cannot_grow_the_state_without_bound`, `limits_are_off_until_set_and_checked`.

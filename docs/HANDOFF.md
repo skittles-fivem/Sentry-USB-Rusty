@@ -7,11 +7,12 @@ and the facts gathered from the owner's Pi.
 
 | Ref | Commit | What it is |
 |---|---|---|
-| `claude/inspiring-thompson-g3pghe` (main dev branch) | `19cd670` | Everything below, plus the second boot-speed pass. Car control is merged in and stays in every build from now on (owner's request). |
-| `main` | `80b1f41` | Car control + test.58 + licence-list and clippy-1.99 fixes (= test.59). |
-| `claude/car-control-pi` | `80b1f41` | Same as `main`. Sentry Mate reviews car control here. |
-| Release `v3.28.10-test.59` | `80b1f41` | Latest published. On the owner's Pi 4. |
-| test.60 | not released | Was started from `19cd670` (boot-speed pass 2) and **cancelled** on purpose: it should ship together with the stability fixes and Sentry Mate's Part A/B below. |
+| `claude/inspiring-thompson-g3pghe` (main dev branch) | this commit | Everything (= test.61 and a CI fix). Car control is merged in and stays in every build from now on (owner's request). |
+| `main` | same | Same as the main dev branch. |
+| `claude/car-control-pi` | same | Same as `main`. Sentry Mate reviews car control here. |
+| Release `v3.28.10-test.59` | `80b1f41` | Before test.60. On the owner's Pi 4. |
+| Release `v3.28.10-test.60` | `bcaef67` | Boot-speed pass 2, stability, car control review and car state. |
+| Release `v3.28.10-test.61` | `7931aba` | All fixes of Sentry Mate's five review rounds, contract v1.3.4. Not run on a real Pi yet. |
 
 Official upstream: `https://github.com/Sentry-Six/Sentry-USB-Rusty.git` main (read
 only, `git fetch <url> main`). Nothing new upstream as of this date.
@@ -23,90 +24,246 @@ only, `git fetch <url> main`). Nothing new upstream as of this date.
 - Local Pi 4 zip: build web (`npm run -s build -- --configLoader native`), copy `web/dist` to `crates/sentryusb/static` (gzip files over 1 KB), cross-build `sentryusb`, `sentryusb-tesla-telemetry` and `sentryusb-ble-action` for `aarch64-unknown-linux-gnu` with `RUSTFLAGS="-C target-cpu=cortex-a72 -C target-feature=-aes,-sha2"`, then `python3 -I tools/make-update-zip.py --board linux-arm64-a72 ...`.
 - Known pre-existing shell test failure: `test/auto-update-cycle.test.sh`.
 
-## Pending work, in order
+## Done for test.60
 
-Nothing below is started in code (the last run was stopped before any edit).
+Boot-speed pass 2, and everything that was pending here before:
 
-### 1. Sentry Mate review, Part A (must be in before car commands are used on a car)
-Full text: `docs/sentry-mate-review-f03e7a1.md` (11 fixes + Q122 page text
-"Heating may start now"). Line numbers there are from `f03e7a1`. Add a test for
-each item; wire format and `crates/carlink/vectors` must not change. If you
-disagree with an item, explain instead of building it.
+- **Sentry Mate's review (11 points, Q122)** and its second list (ids 85, 135,
+  138, 142, 146). How it works now: `docs/car-control-pi-design.md`; the
+  questions and answers: `docs/car-control-questions.md` (up to Q125; Q125 is open).
+- **Car state in every status** (`vehicle.state`). The telemetry daemon hands
+  its readings to the server in `/run/sentryusb-carlink-readings.json`
+  (`crates/tesla_ble/src/carlink/readings.rs`). Largest status: 6095 of 6144
+  bytes; a larger one goes out without `state`.
+- **Watchdog**: `99-sentryusb-watchdog.conf` (15 s, 2 min for a restart), and
+  restarts and power-offs that hang are forced after 5 minutes.
+- **Stuck-Pi recovery**: `sentryusb stuck-guard`
+  (`crates/sentryusb/src/stuck_guard.rs`), about 5 minutes, at most 2 an hour.
+- **Clock**: Time server setting, the router's own time server, a status and a
+  warning (`crates/api/src/time_sync.rs`, `setup/pi/nm-timesync.sh`).
+- **Update log**: `/mutable/sentryusb-update.log`
+  (`crates/api/src/update_log.rs`), and safer update restarts.
 
-### 2. Sentry Mate, Part B: car state in every status
-Add `vehicle.state` to the status message:
-`"state": { "locked": { "v": true, "age_ms": 4000 }, ... }`.
-- Keys (names/meaning as the state keys in `carlink/verbs.rs`; reuse
-  `bcs_value`, `charge_value`, `climate_value`, `closures_value`,
-  `media_value`, `sw_value`):
-  - true/false: locked, frunk_open, trunk_open, tonneau_open (only for a car with
-    a bed cover), charge_port_open, hvac_on, defrost_on, wheel_heat, bioweapon,
-    windows_open, sentry_on, valet_on, limit_on, drive_enabled, cable_latched,
-    charging, precond_on. **Not** guest_on, keep_acc, low_power, p2d_on (no
-    Bluetooth read).
-  - whole numbers >= 0: doors_open (bit mask), set_dc (**degrees C x 10**),
-    limit_pct, amps, limit_mph, volume (**x 10**), sunroof_pct.
-  - words: keeper (off, keep, dog, camp), cop (off, on, fan_only), cop_level
-    (low, medium, high), update_state (none, available, scheduled, wifi_wait,
-    downloading, installing).
-- Each key on its own; leave out unknowns; never default. Keep the last value
-  with its true monotonic age (no 10-minute cut). One unknown door must not drop
-  `locked`. Leave bcs, gear, asleep, user_present as they are.
-- **Reuse the telemetry daemon's existing climate, charge, closures and body
-  controller readings.** Only media and software update need new reads, only
-  while the car is already awake, about every 5 minutes. Never wake the car;
-  never keep it awake; reads yield to commands and heating; a failed read is
-  not retried in a loop. No extra round after a command (the daemon already
-  re-reads).
-- **Ignore `age_ms` when deciding whether the status changed** (otherwise a
-  status every 2 s).
-- A signed envelope over 6144 bytes is not sent today: if a status would be
-  too large, send it without the `state` block. Report the largest size.
-- Tests: each key from a made-up reading; unknowns left out; one unknown door
-  keeps locked; ages grow with no new reading; no infotainment read and no wake
-  while asleep; slow pace lets an idle car sleep; a waiting command goes first;
-  every key fits the size limit; change detection ignores age_ms; oversize falls
-  back to no state block.
+### To check on a real Pi (nothing of this ran on one yet)
+After the update and its restart:
+- `systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec` gives 15s and 2min;
+  `systemctl show reboot.target -p JobTimeoutUSec` gives 5min.
+- `systemctl status sentryusb-stuck-guard` is active; note its memory use.
+- `tail -50 /mutable/sentryusb-update.log` shows the update, with `[shutdown]` lines.
+- Settings shows the clock as synced and from which server.
+- A server given by name works (PrivateTmp), and NetworkManager passes the
+  router's time server (`DHCP4_NTP_SERVERS`).
+- A hand-written `/etc/systemd/timesyncd.conf.d/50-local.conf` is still used first
+  (since test.61 only if it answers).
+- Boot timings, see below.
+- The 15 s watchdog during first-time setup (apt work), and whether the media and
+  software version reads keep the car awake longer.
 
-### 3. Stability fixes (owner: "fix all of it")
-Investigation of the code: `docs/handoff-stability-investigation.md` (its scope
-note is wrong: the owner asked for this).
-- **A. Watchdog.** `/usr/lib/systemd/system.conf.d/40-rpi-enable-watchdog.conf`
-  (RuntimeWatchdogSec=1m) overrides Sentry USB's
-  `/etc/systemd/system.conf.d/10-sentryusb-watchdog.conf` (15) because drop-ins
-  sort by name. Rename ours to sort last (e.g. `99-...`), remove the old one,
-  for installed Pis (runtime patch) and new installs. Consider
-  ShutdownWatchdogSec/RebootWatchdogSec and bounded stop timeouts: the 23:10
-  outage most likely was the update's reboot hanging in shutdown.
-- **B. Stuck-Pi recovery.** Reboot a Pi alive at PID 1 but functionally dead
-  ~5 min; safe against long archives, CIFS stalls, heavy SD writes, updates,
-  setup, Travel/Away mode, a sleeping car, boot, clock jumps; must work with a
-  hung SD card; rate-limited; configurable in sentryusb.conf.
-- **C. Clock.** Root cause on the owner's network: the UniFi firewall blocks
-  outbound UDP 123, so systemd-timesyncd never synced and car control refused
-  all commands. The owner fixed it by hand with
-  `/etc/systemd/timesyncd.conf.d/50-local.conf` (`NTP=192.168.1.1`); keep that
-  working. Build: a "Time server" setting (Sentry USB's own drop-in), the
-  DHCP-provided NTP server via a NetworkManager dispatcher, a nudge of
-  timesyncd when a connection comes up, a timesync status API, and a UI warning
-  "Time server not reachable (UDP port 123 may be blocked by your router)".
-  Harmless where ntp/ntpsec is used.
-- **D. Update log.** Every update step to `/mutable/sentryusb-update.log`
-  (timestamped, ~1 MB with one rotation); fix update-path hazards from the
-  investigation.
+### Known and left as it is
+- The update page gives up after 5 minutes although the patch script may now
+  take up to 2; the update goes on.
+- The Bluetooth bundle download is not cleaned of addresses; the diagnostics
+  report is.
 
-### 4. Then
-Run every check (bash -n, all shell tests, cargo test, clippy 1.97 and 1.99,
-`tools/check-carlink-vectors.sh`, notices `--check`, web tsc/eslint/tests),
-commit on the main dev branch, point `claude/car-control-pi` and `main` at that
-commit (the owner asked to push to main when done), release **test.60** (boot
-pass 2 + stability + Part A/B, car control in), build a Pi 4 zip, and give the
-owner the commit id for Sentry Mate. Sentry Mate asked that nothing with car
-control be used on a car until it has reviewed the new commit.
+## Done for test.61
+
+Fixes for Sentry Mate's review of `bcaef67`: 15 of its 16 points, mainly
+battery heat never ending without an off (2 h + 30 min bound, full disk, clock
+jump), the re-lock after an unlock or remote-start that may have happened, and
+optional reads that no longer mark Bluetooth as broken.
+
+Contract v1.3.4 (Sentry Mate `f4c760f`) is built, E.2 included: a Climate or Max
+stop that can't read the gear is tried again every 60 s; after the 2 h cap (and
+three tries in a row) the heating ends without an off, as an error that says to
+check the car. See "v1.3.4" in `docs/car-control-pi-design.md`. Q125 (that error
+is shown before `off`) is accepted. Sentry Mate has yet to copy the 13 new cases
+of `crates/carlink/vectors/pi-extra/park.json`.
+
+Review of `4cff6b2`: all four points are fixed (off tried for 30 min after a
+restart, no car contact while the state cannot be saved, no re-lock with something
+open after a remote start, a release is installed by itself at most 3 times). A
+stop for a moving trunk or tonneau is cancel, final, then the stop; the telemetry
+poll after such a motion waits 8 s (`crates/tesla_telemetry/src/motion_hold.rs`).
+
+Review of `1d84071a`, findings 3 to 5: battery heat's "check the car" now outlives a restart and a deleted schedule until an accepted off, a sleeping car or a new run settles it, and the warm-up's own off records nothing once a person's Stop ended that heating.
+
+Review of `de6e5bc0`, all points: running install-pi.sh again gives a given-up version its startup steps back, a manual install always runs them (the old "done" marker goes), the staging folders of failed automatic installs are removed, and the Schedules page says when the Pi is still trying to stop the heating of a deleted schedule (`stopping` in `GET /api/battery-heat`).
+
+test.60 said to leave battery heating schedules off; test.61 lifts that.
+
+## After test.61
+
+**Clock synced soon after the network is up.** The owner's Pi stayed "Clock not
+synced" for minutes after a start: its own file names only the router, the
+router does not answer, and a server set in a file turns timesyncd's built-in
+list off. Now:
+
+- One list, always: servers set on the Pi (files by name, the Time server
+  setting), the main gateway, the router's DHCP offer, then Debian's pool,
+  Cloudflare, Google and NIST by name, and two fixed addresses for when names
+  cannot be looked up. `setup/pi/nm-timesync.sh` writes it to
+  `/run/systemd/timesyncd.conf.d/90-sentryusb-dhcp.conf`, which starts with an
+  empty `NTP=` so its order holds. Files on the disk are only read. That line
+  also hides a file edited later, so the server looks once a minute (and when the
+  page opens) whether they changed, makes the list again (`sentryusb-check`) and
+  restarts timesyncd, also while synced.
+- While unsynced all are asked at once (`sentryusb ask-time-servers`, 2.5 s at
+  most), those that answer go first, then timesyncd is restarted once. A server
+  whose time is more than 5 s from what most others say goes last (one against
+  one: the earlier time is the wrong one). Without the program or an answer the
+  order stays as it was; a new list is in its plain order.
+- A server that answers alone (the router, before the internet is up) is used:
+  better than no clock. Not when it is more than 2 minutes behind
+  `/mutable/clock_checkpoint`, older than the program (build date), or more than 5
+  years ahead of all the Pi knows: then it is left out of the list (`# left-out=`
+  in the file) until a later round finds its time right. timesyncd does not ask it
+  meanwhile, so the server also asks again without internet, every 5 minutes
+  while one is left out and the clock is unsynced. Names for the same address count
+  as one server, and so do all local addresses together (private, link-local, the
+  Pi's own networks): the router has several. Several servers that agree win over all of this. The checkpoint
+  may be the wrong one, so after 3 minutes online without a sync a lone server that
+  is only behind the checkpoint is used after all (of several the latest); one older than the program or
+  years ahead never is.
+- After every new connection a synced clock is compared once with what several
+  servers agree on (`sentryusb-compare`), when NetworkManager says the internet
+  is there or at the once-a-minute look while online. timesyncd is restarted only
+  if the clock is more than 5 s off, and then it is looked at once more. Five
+  rounds at most per connection. Only with timesyncd: chrony and ntp look after
+  their clock themselves. The kernel's sync state is only read.
+- While online and unsynced the server does that again after 15, 30 and 60 s,
+  then every 3 minutes (`Retry` in `crates/api/src/time_sync.rs`).
+- archiveloop's `set_time` lets timesyncd do it first (about 10 s) and steps the
+  clock only when that fails, as a stepped clock counts as unsynced.
+- Without NetworkManager nothing of this runs, as before.
+- Open: a checkpoint saved while the clock was ahead stays ahead (it only goes
+  forward). Without internet a good local time server then stays left out when it
+  is the only one that answers. A lone server that is wrong but less than 5 years
+  ahead cannot be told from a right one, and is used.
+
+**An open page reloads itself after an update** (`web/src/lib/update/pageVersion.ts`):
+once per version, or a notice with a button while something is unsaved. Pages from
+test.61 or older need one reload by hand.
+
+**Wi-Fi rejoins home after a drive.** Owner on test.61: after driving and coming
+back home the Pi did not reconnect by itself. Read-only trace in
+`/c/sentry-usb-pi-tools/wifi-trace.md`. Changed:
+
+- `/var/lib/NetworkManager` is a tmpfs, so after every start each saved network
+  looked never joined, and a weak first join then asks for a new password, fails
+  "no-secrets" and NetworkManager stops trying. The runtime patch
+  `apply_nm_timestamps` installs `/usr/local/sbin/sentryusb-nm-timestamps`, run by a
+  NetworkManager.service drop-in (`ExecStartPre`) before NetworkManager starts: it
+  gives every saved Wi-Fi client profile without a time the time 1 in
+  `/var/lib/NetworkManager/timestamps` (`[timestamps]`, `<uuid>=<seconds>`). Times
+  NetworkManager wrote stay. From the next restart on.
+- (Moved to run/wifi-keeper after test.63, see below.) Backstop in archiveloop while
+  waiting for the archive: about once a minute, when
+  no hotspot is up and nothing blocks (Travel Mode, setup, update, first 2 minutes),
+  the client interface (found as the link watchdog finds it) is "disconnected" and a
+  saved network is in its scan list, `nmcli --wait 30 connection up` for that
+  profile. No disconnect, no adapter reset, not in the watchdog's backoff; skipped
+  while a recovery holds the lock.
+- Link watchdog: an adapter that scans and sees networks, none saved, is out of
+  range even right after a kernel fault, so nothing is reset while driving away.
+  mac80211's "authentication/association ... timed out", "Connection to AP ... lost"
+  and deauthenticated/disassociated lines no longer count as adapter faults.
+- `wifi_cycle` no longer runs `nmcli device disconnect wlan0` / `device connect
+  wlan0`: after removing ap0 it brings the saved profile up on the real client
+  interface.
+- The time only helps when joining takes too long. When the link drops during the
+  password exchange NetworkManager asks for a new password whatever the time says
+  (from its source): only asking it to join again helps then.
+- Not verified on a Pi: the NetworkManager version trixie ships (the
+  "never joined asks for new secrets" rule and the timestamps file format are from
+  upstream NetworkManager), and whether the owner's profiles live in
+  `/etc/NetworkManager/system-connections` or `/run/NetworkManager/system-connections`
+  (netplan); the script reads both.
+
+To check on the Pi (read-only): `cat /var/lib/NetworkManager/timestamps` lists each
+saved Wi-Fi profile's uuid right after a restart; `systemctl cat NetworkManager`
+shows `sentryusb-timestamps.conf`; `grep -a 'Wi-Fi: ' /mutable/archiveloop.log | tail`
+shows the backstop's joins; `grep -a 'Wi-Fi link watchdog' /mutable/archiveloop.log |
+tail -20` shows "no saved network is in range; not recovering" after leaving home,
+not "step 2" or "step 3".
+
+**No command limits unless the owner sets one** (contract v1.3.5, Sentry Mate
+`fb89857`): see "Car control: other open items" below and Q126.
+
+To check on the Pi: `journalctl -b -u NetworkManager-dispatcher -u systemd-timesyncd`
+shows one "restarted systemd-timesyncd" and the first sync right after it;
+`cat /run/systemd/timesyncd.conf.d/90-sentryusb-dhcp.conf` shows the list;
+`/run/sentryusb-timesync/compare` is gone a few minutes after the internet is there.
+
+Known and left (rare, a router that serves a wrong time as a good one, no internet):
+a router silent in the first round is in the list unjudged, so one that starts to
+answer wrongly later is believed until the comparison once online.
+
+Also left: with the saved time ahead of the true one and no internet at all, several
+local time servers that agree stay left out too, not only a single one (the 3 minutes
+count only while online). Control refuses commands until the Pi has been online.
+
+## After test.63
+
+**Wi-Fi always comes back when the network is usable** (not run on a Pi yet). Joining
+no longer depends on what archiveloop is doing.
+
+- `run/wifi-keeper`, service `sentryusb-wifi-keeper` (own process; needs neither
+  archiveloop nor the web server; makes no `iw`/`ip` call, those can hang with the
+  driver). Once a minute, only while no Wi-Fi is connected:
+  1. Join: every disconnected Wi-Fi interface is scanned and a saved network in range
+     brought up, unless NetworkManager is connecting or connected by then, or a
+     hotspot, setup or update started (looked up again right before); a failed one
+     goes to the back of the queue; a hidden one is tried every 10 minutes. Also in Travel Mode, during an archive, after a setup that
+     stopped with an error. A network tied to an interface missing for 5 minutes may
+     use another one until the next restart (NetworkManager's memory only).
+  2. Restart wpa_supplicant and NetworkManager: no answer, or all Wi-Fi "unavailable",
+     for 5 minutes, or 15 failed joins in a row (not reset by NetworkManager trying by
+     itself in between or by an empty scan; reset when a scan shows no saved network).
+     Again after 30 min, 1 h, 2 h, 4 h.
+  3. Restart the Pi, last resort, after 45 min offline and only with a fault shown:
+     driver hung (`/run/sentryusb_wifi_link.wedged`), a recovery holding the lock for
+     30 min, the USB adapter that used to work gone for 30 min, services restarted
+     without help. Never for "out of range", nor for a network in range that can't be
+     joined: a changed password or weak signal looks the same, and the link watchdog
+     already resets the adapter for it. Not with the car writing in the last 10 min, a driving gear, a
+     hotspot, Travel Mode, unfinished setup, update, health hold, snapshot, disk check
+     or archive (that one for 2 h at most). At most two in a row until Wi-Fi worked for
+     10 min; after one the next needs 6 h uptime. Counted in
+     `/mutable/sentryusb_wifi_restarts` before the restart; no count, no restart.
+  `WIFI_LINK_WATCHDOG=no` leaves only 1. Installed by the update
+  (`apply_wifi_keeper`), setup and `configure.sh`; runs from the next boot.
+- Link watchdog (archiveloop): a gateway that doesn't answer the address lookup either
+  is dead even if it never answered since the start; while the backoff holds the resets
+  back, a connected but dead link is connected again every 5 minutes; 30 minutes
+  without any network in the scan counts as an adapter fault; the adapter is remembered
+  in `/mutable/sentryusb_wifi_link.state`, so one missing since the start is recovered
+  too, and one that came back under another name is found; a failed setup no longer
+  blocks it. Both Wi-Fi workers are started again when they end.
+- `sentryusb-archive.service`: `StartLimitIntervalSec=0`, `RestartSec=5`. systemd gave
+  up for good after five quick ends.
+- Automatic Away Mode: with the hotspot on, no clear GPS position for 5 minutes (a fix
+  counts for 15) and nobody connected to the hotspot, the server turns it off for up to
+  two minutes, looks for a saved network and joins it. Connected: the hotspot stays
+  off. Not seen or not joined: back on, next look after 30 minutes; if that start
+  fails it is repeated without a GPS fix too, unless Wi-Fi has connected by then. The timer mode is never touched.
+
+Still open: an adapter that sees the network but never joins it, even after the
+resets (no Pi restart, see above); broken adapter or no power, changed password, router off, signal too weak;
+a hidden network saved without "hidden"; `autoconnect=no`; the Away Mode timer (up to
+24 h) and automatic Away Mode while a device stays on the hotspot; connected to another
+saved network at home (a working connection is never dropped); a hung driver while
+Sentry Mode keeps the car writing, or after two restarts without success; an adapter
+that scans without error but stays deaf after its resets (it can't be told from a place
+without Wi-Fi, so no restart); connected but dead after all resets (looks like a router
+fault, so no restart); a leftover hotspot interface takes 5 to 30 minutes to go.
+
+To check on the Pi: `systemctl status sentryusb-wifi-keeper`;
+`grep -a 'Wi-Fi: ' /mutable/archiveloop.log | tail`; whether a restart cuts power to the
+USB adapter (if not, it may not cure a hung one).
 
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
-- On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), network
-  "MLO" (Wi-Fi 7 multi-link); drops at weak signal. Suggested moving the Pi to the
+- On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network
+  with Wi-Fi 7 multi-link; drops at weak signal. Suggested moving the Pi to the
   non-MLO SSID.
 - Boot timings on test.58/59: car got its drive at 15.8-17.1 s uptime;
   systemd-fsck-root 5.0 s (root had `tune2fs -c 1`), second image fsck came back,
@@ -123,8 +280,20 @@ control be used on a car until it has reviewed the new commit.
   re-pairing. Sentry Connect 2.0.3 (139) crashes on iOS 27.3 in
   BLEManager.swift:654 (`-[CBService properties]`): an app bug.
 
+## Car control: no limits unless the owner sets one
+After test.61 (owner's decision, 2026-12-14): the Pi's fixed caps on commands are
+gone. Settings > Sentry Mate control has a part "Limits" with three optional ones.
+Going back to test.61 with a limit it does not know: control is off there, heating goes on.
+Rules, flood check and downgrade: Q126 in `docs/car-control-questions.md`. It is in
+I.4 since contract v1.3.5 (Sentry Mate `fb89857`), and Sentry Mate's own limits
+(G.3) are gone too.
+
+Open: a power loss in `rotate_sm_key` (`crates/carlink/src/state.rs`) between the
+writes of `pairing.json` and `limits.json` leaves control off until the owner turns
+it on again. To be closed when `rotate-key` is built (so far the Pi only answers the verb).
+
 ## Car control: other open items
-- Spec questions to Sentry Mate in `docs/car-control-questions.md` (latest Q122,
-  now accepted).
+- Spec questions to Sentry Mate in `docs/car-control-questions.md` (latest Q126;
+  Q122 is accepted).
 - Not built yet: key verbs, legacy scheduled charging/departure (lc/ld, Q114:
   fine to leave out of the first release).

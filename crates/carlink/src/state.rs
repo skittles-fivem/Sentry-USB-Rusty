@@ -2,11 +2,14 @@
 //! write atomic: temp file, fsync, rename, fsync the folder).
 //!
 //! - `pairing.json`: the paired car and SM key.
-//! - `settings.json`: the master switch, the group allow list and the
-//!   opening-verb cap. Everything defaults off.
+//! - `settings.json`: the master switch, the group allow list and the owner's
+//!   limit on openings, in the form of test.61. Everything defaults off.
+//! - `limits.json`: only while the owner has set a limit test.61 does not know
+//!   (SPEC-Q126): the I.4 limits and the real master switch. `settings.json`
+//!   says "off" then, so an older version reads it and has control off.
 //! - `carcodes.json`: the car-code switch and slots (B.5; secrets, so 0600).
 //! - `state.json`: `last_seq` per `sm_kid` (D.3), the id cache index (D.5),
-//!   the `idem` map (10 min), the I.4 caps and the per-slot car-code use.
+//!   the `idem` map (10 min), the I.4 counters and the per-slot car-code use.
 //! - `results/<ULID>.a` / `.f`: the cached signed `accepted` / final bytes;
 //!   `.c`: the final's `cmd` log entry (D.8), written before `.f`, so a crash
 //!   between caching a final and appending its entry can be repaired.
@@ -22,7 +25,7 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::caps::{Caps, OPENING_MAX};
+use crate::caps::{Bucket, Caps, LIMIT_MAX, Limits};
 use crate::carcode::{CarCodeError, CarCodes, Pending, SlotUse};
 use crate::encoding::{self, Ulid};
 use crate::fsutil::write_atomic;
@@ -35,6 +38,7 @@ use crate::registry::Group;
 pub const STATE: &str = "state.json";
 pub const PAIRING: &str = "pairing.json";
 pub const SETTINGS: &str = "settings.json";
+pub const LIMITS: &str = "limits.json";
 pub const CARCODES: &str = "carcodes.json";
 pub const RESULTS: &str = "results";
 pub const UNPAIR_MARK: &str = "unpair.pending";
@@ -46,6 +50,9 @@ pub const ID_CACHE_MS: u64 = 24 * 3_600_000;
 pub const ID_CACHE_HARD: usize = 4096;
 /// D.5: the `idem` map lives 10 min (by the Pi's receive time).
 pub const IDEM_MS: u64 = 10 * 60_000;
+/// As for the id cache: a flood cannot grow the `idem` map without bound. Above
+/// it the oldest record goes (7 accepted commands a second for 10 minutes).
+pub const IDEM_HARD: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
@@ -65,6 +72,8 @@ pub enum StateError {
     LogGap { want: u64, next: u64 },
     #[error("not paired")]
     NotPaired,
+    #[error("a limit is at most {LIMIT_MAX}")]
+    Limits,
 }
 
 /// Runs before every write (for `remountfs_rw`).
@@ -185,15 +194,15 @@ impl Pairing {
 
 // ---------------------------------------------------------------- settings
 
-/// The Pi's local switches (I.7). All default off; the opening cap defaults to 3.
+/// The Pi's local switches (I.7). All default off, and no limit is set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// "Accept commands from Sentry Mate".
     pub master_on: bool,
     /// The allowed groups (only [`Group::SWITCHABLE`] members are kept).
     pub groups: BTreeSet<Group>,
-    /// I.4 opening verbs per hour, 0..=3.
-    pub opening_per_h: u32,
+    /// I.4: the owner's limits, none by default.
+    pub limits: Limits,
     /// I.6 auto-relock: seconds after an `unlock` with no door opened before
     /// the Pi locks again ([`RELOCK_MIN_S`]..=[`RELOCK_MAX_S`], default
     /// [`RELOCK_DEFAULT_S`]). The Pi's own setting, not in SM's status.
@@ -205,9 +214,13 @@ pub const RELOCK_DEFAULT_S: u32 = 60;
 pub const RELOCK_MIN_S: u32 = 30;
 pub const RELOCK_MAX_S: u32 = 300;
 
+/// `opening_per_h` in `settings.json` up to test.61: 0..=3, where 3 was the
+/// built-in default. It now means "No limit" unless `limits` is there too.
+const OLD_OPENING_DEFAULT: u32 = 3;
+
 impl Default for Settings {
     fn default() -> Self {
-        Settings { master_on: false, groups: BTreeSet::new(), opening_per_h: OPENING_MAX, relock_s: RELOCK_DEFAULT_S }
+        Settings { master_on: false, groups: BTreeSet::new(), limits: Limits::default(), relock_s: RELOCK_DEFAULT_S }
     }
 }
 
@@ -223,13 +236,21 @@ impl Settings {
         }
     }
 
+    /// `settings.json`, in the form a version up to test.61 reads: a file it
+    /// refused would also stop its own battery heating. With a limit it does
+    /// not know, the file says control is off; [`LimitsFile`] has the rest.
     fn to_bytes(&self) -> Vec<u8> {
         let mut o = Obj::new();
         o.push_int("v", 1);
-        o.push_bool("master_on", self.master_on);
+        o.push_bool("master_on", self.master_on && !needs_file(&self.limits));
         o.push("groups", Value::Arr(self.groups.iter().map(|g| Value::Str(g.as_str().into())).collect()));
-        o.push_u64("opening_per_h", u64::from(self.opening_per_h));
-        o.push_u64("relock_s", u64::from(self.relock_s));
+        let opening = ("opening_per_h", old_opening(&self.limits));
+        let relock = ("relock_s", self.relock_s);
+        // With a `limits.json`, in an order no older version writes: whatever it
+        // saves (control on and off again, too) is then told apart.
+        for (k, n) in if needs_file(&self.limits) { [relock, opening] } else { [opening, relock] } {
+            o.push_u64(k, u64::from(n));
+        }
         o.to_bytes()
     }
 
@@ -241,14 +262,94 @@ impl Settings {
             let g = Group::parse(g.as_str()?).filter(|g| Group::SWITCHABLE.contains(g))?;
             groups.insert(g);
         }
-        let opening = o.get("opening_per_h")?.as_u64().filter(|n| *n <= u64::from(OPENING_MAX))?;
+        // 0, 1 and 2 were set by hand and stay, 3 was the default up to test.61
+        // and is no limit.
+        let old = o.get("opening_per_h")?.as_u64().filter(|n| *n <= u64::from(OLD_OPENING_DEFAULT))? as u32;
+        let limits = Limits { opening_per_h: (old < OLD_OPENING_DEFAULT).then_some(old), ..Limits::default() };
         // SPEC-Q81: a file from piece 2 has no `relock_s` (the default); a value
         // out of range makes the file damaged, like any other bad field.
         let relock_s = match o.get("relock_s") {
             None => RELOCK_DEFAULT_S,
             Some(v) => v.as_u64().filter(|n| (u64::from(RELOCK_MIN_S)..=u64::from(RELOCK_MAX_S)).contains(n))? as u32,
         };
-        Some(Settings { master_on: o.get("master_on")?.as_bool()?, groups, opening_per_h: opening as u32, relock_s })
+        Some(Settings { master_on: o.get("master_on")?.as_bool()?, groups, limits, relock_s })
+    }
+}
+
+/// Whether `settings.json` alone cannot say these limits.
+fn needs_file(l: &Limits) -> bool {
+    l.risky_per_h.is_some() || l.all_per_min.is_some() || l.opening_per_h.is_some_and(|n| n >= OLD_OPENING_DEFAULT)
+}
+
+/// `opening_per_h` of `settings.json`: never more openings than allowed here,
+/// also if the owner turns control on in an older version.
+fn old_opening(l: &Limits) -> u32 {
+    [l.opening_per_h, l.risky_per_h].into_iter().flatten().fold(OLD_OPENING_DEFAULT, u32::min)
+}
+
+/// `limits.json` (SPEC-Q126).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LimitsFile {
+    /// The real master switch. It counts only for this very `settings.json`
+    /// (byte for byte, see [`Settings::to_bytes`]) and this SM key: an older
+    /// version can have changed either, and then its switch holds.
+    master_on: bool,
+    settings: String,
+    sm_kid: String,
+    limits: Limits,
+}
+
+impl LimitsFile {
+    fn new(s: &Settings, sm_kid: String) -> LimitsFile {
+        let settings = String::from_utf8_lossy(&s.to_bytes()).into_owned();
+        LimitsFile { master_on: s.master_on, settings, sm_kid, limits: s.limits }
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Obj::new();
+        o.push_int("v", 1);
+        o.push_bool("master_on", self.master_on);
+        o.push_str("settings", &self.settings);
+        o.push_str("sm_kid", &self.sm_kid);
+        let l = &self.limits;
+        for (k, v) in [("opening_per_h", l.opening_per_h), ("risky_per_h", l.risky_per_h), ("all_per_min", l.all_per_min)] {
+            if let Some(n) = v {
+                o.push_u64(k, u64::from(n));
+            }
+        }
+        o.to_bytes()
+    }
+
+    fn from_obj(o: &Obj) -> Option<LimitsFile> {
+        o.only_keys(&["v", "master_on", "settings", "sm_kid", "opening_per_h", "risky_per_h", "all_per_min"]).ok()?;
+        (o.get("v")? == &Value::Int(1)).then_some(())?;
+        let n = |k| match o.get(k) {
+            None => Some(None),
+            Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some),
+        };
+        let limits = Limits { opening_per_h: n("opening_per_h")?, risky_per_h: n("risky_per_h")?, all_per_min: n("all_per_min")? };
+        limits.valid().then_some(LimitsFile {
+            master_on: o.get("master_on")?.as_bool()?,
+            settings: o.get("settings")?.as_str()?.into(),
+            sm_kid: o.get("sm_kid")?.as_str()?.into(),
+            limits,
+        })
+    }
+
+    /// The settings this file and `settings.json` (`bytes`, read as `s`) give.
+    /// When they do not belong together (a crash between the two writes, or an
+    /// older version wrote `settings.json`), its switch holds and the tighter
+    /// of the two opening limits.
+    fn apply(self, bytes: &[u8], sm_kid: &str, mut s: Settings) -> Settings {
+        if self.settings.as_bytes() == bytes && self.sm_kid == sm_kid {
+            s.master_on = self.master_on;
+        }
+        let mut limits = self.limits;
+        if s.limits.opening_per_h.unwrap_or(OLD_OPENING_DEFAULT) != old_opening(&limits) {
+            limits.opening_per_h = [limits.opening_per_h, s.limits.opening_per_h].into_iter().flatten().min();
+        }
+        s.limits = limits;
+        s
     }
 }
 
@@ -433,8 +534,14 @@ impl State {
             k
         });
         self.idem.retain(|(_, _, t)| *t > now_ms || now_ms - *t < IDEM_MS);
+        self.bound_idem();
         self.caps.prune(now_ms);
         out
+    }
+
+    fn bound_idem(&mut self) {
+        let over = self.idem.len().saturating_sub(IDEM_HARD);
+        self.idem.drain(..over);
     }
 }
 
@@ -480,6 +587,10 @@ fn remove_if_present(p: &Path) -> io::Result<bool> {
     }
 }
 
+fn kid_of(p: &Option<Pairing>) -> String {
+    p.as_ref().map(Pairing::sm_kid).unwrap_or_default()
+}
+
 impl Store {
     /// Load the state. Finishes an interrupted unpair; every id that was
     /// received without a final in an earlier run is marked orphaned
@@ -495,7 +606,15 @@ impl Store {
         };
         let settings = match dir.read(SETTINGS)? {
             None => Settings::default(),
-            Some(b) => Settings::from_obj(&parse(&b, SETTINGS)?).ok_or(StateError::Corrupt(SETTINGS))?,
+            Some(b) => {
+                let s = Settings::from_obj(&parse(&b, SETTINGS)?).ok_or(StateError::Corrupt(SETTINGS))?;
+                match dir.read(LIMITS)? {
+                    None => s,
+                    Some(l) => LimitsFile::from_obj(&parse(&l, LIMITS)?)
+                        .ok_or(StateError::Corrupt(LIMITS))?
+                        .apply(&b, &kid_of(&pairing), s),
+                }
+            }
         };
         let carcodes = match dir.read(CARCODES)? {
             None => CarCodes::default(),
@@ -560,7 +679,7 @@ impl Store {
     /// pairing") and leaves the master switch and every group **off** (B.2
     /// step 2, I.7), whatever they were before.
     // SPEC-Q42, SPEC-Q63: a pairing turns the master switch and every group off
-    // but keeps the opening cap, the car-code slots and the id cache of an
+    // but keeps the I.4 limits, the car-code slots and the id cache of an
     // earlier pairing.
     pub fn set_pairing(&mut self, p: Option<Pairing>) -> Result<(), StateError> {
         let Some(p) = p else { return self.unpair() };
@@ -578,7 +697,7 @@ impl Store {
     /// (and so the car-code switch, which needs a slot) and their use, and
     /// turn the master switch and every group off. The log is not touched (it
     /// lives elsewhere).
-    // SPEC-Q42, SPEC-Q63: the I.4 cap counters, the opening cap and the Pi key
+    // SPEC-Q42, SPEC-Q63: the I.4 counters, the I.4 limits and the Pi key
     // are kept.
     pub fn unpair(&mut self) -> Result<(), StateError> {
         self.dir.write(UNPAIR_MARK, b"{}")?;
@@ -613,9 +732,11 @@ impl Store {
         Ok(())
     }
 
-    /// The master switch and every group off (the opening cap is kept).
+    /// The master switch and every group off (the I.4 limits are kept).
     fn switches_off(&mut self) -> Result<(), StateError> {
-        if self.settings.master_on || !self.settings.groups.is_empty() {
+        // With a `limits.json`, always: it may still say "on" for an earlier
+        // pairing with the same SM key.
+        if self.settings.master_on || !self.settings.groups.is_empty() || needs_file(&self.settings.limits) {
             self.set_settings(Settings { master_on: false, groups: BTreeSet::new(), ..self.settings.clone() })?;
         }
         Ok(())
@@ -626,7 +747,7 @@ impl Store {
     /// `last_seq` 0 for the new kid (the old kid's kept), then `pairing.json`
     /// with the new key, then `state.json` without the old kid. Only the pinned
     /// key is ever accepted, so a leftover `last_seq` entry is harmless.
-    /// The master switch, groups, opening cap, car codes, `idem` and the id
+    /// The master switch, groups, I.4 limits, car codes, `idem` and the id
     /// cache are kept. The same key is a no-op.
     // SPEC-Q52
     pub fn rotate_sm_key(&mut self, new: PublicKey) -> Result<(), StateError> {
@@ -641,6 +762,11 @@ impl Store {
         let p = Pairing { sm_pub: new, ..old };
         self.dir.write(PAIRING, &p.to_bytes())?;
         self.pairing = Some(p);
+        // `limits.json` names the SM key. A crash before this leaves control
+        // off until the owner turns it on again.
+        if needs_file(&self.settings.limits) {
+            self.set_settings(self.settings.clone())?;
+        }
         let mut next = self.st.clone();
         next.last_seq.remove(&old_kid);
         self.commit_state(next, Vec::new())
@@ -652,8 +778,26 @@ impl Store {
 
     pub fn set_settings(&mut self, mut s: Settings) -> Result<(), StateError> {
         s.groups.retain(|g| Group::SWITCHABLE.contains(g));
-        s.opening_per_h = s.opening_per_h.min(OPENING_MAX);
-        self.dir.write(SETTINGS, &s.to_bytes())?;
+        if !s.limits.valid() {
+            return Err(StateError::Limits);
+        }
+        if needs_file(&s.limits) {
+            let file = LimitsFile::new(&s, kid_of(&self.pairing)).to_bytes();
+            // A crash between the two must leave neither control on that was
+            // turned off, nor control on without a limit that was set.
+            if s.master_on {
+                self.dir.write(LIMITS, &file)?;
+                self.dir.write(SETTINGS, &s.to_bytes())?;
+            } else {
+                self.dir.write(SETTINGS, &s.to_bytes())?;
+                self.dir.write(LIMITS, &file)?;
+            }
+        } else {
+            self.dir.write(SETTINGS, &s.to_bytes())?;
+            if remove_if_present(&self.dir.root.join(LIMITS))? {
+                crate::fsutil::fsync_dir(&self.dir.root)?;
+            }
+        }
         self.settings = s;
         Ok(())
     }
@@ -788,19 +932,24 @@ impl Store {
         self.commit_state(next, evicted)
     }
 
-    /// Count an accepted envelope against its caps and record its `idem`
-    /// (fsynced); memory changes only once it is written.
+    /// Count an accepted envelope (I.4) and record its `idem` (fsynced); memory
+    /// changes only once it is written. One that counts nowhere and has no
+    /// `idem` (`ping`, `cancel`, `log-sync`) has nothing to write.
     pub(crate) fn record_accept(
         &mut self,
-        bs: &[crate::caps::Bucket],
+        bs: &[Bucket],
         idem: Option<&str>,
         id: Ulid,
         now_ms: u64,
     ) -> Result<(), StateError> {
+        if idem.is_none() && bs.is_empty() {
+            return Ok(());
+        }
         let mut next = self.st.clone();
         next.caps.record(bs, now_ms);
         if let Some(i) = idem {
             next.idem.push((i.to_string(), id, now_ms));
+            next.bound_idem();
         }
         self.commit_state(next, Vec::new())
     }
@@ -1037,6 +1186,267 @@ mod tests {
         let s = Settings { relock_s: 45, ..Settings::default() };
         let back = Settings::from_obj(&json::parse_object(&s.to_bytes(), &ParseOptions::PAYLOAD).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    fn parse_settings(j: &str) -> Option<Settings> {
+        Settings::from_obj(&json::parse_object(j.as_bytes(), &ParseOptions::PAYLOAD).unwrap())
+    }
+
+    /// Settings of test.59 to test.61: 3 was the default and becomes "No
+    /// limit"; 0, 1 and 2 were set by hand and stay; the rest survives.
+    #[test]
+    fn settings_of_older_versions_are_read() {
+        for (old, want) in [(3, None), (0, Some(0)), (1, Some(1)), (2, Some(2))] {
+            let j = format!(r#"{{"v":1,"master_on":true,"groups":["access","media"],"opening_per_h":{old},"relock_s":45}}"#);
+            let s = parse_settings(&j).unwrap();
+            assert_eq!(s.limits, Limits { opening_per_h: want, ..Limits::default() }, "{old}");
+            assert!(s.master_on);
+            assert_eq!(s.groups.iter().copied().collect::<Vec<_>>().len(), 2);
+            assert_eq!(s.relock_s, 45);
+            // Written back the very same: the older version still reads it.
+            assert_eq!(String::from_utf8(s.to_bytes()).unwrap(), j);
+        }
+        assert!(parse_settings(r#"{"v":1,"master_on":true,"groups":[],"opening_per_h":4}"#).is_none());
+    }
+
+    /// What the reader of test.61 makes of `settings.json`: (master, openings
+    /// per hour). `None`: it refuses the file, which also stops its heating.
+    fn old_reader(b: &[u8]) -> Option<(bool, u64)> {
+        let o = json::parse_object(b, &ParseOptions::PAYLOAD).unwrap();
+        o.only_keys(&["v", "master_on", "groups", "opening_per_h", "relock_s"]).ok()?;
+        (o.get("v")? == &Value::Int(1)).then_some(())?;
+        for g in o.get("groups")?.as_arr()? {
+            Group::parse(g.as_str()?).filter(|g| Group::SWITCHABLE.contains(g))?;
+        }
+        o.get("relock_s")?.as_u64().filter(|n| (30..=300).contains(n))?;
+        Some((o.get("master_on")?.as_bool()?, o.get("opening_per_h")?.as_u64().filter(|n| *n <= 3)?))
+    }
+
+    fn pair_as(seed: u8) -> Pairing {
+        let sm_pub = crate::keys::PiKey::from_seed(&[seed; 32]).public();
+        Pairing { car: "c1".into(), vin_h: "0123456789abcdef".into(), sm_pub }
+    }
+
+    fn on(limits: Limits) -> Settings {
+        Settings { master_on: true, groups: [Group::Access].into(), limits, relock_s: 45 }
+    }
+
+    fn reopen(root: &Path) -> Store {
+        Store::open(StateDir::new(root, None).unwrap(), 0).unwrap()
+    }
+
+    /// An older version must read the file (else it also stops its own battery
+    /// heating), never allow more openings, and have control off when it does
+    /// not know a set limit.
+    #[test]
+    fn limits_round_trip_and_an_older_version_fails_safe() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        let mut s = reopen(&root);
+        s.set_pairing(Some(pair_as(1))).unwrap();
+        let vals = [None, Some(0), Some(2), Some(3), Some(100)];
+        for opening_per_h in vals {
+            for risky_per_h in vals {
+                for all_per_min in [None, Some(1), Some(100)] {
+                    let limits = Limits { opening_per_h, risky_per_h, all_per_min };
+                    for master_on in [true, false] {
+                        let want = Settings { master_on, ..on(limits) };
+                        s.set_settings(want.clone()).unwrap();
+                        assert_eq!(reopen(&root).settings(), &want);
+                        let (old_on, n) = old_reader(&fs::read(root.join(SETTINGS)).unwrap()).expect("readable");
+                        let plain = risky_per_h.is_none() && all_per_min.is_none() && opening_per_h.is_none_or(|n| n < 3);
+                        assert_eq!(old_on, master_on && plain, "{limits:?}");
+                        assert_eq!(root.join(LIMITS).exists(), !plain);
+                        assert!([opening_per_h, risky_per_h].iter().flatten().all(|x| n <= u64::from(*x)), "{limits:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Back from an older version that wrote `settings.json`: its switch holds,
+    /// the limits stay, and the tighter opening limit.
+    #[test]
+    fn what_an_older_version_changed_is_not_undone() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        let limits = Limits { opening_per_h: Some(20), risky_per_h: Some(30), all_per_min: None };
+        let mut s = reopen(&root);
+        s.set_pairing(Some(pair_as(1))).unwrap();
+        let old_wrote = |s: &mut Store, master: bool, groups: &str, n: u32| {
+            s.set_settings(on(limits)).unwrap();
+            let j = format!(r#"{{"v":1,"master_on":{master},"groups":[{groups}],"opening_per_h":{n},"relock_s":45}}"#);
+            fs::write(root.join(SETTINGS), j).unwrap();
+            reopen(&root).settings().clone()
+        };
+        s.set_settings(on(limits)).unwrap();
+        assert_eq!(reopen(&root).settings(), &on(limits), "nothing changed");
+        // On and off again: the very same values, but the owner's "off" holds.
+        let r = old_wrote(&mut s, false, r#""access""#, 3);
+        assert_eq!(r, Settings { master_on: false, ..on(limits) });
+        let r = old_wrote(&mut s, false, r#""access","media""#, 3);
+        assert_eq!((r.master_on, r.limits, r.groups.len()), (false, limits, 2));
+        assert!(old_wrote(&mut s, true, r#""access""#, 3).master_on);
+        let r = old_wrote(&mut s, true, r#""access""#, 1);
+        assert_eq!(r.limits, Limits { opening_per_h: Some(1), ..limits });
+        // Another SM key was paired there.
+        s.set_settings(on(limits)).unwrap();
+        fs::write(root.join(PAIRING), pair_as(2).to_bytes()).unwrap();
+        let r = reopen(&root).settings().clone();
+        assert_eq!((r.master_on, r.limits), (false, limits));
+        // Its reset leaves only `limits.json`, which alone means nothing.
+        fs::remove_file(root.join(SETTINGS)).unwrap();
+        assert_eq!(reopen(&root).settings(), &Settings::default());
+    }
+
+    /// A crash at any write of a save: control is never on when it was off
+    /// before and after, nor on without the limits of either side.
+    #[test]
+    fn a_crash_between_the_two_files_is_safe() {
+        let a = Limits { risky_per_h: Some(5), ..Limits::default() };
+        let b = Limits { opening_per_h: Some(1), all_per_min: Some(9), ..Limits::default() };
+        let all: Vec<Settings> = [Limits::default(), a, b, Limits { opening_per_h: Some(1), ..Limits::default() }]
+            .into_iter()
+            .flat_map(|l| [on(l), Settings { master_on: false, ..on(l) }])
+            .collect();
+        for from in &all {
+            for to in &all {
+                let d = tempfile::tempdir().unwrap();
+                let root = d.path().join("c");
+                let mut s = reopen(&root);
+                s.set_pairing(Some(pair_as(1))).unwrap();
+                s.set_settings(from.clone()).unwrap();
+                let n = Arc::new(AtomicUsize::new(0));
+                let hook: PreWrite =
+                    Arc::new(move || if n.fetch_add(1, Ordering::SeqCst) == 1 { Err(io::Error::other("crash")) } else { Ok(()) });
+                s.dir = StateDir::new(&root, Some(hook)).unwrap();
+                let done = s.set_settings(to.clone()).is_ok();
+                let got = reopen(&root).settings().clone();
+                if done {
+                    assert_eq!(&got, to);
+                    continue;
+                }
+                assert!(!got.master_on || from.master_on || to.master_on, "{from:?} {to:?} {got:?}");
+                let holds = |l: &Limits| {
+                    let le = |g: Option<u32>, w: Option<u32>| w.is_none_or(|w| g.is_some_and(|g| g <= w));
+                    le(got.limits.opening_per_h, l.opening_per_h)
+                        && le(got.limits.risky_per_h, l.risky_per_h)
+                        && le(got.limits.all_per_min, l.all_per_min)
+                };
+                assert!(!got.master_on || holds(&from.limits) || holds(&to.limits), "{from:?} {to:?} {got:?}");
+            }
+        }
+    }
+
+    /// A pairing, unpair or rotation with a `limits.json`.
+    #[test]
+    fn limits_file_over_pairing_and_rotation() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        let limits = Limits { all_per_min: Some(9), ..Limits::default() };
+        let mut s = reopen(&root);
+        s.set_pairing(Some(pair_as(1))).unwrap();
+        s.set_settings(on(limits)).unwrap();
+        s.rotate_sm_key(pair_as(2).sm_pub).unwrap();
+        assert_eq!(reopen(&root).settings(), &on(limits), "a rotation keeps the switch");
+        // Unpaired by an older version with no group on: the file still says on.
+        s.set_settings(Settings { groups: BTreeSet::new(), ..on(limits) }).unwrap();
+        fs::remove_file(root.join(PAIRING)).unwrap();
+        let mut s = reopen(&root);
+        assert!(!s.settings().master_on);
+        s.set_pairing(Some(pair_as(2))).unwrap();
+        assert!(!reopen(&root).settings().master_on, "a pairing starts with control off");
+        s.set_settings(on(limits)).unwrap();
+        s.unpair().unwrap();
+        s.set_pairing(Some(pair_as(2))).unwrap();
+        let r = reopen(&root).settings().clone();
+        assert_eq!((r.master_on, r.groups.len(), r.limits), (false, 0, limits));
+    }
+
+    #[test]
+    fn damaged_limits_are_refused() {
+        let f = |x: &str| {
+            let j = format!(r#"{{"v":1,"master_on":true,"settings":"","sm_kid":""{x}}}"#);
+            LimitsFile::from_obj(&json::parse_object(j.as_bytes(), &ParseOptions::PAYLOAD).unwrap())
+        };
+        assert_eq!(f(r#","opening_per_h":20"#).unwrap().limits.opening_per_h, Some(20));
+        for x in [
+            r#","opening_per_h":101"#,
+            r#","risky_per_h":101"#,
+            r#","all_per_min":0"#,
+            r#","all_per_min":101"#,
+            r#","risky_per_h":"5""#,
+            r#","risky_per_h":null"#,
+            r#","other":5"#,
+        ] {
+            assert!(f(x).is_none(), "{x}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        let mut s = reopen(&root);
+        let bad = Settings { limits: Limits { all_per_min: Some(0), ..Limits::default() }, ..Settings::default() };
+        assert!(matches!(s.set_settings(bad), Err(StateError::Limits)));
+        assert_eq!(s.settings(), &Settings::default());
+        s.set_settings(on(Limits { all_per_min: Some(1), ..Limits::default() })).unwrap();
+        fs::write(root.join(LIMITS), b"{}").unwrap();
+        let r = Store::open(StateDir::new(&root, None).unwrap(), 0);
+        assert!(matches!(r, Err(StateError::Corrupt(LIMITS))));
+    }
+
+    /// The most `state.json` can hold: what one flood can make each write.
+    #[test]
+    fn a_flood_cannot_grow_the_state_without_bound() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(StateDir::new(d.path().join("c"), None).unwrap(), 0).unwrap();
+        let t = 1_765_390_000_000;
+        for i in 0..6000u64 {
+            let id = ulid(t + i);
+            s.st.ids.push(IdEntry {
+                id,
+                seq: json::MAX_SAFE as u64,
+                recv_ms: t,
+                orphaned: true,
+                has_accepted: true,
+                has_final: true,
+                has_cmd: true,
+                verb: Some("v".repeat(32)),
+                actor: Some("u-0123456789ab".into()),
+            });
+            s.st.idem.push((format!("{i:032x}"), id, t));
+            s.st.caps.record(&Bucket::ALL, t);
+        }
+        // One more through the real path.
+        let id = ulid(t + 6000);
+        s.record_received("kid", id, 7, t, None, None).unwrap();
+        s.record_accept(&Bucket::ALL, Some(&"f".repeat(32)), id, t).unwrap();
+        assert_eq!(s.st.ids.len(), ID_CACHE_HARD);
+        assert_eq!(s.st.idem.len(), IDEM_HARD);
+        assert_eq!(s.idem_dup(&"f".repeat(32), &ulid(1), t), Some(id), "the newest record is kept");
+        assert_eq!(s.idem_dup(&format!("{:032x}", 5999), &ulid(1), t), Some(ulid(t + 5999)));
+        let len = s.st.to_bytes().len();
+        assert!(len < 1_200_000, "{len}");
+    }
+
+    /// A command that counts nowhere and has no `idem` writes nothing more than
+    /// its receipt; any other is saved at once, with a limit set or not.
+    #[test]
+    fn an_accept_writes_only_what_it_has() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        let mut s = Store::open(StateDir::new(&root, None).unwrap(), 0).unwrap();
+        s.record_received("kid", ulid(1), 1, 1000, None, None).unwrap();
+        let file = || fs::metadata(root.join(STATE)).unwrap().ino();
+        for all_per_min in [None, Some(5)] {
+            s.set_settings(Settings { limits: Limits { all_per_min, ..Limits::default() }, ..Settings::default() }).unwrap();
+            let before = file();
+            s.record_accept(&[], None, ulid(1), 1000).unwrap();
+            assert_eq!(file(), before);
+        }
+        s.record_accept(&[], Some(&"a".repeat(32)), ulid(1), 1000).unwrap();
+        s.record_accept(&[Bucket::All], None, ulid(1), 1000).unwrap();
+        let s = Store::open(StateDir::new(&root, None).unwrap(), 1000).unwrap();
+        assert_eq!(s.caps().used(Bucket::All, 1000), 1);
+        assert_eq!(s.idem_dup(&"a".repeat(32), &ulid(2), 1000), Some(ulid(1)));
     }
 
     #[test]

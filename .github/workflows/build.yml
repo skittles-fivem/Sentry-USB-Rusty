@@ -391,12 +391,23 @@ jobs:
           bash test/archive-transport-recovery.test.sh
           bash test/rsync-archive-reachable.test.sh
           bash test/wifi-watchdog.test.sh
+          bash test/wifi-link-watchdog.test.sh
+          bash test/wifi-preference.test.sh
+          bash test/wifi-keeper.test.sh
+          bash test/nm-timestamps.test.sh
           bash test/wifi-powersave.test.sh
+          bash test/time-sync.test.sh
           bash test/swap-off.test.sh
           bash test/mutable-check-interval.test.sh
           bash test/boot-services-off.test.sh
           bash test/archive-service-shutdown.test.sh
           bash test/fstab-bind-nofail.test.sh
+          bash test/hardware-watchdog.test.sh
+          bash test/bounded-shutdown.test.sh
+          bash test/patches-root-rw.test.sh
+          bash test/patches-failed-write.test.sh
+          bash test/stuck-guard.test.sh
+          bash test/ble-adv-helper.test.sh
           bash test/cifs-compatibility.test.sh
           bash test/nfs-version.test.sh
           bash test/mounted-archive-ownership.test.sh

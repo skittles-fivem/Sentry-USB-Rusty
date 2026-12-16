@@ -11,7 +11,9 @@ pub const DEFAULT_HEALTH_PATH: &str = "/mutable/sentryusb-ble-health.json";
 #[serde(rename_all = "snake_case")]
 pub enum FaultKind {
     RepairRequired,
+    /// The car could not be reached, or the link dropped.
     TransportError,
+    /// Any other fault: an answer that cannot be used, or the Pi's own adapter.
     ProtocolError,
 }
 

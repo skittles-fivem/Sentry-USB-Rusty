@@ -25,7 +25,13 @@ The Pi is up but its hostname isn't resolving on your network.
 
 Usually the Pi's Wi-Fi link dropped while the USB drive to the car kept working. This is more common with USB Wi-Fi adapters.
 
-Sentry USB checks the Wi-Fi link every 30 seconds, on the built-in Wi-Fi or a USB adapter. After about 2 minutes without a working link it tries to recover, but only when the problem looks like the adapter and not the network being out of range: your saved network is visible but won't connect, the adapter can't scan or has vanished, or it is connected but can't reach the router. Away from home it does nothing. It reconnects first. If that doesn't help, it resets a USB adapter and its USB port, then reloads the adapter's driver; on the built-in Wi-Fi it resets the Wi-Fi chip instead. It waits at least 10 minutes between attempts and never restarts the Pi. If a step hangs inside the driver, it stops trying until the next restart. Each step is logged in `/mutable/archiveloop.log` (search for `Wi-Fi link watchdog`), and the diagnostics from the last attempt are in `/mutable/wifi-health-latest.txt`. To turn it off, add `export WIFI_LINK_WATCHDOG=no` to `sentryusb.conf`.
+Sentry USB checks the Wi-Fi link every 30 seconds, on the built-in Wi-Fi or a USB adapter. After about 2 minutes without a working link it tries to recover, but only when the problem looks like the adapter and not the network being out of range: your saved network is visible but won't connect, the adapter can't scan or has vanished, or it is connected but can't reach the router. Away from home it does nothing. It reconnects first. If that doesn't help, it resets a USB adapter and its USB port, then reloads the adapter's driver; on the built-in Wi-Fi it resets the Wi-Fi chip instead. It waits at least 10 minutes between attempts. If a step hangs inside the driver, it stops trying until the next restart. Each step is logged in `/mutable/archiveloop.log` (search for `Wi-Fi link watchdog`), and the diagnostics from the last attempt are in `/mutable/wifi-health-latest.txt`. To turn it off, add `export WIFI_LINK_WATCHDOG=no` to `sentryusb.conf`.
+
+Back home after a drive, if your saved network is in range but the Pi is not connected, Sentry USB asks for it to be joined about once a minute, whatever else it is doing (search `/mutable/archiveloop.log` for `Wi-Fi: `). Nothing to set up.
+
+If the Pi's network services stop responding, it restarts them. As a last resort it restarts the Pi, but only when the Wi-Fi adapter or its driver is at fault, never because you are away from home: after 45 minutes without a network, with the car not writing to its drive for 10 minutes and no archive, update or setup running, and at most twice in a row. With Sentry Mode on the car keeps writing, so it waits. `WIFI_LINK_WATCHDOG=no` turns this off too.
+
+It can't connect when the router is off, the signal is too weak, the Wi-Fi password changed, the adapter is broken or the Pi has no power. While Away Mode with a timer is on, it doesn't look for home until the timer ends.
 
 **Try:**
 
@@ -45,6 +51,15 @@ A restart can hang while shutting down, for example on a Wi-Fi driver stuck in t
 - After that, the kernel shuts the devices down. The hardware watchdog is already off at that point, so a last guard restarts the Pi directly if it is still up 90 seconds later.
 - A restart from the web UI is also forced after about 2½ minutes if it has not happened.
  How far each shutdown got is written to `/mutable/shutdown.log`. After the next boot, `/mutable/archiveloop.log` shows its last line (`Previous shutdown last reached`), or says that nothing was recorded after the previous boot (a power cut or a crash). The diagnostics bundle includes the log.
+
+
+## The Pi has power but is dead: no drive in the car, no web page
+
+Sometimes the SD card or SSD stops answering or only gives errors, or everything running on the Pi hangs, while the Pi itself stays powered. Sentry USB notices this and restarts the Pi after about 5 minutes (up to about 10 if the drive first hangs and then fails). Errors on `/mutable` alone don't restart it while the car's drive image on `/backingfiles` can still be read, because the car can still record then; that is only noted once. It doesn't react to slow work (a long archive, a busy card), a lost network or a sleeping car, and it does nothing in the first 10 minutes after boot or during setup, an update or a storage repair. If you stop the web or archive service by hand, you can unmount or unplug the drive without causing a restart. Each restart is noted in `/mutable/sentryusb-recovery.log`, or in `/root/sentryusb-recovery.log` if that drive is the one that failed. It stops after 2 restarts in an hour. If everything is on one card and that card is dead, the count can't be saved, and the Pi may restart every 10 to 15 minutes until you replace the card or pull the plug. To change the time or turn it off, set `STUCK_RECOVERY_MINUTES` or `STUCK_RECOVERY_ENABLED=false` in `sentryusb.conf` and restart.
+
+**Try, if it keeps happening:**
+
+1.  Replace the SD card, or check the SSD's cable and power. A card that stopped answering often needs the plug pulled once, because a restart doesn't cut its power.
 
 ## sentryusb.local stops resolving during setup
 
@@ -114,6 +129,24 @@ The Bluetooth keep-awake holds your Tesla awake by talking to the car over BLE. 
     sudo mount -t cifs //<server>/<share> /mnt -o username=<user>
     ```
     If that errors, the error message tells you exactly what's wrong.
+
+## The clock is not synced / "Time server not reachable"
+
+The Pi sets its clock from a time server after every start. Car control refuses every command until that worked.
+
+The Pi has a list of time servers: those you set yourself, then your router, the time server your router offers, and several internet ones. When it connects it asks them all at once and uses the first in the list that answers. The warning shows only if none does.
+
+A server that is the only one to answer is not used while its time is older than the Pi knows it to be. Once the internet is there, the Pi compares its clock with several servers and corrects it if it is off.
+
+1. Some routers and firewalls block the port time servers use (UDP 123, outbound). Allow it, or use a time server inside your network.
+2. Open **Settings → Display & Units → Time server**, enter the address of a time server that answers and press **Save**. The page says whether it answers. The others stay in use after it, for when the Pi is on another network.
+3. Leave it empty for automatic.
+
+If the page says the time server's own clock is not set, set the time on that device or enter another one.
+
+A time server you set yourself in a file under `/etc/systemd/timesyncd.conf.d/` stays first in the list. A change there is used within a minute.
+
+If the Pi keeps its clock with another service (`ntpsec`, `ntp` or `chrony`), the setting is off: set the time server in the file the page names, or allow UDP 123 in the router.
 
 ## "Footage drive not found" or storage needs repair
 

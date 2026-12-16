@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use sentryusb_carlink::caps::{ALL_LIMIT_MIN, LIMIT_MAX, Limits};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -20,6 +21,10 @@ impl UiError {
     }
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
         UiError { status: 409, code: "conflict", message: message.into() }
+    }
+    /// A change made on settings that are not the current ones.
+    pub(crate) fn stale(message: impl Into<String>) -> Self {
+        UiError { status: 409, code: "stale", message: message.into() }
     }
     pub(crate) fn not_paired() -> Self {
         UiError { status: 409, code: "not_paired", message: "Pair with Sentry Mate first".into() }
@@ -50,7 +55,8 @@ pub(crate) struct View {
     pub clock_synced: bool,
     pub control_on: bool,
     pub groups: Vec<GroupView>,
-    pub opening_per_h: u32,
+    /// The owner's I.4 limits; null is "No limit".
+    pub limits: LimitsView,
     pub car_codes: CarCodesView,
     pub verbs: Vec<String>,
     pub drops: DropsView,
@@ -64,6 +70,13 @@ pub(crate) struct View {
     pub busy: Option<BusyView>,
     /// I.6 relock watches running now (master off and unpair drop them).
     pub relock_watches: u32,
+    /// The revision of `control_on`, `groups`, `limits` and `relock_s`, sent
+    /// back with a change of them. None while the service is stopped.
+    pub settings_rev: Option<String>,
+    /// Only in the answer to a settings change: the revision it was made on
+    /// top of. The page can then tell its own changes from another page's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_rev_was: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -135,6 +148,19 @@ impl Default for ConnectionView {
 pub(crate) struct GroupView {
     pub name: &'static str,
     pub on: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct LimitsView {
+    pub opening_per_h: Option<u32>,
+    pub risky_per_h: Option<u32>,
+    pub all_per_min: Option<u32>,
+}
+
+impl LimitsView {
+    pub(crate) fn of(l: &Limits) -> Self {
+        LimitsView { opening_per_h: l.opening_per_h, risky_per_h: l.risky_per_h, all_per_min: l.all_per_min }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -225,6 +251,40 @@ impl std::fmt::Debug for LinkUpdate {
     }
 }
 
+/// I.4: a limit that is not named stays; `null` is "No limit".
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LimitsUpdate {
+    #[serde(default, deserialize_with = "named")]
+    pub opening_per_h: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "named")]
+    pub risky_per_h: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "named")]
+    pub all_per_min: Option<Option<u32>>,
+}
+
+/// A field that is there, `null` included.
+fn named<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<u32>>, D::Error> {
+    Option::<u32>::deserialize(d).map(Some)
+}
+
+impl LimitsUpdate {
+    pub(crate) fn apply(&self, l: &mut Limits) -> Result<(), UiError> {
+        for (new, cur, min, what) in [
+            (self.opening_per_h, &mut l.opening_per_h, 0, "Opening commands per hour"),
+            (self.risky_per_h, &mut l.risky_per_h, 0, "Risky commands per hour"),
+            (self.all_per_min, &mut l.all_per_min, ALL_LIMIT_MIN, "All commands per minute"),
+        ] {
+            let Some(v) = new else { continue };
+            if v.is_some_and(|n| !(min..=LIMIT_MAX).contains(&n)) {
+                return Err(UiError::bad(format!("{what}: type a number from {min} to {LIMIT_MAX}, or choose No limit")));
+            }
+            *cur = v;
+        }
+        Ok(())
+    }
+}
+
 /// I.7 switches.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -234,9 +294,16 @@ pub(crate) struct SettingsUpdate {
     #[serde(default)]
     pub groups: Option<BTreeMap<String, bool>>,
     #[serde(default)]
-    pub opening_per_h: Option<u32>,
+    pub limits: Option<LimitsUpdate>,
+    /// Sent only by a page of test.61 or older: refused with a clear answer.
+    #[serde(default)]
+    pub opening_per_h: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub relock_s: Option<u32>,
+    /// The `settings_rev` of the view the change was made on. Not needed to
+    /// turn the master switch or a group off.
+    #[serde(default)]
+    pub settings_rev: Option<String>,
 }
 
 /// A car-code enrolment, shown once.

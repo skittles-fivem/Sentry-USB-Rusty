@@ -50,7 +50,7 @@ function OfferRow({ label, hint, release, action, kind, updates }: {
 
 function ThisVersion({ updates }: { updates: Updates }) {
   const { filter } = useAreaScope()
-  const { version, developerBuild, updateStatus, updateError, updateMessage, stable, prerelease, revert, revertPrerelease } = updates
+  const { version, developerBuild, installAgain, updateStatus, updateError, updateMessage, stable, prerelease, revert, revertPrerelease } = updates
   const idle = updateStatus === "idle"
   const note = developerBuild ? "developer build"
     : updateStatus === "done" ? updateMessage ?? undefined
@@ -81,6 +81,13 @@ function ThisVersion({ updates }: { updates: Updates }) {
             </RowButton>
           </div>
         </SettingRow>
+      )}
+      {idle && installAgain && version && (developerBuild
+        // No release holds a developer build, so there is nothing to download.
+        ? <SettingRow id="installed" label={`Not finished: ${version}`}
+            hint="Its startup steps could not be completed. Install its file again below." />
+        : <OfferRow label="Not finished" hint="Its startup steps could not be completed. It is not installed again automatically."
+            release={{ version, release_url: "", release_notes: "" }} action="Install again" kind="primary" updates={updates} />
       )}
       {idle && stable && (
         <OfferRow label="Stable" hint="Updates server, scripts & BLE daemon." release={stable} action="Install" kind="solid" updates={updates} />

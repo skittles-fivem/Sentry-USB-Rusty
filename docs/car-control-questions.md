@@ -375,6 +375,8 @@ precondition schedules), `crates/tesla_ble/src/actions.rs` (wake rules).
   count of accepted envelopes in the last hour.
 - **Proposal:** exempt `cancel` (and maybe `ping`, `log-sync`) from "all verbs" and say so; define
   `access_used_hour` as accepted opening-verb envelopes in the last hour.
+- **Since 2026-12-14** there are no fixed caps, and `cancel`, `ping`, `log-sync`, `lock`,
+  `trunk-stop`, `tonneau` `stop` and `warmup-test-stop` are neither limited nor counted (Q126).
 
 ## Q28. Pi log entries other than `cmd`
 
@@ -855,16 +857,26 @@ Entries Q65 to Q85 come from piece 3 (the BLE executor and the car verbs, `docs/
   twice (two honks, two HomeLink presses, a media toggle undone, a PIN attempt burned, a software update moved). It
   also does not say which car answers mean "not run".
 - **What the Pi does (conservative):** at most 3 action sends per command. A send the car answered as not run
-  (SessionInfo refresh, OPERATIONSTATUS_WAIT, MessageFault BUSY, TIMEOUT, INVALID_SIGNATURE,
-  INVALID_TOKEN_OR_COUNTER, INTERNAL, INCORRECT_EPOCH, TIME_EXPIRED, REPEATED_COUNTER) or that never reached the car is
-  retried for every verb. A send with no usable answer is retried only for verbs where a second identical command
-  cannot do more than the first (lock, unlock, explicit open/close/stop, set-to-value verbs, on/off verbs); `honk`,
-  `flash`, `homelink`, `media-*`, `volume` with `delta`, the PIN verbs, `valet-*`, `pin-to-drive*`,
-  `sw-update-schedule`, `remote-start` and `auto-secure` end `failed` (`timeout` or `ble_error`, "it may have
-  happened"). Any other MessageFault is the car's refusal (`car_refused`, "fault <n>: <name>"). Every retry waits 1 s
-  (400 ms after a WAIT) and re-runs the gate.
+  (SessionInfo refresh, OPERATIONSTATUS_WAIT, MessageFault BUSY, INVALID_SIGNATURE, INVALID_TOKEN_OR_COUNTER,
+  INCORRECT_EPOCH, TIME_EXPIRED, REPEATED_COUNTER) or that never reached the car is retried for every verb.
+  MessageFault TIMEOUT and INTERNAL count as "no usable answer", like no reply at all: the car may have run the
+  command. A send with no usable answer is retried only for the verbs whose registry resend class is `safe` (E.3); the
+  verbs whose class is `once` (every powered motion among them) are never sent again after it and end `failed`
+  (`timeout` or `ble_error`, "it may have happened"). Any other MessageFault is the car's refusal (`car_refused`,
+  "fault <n>: <name>"). Every retry waits 1 s (400 ms after a WAIT) and re-runs the gate.
 - **Proposal:** I.5: state the cap, the "not run" answers and the verbs that are never resent after an unanswered
   send.
+- **Accepted by Sentry Mate, wording for I.5 ("it may have happened"):** "Once a try of the command had no usable answer, 'it may have
+  happened' holds for the whole command. Every final that is not `done` ends its `msg` with it, also an `expired`,
+  `refused` or `cancelled` one; its status and code stay as they are. A later try that was refused, not run or not
+  sent does not take it back." The Pi does this now ("<cause>; a send got no usable reply; it may have happened"; for
+  a `once` verb and for a cancel right after such a send the I.5 texts). The wait for the key card (`key-add`,
+  `key-temporary`) keeps its own words. The `wake` verb does the same for its one frame: a `wake` with no usable
+  answer that ends `wake_failed` or `expired` says so, and a cancel after it ends `failed`; a cancel after a `wake`
+  the car answered OK ends `done`.
+- **Agreed change of I.6, for the same reason:** the auto-relock after `unlock` and the re-lock after `remote-start`
+  also start when the command did not end `done` but may have run (a written try with no usable answer), with the same
+  window, end conditions and `relock` entry as after `done`. A command that certainly did not run starts none.
 
 ## Q67. `already`: is the command still sent?
 
@@ -1277,7 +1289,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Proposal:** once the Pi commit that adds them lands, Sentry Mate opens the PR that copies `pi-extra/*.json` (and
   the README section listing them) into its `vectors/pi-extra/` and reports any case its implementation answers
   differently.
-- **Answered in v1.3:** SM copied 727 cases from `8756fd7` and all agree; the Pi repo stays the source of `pi-extra/`, and a re-copy leaves it out. Five Pi cases changed with v1.3 (Q105, Q110; listed in `pi-extra/README.md`).
+- **Answered in v1.3:** SM copied 727 cases from `8756fd7` and all agree; the Pi repo stays the source of `pi-extra/`, and a re-copy leaves it out. Five Pi cases changed with v1.3 (Q105, Q110; listed in `pi-extra/README.md`). With v1.3.4 four changed and 13 are new (1,014 cases).
 
 ## Q102. `update_state` when the car answers `Unknown`
 
@@ -1331,7 +1343,7 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **What the Pi does:** a stop that finds the car asleep sends nothing and records the heating as ended.
 - **Proposal:** E.2: "a stop that finds BCS asleep sends nothing; a sleeping car is not heating, so the heating is
   recorded as ended" (`heat_stop` keeps `send` for asleep, meaning "nothing to release").
-- **Answered in v1.3:** accepted. `park::heat_stop` has a third answer, `nothing`, for a positive ASLEEP read, for every method; UNKNOWN or a failed read is not asleep. The Pi's heating stops send nothing then, never wake, and end every heating on record.
+- **Answered in v1.3:** accepted. `park::heat_stop` has a third answer, `nothing`, for a positive ASLEEP read, for every method; UNKNOWN or a failed read is not asleep. The Pi's heating stops send nothing then, never wake, and end every heating on record. v1.3.4 added `retry` and `give_up` for a Climate or Max stop that can't read the gear.
 
 ## Q106. Car-schedule edits made on the Pi's own Schedules page
 
@@ -1615,9 +1627,143 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **Section:** S.3 "A hold taken while the Pi's clock is not synced" (Q120's answer).
 - **Issue:** a hold can be taken while the warm-up switch is off (a Stop of a test run on an unsynced clock). Then
   the owner only switches it on: is that "off and then on"? Read strictly, the off must come after the hold.
-- **What the Pi does (provisional, `// SPEC-Q122`):** any save that switches the warm-up on while it was off counts,
+- **Answered by Sentry Mate** (`docs/sentry-mate-review-f03e7a1.md`, before the spec text): accepted as built. Any
+  save that switches the warm-up on while it was off ends an unsynced hold and drops an unsynced `once_done`,
+  whenever it was switched off; a plain save that keeps it on does not. The page says "Heating may start now" when
+  a save lifts a hold.
+- **What the Pi does:** any save that switches the warm-up on while it was off counts,
   whenever the off happened. Automatic starts only run with the switch on, so switching it on is the owner asking
   for automatic heating; a plain save that keeps it on still never ends the hold. Every start stays behind the Park
-  gate on fresh reads and the plug checks.
+  gate on fresh reads and the plug checks. The answer of the page's save says whether it lifted a hold (`holdLifted`).
 - **Proposal:** S.3: "a save that switches the warm-up on (it was off) ends such a hold", or say the off must come
   after the hold.
+
+## Q123. "May be heating" when the car refuses the off
+
+- **Section:** S.3, E.2, and item 1 of `docs/sentry-mate-review-f03e7a1.md` ("It ends on an accepted off, a release,
+  the car asleep, or a later start of that method answered OK").
+- **Issue:** the review's list has no end for a mark whose every off the car refuses. A refusal does not prove that
+  the car is not heating, so it must not end the mark; but then the Pi would ask for ever.
+- **What the Pi does:** as item 1 says: a refused off leaves the mark, whoever sent it. The Pi asks again every
+  10 min, and a Stop (the page's or `warmup-test-stop`) always sends an off at once, whatever was refused before.
+  Normal starts are not held back by this: after a battery heat run that was stopped, Run now and the next due start
+  begin as usual while the Pi goes on asking. Only a start that the car's own readings refuse (unplugged, out of Park)
+  waits a minute, as always.
+- **The one difference from item 1, the bound at the cap:** once 2 h have passed since the start that had no answer,
+  the first off of the Pi's own that the car refuses ends the mark (with the 30 min rest after the cap). A refused
+  Stop does not. The 30 min rest follows whatever that off was sent for (the cap, unplugged, out of Park). For battery
+  heat the bound is 2 h + 30 min after the start, whatever limit the schedule has: the Pi then gives up, never without
+  an off tried first, and a run whose off never got through ends in an error ("the Pi could not confirm that the
+  heating stopped, check the car").
+- **Accepted by Sentry Mate**, with the 2 h + 30 min for battery heat (in the spec since v1.3.4, S.3).
+- **Since v1.3.4** a Climate or Max off that can't be sent because the gear can't be read ends the mark at the cap too,
+  with no off and as an error (E.2 `give_up`).
+- **Unchanged:** a refused off of heating that is on record. A refused Stop leaves it with its end rules (S.3); a
+  refused off of the Pi's own rules counts as stopped.
+- **Proposal:** add the bound to item 1's rule in the spec text.
+
+## Q124. Three optional additions to the status: `ble_why`, `sched_off`, `vehicle.state`
+
+- **Section:** D.7, D.1 (unknown keys are ignored at the top level and in `vehicle`).
+- **Issue:** `ble` `error` does not say what is wrong, a missing `schedules` in `allow` does not say that only the
+  time zone is missing, and the car's state was only known after a command.
+- **Accepted by Sentry Mate:** all three are optional and additive. A server that does not know them ignores them
+  (D.1), so `v` stays 1 and no vector changes.
+- **`ble_why`** (top level, a string, only with `ble` `error`):
+  - `telemetry_off`: Bluetooth telemetry is switched off on the Pi.
+  - `no_answer_yet`: the Pi has no answer from the car on record yet.
+  - `repair_required`: the car no longer accepts the Pi's key; pair again.
+  - `paused`: keep-awake or archiving holds the radio.
+  - `reconnecting`: the car could not be reached or the link dropped; the Pi is retrying.
+  - Absent: the Pi has no word for the fault.
+- **`sched_off`** (top level, a string, only while `allow` has no `schedules`): `tz_unknown`, the Schedules switch is
+  on but the Pi cannot name its time zone.
+- **`vehicle.state`**: `{"<state key>":{"v":…,"age_ms":…}}`, the E.3 state keys the Pi has a reading of, each with
+  its own true age (no 10 min cut). A key without a reading is left out, never guessed. Left out as a whole when
+  there is none, or when the status would pass its size cap.
+- **Reader:** a word or state key it does not know counts as absent and never fails the status.
+- **Proposal:** add the three to D.7 as optional fields.
+- **Answered in v1.3.4** (D.7): `ble_why` and `sched_off` are in the spec, as the Pi sends them.
+
+## Q125. "Check the car" when the warm-up is switched off
+
+- **Section:** E.2 (`give_up`), S.5 (`state`).
+- **Issue:** E.2 ends a given-up heating with an error that tells the owner to check the car. S.5 says `off` is
+  "warm-up off and no test running". A test, or heating that was on when the warm-up was switched off, can end this
+  way with the warm-up off. `off` carries no `msg`, so the owner would never hear of it. `not_configured` and
+  `not_in_park` hide it the same way.
+- **What the Pi does:** for 15 min after giving up it sends `error` with the text, before every state but `heating`.
+- **Proposal:** S.5: "`error` after a given-up stop (E.2) goes before `off`, `not_configured` and `not_in_park`".
+- **Accepted by Sentry Mate** as proposed.
+
+## Q126. No limits unless the owner sets one
+
+- **Section:** I.4 (all of it), I.3 step 19, I.1 (unpair), G.3, and row 2 of the risk table ("Pi caps opening verbs at
+  3 an hour either way").
+- **Decided by the owner on 2026-12-14:** "no limits unless manually set". This is a decision, not a question. It
+  replaces Q27's fixed caps; Q41's clock rule stays.
+- **Agreed with Sentry Mate on 2026-12-14:** the limits in the signed status (D.7 `limits`), and the seven commands that
+  no limit refuses and none counts. Both are below.
+- **What the Pi does** (`crates/carlink/src/caps.rs`): every fixed cap is gone (10 a minute, `wake`, `honk`/`flash`,
+  openings, T2, S edits, test starts). The Pi's page has three limits, each "No limit" until the owner types a number.
+- **The new I.4, for Sentry Mate to put into the spec** (heading "Pi limits (set by the owner, persisted counters)"):
+  - **By default there is no limit.** The Pi refuses `rate_limited` only where the owner set a limit on the Pi's page.
+    Nothing from Sentry Mate can set or change the limits. The signed status shows them (D.7 `limits`).
+  - **Opening verbs per hour**, 0..=100: `unlock`, `frunk-open`, `trunk-open`, `door-open`, `tonneau` `open`,
+    `windows-vent`, `sunroof` `open`/`vent`, `homelink`, `remote-start`. 0 refuses every one.
+  - **Risky verbs per hour**, 0..=100: every command with `tier(verb, args)` = 2, the opening ones included. 0 refuses
+    every one.
+  - **All verbs per minute**, 1..=100: every command but the seven below. `rotate-key` counts.
+  - A command that counts for more than one limit is refused when any one of them is reached.
+  - **Never refused by a limit, and not counted in any:** `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`,
+    `cancel`, `ping`, `log-sync`. Every other check still holds for them as before (master switch, group, busy,
+    duplicate, Park gate, each where it applies).
+  - Counted are the other accepted envelopes (I.3), with a limit set or not, so a limit that was just set also sees the
+    commands before it. Sliding windows over the Pi's clock, kept over a restart. The clock-step rule (Q41) is as before.
+  - `access_used_hour` (D.7) is a pure count of the opening verbs accepted in the last hour. It stops at 1000.
+  - D.7, new top-level `limits`: `{"opening_per_h": n, "risky_per_h": n, "all_per_min": n}`, whole numbers of 0 or more.
+    A member that is "No limit" is left out; with none set it is `"limits": {}`. This build always sends it, with the
+    limits really in force; a status of an older build has none. A wrong type is refused, an unknown member skipped. A
+    changed limit is sent at once (with the 2 s between two statuses). The largest possible status is 6095 of the 6144
+    bytes (it was 6006), still with `state`.
+  - I.3 step 19: "The owner's limits (I.4): `rate_limited` (never for the seven commands above)." Same place, same code.
+  - I.1: unpair and a new pairing keep the limits and the counters. "Reset Sentry Mate control" removes both.
+  - D.5: at most 4096 `idem` records are kept; above that the oldest goes, as in the id cache.
+- **Unchanged, as they are no limits on use:** the car-code lockout (B.5), `busy` and the depth 8 of the schedule-store
+  queue (I.5), duplicates and replays (D.5), the size caps (D.1), and the bounds of heating (E.2, S.3).
+- **Why the seven are safe:** `ping` and `log-sync` do nothing to the car, and Sentry Mate sends them itself. `lock` only
+  locks, `cancel` sends nothing, and the three stops can only stop a motion or heating.
+  None can open, start or move anything. Refusing one could only leave the car open, moving or heating. A
+  flood of them reaches the car one at a time (I.5), as with every other verb.
+- **What a flood can do without a per-minute limit.** Only Sentry Mate's key can cause one; anything else is dropped
+  with nothing written. `cancel` was never limited, so this was already possible.
+  `cancel`, `ping` and `log-sync` can flood the Pi with a per-minute limit set too. Commands are handled one at a time.
+  - Memory and stored time stamps: at most 1000 (openings) and 100 (each other limit). Ids: 4096, as before. `idem`:
+    4096 (new; the 10 a minute kept it small until now). The outbox: 64 messages or 512 KB, as before.
+  - SD card: each command writes `state.json` once (`ping`, `cancel`, `log-sync`, with a limit set or not: only
+    their receipt; and every refusal) or twice (the others), plus its cached results and one log line.
+    `state.json` is at most about 1.1 MB, with 4096 ids and as many `idem` records. The log keeps 2 files of 10 MB. So the space is bounded, and the
+    rate only by the card's own speed, as it already was for refused commands. The Pi does not refuse for that.
+  - `log-sync`: finding its first entry read the whole log (up to 20 MB) each time; it now reads one line. One batch a
+    second and one request at a time, as before.
+  - `wake`, `honk` and the rest reach the car as often as Sentry Mate sends them. That can keep the car awake and use
+    its battery. The risky limit also slowed down guessing a PIN of the car (`speed-limit-deactivate` and the like);
+    without one only the car's own rules do.
+- **Saved settings:** up to test.61 the Pi saved 0 to 3 openings per hour, and 3 was the default. 3 is read as "No
+  limit". 0, 1 and 2 were set by hand and stay. Everything else in the file stays.
+- **Back to test.61 or older:** the older version can always read the saved settings, so battery heating and everything
+  else there goes on. With no limit set, or only 0 to 2 openings, it has its own fixed caps again (3 openings an hour,
+  or the 0 to 2). With any other limit set it shows control as off, because it does not know that limit (that limit and
+  the real switch are in a file of their own, `limits.json`, which it does not read). The owner can turn control on
+  there; then its own fixed caps hold, with at most the openings allowed here, but not the limits it does not know.
+  When the newer version is back, the limits hold again, and control is on again as before if nothing was changed on
+  the older version's page. If something was changed or paired there, the switch stays as it was left there.
+- **For Sentry Mate:** G.3 is its own and still limits what the owner can do from there (8 a minute, 3 risky in 10
+  minutes and 6 an hour, `wake`, `honk`/`flash`, S edits, test starts). Its reason "so the Pi's 10 / min are never
+  reached" is gone. A set limit can now be lower than G.3, so `rate_limited` from the Pi is a normal answer: "The limit
+  set on the Pi is reached".
+- **Vectors:** `caps_ok:false` in `checks.json` means "a set limit is used up". Sentry Mate will deliver cases with it
+  that are accepted (`ping`, `cancel`, `log-sync`, `lock`, `trunk-stop`, `tonneau` `stop`, `warmup-test-stop`) and
+  `tonneau` `close` refused `rate_limited`. Until then one case of the present file fails, as it still has the old rule:
+  "ping with the caps reached" (`rate_limited` there). The new cases are in the Pi's own test
+  `decide_with_caps_ok_false`.

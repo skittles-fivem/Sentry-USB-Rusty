@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{extract::{State, ConnectInfo, Query}, http::StatusCode, Json};
 use serde::Deserialize;
 use std::{net::SocketAddr, path::{Path, PathBuf}, time::Duration};
-use crate::{router::AppState, update_attempt::{self, Attempt}};
+use crate::{router::AppState, update_attempt::{self, Attempt, StartCounter}};
 
 #[path = "auto_update_install.rs"]
 mod install;
@@ -296,9 +296,14 @@ pub async fn after_archive(State(state): State<AppState>, ConnectInfo(peer): Con
     // Own the task even if the HTTP connection goes away during installation.
     match tokio::spawn(async move { coordinate(&state).await }).await {
         Ok(Ok(())) => crate::json_ok(),
-        Ok(Err(e)) => crate::json_error(StatusCode::CONFLICT, &format!("{e:#}")),
+        Ok(Err(e)) => after_archive_error(&e),
         Err(_) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Update task interrupted"),
     }
+}
+
+/// The archive loop writes this answer to its log on the card.
+fn after_archive_error(e: &anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    crate::json_error(StatusCode::CONFLICT, &crate::update_log::without_private_data(&format!("{e:#}")))
 }
 
 async fn coordinate(state: &AppState) -> Result<()> {
@@ -318,6 +323,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
     }
     let current = comparison_version(&recorded_version, previous.as_ref()).to_owned();
     let mut attempt = Attempt::new(&c.boot_id, &c.cycle_id, &current, "");
+    attempt.follow(previous.as_ref(), &recorded_version);
     let paired = Path::new("/root/.ble/paired").try_exists()?;
     let (config, _) = sentryusb_config::parse_file(sentryusb_config::find_config_path())?;
     let ble = |action: &'static str| async move {
@@ -341,6 +347,8 @@ async fn coordinate(state: &AppState) -> Result<()> {
             return Ok(());
         }
         attempt.target = target;
+        attempt.follow(previous.as_ref(), &recorded_version);
+        tracing::info!("[auto-update] Updating from {current} to {}", attempt.target);
         update_attempt::save(&update_attempt::current_path(), &attempt)?;
         let staged = tokio::select! {
             staged = install::stage(&state.hub, &attempt) => staged?,
@@ -362,21 +370,32 @@ async fn coordinate(state: &AppState) -> Result<()> {
         let _cycle_lock = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
             Path::new("/tmp/archive-cycle.lock"), Duration::from_secs(5))).await??;
         ensure!(valid_cycle(&c), "Archive cancellation accepted before installation");
-        install::commit(&staged, &mut attempt).await?;
-        install::arm_shutdown_receipt(&attempt).await?;
-        // No automatic replay after power loss; this phase means all required
-        // files were installed and the expected reboot has been requested.
-        attempt.phase = "awaiting_reboot".into();
-        update_attempt::save(&update_attempt::current_path(), &attempt)?;
-        state.hub.broadcast("update_status", serde_json::json!({"status":"restarting"}));
-        crate::power::request_reboot("automatic update installed").await?;
-        // Keep admission closed until shutdown; if reboot never happens, report
-        // failure instead of leaving an everlasting in-progress state. A slow
-        // shutdown must not mark the attempt failed: the receipt helper and
-        // startup verification both require "awaiting_reboot".
-        Err(crate::update::await_reboot().await)
+        install::commit(&staged, &mut attempt, &update_attempt::current_path()).await?;
+        // No automatic replay after power loss; only the restart is missing
+        // now, and the next start must still run the migration. So there is
+        // no `?` from here to the restart.
+        let staged_as = attempt.clone();
+        update_attempt::installed(&update_attempt::current_path(), &mut attempt, install::arm_shutdown_receipt(&staged_as)).await;
+        // Root read-only again and on the card before the restart.
+        let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
+        crate::update_log::status(&state.hub, serde_json::json!({"status":"restarting"}));
+        // Keep admission closed until shutdown; if reboot never happens, say
+        // so instead of leaving an everlasting in-progress state. A slow
+        // shutdown must not end the attempt: the receipt helper and startup
+        // verification both require "awaiting_reboot".
+        Err(crate::update_restart::restart(update_attempt::expect_no_receipt(&update_attempt::current_path(), &attempt)).await)
     }.await;
     if let Err(e) = result {
+        tracing::error!("[auto-update] {e:#}");
+        if attempt.phase == "awaiting_reboot" {
+            attempt.restart_unconfirmed = true;
+            attempt.detail = sentryusb_notify::safe_provider_error(&e, &[]);
+            let saved = update_attempt::save(&update_attempt::current_path(), &attempt);
+            crate::update_log::status(&state.hub, serde_json::json!({"status":"error", "error":crate::update_restart::NOT_RESTARTED}));
+            crate::update_restart::notify_not_restarted().await;
+            saved?;
+            return Err(e);
+        }
         if attempt.phase == "preparing" {
             let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
             if let Err(cleanup) = install::cleanup_uninstalled(Path::new("/opt/sentryusb"), &attempt.id) {
@@ -400,8 +419,9 @@ async fn coordinate(state: &AppState) -> Result<()> {
 fn comparison_version<'a>(recorded: &'a str, previous: Option<&'a Attempt>) -> &'a str {
     // A version file can advance before reboot/migration. An unsuccessful
     // attempt has not established that version as a completed installation.
+    // Once it was tried often enough, only a newer release is taken.
     match previous {
-        Some(a) if a.phase != "verified" && a.target == recorded => &a.source,
+        Some(a) if !a.succeeded() && a.target == recorded && !a.stopped_trying(recorded) => &a.source,
         _ => recorded,
     }
 }
@@ -422,7 +442,13 @@ async fn monitor_cycle(state: &AppState, c: &Cycle) -> Result<()> {
     }
 }
 
-fn outcome_path(a: &Attempt) -> PathBuf { update_attempt::directory().join(format!("{}.outcome.json", a.id)) }
+/// One notice per outcome. That automatic updates have stopped trying is a
+/// notice of its own: the attempt may have been reported interrupted before,
+/// and may still be finished later.
+fn outcome_id(a: &Attempt) -> String {
+    if a.stopped_trying(&a.target) { format!("{}-stopped", a.id) } else { a.id.clone() }
+}
+fn outcome_path(a: &Attempt) -> PathBuf { update_attempt::directory().join(format!("{}.outcome.json", outcome_id(a))) }
 fn queue_outcome(a: &Attempt) -> Result<()> {
     let p = outcome_path(a);
     if update_attempt::load(&p)?.is_none() { update_attempt::save(&p, a)?; }
@@ -430,30 +456,63 @@ fn queue_outcome(a: &Attempt) -> Result<()> {
 }
 
 static STARTUP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn prepare_startup_verification() -> Result<Attempt> {
-    let path = update_attempt::current_path();
-    let a = update_attempt::load(&path)?.context("Missing update receipt")?;
-    ensure!(!a.binary_sha256.is_empty() && install::sha256(Path::new("/proc/self/exe"))? == a.binary_sha256,
-        "Running executable does not match staged update");
-    update_attempt::begin_verification(&path, &crate::update::read_boot_id().context("Boot ID unavailable")?)
+/// What the startup migration of the installed `version` may do; see
+/// [`update_attempt::startup_plan`].
+pub fn startup_plan(version: &str, migrated: bool) -> update_attempt::StartupPlan {
+    let Some(boot) = crate::update::read_boot_id() else {
+        tracing::warn!("Boot ID unavailable; the startup migration waits for the next start");
+        return update_attempt::StartupPlan::Skip;
+    };
+    update_attempt::startup_plan(&update_attempt::current_path(), &StartCounter::system(), &boot,
+        || install::sha256(Path::new("/proc/self/exe")), version, migrated)
 }
+
+/// Removes what earlier automatic installs left in `root`: the copies of the
+/// files they replaced, which nothing needs once the installed version works
+/// or the owner has installed another. The folder of an open record stays.
+fn remove_old_staging(root: &Path, record: &Path) {
+    let open = match update_attempt::load(record) {
+        Ok(record) => record.filter(|a| !a.terminal()).map(|a| a.id),
+        Err(e) => { tracing::warn!("Old update staging is kept, as the update record cannot be read: {e:#}"); return; }
+    };
+    let old = install::old_staging(root, open.as_deref());
+    if old.is_empty() { return; }
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    for id in old {
+        match install::cleanup_uninstalled(root, &id) {
+            Ok(()) => tracing::info!("Removed the update staging of {id}"),
+            Err(e) => tracing::warn!("Could not remove the update staging of {id}: {e:#}"),
+        }
+    }
+}
+
+/// The owner installed a version, which supersedes the automatic attempts.
+pub(crate) async fn superseded_by_manual_install(root: &Path, record: &Path, counter: &StartCounter) -> Result<()> {
+    let (root, record, counter) = (root.to_owned(), record.to_owned(), counter.clone());
+    tokio::task::spawn_blocking(move || {
+        update_attempt::clear_after_manual_repair(&record, &counter)?;
+        remove_old_staging(&root, &record);
+        Ok(())
+    }).await?
+}
+
+/// Records how this start went; see [`update_attempt::record_start`].
+fn settle_start(
+    root: &Path, record: &Path, counter: &StartCounter, version: &str, migration_ok: bool,
+    boot: Option<&str>, running_new: impl FnOnce(&Attempt) -> bool,
+) -> Result<[Option<Attempt>; 2]> {
+    let settled = update_attempt::record_start(record, counter, version, migration_ok, boot, running_new)?;
+    if migration_ok { remove_old_staging(root, record); }
+    Ok(settled)
+}
+
 pub async fn recover_after_startup(migration_ok: bool) {
     let result = (|| -> Result<()> {
-        let Some(mut a) = update_attempt::load(&update_attempt::current_path())? else { return Ok(()); };
-        if !a.terminal() {
-            let boot = crate::update::read_boot_id().context("Boot ID unavailable")?;
-            let matches = !a.binary_sha256.is_empty() && install::sha256(Path::new("/proc/self/exe")).ok().as_deref() == Some(a.binary_sha256.as_str());
-            a.phase = a.boot_outcome(&boot, matches, migration_ok).into();
-            a.detail = format!("Update from {} to {}; startup outcome: {}", a.source, a.target, a.phase);
-            update_attempt::save(&update_attempt::current_path(), &a)?;
-        }
-        if a.phase == "verified" {
-            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
-            if let Err(e) = install::cleanup_uninstalled(Path::new("/opt/sentryusb"), &a.id) {
-                tracing::warn!("Could not remove verified update staging: {e:#}");
-            }
-        }
-        queue_outcome(&a)
+        let boot = crate::update::read_boot_id();
+        let [record, given_up] = settle_start(Path::new("/opt/sentryusb"), &update_attempt::current_path(), &StartCounter::system(),
+            &crate::update::read_current_version(), migration_ok, boot.as_deref(),
+            |a| !a.binary_sha256.is_empty() && install::sha256(Path::new("/proc/self/exe")).ok().as_deref() == Some(a.binary_sha256.as_str()))?;
+        record.iter().chain(&given_up).try_for_each(queue_outcome)
     })();
     if let Err(e) = result { tracing::error!("Auto-update recovery: {e:#}"); }
     STARTUP_READY.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -488,7 +547,7 @@ async fn deliver_pending() {
         let config = sentryusb_notify::NotifyConfig::from_config();
         let delivered: Vec<_> = a.delivered.iter().cloned().collect();
         let results = sentryusb_notify::send_to_selected(&config, &sentryusb_notify::NotifyRequest {
-            title: "SentryUSB:", message: &summary, type_hint: Some(if is_start || a.phase == "verified" { "info" } else { "error" }), notification_type: Some("update"), archive_total_count: None,
+            title: "SentryUSB:", message: &summary, type_hint: Some(if is_start || a.succeeded() { "info" } else { "error" }), notification_type: Some("update"), archive_total_count: None,
         }, &delivered).await;
         let mut errors = std::collections::HashMap::new();
         for (provider, result) in results {
@@ -497,7 +556,7 @@ async fn deliver_pending() {
         let mut statuses: std::collections::HashMap<String, String> = a.delivered.iter().map(|p| (p.clone(), "ok".into())).collect();
         statuses.extend(errors.keys().map(|p| (p.clone(), "error".into())));
         let event = crate::notification_center::NotificationEvent {
-            id: if is_start { format!("{}-start", a.id) } else { a.id.clone() }, timestamp: a.timestamp, event_type: "update".into(), title: "SentryUSB:".into(),
+            id: if is_start { format!("{}-start", a.id) } else { outcome_id(&a) }, timestamp: a.timestamp, event_type: "update".into(), title: "SentryUSB:".into(),
             message: format!("{summary}\n{}", a.detail), summary: Some(summary),
             providers: statuses.keys().cloned().collect(), results: statuses, provider_errors: errors,
         };
@@ -557,6 +616,54 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn the_archive_loop_gets_no_private_data_to_log() {
+        let e = anyhow::anyhow!("connected peer=AA:BB:CC:DD:EE:FF\nbeacon S0123456789abcdefC, vin=1FA\u{2026}0001").context("The car is not parked");
+        let (code, Json(body)) = after_archive_error(&e);
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "The car is not parked: connected peer=[address]\nbeacon [car], vin=[hidden]");
+    }
+    /// Three installs of a version whose patches fail, then a failed check:
+    /// the record names none of their folders any more.
+    #[tokio::test]
+    async fn staging_of_failed_installs_goes_once_the_version_works_or_the_owner_installs_one() {
+        let d = tempfile::tempdir().unwrap();
+        let (opt, record) = (d.path().join("opt"), d.path().join("updates/attempt.json"));
+        let counter = StartCounter::new(d.path().join("count-1"), d.path().join("count-2"));
+        let folder = |id: &str| opt.join(format!("stage-{id}"));
+        let leave = || for id in ["auto-update-1700000000000-7", "auto-update-1700000000001-8"] {
+            std::fs::create_dir_all(folder(id).join("run")).unwrap();
+            std::fs::write(folder(id).join("run/archiveloop"), "copy").unwrap();
+        };
+        std::fs::create_dir_all(opt.join("stage-mine")).unwrap();
+        let left = || std::fs::read_dir(&opt).unwrap().count() - 1;
+        let mut a = Attempt::new("boot-1", "cycle", "v2.0.0", "");
+        (a.phase, a.stopped) = ("failed".into(), "v2.0.0".into());
+        update_attempt::save(&record, &a).unwrap();
+        leave();
+        let start = |ok: bool| settle_start(&opt, &record, &counter, "v2.0.0", ok, Some("boot-2"), |_| true).unwrap();
+        start(false);
+        assert_eq!(left(), 2, "its steps are not done yet");
+        start(true);
+        assert_eq!(left(), 0);
+        // Left by a version before this one: gone at any start that is fine.
+        leave();
+        start(true);
+        assert_eq!(left(), 0);
+        // An open record keeps its folder, an unreadable one keeps all.
+        leave();
+        a.id = "auto-update-1700000000001-8".into();
+        a.phase = "awaiting_reboot".into();
+        update_attempt::save(&record, &a).unwrap();
+        remove_old_staging(&opt, &record);
+        assert!(left() == 1 && folder(&a.id).join("run/archiveloop").exists());
+        leave();
+        std::fs::write(&record, "damaged").unwrap();
+        remove_old_staging(&opt, &record);
+        assert_eq!(left(), 2);
+        superseded_by_manual_install(&opt, &record, &counter).await.unwrap();
+        assert!(left() == 0 && !record.exists() && opt.join("stage-mine").exists());
+    }
     #[test]
     fn pending_install_notice_expires_when_attempt_finishes_or_is_superseded() {
         let mut a = Attempt::new("boot", "cycle", "v1.0.0", "v2.0.0");
@@ -839,5 +946,47 @@ mod tests {
         a.phase = "verified".into();
         assert_eq!(comparison_version("v4.0.0", Some(&a)), "v4.0.0");
         assert!(!stable_target_is_newer(comparison_version("v4.0.0", Some(&a)), "v4.0.0", false, false));
+    }
+    #[test]
+    fn an_update_finished_after_an_interruption_is_not_installed_again() {
+        let mut a = Attempt::new("old", "cycle", "v3.10.22", "v4.0.0");
+        a.phase = "awaiting_reboot".into();
+        a.settle("new", true, "v4.0.0", true);
+        assert_eq!(a.phase, "interrupted");
+        assert_eq!(comparison_version("v4.0.0", Some(&a)), "v4.0.0");
+    }
+    #[test]
+    fn a_release_that_was_given_up_is_replaced_only_by_a_newer_one_and_told_once() {
+        // It brought the Pi down at every start.
+        let mut down = Attempt::new("old", "cycle", "v3.10.22", "v4.0.0");
+        down.phase = "awaiting_reboot".into();
+        assert!(down.settle("boot-1", true, "v4.0.0", false));
+        let interrupted = outcome_path(&down);
+        assert_eq!(comparison_version("v4.0.0", Some(&down)), "v3.10.22", "one bad start is still repaired");
+        down.cut_off_starts = 6; // as the plan of the last start records
+        assert!(down.settle("", true, "v4.0.0", false));
+        // It was installed three times and its patches failed every time.
+        let mut failing = Attempt::new("old", "cycle", "v3.10.22", "v4.0.0");
+        failing.phase = "failed".into();
+        failing.installs = 2;
+        assert_eq!(comparison_version("v4.0.0", Some(&failing)), "v3.10.22");
+        failing.installs = 3;
+        for a in [&down, &failing] {
+            let installed = comparison_version("v4.0.0", Some(a));
+            assert!(!stable_target_is_newer(installed, "v4.0.0", false, false));
+            assert!(stable_target_is_newer(installed, "v4.0.1", false, false));
+        }
+        // A notice of its own, though the interruption was reported before,
+        // and the same one at each later start.
+        let stopped = outcome_path(&down);
+        assert_ne!(stopped, interrupted);
+        assert!(!down.settle("", true, "v4.0.0", false));
+        assert_eq!(outcome_path(&down), stopped);
+        // The record of a later attempt reports that attempt.
+        let mut next = Attempt::new("boot-9", "cycle", "v4.0.0", "v4.0.1");
+        next.follow(Some(&down), "v4.0.0");
+        next.phase = "failed".into();
+        assert!(outcome_path(&next).to_string_lossy().ends_with(&format!("{}.outcome.json", next.id)));
+        assert_eq!(comparison_version("v4.0.0", Some(&next)), "v4.0.0");
     }
 }

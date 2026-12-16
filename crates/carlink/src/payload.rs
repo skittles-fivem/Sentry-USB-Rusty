@@ -577,6 +577,58 @@ impl BleState {
     }
 }
 
+/// `ble_why`: why `ble` is `error`, when the Pi knows (optional, top level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleWhy {
+    /// Bluetooth telemetry is switched off on the Pi.
+    TelemetryOff,
+    /// The Pi has no answer from the car on record (an answer to a pairing
+    /// check alone is forgotten at a restart).
+    NoAnswerYet,
+    /// The car no longer accepts the Pi's key.
+    RepairRequired,
+    /// Keep-awake or archiving holds the radio.
+    Paused,
+    /// The car could not be reached or the link dropped; the Pi is retrying.
+    Reconnecting,
+}
+
+impl BleWhy {
+    pub const ALL: [BleWhy; 5] =
+        [BleWhy::TelemetryOff, BleWhy::NoAnswerYet, BleWhy::RepairRequired, BleWhy::Paused, BleWhy::Reconnecting];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BleWhy::TelemetryOff => "telemetry_off",
+            BleWhy::NoAnswerYet => "no_answer_yet",
+            BleWhy::RepairRequired => "repair_required",
+            BleWhy::Paused => "paused",
+            BleWhy::Reconnecting => "reconnecting",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|w| w.as_str() == s)
+    }
+}
+
+/// `sched_off`: why `schedules` is missing from `allow` although its switch is
+/// on (optional, top level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedOff {
+    /// The Pi cannot name its time zone.
+    TzUnknown,
+}
+
+impl SchedOff {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SchedOff::TzUnknown => "tz_unknown",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        [SchedOff::TzUnknown].into_iter().find(|w| w.as_str() == s)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bcs {
     pub locked: bool,
@@ -588,6 +640,92 @@ pub struct Bcs {
     pub age_ms: u64,
 }
 
+/// What a `vehicle.state` key holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateKind {
+    Bool,
+    Int,
+    Words(&'static [&'static str]),
+}
+
+/// The keys a Bluetooth read gives, with the type of each. `guest_on`,
+/// `keep_acc`, `low_power` and `p2d_on` are not here: no read carries them
+/// (E.3), so this build can neither send nor read them.
+const STATE_KEYS: [(&str, StateKind); 28] = [
+    ("locked", StateKind::Bool),
+    ("doors_open", StateKind::Int),
+    ("frunk_open", StateKind::Bool),
+    ("trunk_open", StateKind::Bool),
+    ("charge_port_open", StateKind::Bool),
+    ("tonneau_open", StateKind::Bool),
+    ("cable_latched", StateKind::Bool),
+    ("charging", StateKind::Bool),
+    ("limit_pct", StateKind::Int),
+    ("amps", StateKind::Int),
+    ("precond_on", StateKind::Bool),
+    ("hvac_on", StateKind::Bool),
+    ("defrost_on", StateKind::Bool),
+    ("wheel_heat", StateKind::Bool),
+    ("bioweapon", StateKind::Bool),
+    ("set_dc", StateKind::Int),
+    ("keeper", StateKind::Words(&["off", "keep", "dog", "camp"])),
+    ("cop", StateKind::Words(&["off", "on", "fan_only"])),
+    ("cop_level", StateKind::Words(&["low", "medium", "high"])),
+    ("windows_open", StateKind::Bool),
+    ("sunroof_pct", StateKind::Int),
+    ("sentry_on", StateKind::Bool),
+    ("valet_on", StateKind::Bool),
+    ("limit_on", StateKind::Bool),
+    ("limit_mph", StateKind::Int),
+    ("drive_enabled", StateKind::Bool),
+    ("volume", StateKind::Int),
+    ("update_state", StateKind::Words(&["none", "available", "scheduled", "wifi_wait", "downloading", "installing"])),
+];
+
+/// A `vehicle.state` value: never `null`, never negative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateVal {
+    Bool(bool),
+    Int(u64),
+    Word(&'static str),
+}
+
+/// One key of `vehicle.state`: its value and how long ago the car was read.
+/// Only [`StateItem::new`] makes one, so the key is always known and the value
+/// always of that key's type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateItem {
+    key: &'static str,
+    v: StateVal,
+    pub age_ms: u64,
+}
+
+impl StateItem {
+    /// `None` for an unknown key, `null`, a negative number, or a value not of
+    /// the key's type: such a key is left out.
+    pub fn new(key: &str, v: &Value, age_ms: u64) -> Option<StateItem> {
+        let (key, kind) = STATE_KEYS.iter().find(|(k, _)| *k == key)?;
+        let v = match kind {
+            StateKind::Bool => StateVal::Bool(v.as_bool()?),
+            StateKind::Int => StateVal::Int(v.as_u64().filter(|n| *n <= MAX_SAFE as u64)?),
+            StateKind::Words(w) => StateVal::Word(w.iter().find(|w| Some(**w) == v.as_str())?),
+        };
+        Some(StateItem { key, v, age_ms })
+    }
+    pub fn key(&self) -> &'static str {
+        self.key
+    }
+    pub fn v(&self) -> StateVal {
+        self.v
+    }
+    /// One member of a received `state`. `None` for a key or type this build
+    /// does not know: it is skipped and the rest is kept.
+    fn from_member(key: &str, m: &Value) -> Option<StateItem> {
+        let m = m.as_obj()?;
+        StateItem::new(key, m.get("v")?, m.get("age_ms")?.as_u64()?)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Vehicle {
     pub asleep: Option<bool>,
@@ -597,6 +735,9 @@ pub struct Vehicle {
     /// Written only when `gear` is known.
     pub gear_age_ms: Option<u64>,
     pub bcs: Option<Bcs>,
+    /// The newest value of every key some read gave, each with its own age
+    /// (optional; empty: the key is omitted).
+    pub state: Vec<StateItem>,
 }
 
 /// The warm-up's heating method (S.3 `how`): manual battery preconditioning,
@@ -698,6 +839,30 @@ pub struct Busy {
     pub verb: String,
 }
 
+/// The owner's I.4 limits as the status says them; `None` is "No limit".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatusLimits {
+    pub opening_per_h: Option<u64>,
+    pub risky_per_h: Option<u64>,
+    pub all_per_min: Option<u64>,
+}
+
+impl From<&crate::caps::Limits> for StatusLimits {
+    fn from(l: &crate::caps::Limits) -> Self {
+        StatusLimits {
+            opening_per_h: l.opening_per_h.map(u64::from),
+            risky_per_h: l.risky_per_h.map(u64::from),
+            all_per_min: l.all_per_min.map(u64::from),
+        }
+    }
+}
+
+impl StatusLimits {
+    fn members(&self) -> [(&'static str, Option<u64>); 3] {
+        [("opening_per_h", self.opening_per_h), ("risky_per_h", self.risky_per_h), ("all_per_min", self.all_per_min)]
+    }
+}
+
 /// A status (`t:"status"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -730,6 +895,14 @@ pub struct Status {
     pub log_n: u64,
     /// The auto-relock delay in seconds (30..=300), when the Pi relocks (D.7).
     pub relock_s: Option<u64>,
+    /// Only with `ble` `error`. A word this build does not know reads as `None`.
+    pub ble_why: Option<BleWhy>,
+    /// Only while `allow` has no `schedules`. Unknown words read as `None`.
+    pub sched_off: Option<SchedOff>,
+    /// The limits in force (D.7). This build always sends them, `{}` with none
+    /// set; `None` is a status of an older build.
+    // SPEC-Q126
+    pub limits: Option<StatusLimits>,
 }
 
 impl Status {
@@ -760,6 +933,9 @@ impl Status {
         ] {
             safe_u64(v, k)?;
         }
+        for (k, v) in self.limits.iter().flat_map(StatusLimits::members) {
+            safe_u64(v.unwrap_or(0), k)?;
+        }
         if self.car_code_slots > 16 {
             return Err(Range("car_code_slots"));
         }
@@ -774,6 +950,9 @@ impl Status {
                 return Err(Range("doors_open"));
             }
             safe_u64(b.age_ms, "bcs.age_ms")?;
+        }
+        for i in &self.vehicle.state {
+            safe_u64(i.age_ms, "state.age_ms")?;
         }
         if self.vehicle.gear.is_none() && self.vehicle.gear_age_ms.is_some() {
             return Err(Rule("gear_age_ms only with a gear"));
@@ -791,6 +970,12 @@ impl Status {
         }
         if self.relock_s.is_some_and(|r| !(30..=300).contains(&r)) {
             return Err(Range("relock_s"));
+        }
+        if self.ble_why.is_some() && self.ble != BleState::Error {
+            return Err(Rule("ble_why only with ble error"));
+        }
+        if self.sched_off.is_some() && self.allow.iter().any(|g| g == "schedules") {
+            return Err(Rule("sched_off only without schedules in allow"));
         }
         if self.busy.as_ref().is_some_and(|b| b.verb.is_empty()) {
             return Err(Field("busy.verb"));
@@ -850,6 +1035,20 @@ impl Status {
             bo.push_u64("age_ms", b.age_ms);
             veh.push("bcs", Value::Obj(bo));
         }
+        if !self.vehicle.state.is_empty() {
+            let mut so = Obj::new();
+            for i in &self.vehicle.state {
+                let mut io = Obj::new();
+                match i.v {
+                    StateVal::Bool(b) => io.push_bool("v", b),
+                    StateVal::Int(n) => io.push_u64("v", n),
+                    StateVal::Word(w) => io.push_str("v", w),
+                }
+                io.push_u64("age_ms", i.age_ms);
+                so.push(i.key, Value::Obj(io));
+            }
+            veh.push("state", Value::Obj(so));
+        }
         o.push("vehicle", Value::Obj(veh));
         if let Some(b) = &self.busy {
             o.push(
@@ -899,6 +1098,21 @@ impl Status {
         if let Some(r) = self.relock_s {
             o.push_u64("relock_s", r);
         }
+        if let Some(w) = self.ble_why {
+            o.push_str("ble_why", w.as_str());
+        }
+        if let Some(w) = self.sched_off {
+            o.push_str("sched_off", w.as_str());
+        }
+        if let Some(l) = &self.limits {
+            let mut lo = Obj::new();
+            for (k, v) in l.members() {
+                if let Some(n) = v {
+                    lo.push_u64(k, n);
+                }
+            }
+            o.push("limits", Value::Obj(lo));
+        }
         Ok(o)
     }
 
@@ -928,6 +1142,10 @@ impl Status {
                     age_ms: b.u64("age_ms")?,
                 })
             }
+        };
+        let state = match veh.opt_obj("state")? {
+            None => Vec::new(),
+            Some(s) => s.iter().filter_map(|(k, v)| StateItem::from_member(k, v)).collect(),
         };
         let gear = veh.opt_str("gear")?.map(|g| Gear::parse(g).ok_or(Field("gear"))).transpose()?;
         let busy = match f.opt_obj("busy")? {
@@ -959,6 +1177,17 @@ impl Status {
                 })
             }
         };
+        let limits = match f.opt_obj("limits")? {
+            None => None,
+            Some(l) => {
+                let l = F(l);
+                Some(StatusLimits {
+                    opening_per_h: l.opt_u64("opening_per_h")?,
+                    risky_per_h: l.opt_u64("risky_per_h")?,
+                    all_per_min: l.opt_u64("all_per_min")?,
+                })
+            }
+        };
         let s = Status {
             car: f.car()?,
             vin_h: f.hex16("vin_h")?,
@@ -981,6 +1210,7 @@ impl Status {
                 gear,
                 gear_age_ms: if gear.is_some() { veh.opt_u64("gear_age_ms")? } else { None },
                 bcs,
+                state,
             },
             busy,
             last_seq: f.u64("last_seq")?,
@@ -993,6 +1223,9 @@ impl Status {
             version: f.str("version")?.to_string(),
             log_n: f.u64("log_n")?,
             relock_s: f.opt_u64("relock_s")?,
+            ble_why: f.opt_str("ble_why")?.and_then(BleWhy::parse),
+            sched_off: f.opt_str("sched_off")?.and_then(SchedOff::parse),
+            limits,
         };
         s.validate()?;
         Ok(s)
@@ -2237,6 +2470,7 @@ mod tests {
                     charge_port_open: false,
                     age_ms: 4000,
                 }),
+                state: Vec::new(),
             },
             busy: None,
             last_seq: 1043,
@@ -2261,7 +2495,76 @@ mod tests {
             version: "x.y.z".into(),
             log_n: 5512,
             relock_s: Some(60),
+            ble_why: None,
+            sched_off: None,
+            limits: None,
         }
+    }
+
+    /// D.7 `limits`: always an object from this build, absent from an older one.
+    #[test]
+    fn status_limits() {
+        let read = |b: &[u8]| (Status::from_bytes(b), crate::schema::check_status(&parse_body(b).unwrap()));
+        let old = status();
+        let old_text = String::from_utf8(old.to_bytes().unwrap()).unwrap();
+        assert!(!old_text.contains("limits"));
+        assert_eq!(read(old_text.as_bytes()), (Ok(old.clone()), Ok(())));
+        let all = StatusLimits { opening_per_h: Some(0), risky_per_h: Some(100), all_per_min: Some(7) };
+        for (l, want) in [
+            (StatusLimits::default(), "{}"),
+            (StatusLimits { risky_per_h: Some(6), ..Default::default() }, r#"{"risky_per_h":6}"#),
+            (all, r#"{"opening_per_h":0,"risky_per_h":100,"all_per_min":7}"#),
+        ] {
+            let s = Status { limits: Some(l), ..old.clone() };
+            let b = s.to_bytes().unwrap();
+            assert!(String::from_utf8_lossy(&b).ends_with(&format!(r#","limits":{want}}}"#)));
+            assert_eq!(read(&b), (Ok(s), Ok(())));
+        }
+        let with = |l: &str| format!(r#"{},"limits":{l}}}"#, &old_text[..old_text.len() - 1]);
+        // A member this build does not know is skipped, as everywhere in a status.
+        let (s, schema) = read(with(r#"{"all_per_min":500,"later":"x"}"#).as_bytes());
+        assert_eq!(s.unwrap().limits, Some(StatusLimits { all_per_min: Some(500), ..Default::default() }));
+        schema.unwrap();
+        for bad in ["[]", "3", r#""none""#, r#"{"opening_per_h":"3"}"#, r#"{"risky_per_h":-1}"#, r#"{"all_per_min":true}"#] {
+            let (s, schema) = read(with(bad).as_bytes());
+            assert!(s.is_err() && schema.is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn status_reasons_are_optional_top_level_words() {
+        let s = status();
+        let plain = String::from_utf8(s.to_bytes().unwrap()).unwrap();
+        assert!(!plain.contains("ble_why") && !plain.contains("sched_off"));
+        for (w, word) in BleWhy::ALL.into_iter().zip(["telemetry_off", "no_answer_yet", "repair_required", "paused", "reconnecting"]) {
+            let e = Status { ble: BleState::Error, ble_why: Some(w), sched_off: Some(SchedOff::TzUnknown), ..s.clone() };
+            let b = e.to_bytes().unwrap();
+            let text = String::from_utf8(b.clone()).unwrap();
+            assert!(text.contains(r#""ble":"error""#));
+            assert!(text.ends_with(&format!(r#","ble_why":"{word}","sched_off":"tz_unknown"}}"#)), "{text}");
+            assert_eq!(Status::from_bytes(&b).unwrap(), e);
+            crate::schema::check_status(&e.to_obj().unwrap()).unwrap();
+            // A later build's word, and `null`, read as nothing said.
+            for other in ["\"later_word\"", "null"] {
+                let t = text.replace(&format!("\"{word}\""), other).replace("\"tz_unknown\"", other);
+                let want = Status { ble_why: None, sched_off: None, ..e.clone() };
+                assert_eq!(Status::from_bytes(t.as_bytes()).unwrap(), want);
+                crate::schema::check_status(&parse_body(t.as_bytes()).unwrap()).unwrap();
+            }
+            // Not a string.
+            for (k, v) in [("ble_why", word), ("sched_off", "tz_unknown")] {
+                let t = text.replace(&format!("\"{k}\":\"{v}\""), &format!("\"{k}\":1"));
+                assert!(Status::from_bytes(t.as_bytes()).is_err());
+                assert_eq!(crate::schema::check_status(&parse_body(t.as_bytes()).unwrap()).unwrap_err().field, k);
+            }
+        }
+        // Each only with the state it explains.
+        let mut bad = Status { ble_why: Some(BleWhy::Paused), ..s.clone() };
+        assert!(bad.to_bytes().is_err());
+        bad.ble_why = None;
+        bad.sched_off = Some(SchedOff::TzUnknown);
+        bad.allow.push("schedules".into());
+        assert!(bad.to_bytes().is_err());
     }
 
     #[test]
@@ -2289,6 +2592,54 @@ mod tests {
         assert!(String::from_utf8(b3.clone()).unwrap().contains("\"held\":true"));
         assert_eq!(Status::from_bytes(&b3).unwrap(), s3);
         crate::schema::check_status(&s3.to_obj().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn vehicle_state_roundtrip_and_strict_values() {
+        let item = |k, v, age| StateItem::new(k, &v, age).unwrap();
+        let mut s = status();
+        let without = s.to_bytes().unwrap();
+        assert!(!String::from_utf8(without.clone()).unwrap().contains("state\":{"), "no empty object");
+        assert!(Status::from_bytes(&without).unwrap().vehicle.state.is_empty());
+        s.vehicle.state = vec![
+            item("locked", Value::Bool(true), 9000),
+            item("set_dc", Value::Int(215), 41_000),
+            item("update_state", Value::Str("none".into()), 5_400_000),
+        ];
+        let b = s.to_bytes().unwrap();
+        let text = String::from_utf8(b.clone()).unwrap();
+        assert!(
+            text.contains(concat!(
+                r#""age_ms":4000},"state":{"locked":{"v":true,"age_ms":9000},"set_dc":{"v":215,"age_ms":41000},"#,
+                r#""update_state":{"v":"none","age_ms":5400000}}}"#
+            )),
+            "{text}"
+        );
+        assert_eq!(Status::from_bytes(&b).unwrap(), s);
+        crate::schema::check_status(&s.to_obj().unwrap()).unwrap();
+
+        // Never null, negative, of the wrong type, or a key with no read.
+        for (k, v) in [
+            ("locked", Value::Null),
+            ("locked", Value::Int(1)),
+            ("limit_pct", Value::Int(-1)),
+            ("limit_pct", Value::Int(MAX_SAFE + 1)),
+            ("limit_pct", Value::Bool(true)),
+            ("keeper", Value::Str("party".into())),
+            ("guest_on", Value::Bool(true)),
+            ("keep_acc", Value::Bool(true)),
+            ("low_power", Value::Bool(true)),
+            ("p2d_on", Value::Bool(true)),
+            ("seat_level", Value::Int(1)),
+        ] {
+            assert_eq!(StateItem::new(k, &v, 0), None, "{k} {v:?}");
+        }
+        // A reader skips what it does not know and keeps the rest.
+        let odd = text.replace(r#""state":{"#, r#""state":{"new_key":{"v":[1],"age_ms":1},"amps":{"v":"x","age_ms":1},"charging":7,"#);
+        assert_eq!(Status::from_bytes(odd.as_bytes()).unwrap(), s);
+        // An age that is no JSON integer is refused, as `bcs.age_ms`.
+        s.vehicle.state[0].age_ms = u64::MAX;
+        assert!(s.to_bytes().is_err());
     }
 
     #[test]

@@ -69,6 +69,9 @@ grep -q '^ExecStopPost=-/usr/bin/timeout -k 1 2 /opt/sentryusb/sentryusb shutdow
 # Still starts early and with the same program.
 grep -qx 'DefaultDependencies=no' "$SENTRYUSB_ARCHIVE_UNIT"
 grep -qx 'ExecStart=/bin/bash /root/bin/archiveloop' "$SENTRYUSB_ARCHIVE_UNIT"
+# A loop that ends quickly a few times is still started again, for ever.
+grep -qx 'StartLimitIntervalSec=0' "$SENTRYUSB_ARCHIVE_UNIT"
+grep -qx 'RestartSec=5' "$SENTRYUSB_ARCHIVE_UNIT"
 grep -qx 'WantedBy=backingfiles.mount' "$SENTRYUSB_ARCHIVE_UNIT"
 grep -qx 'mount -o remount,rw /' "$calls"
 grep -qx 'mount -o remount,ro /' "$calls"

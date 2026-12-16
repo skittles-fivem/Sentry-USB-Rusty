@@ -25,11 +25,12 @@ use sentryusb_carlink::json::Value;
 use sentryusb_carlink::keys::{self, KeyError, KeyRole, PiKey, PublicKey};
 use sentryusb_carlink::log::{CmdLog, LogError};
 use sentryusb_carlink::payload::{
-    CarCodeWhat, FinalInfo, KillWhat, LogBatch, LogEntry, LogKind, Origin, PairWhat, RelockDropped, RelockWhy, Res,
-    ResStatus, Status, Will,
+    BleState, CarCodeWhat, FinalInfo, KillWhat, LogBatch, LogEntry, LogKind, Origin, PairWhat, RelockDropped, RelockWhy, Res,
+    ResStatus, SchedOff, Status, Will,
 };
 use sentryusb_carlink::registry::{self, Group, Row};
 use sentryusb_carlink::state::{Pairing, PendingCmd, Settings, StateDir, StateError, Store};
+use sentryusb_tesla_ble::carlink::readings::Readings;
 
 use super::env::Env;
 use super::exec::{CarResult, Job};
@@ -53,6 +54,7 @@ const RESET_FILES: &[&str] = &[
     sentryusb_carlink::state::STATE,
     sentryusb_carlink::state::PAIRING,
     sentryusb_carlink::state::SETTINGS,
+    sentryusb_carlink::state::LIMITS,
     sentryusb_carlink::state::CARCODES,
     sentryusb_carlink::state::UNPAIR_MARK,
     LINK_FILE,
@@ -401,8 +403,12 @@ pub(crate) struct Core {
     /// flags set under the core's lock like `running`'s, and what they did so
     /// far for a `dropped` entry).
     watches: Vec<WatchSlot>,
-    /// The newest readings any lease made (status, P3.6).
+    /// The newest readings (status, P3.6) of this pairing's car. Unpair and a
+    /// VIN change put a new one here, so a lease still reading the old car
+    /// fills only the old one.
     cache: Arc<Mutex<CarCache>>,
+    /// Logged once: a status went out without `vehicle.state`.
+    state_left_out: bool,
     /// The schedule store's part of the status (`sched_ver`, `warmup`, the
     /// zone), a leaf lock shared with the store (piece 4).
     sched_info: Arc<Mutex<super::sched::SchedInfo>>,
@@ -413,6 +419,10 @@ pub(crate) struct Core {
     sched_applying: Option<encoding::Ulid>,
     /// The warm-up, for `cancel`, master off and unpair (an SM test run ends).
     warm: Option<Arc<dyn super::warmup::WarmupCtl>>,
+    /// The settings revision: a random start drawn at every open, and how
+    /// often the switches and limits moved since ([`Core::settings_rev`]).
+    rev_start: String,
+    rev_n: u64,
 }
 
 /// The schedule-store queue's depth (E.2).
@@ -428,6 +438,18 @@ pub(crate) struct WatchSlot {
 
 fn lock_cache(m: &Mutex<CarCache>) -> std::sync::MutexGuard<'_, CarCache> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Seal `s`. Over the D.1 cap with `vehicle.state`: seal it again without (true),
+/// so a status always goes out; no other field is ever cut for it.
+pub(crate) fn seal_status(key: &PiKey, s: &mut Status) -> Result<(Vec<u8>, bool), CoreError> {
+    match envelope::seal(key, Topic::Status, &s.to_bytes()?) {
+        Err(envelope::EnvelopeError::TooLarge(_)) if !s.vehicle.state.is_empty() => {
+            s.vehicle.state.clear();
+            Ok((envelope::seal(key, Topic::Status, &s.to_bytes()?)?, true))
+        }
+        r => Ok((r?, false)),
+    }
 }
 
 impl Core {
@@ -446,6 +468,8 @@ impl Core {
         pre_write: Option<sentryusb_carlink::state::PreWrite>,
     ) -> Result<(Core, Vec<Out>), CoreError> {
         let now = env.now_ms();
+        let mut start = [0u8; 16];
+        getrandom::fill(&mut start).map_err(|_| CoreError::other("random source failed"))?;
         let store = Store::open(StateDir::new(root, pre_write)?, now)?;
         let mut log = CmdLog::open(&root.join(LOG_DIR))?;
         store.repair_log(&mut log)?;
@@ -468,11 +492,14 @@ impl Core {
             facts: CarFacts::from_vin(env.vin().as_deref()),
             running: None,
             watches: Vec::new(),
-            cache: Arc::new(Mutex::new(CarCache::default())),
+            cache: Arc::default(),
+            state_left_out: false,
             sched_info: Arc::new(Mutex::new(super::sched::SchedInfo::default())),
             sched_queue: std::collections::VecDeque::new(),
             sched_applying: None,
             warm: None,
+            rev_start: hex_lower(&start),
+            rev_n: 0,
         };
         let mut out = Vec::new();
         if core.store.pairing().is_some() {
@@ -613,12 +640,8 @@ impl Core {
     /// D.8 `log-sync` (answer Q29): at most 200 entries per request, from
     /// `from_n` (or the oldest kept entry) up to the `log_n` at the request.
     pub(crate) fn log_sync_range(&self, from_n: u64) -> (u64, u64) {
-        let oldest = self
-            .log
-            .lines()
-            .ok()
-            .and_then(|l| l.first().and_then(|f| LogEntry::from_line(f).ok()).map(|e| e.n))
-            .unwrap_or(1);
+        // One line, not the whole log: no limit holds back how often this is asked.
+        let oldest = self.log.oldest_n().ok().flatten().unwrap_or(1);
         let start = from_n.max(oldest);
         (start, start.saturating_add(LOG_SYNC_MAX - 1).min(self.log.head().n))
     }
@@ -846,16 +869,18 @@ impl Core {
             .filter_map(|v| v.as_str().and_then(|s| encoding::Ulid::parse(s).ok()))
             .collect();
         let stopped: Vec<encoding::Ulid> = self.stoppable().into_iter().filter(|id| all || named.contains(id)).collect();
-        if stopped.is_empty() {
-            return Ok(());
-        }
         let scope = if all { StopScope::All } else { StopScope::Ids(stopped.clone()) };
         self.stop_flags(&scope);
-        out.extend(self.append(env.now_ms(), kill(KillWhat::Cancel, stopped))?);
-        // S.3: a cancel naming an SM test run (or `all`) ends it.
+        // S.3: a cancel naming an SM test run (or `all`) ends it, also when
+        // nothing else is there to stop (a test saved by an older version has
+        // no id to name), and before the log entry, whose write may fail.
         if let Some(w) = self.warm.as_ref() {
             w.end_sm_tests(if all { None } else { Some(&named) });
         }
+        if stopped.is_empty() {
+            return Ok(());
+        }
+        out.extend(self.append(env.now_ms(), kill(KillWhat::Cancel, stopped))?);
         out.push(Out::Stop(scope.clone()));
         self.drop_queued(&scope, env, out)?;
         Ok(())
@@ -1058,6 +1083,20 @@ impl Core {
         Arc::clone(&self.cache)
     }
 
+    /// The telemetry daemon's readings into the status cache, when they are of
+    /// the paired car and the BLE key is too (`vin`: that key's VIN). Another
+    /// car's VIN empties the cache; no VIN at all keeps it, and the status
+    /// carries no `state` meanwhile.
+    pub(crate) fn take_readings(&mut self, r: Option<&Readings>, vin: Option<&str>, mono: u64) {
+        let Some(paired) = self.pairing().map(|p| p.vin_h.as_str()) else { return };
+        let Some(ble) = vin.and_then(|v| keys::vin_h(v).ok()) else { return };
+        if ble != paired {
+            self.cache = Arc::default();
+        } else if let Some(r) = r.filter(|r| r.vin_h == paired) {
+            lock_cache(&self.cache).merge(r, mono);
+        }
+    }
+
     pub(crate) fn relock_s(&self) -> u32 {
         self.store.settings().relock_s
     }
@@ -1220,6 +1259,12 @@ impl Core {
         // P4.6: sharing needs the `schedules` group and a zone the Pi can name;
         // without a zone the group counts as off (`allow` omits it).
         let sharing = self.sharing_on() && !info.tz_unknown;
+        let vin = env.vin();
+        let vin_ok = vin.as_deref().and_then(|v| keys::vin_h(v).ok()).as_deref() == Some(p.vin_h.as_str());
+        let mut vehicle = cache.vehicle(car.vehicle, mono);
+        if vin_ok {
+            vehicle.state = cache.state(&CarFacts::from_vin(vin.as_deref()), mono);
+        }
         Some(Status {
             car: p.car.clone(),
             vin_h: p.vin_h.clone(),
@@ -1231,7 +1276,7 @@ impl Core {
             pi_ms: now,
             clock_synced: env.clock_synced(),
             // I.1, answer Q43: off while the BLE key's VIN is not the paired car's.
-            control_on: settings.master_on && !self.vin_mismatch(env),
+            control_on: settings.master_on && vin_ok,
             // SPEC-Q48: only the switched-on groups, in I.7 order.
             allow: Group::SWITCHABLE
                 .iter()
@@ -1243,7 +1288,7 @@ impl Core {
             // SPEC-Q49: from the last lease's hello and the newest readings.
             session_vcsec,
             session_infotainment,
-            vehicle: cache.vehicle(car.vehicle, mono),
+            vehicle,
             busy: self.running.as_ref().map(|r| sentryusb_carlink::payload::Busy { id: r.id, verb: r.verb.clone() }),
             last_seq: self.store.last_seq(&sm_kid),
             access_used_hour: self.store.caps().used(Bucket::Opening, now) as u64,
@@ -1256,10 +1301,14 @@ impl Core {
             version: env.version(),
             log_n: self.log.head().n,
             relock_s: Some(u64::from(settings.relock_s)),
+            ble_why: car.ble_why.filter(|_| car.ble == BleState::Error),
+            // The switch is on; only the zone keeps `schedules` out of `allow`.
+            sched_off: (info.tz_unknown && settings.groups.contains(&Group::Schedules)).then_some(SchedOff::TzUnknown),
+            limits: Some((&settings.limits).into()),
         })
     }
 
-    /// What a status would say, without `n`, `pi_ms` and `gear_age_ms`
+    /// What a status would say, without `n`, `pi_ms` and the readings' ages
     /// (change detection).
     pub(crate) fn status_fingerprint(&self, env: &dyn Env) -> Option<Vec<u8>> {
         let mut s = self.status_payload(env, env.now_ms(), 1)?;
@@ -1275,6 +1324,9 @@ impl Core {
         if let Some(b) = s.vehicle.bcs.as_mut() {
             b.age_ms = 0;
         }
+        for i in s.vehicle.state.iter_mut() {
+            i.age_ms = 0;
+        }
         s.to_bytes().ok()
     }
 
@@ -1285,9 +1337,12 @@ impl Core {
         let fp = self.status_fingerprint(env);
         let Some(c) = self.conn.as_ref().filter(|c| c.up) else { return Ok(None) };
         let (epoch, n) = (c.epoch, c.n + 1);
-        let Some(s) = self.status_payload(env, now, n) else { return Ok(None) };
+        let Some(mut s) = self.status_payload(env, now, n) else { return Ok(None) };
         let Some(key) = self.key.as_ref() else { return Ok(None) };
-        let bytes = envelope::seal(key, Topic::Status, &s.to_bytes()?)?;
+        let (bytes, cut) = seal_status(key, &mut s)?;
+        if cut && !std::mem::replace(&mut self.state_left_out, true) {
+            tracing::warn!("Sentry Mate control: a status was too large with the car's state; it goes out without it");
+        }
         if let Some(c) = self.conn.as_mut() {
             c.n = n;
             c.last_fp = fp;
@@ -1352,7 +1407,7 @@ impl Core {
             clock_synced: env.clock_synced(),
             control_on: settings.master_on,
             groups: Group::SWITCHABLE.iter().map(|g| GroupView { name: g.as_str(), on: settings.groups.contains(g) }).collect(),
-            opening_per_h: settings.opening_per_h,
+            limits: LimitsView::of(&settings.limits),
             car_codes: CarCodesView {
                 required: cc.required,
                 slots: cc
@@ -1377,6 +1432,8 @@ impl Core {
             sentry_hold: super::sidefx::hold_state(&self.root).map(|since_ms| SentryHoldView { since_ms }),
             busy: self.running.as_ref().map(|r| BusyView { id: r.id.as_str().to_string(), verb: r.verb.clone() }),
             relock_watches: self.watches.len() as u32,
+            settings_rev: Some(self.settings_rev()),
+            settings_rev_was: None,
         }
     }
 
@@ -1434,6 +1491,7 @@ impl Core {
     /// pairing is unpair then pair (I.1, answer Q42): the whole unpair wipe
     /// first, car-code slots included.
     pub(crate) fn pair_commit(&mut self, plan: PairPlan, env: &dyn Env) -> Result<(Vec<Out>, LinkConfig), UiError> {
+        self.settings_moved();
         let mut pre = Vec::new();
         if self.pairing().is_some() {
             pre = self.unpair_wipe(env)?;
@@ -1494,11 +1552,18 @@ impl Core {
     /// entries are not published (the pairing is gone first).
     fn unpair_wipe(&mut self, env: &dyn Env) -> Result<Vec<Out>, CoreError> {
         let Some(sm_kid) = self.pairing().map(|p| p.sm_kid()) else { return Ok(Vec::new()) };
+        self.settings_moved();
         // G.5: whatever runs stops before its next BLE send, whatever fails below.
         self.stop_flags(&StopScope::All);
         for w in &self.watches {
             w.stop.set();
         }
+        // An SM test run ends (S.3), whatever fails below.
+        let ids = self.stoppable();
+        if let Some(w) = self.warm.as_ref() {
+            w.end_sm_tests(None);
+        }
+        self.cache = Arc::default();
         // Nothing may be published for the old pairing, whatever fails below.
         self.link = None;
         self.conn = None;
@@ -1509,13 +1574,8 @@ impl Core {
         fsutil::fsync_dir(&self.root)?;
         self.link = None;
         self.conn = None;
-        let ids = self.stoppable();
-        // The queue is dropped with nothing published (the id cache is wiped);
-        // an SM test run ends (S.3).
+        // The queue is dropped with nothing published (the id cache is wiped).
         self.sched_queue.clear();
-        if let Some(w) = self.warm.as_ref() {
-            w.end_sm_tests(None);
-        }
         if !ids.is_empty() {
             self.append(env.now_ms(), kill(KillWhat::Unpaired, ids))?;
         }
@@ -1631,7 +1691,42 @@ impl Core {
         Ok((out, self.link_config()))
     }
 
-    /// I.7 switches. Master on → off logs `kill {master_off}` (G.5; nothing
+    /// The revision of the I.7 settings the page shows (master switch, groups,
+    /// limits, relock seconds). A change that could loosen something names the
+    /// revision its page last saw, and is refused once that is not the current
+    /// one: so an "on" that comes late never undoes a newer "off".
+    ///
+    /// It is only in memory and never repeats: 128 random bits drawn at every
+    /// open of the state (start, reset, reopen after a failure, so also after a
+    /// downgrade and back), then a counter that only goes up.
+    pub(crate) fn settings_rev(&self) -> String {
+        format!("{}-{}", self.rev_start, self.rev_n)
+    }
+
+    /// Called before the first write of every change, so that one that fails
+    /// half way has moved the revision too.
+    fn settings_moved(&mut self) {
+        self.rev_n += 1;
+    }
+
+    /// Refuses a page's change made on settings that are not the current ones.
+    /// A request that only turns the master switch or groups off always passes.
+    pub(crate) fn check_settings_rev(&self, req: &SettingsUpdate) -> Result<(), UiError> {
+        let only_off = req.master_on != Some(true)
+            && req.groups.iter().flatten().all(|(_, on)| !on)
+            && req.limits.is_none()
+            && req.relock_s.is_none();
+        match &req.settings_rev {
+            _ if only_off => Ok(()),
+            Some(rev) if *rev == self.settings_rev() => Ok(()),
+            Some(_) => Err(UiError::stale("The settings changed in the meantime. Check what this page shows now, then try again")),
+            None => Err(UiError::stale("This page is from an older version. Reload it, then try again")),
+        }
+    }
+
+    /// I.7 switches. Every accepted request moves the revision, an "off" that
+    /// changes nothing too: an "on" sent before it is then stale.
+    /// Master on → off logs `kill {master_off}` (G.5; nothing
     /// runs in this build, so no id is ended).
     pub(crate) fn set_settings(&mut self, req: &SettingsUpdate, env: &dyn Env) -> Result<Vec<Out>, UiError> {
         let mut s: Settings = self.store.settings().clone();
@@ -1650,11 +1745,13 @@ impl Core {
                 }
             }
         }
-        if let Some(n) = req.opening_per_h {
-            if n > sentryusb_carlink::caps::OPENING_MAX {
-                return Err(UiError::bad("Opening commands per hour is 0 to 3"));
-            }
-            s.opening_per_h = n;
+        // Up to test.61 the page sent 0 to 3 here, with 3 as its default. What
+        // the owner means by it now is not clear, so nothing is saved.
+        if req.opening_per_h.is_some() {
+            return Err(UiError::bad("This page is from an older version. Reload it, then set the limit again"));
+        }
+        if let Some(l) = &req.limits {
+            l.apply(&mut s.limits)?;
         }
         if let Some(n) = req.relock_s {
             if !(sentryusb_carlink::state::RELOCK_MIN_S..=sentryusb_carlink::state::RELOCK_MAX_S).contains(&n) {
@@ -1666,6 +1763,7 @@ impl Core {
         if s.master_on && self.pairing().is_none() {
             return Err(UiError::not_paired());
         }
+        self.settings_moved();
         self.store.set_settings(s).map_err(CoreError::from)?;
         let mut out = Vec::new();
         if was_on && !self.store.settings().master_on {
@@ -1673,11 +1771,12 @@ impl Core {
             // relock watch ends with no send, its entry right after the kill.
             self.stop_flags(&StopScope::All);
             let ids = self.stoppable();
-            out.extend(self.append(env.now_ms(), kill(KillWhat::MasterOff, ids))?);
-            out.extend(self.drop_watches(RelockDropped::MasterOff, env)?);
+            // An SM test run ends (S.3), whatever fails below.
             if let Some(w) = self.warm.as_ref() {
                 w.end_sm_tests(None);
             }
+            out.extend(self.append(env.now_ms(), kill(KillWhat::MasterOff, ids))?);
+            out.extend(self.drop_watches(RelockDropped::MasterOff, env)?);
             self.drop_queued(&StopScope::All, env, &mut out).map_err(UiError::from)?;
             out.push(Out::Stop(StopScope::All));
             out.push(Out::DropWatches);

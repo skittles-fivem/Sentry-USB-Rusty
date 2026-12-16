@@ -77,6 +77,59 @@ is_rock_4cplus() {
 # stages the files on every board and the mode marker gates the advertiser.
 # /mutable/force-ble-adv-helper still works — the selector honors it first.
 
+# ── Writing to the read-only system drive ───────────────────────────────
+#
+# Runs a command with the system drive writable and puts it back afterwards:
+# read-only again if it was read-only, left alone if it was writable already
+# (the updater and the startup migration hold it open for the whole run and
+# lock it themselves; so does an outer with_root_rw). Returns the command's
+# own result.
+#
+# Every patch that writes goes through this. /root/bin/remountfs_rw is not
+# for patches: it also unlocks the boot partition, nothing locks either again
+# before the next restart, and a power cut then can damage the boot partition
+# (FAT, no journal) so the Pi no longer starts. No patch edits the boot
+# partition; one that has to must unlock and lock it itself.
+#
+# `sync -f /` flushes the system drive only. A bare `sync` also waits for
+# every other file system, a network archive that stopped answering included.
+with_root_rw() {
+    local with_root_rw_locked=no with_root_rw_rc=0 with_root_rw_try
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && with_root_rw_locked=yes
+    if [ "$with_root_rw_locked" = yes ]; then
+        # If this fails the command's own write fails, and it reports that.
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    "$@" || with_root_rw_rc=$?
+    if [ "$with_root_rw_locked" = yes ]; then
+        sync -f / 2>/dev/null || true
+        # Busy for a moment when a service just restarted has a file open.
+        for with_root_rw_try in 1 2 3; do
+            mount -o remount,ro / 2>/dev/null && break
+            if [ "$with_root_rw_try" = 3 ]; then
+                warn "the system drive could not be made read-only again; it will be after the next restart"
+            else
+                sleep 1
+            fi
+        done
+    fi
+    return "$with_root_rw_rc"
+}
+
+# Writes a small file whole (staged, then renamed) and reads it back. Never an
+# empty one: no patch wants that, so the command that made the text failed.
+write_text_file() { # path text
+    [ -n "$2" ] || return 1
+    if mkdir -p "$(dirname "$1")" 2>/dev/null \
+        && printf '%s\n' "$2" 2>/dev/null > "$1.sentryusb-new" \
+        && mv -f "$1.sentryusb-new" "$1" 2>/dev/null \
+        && [ "$(cat "$1" 2>/dev/null)" = "$2" ]; then
+        return 0
+    fi
+    rm -f "$1.sentryusb-new" 2>/dev/null || true
+    return 1
+}
+
 # ── BLE non-fatal-adv patch (all Broadcom Pi-family chips) ──────────────
 #
 # Broadcom Pi-family chips (BCM4345C0 on Rock 4C+, BCM43430B0 on Pi Zero 2 W,
@@ -105,13 +158,21 @@ apply_ble_nonfatal_adv() {
         return 0
     fi
 
-    # Make root RW for the write (no-op if already RW). Shipped by
-    # install-pi.sh; safe to call here.
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
+    with_root_rw _ble_nonfatal_adv_write
+}
 
+# The part of the patch above that writes; shares its variables.
+_ble_nonfatal_adv_write() {
+    # Edited in a copy, so a step that fails half-way leaves the working
+    # daemon alone. cp keeps its mode.
+    local result new="$f.sentryusb-new"
+    if ! cp -p "$f" "$new" 2>/dev/null; then
+        rm -f "$new" 2>/dev/null || true
+        err "BLE non-fatal-adv: could not stage $f (read-only fs? disk full?) — left as-is"
+        return 1
+    fi
     # AST-aware Python patcher: surgically replaces register_ad_error_cb.
-    local result
-    result="$(python3 - "$f" 2>&1 <<'PYEOF'
+    result="$(python3 - "$new" 2>&1 <<'PYEOF'
 import sys
 p = sys.argv[1]; s = open(p).read()
 a = s.find('def register_ad_error_cb(error):'); b = s.find('\ndef register_app_cb', a)
@@ -129,20 +190,22 @@ else:
 PYEOF
 )" || result="python-error"
 
-    if [ "$result" = "patched" ] && grep -q 'legacy btmgmt advertising' "$f"; then
+    if [ "$result" = "patched" ] && _ble_nonfatal_adv_whole && mv -f "$new" "$f"; then
         log "BLE non-fatal-adv: applied via Python patcher"
     else
         warn "BLE non-fatal-adv: Python path failed ($result), trying sed fallback"
         # sed fallback rewrites register_ad_error_cb body line by line
-        sed -i '/^def register_ad_error_cb(error):$/,/^def register_app_cb/{
+        if cp -p "$f" "$new" 2>/dev/null \
+            && sed -i '/^def register_ad_error_cb(error):$/,/^def register_app_cb/{
             /^def register_ad_error_cb(error):$/!{
                 /^def register_app_cb/!d
             }
-        }' "$f"
-        sed -i '/^def register_ad_error_cb(error):$/a\    log.warning(f"BlueZ advertisement registration failed ({error}); using legacy btmgmt advertising instead; GATT stays up.")\n' "$f"
-        if grep -q 'legacy btmgmt advertising' "$f"; then
+        }' "$new" \
+            && sed -i '/^def register_ad_error_cb(error):$/a\    log.warning(f"BlueZ advertisement registration failed ({error}); using legacy btmgmt advertising instead; GATT stays up.")\n' "$new" \
+            && _ble_nonfatal_adv_whole && mv -f "$new" "$f"; then
             log "BLE non-fatal-adv: applied via sed fallback"
         else
+            rm -f "$new" 2>/dev/null || true
             err  "BLE non-fatal-adv: BOTH patch paths failed — SC discovery may be broken on this install"
             return 1
         fi
@@ -154,6 +217,12 @@ PYEOF
     systemctl reset-failed sentryusb-ble.service 2>/dev/null || true
     systemctl restart sentryusb-ble.service 2>/dev/null || true
     return 0
+}
+
+# Is the staged daemon patched, with the old one's last line still last?
+_ble_nonfatal_adv_whole() {
+    grep -q 'legacy btmgmt advertising' "$new" \
+        && [ "$(tail -n 1 "$new")" = "$(tail -n 1 "$f")" ]
 }
 
 # ── EATT disable (all Pi boards) ────────────────────────────────────────
@@ -177,6 +246,11 @@ apply_eatt_disable() {
         return 0
     fi
 
+    with_root_rw _eatt_disable_write
+}
+
+# The part of the patch above that writes; shares its variables.
+_eatt_disable_write() {
     if grep -qE '^\[GATT\]' "$conf"; then
         if grep -qiE '^[# ]*Channels' "$conf"; then
             sed -i -E 's/^[# ]*Channels[ ]*=.*/Channels = 1/' "$conf"
@@ -241,14 +315,22 @@ apply_ble_adv_helper() {
     local i=0 spec rest dst mode url
     # One curl for all the files, over one connection: eight separate calls
     # took two to five seconds of every update, mostly in TLS handshakes.
-    # A curl without --parallel (before 7.66) falls back to one call each.
+    # A curl without --parallel (before 7.66) falls back to one call each. Not
+    # after a timeout (28): a connection that stalled for 20 s would only hold
+    # up the rest of this script longer.
     local -a fetch_args
     for spec in "${specs[@]}"; do
         url="${spec%%|*}"; rest="${spec#*|}"; dst="${rest%%|*}"; mode="${rest##*|}"
         fetch_args+=("$url" -o "$tmpdir/$i")
         tmps[i]="$tmpdir/$i"; dsts[i]="$dst"; modes[i]="$mode"; i=$((i+1))
     done
-    if ! curl -fsSL --max-time 20 --parallel --parallel-max 8 "${fetch_args[@]}" 2>/dev/null; then
+    local fetch_rc=0
+    curl -fsSL --max-time 20 --parallel --parallel-max 8 "${fetch_args[@]}" 2>/dev/null || fetch_rc=$?
+    if [ "$fetch_rc" = 28 ]; then
+        warn "BLE adv: the download timed out — aborting BLE update (no partial apply)"
+        rm -rf "$tmpdir"; return 0
+    fi
+    if [ "$fetch_rc" != 0 ]; then
         for (( i = 0; i < ${#tmps[@]}; i++ )); do
             url="${specs[i]%%|*}"
             if ! curl -fsSL --max-time 15 "$url" -o "${tmps[i]}" 2>/dev/null; then
@@ -269,7 +351,20 @@ apply_ble_adv_helper() {
     # Atomic install: back up changed files / track new ones, and on ANY install
     # failure roll the whole set back (a mixed set would dark/dual-own on reboot).
     local changed=0 install_failed=0 n=$i
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
+    for (( i = 0; i < n; i++ )); do
+        cmp -s "${tmps[i]}" "${dsts[i]}" || changed=1
+    done
+    if [ "$changed" = "0" ]; then
+        rm -rf "$tmpdir"
+        log "BLE adv: all files current, nothing to do"
+        return 0
+    fi
+    changed=0
+    with_root_rw _ble_adv_helper_write
+}
+
+# The part of the patch above that writes; shares its variables.
+_ble_adv_helper_write() {
     local -a bak_files new_files
     for (( i = 0; i < n; i++ )); do
         [ -f "${dsts[i]}" ] && cmp -s "${tmps[i]}" "${dsts[i]}" && continue
@@ -320,8 +415,6 @@ apply_ble_adv_helper() {
         systemctl restart sentryusb-ble.service 2>/dev/null || true
         systemctl restart sentryusb-ble-adv.service 2>/dev/null || true
         log "BLE adv: gate + advertiser refreshed; mode re-selected; daemons restarted"
-    else
-        log "BLE adv: all files current, nothing to do"
     fi
     return 0
 }
@@ -348,8 +441,7 @@ apply_backingfiles_bfq() {
     modprobe bfq 2>/dev/null || true
 
     if [ ! -f "$rule" ] || [ "$(cat "$rule" 2>/dev/null)" != "$want" ]; then
-        [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
-        if printf '%s\n' "$want" > "$rule" 2>/dev/null; then
+        if with_root_rw write_text_file "$rule" "$want"; then
             udevadm control --reload-rules 2>/dev/null || true
             log "bfq: installed $rule"
         else
@@ -412,126 +504,110 @@ apply_backingfiles_bfq() {
     return 0
 }
 
-# ── systemd hardware watchdog and bounded reboot (all boards) ───────────
+# ── Hardware watchdog and bounded restart (all boards) ──────────────────
 #
-# journald on these installs is volatile, so a full kernel hang leaves the
-# car with a dead drive indefinitely AND destroys the evidence. With the
-# hardware watchdog armed, a hung kernel becomes a ~15s reboot and the
-# gadget re-presents ~90s later. 15s is within the BCM283x/BCM2712
-# watchdog hardware maximum (~15.9s).
+# journald on these installs is volatile, so a Pi that hangs leaves the car
+# without a drive until someone pulls the power, and destroys the evidence.
+# Three limits turn that into a restart:
+#   RuntimeWatchdogSec  the kernel or systemd hangs while running: the
+#                       hardware resets the Pi after 15 s. That is within the
+#                       Raspberry Pi watchdog's own maximum (just under 16 s).
+#   JobTimeoutSec       a restart (or power-off) hangs while services stop.
+#                       systemd is alive then and keeps the watchdog quiet;
+#                       its own limit is 30 minutes. 5 minutes leaves room
+#                       for every service and mount to run out its timeout.
+#   RebootWatchdogSec   a restart hangs after the services are gone, in the
+#                       last unmount, the last sync or a driver. systemd's
+#                       default is 10 minutes; it normally takes seconds.
 #
-# The drop-in used to be 10-sentryusb-watchdog.conf. systemd applies
-# system.conf drop-ins in file-name order across /etc and /usr/lib, so
-# Raspberry Pi's /usr/lib/systemd/system.conf.d/40-rpi-enable-watchdog.conf
-# (RuntimeWatchdogSec=1m) was read after it and won: the 15s never took
-# effect. 99- sorts last; the old file is removed.
-#
-# A reboot could also hang for good ("I clicked reboot and it never came
-# back"): systemd waits 30 min for reboot.target, and once the services are
-# down systemd-shutdown (killing what is left, final unmounts) runs with the
-# watchdog set to RebootWatchdogSec, 10 min by default. Now:
-#   RebootWatchdogSec=2min       systemd-shutdown's phase ends in a reset
-#                                after 2 min at most
-#   DefaultTimeoutStopSec=30s    no unit stop waits the default 90 s; this is
-#                                system-wide (Samba, NetworkManager and the
-#                                rest get 30 s instead of 90 s too)
-#   reboot/poweroff.target JobTimeoutSec=3min with the -force action
-# The kernel's device shutdown after that (where a USB Wi-Fi driver stuck in
-# its disconnect path blocks for ever) is not covered by the watchdog: the
-# Pi's watchdog driver stops it in the reboot notifier. apply_bounded_stops
-# installs the final guard hook for that.
-# Same text as WATCHDOG_DROPIN, REBOOT_TARGET_DROPIN and POWEROFF_TARGET_DROPIN
-# in crates/setup/src/system.rs. RebootWatchdogSec is also set on the running
-# systemd (busctl), so the reboot that follows this update is covered; the
-# rest arms at the next boot. Deliberately no `systemctl daemon-reexec`:
-# this script runs mid-OTA, and re-executing PID 1 then adds risk.
+# Earlier releases wrote 10-sentryusb-watchdog.conf. systemd reads these
+# files in file name order over all its folders and the last one wins, so
+# Raspberry Pi OS's 40-rpi-enable-watchdog.conf (1 minute) overrode it; 99-
+# comes after that. Same texts as WATCHDOG_DROPIN, REBOOT_TARGET_DROPIN and
+# POWEROFF_TARGET_DROPIN in crates/setup/src/system.rs.
 apply_hardware_watchdog() {
     local conf_dir=${SENTRYUSB_SYSTEM_CONF_DIR:-/etc/systemd/system.conf.d}
     local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
     local old=$conf_dir/10-sentryusb-watchdog.conf
-    local watchdog reboot_dropin poweroff_dropin
-    watchdog=$(cat <<'WATCHDOG_EOF'
-# Managed by Sentry USB. Named 99- so it is read after Raspberry Pi's
-# 40-rpi-enable-watchdog.conf: system.conf drop-ins apply in file-name order.
+    local dropin=$conf_dir/99-sentryusb-watchdog.conf
+    local reboot_dropin=$systemd_dir/reboot.target.d/99-sentryusb.conf
+    local poweroff_dropin=$systemd_dir/poweroff.target.d/99-sentryusb.conf
+    local want='# Managed by Sentry USB: a hung Pi restarts by itself.
 [Manager]
-RuntimeWatchdogSec=15
-RebootWatchdogSec=2min
-DefaultTimeoutStopSec=30s
-WATCHDOG_EOF
-)
-    reboot_dropin=$(cat <<'REBOOT_EOF'
-# Managed by Sentry USB: a reboot held up by a hung stop is forced through.
+RuntimeWatchdogSec=15s
+RebootWatchdogSec=2min'
+    local want_reboot='# Managed by Sentry USB: a restart that hangs is forced after 5 minutes.
 [Unit]
-JobTimeoutSec=3min
-JobTimeoutAction=reboot-force
-REBOOT_EOF
-)
-    poweroff_dropin=$(cat <<'POWEROFF_EOF'
-# Managed by Sentry USB: a power-off held up by a hung stop is forced through.
+JobTimeoutSec=5min
+JobTimeoutAction=reboot-force'
+    local want_poweroff='# Managed by Sentry USB: a power-off that hangs is forced after 5 minutes.
 [Unit]
-JobTimeoutSec=3min
-JobTimeoutAction=poweroff-force
-POWEROFF_EOF
-)
-    local -a paths=("$conf_dir/99-sentryusb-watchdog.conf" "$systemd_dir/reboot.target.d/99-sentryusb.conf" "$systemd_dir/poweroff.target.d/99-sentryusb.conf")
-    local -a texts=("$watchdog" "$reboot_dropin" "$poweroff_dropin")
-    local i todo=no
-    for i in 0 1 2; do
-        [ "$(cat "${paths[$i]}" 2>/dev/null)" = "${texts[$i]}" ] || todo=yes
-    done
-    [ -e "$old" ] && todo=yes
-    if [ "$todo" = no ]; then
-        log "watchdog: drop-ins already current"
+JobTimeoutSec=5min
+JobTimeoutAction=poweroff-force'
+
+    if [ ! -e "$old" ] \
+        && [ "$(cat "$dropin" 2>/dev/null)" = "$want" ] \
+        && [ "$(cat "$reboot_dropin" 2>/dev/null)" = "$want_reboot" ] \
+        && [ "$(cat "$poweroff_dropin" 2>/dev/null)" = "$want_poweroff" ]; then
+        log "watchdog: settings already current"
         return 0
     fi
 
-    # Root is read-only on a deployed unit: unlock, write, then lock back.
-    local ro_before=no
-    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
-    if [ "$ro_before" = yes ]; then
-        mount -o remount,rw / 2>/dev/null || true
-    fi
     local failed=""
-    for i in 0 1 2; do
-        if mkdir -p "$(dirname "${paths[$i]}")" 2>/dev/null \
-            && printf '%s\n' "${texts[$i]}" > "${paths[$i]}.sentryusb-new" 2>/dev/null \
-            && mv -f "${paths[$i]}.sentryusb-new" "${paths[$i]}" 2>/dev/null; then
-            :
-        else
-            rm -f "${paths[$i]}.sentryusb-new" 2>/dev/null || true
-            failed="$failed ${paths[$i]}"
-        fi
-    done
-    # Only once the new name is in place, so the Pi is never left with none.
-    if [ -z "$failed" ]; then
-        rm -f "$old" 2>/dev/null || failed="$failed (could not remove $old)"
-    fi
-    if [ "$ro_before" = yes ]; then
-        sync -f / 2>/dev/null || true
-        mount -o remount,ro / 2>/dev/null || true
+    with_root_rw _hardware_watchdog_write
+
+    # The reload makes the limits on a restart count for the one an update is
+    # about to do. It also re-reads system.conf, which would switch the
+    # running watchdog to 15 s right now, in the middle of an update with
+    # systemd and the SD card at their busiest. Pin the running value first;
+    # the pin is gone after the restart. There is no `systemctl daemon-reexec`
+    # here for the same reason. Best effort: without D-Bus nothing is lost
+    # but the pin.
+    local manager="org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager"
+    local running
+    # shellcheck disable=SC2086 # three words on purpose
+    running=$(timeout 3 busctl get-property $manager RuntimeWatchdogUSec 2>/dev/null | awk '$1 == "t" && $2 ~ /^[0-9]+$/ { print $2 }')
+    if [ -n "$running" ]; then
+        # shellcheck disable=SC2086
+        timeout 3 busctl set-property $manager RuntimeWatchdogUSec t "$running" >/dev/null 2>&1 || true
     fi
     systemctl daemon-reload 2>/dev/null || true
-    # The reboot that ends this update gets the 2-minute bound already.
-    timeout 5 busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-        org.freedesktop.systemd1.Manager RebootWatchdogUSec t 120000000 >/dev/null 2>&1 || true
+    # Already so after the reload; set it directly too, in case the reload
+    # or the write failed.
+    # shellcheck disable=SC2086
+    timeout 3 busctl set-property $manager RebootWatchdogUSec t 120000000 >/dev/null 2>&1 || true
+
     if [ -n "$failed" ]; then
         err "watchdog: could not write$failed (read-only fs?)"
         return 1
     fi
-    log "watchdog: RuntimeWatchdogSec=15 (arms at next boot), RebootWatchdogSec=2min, stops bounded, reboot/poweroff forced after 3 min"
+    log "watchdog: a restart that hangs is now forced; a hung Pi is reset after 15 s from the next start"
     return 0
+}
+
+# The part of the patch above that writes; shares its variables. The old file
+# stays until the new one is in place.
+_hardware_watchdog_write() {
+    if write_text_file "$dropin" "$want"; then
+        rm -f "$old" 2>/dev/null
+        [ ! -e "$old" ] || failed="$failed $old"
+    else
+        failed="$failed $dropin"
+    fi
+    write_text_file "$reboot_dropin" "$want_reboot" || failed="$failed $reboot_dropin"
+    write_text_file "$poweroff_dropin" "$want_poweroff" || failed="$failed $poweroff_dropin"
 }
 
 # ── Bounded service stops and the shutdown trace ────────────────────────
 #
-# Each Sentry USB unit's stop is bounded, so a reboot never waits on one:
-#   sentryusb.service              20 s (its graceful drain waits on clients)
+# Each Sentry USB unit's stop is bounded, so a reboot never waits on one
+# (the web server's own 20 s: apply_server_stop_timeout):
 #   sentryusb-ble(-adv).service    10 s
 #   mnt-archive / mnt-musicarchive unmounted forcibly and lazily within 20 s:
 #                                  a CIFS/NFS share whose server is gone
 #                                  (Wi-Fi already down) blocked the unmount
 # Drop-ins for units that do not exist are ignored by systemd, so they are
-# written on every Pi. The trace unit (sentryusb-shutdown-trace.service,
+# written on every Pi. The trace unit (sentryusb-shutdown-log.service,
 # crates/api/src/power.rs) is started by reboot/poweroff/halt.target and
 # writes how far a shutdown gets to /mutable/shutdown.log; installed only
 # when the binary has the subcommand.
@@ -544,7 +620,7 @@ apply_bounded_stops() {
     local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
     local binary=${SENTRYUSB_BINARY:-/opt/sentryusb/sentryusb}
     local hook_dir=${SENTRYUSB_SHUTDOWN_HOOK_DIR:-/usr/lib/systemd/system-shutdown}
-    local mount_dropin server_dropin ble_dropin trace_unit final_guard
+    local mount_dropin ble_dropin trace_unit final_guard
     mount_dropin=$(cat <<'MOUNT_EOF'
 # Managed by Sentry USB: an unreachable share must not hold up a shutdown.
 [Mount]
@@ -552,12 +628,6 @@ TimeoutSec=20s
 ForceUnmount=yes
 LazyUnmount=yes
 MOUNT_EOF
-)
-    server_dropin=$(cat <<'SERVER_EOF'
-# Managed by Sentry USB: bounded stop, so a restart never waits on it.
-[Service]
-TimeoutStopSec=20
-SERVER_EOF
 )
     ble_dropin=$(cat <<'BLE_EOF'
 # Managed by Sentry USB: bounded stop, so a restart never waits on it.
@@ -610,15 +680,14 @@ GUARD_EOF
     local -a paths=(
         "$systemd_dir/mnt-archive.mount.d/99-sentryusb-stop.conf"
         "$systemd_dir/mnt-musicarchive.mount.d/99-sentryusb-stop.conf"
-        "$systemd_dir/sentryusb.service.d/99-sentryusb-stop.conf"
         "$systemd_dir/sentryusb-ble.service.d/99-sentryusb-stop.conf"
         "$systemd_dir/sentryusb-ble-adv.service.d/99-sentryusb-stop.conf"
         "$hook_dir/sentryusb-final-guard")
-    local -a texts=("$mount_dropin" "$mount_dropin" "$server_dropin" "$ble_dropin" "$ble_dropin" "$final_guard")
+    local -a texts=("$mount_dropin" "$mount_dropin" "$ble_dropin" "$ble_dropin" "$final_guard")
     local trace=no
     if [ -x "$binary" ] && "$binary" --help 2>/dev/null | grep -q 'shutdown-trace'; then
         trace=yes
-        paths+=("$systemd_dir/sentryusb-shutdown-trace.service")
+        paths+=("$systemd_dir/sentryusb-shutdown-log.service")
         texts+=("$trace_unit")
     fi
     local i t todo=no
@@ -627,7 +696,7 @@ GUARD_EOF
     done
     if [ "$trace" = yes ]; then
         for t in reboot poweroff halt; do
-            [ -L "$systemd_dir/$t.target.wants/sentryusb-shutdown-trace.service" ] || todo=yes
+            [ -L "$systemd_dir/$t.target.wants/sentryusb-shutdown-log.service" ] || todo=yes
         done
     fi
     [ -x "$hook_dir/sentryusb-final-guard" ] || todo=yes
@@ -657,7 +726,7 @@ GUARD_EOF
     if [ "$trace" = yes ]; then
         for t in reboot poweroff halt; do
             mkdir -p "$systemd_dir/$t.target.wants" 2>/dev/null \
-                && ln -sfn "$systemd_dir/sentryusb-shutdown-trace.service" "$systemd_dir/$t.target.wants/sentryusb-shutdown-trace.service" 2>/dev/null \
+                && ln -sfn "$systemd_dir/sentryusb-shutdown-log.service" "$systemd_dir/$t.target.wants/sentryusb-shutdown-log.service" 2>/dev/null \
                 || failed="$failed $t.target.wants"
         done
     fi
@@ -675,6 +744,90 @@ GUARD_EOF
     else
         log "bounded-stops: service and share stops bounded, final guard installed (binary has no shutdown trace yet)"
     fi
+    return 0
+}
+
+# ── The web server stops within 20 seconds ──────────────────────────────
+#
+# Without a limit of its own the unit got systemd's 90 seconds. The server
+# gives open requests 5 seconds after the stop signal and then exits; only
+# background work that does not end (a stalled drive or archive share) keeps
+# it longer, and then 20 seconds lose no more than 90 did: databases use
+# SQLite transactions, settings files are renamed into place. Fresh installs
+# carry the line in the unit (install-pi.sh, setup/pi/setup-sentryusb). A
+# unit that already sets TimeoutStopSec keeps its value.
+apply_server_stop_timeout() {
+    local unit=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}/sentryusb.service
+    [ -f "$unit" ] || { log "server-stop: no server unit — skipping"; return 0; }
+    # Earlier versions of this patch could leave a single newline here when sed
+    # failed: without this the web server never starts again. Exactly that
+    # size, so a file that can't be read is not taken for it, and an empty one
+    # (systemd's way to mask a unit) stays.
+    if [ "$(stat -c %s "$unit" 2>/dev/null)" = 1 ]; then
+        _server_unit_restore
+        return
+    fi
+    if grep -q '^TimeoutStopSec=' "$unit"; then
+        log "server-stop: already set"
+        return 0
+    fi
+    if ! grep -qx '\[Service\]' "$unit"; then
+        err "server-stop: $unit has no [Service] section — left alone"
+        return 1
+    fi
+    local want
+    if ! want=$(sed '/^\[Service\]$/a TimeoutStopSec=20' "$unit") \
+        || [[ "$want" != *$'\nExecStart='* ]]; then
+        err "server-stop: could not prepare $unit — left alone"
+        return 1
+    fi
+    if ! with_root_rw write_text_file "$unit" "$want"; then
+        err "server-stop: failed to edit $unit (read-only fs?)"
+        return 1
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    log "server-stop: the web server stops within 20 s"
+    return 0
+}
+
+# Puts the standard unit back: setup-sentryusb's, whose program path exists on
+# every install, after the picker of a CPU's best program where that is there.
+# The link that enables the service still points at the file.
+_server_unit_restore() {
+    local program=${SENTRYUSB_PROGRAM:-/opt/sentryusb/sentryusb}
+    local picker=${SENTRYUSB_PICKER:-/usr/local/bin/sentryusb-pick-binary}
+    if [ ! -x "$program" ]; then
+        err "server-stop: $unit is blank and $program is missing — left alone"
+        return 1
+    fi
+    local pick=""
+    [ ! -x "$picker" ] || pick='ExecStartPre=/usr/local/bin/sentryusb-pick-binary
+'
+    local want='[Unit]
+Description=SentryUSB Web Server
+After=mutable.mount backingfiles.mount
+Wants=mutable.mount backingfiles.mount
+Conflicts=nginx.service
+
+[Service]
+Type=simple
+Environment=MALLOC_ARENA_MAX=2
+'"$pick"'ExecStart=/opt/sentryusb/sentryusb --port 80
+ExecStopPost=-/opt/sentryusb/sentryusb status-led-restore
+TimeoutStopSec=20
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target'
+    if ! with_root_rw write_text_file "$unit" "$want"; then
+        err "server-stop: $unit is blank and could not be restored (read-only fs?)"
+        return 1
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    log "server-stop: $unit was blank; the standard one is back"
     return 0
 }
 
@@ -703,12 +856,18 @@ apply_archive_mount_lock_scripts() {
         log "archive-mount-lock: already patched"
         return 0
     fi
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
+    with_root_rw _archive_mount_lock_write
+}
 
+# The part of the patch above that writes; shares its variables.
+_archive_mount_lock_write() {
     # Staged + atomic rename: a power loss or disk-full mid-write must
     # never leave a truncated live script (archiveloop may invoke these
     # at any moment, and a half-written file containing the marker would
     # make the next patch run report "already patched").
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > /root/bin/connect-archive.sh.new <<'CONNECT_EOF'
 #!/bin/bash -eu
 
@@ -745,6 +904,7 @@ function mount_archive_locked() {
 mount_archive_locked "${ARCHIVE_MOUNT:-}"
 mount_if_set "${MUSIC_ARCHIVE_MOUNT:-}"
 CONNECT_EOF
+    [ "$?" = 0 ] || staged=no
 
     cat > /root/bin/disconnect-archive.sh.new <<'DISCONNECT_EOF'
 #!/bin/bash -eu
@@ -795,10 +955,11 @@ unmount_if_set() {
 ) 210>"$ARCHIVE_MOUNT_LOCK"
 unmount_if_set "${MUSIC_ARCHIVE_MOUNT:-}" &
 DISCONNECT_EOF
+    [ "$?" = 0 ] || staged=no
 
     chmod 755 /root/bin/connect-archive.sh.new /root/bin/disconnect-archive.sh.new
-    if ! bash -n /root/bin/connect-archive.sh.new || ! bash -n /root/bin/disconnect-archive.sh.new; then
-        err "archive-mount-lock: staged scripts failed bash -n — keeping existing scripts"
+    if [ "$staged" != yes ] || ! bash -n /root/bin/connect-archive.sh.new || ! bash -n /root/bin/disconnect-archive.sh.new; then
+        err "archive-mount-lock: staged scripts failed verification (disk full?) — keeping existing scripts"
         rm -f /root/bin/connect-archive.sh.new /root/bin/disconnect-archive.sh.new
         return 1
     fi
@@ -832,24 +993,17 @@ apply_rfkill_unblock_wifi() {
         return 0
     fi
 
-    # Root is read-only on a deployed unit: unlock, write, then lock back.
-    # Leaving root writable on a device that loses power when the car sleeps
-    # is what the read-only root exists to prevent.
-    local ro_before=no
-    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
-    if [ "$ro_before" = yes ]; then
-        [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 \
-            || mount -o remount,rw / 2>/dev/null || true
-    fi
-    _relock() {
-        [ "$ro_before" = yes ] || return 0
-        sync
-        mount -o remount,ro / 2>/dev/null || true
-    }
+    with_root_rw _rfkill_unblock_wifi_write
+}
 
+# The part of the patch above that writes; shares its variables.
+_rfkill_unblock_wifi_write() {
     mkdir -p /usr/local/sbin /etc/systemd/system 2>/dev/null || true
 
-    cat > "$helper" << 'WIFIHELPER'
+    # "staged": every byte was written. The check below sees the first
+    # lines only.
+    local staged=yes
+    cat > "$helper.new" << 'WIFIHELPER'
 #!/bin/sh
 # Managed by SentryUSB (ROCK 4C+). Unblocks the WiFi radio at boot.
 # To keep this board radio-silent:  echo off > /etc/sentryusb/wifi-radio
@@ -876,9 +1030,10 @@ while [ "$i" -lt 25 ]; do
 done
 exec /usr/sbin/rfkill unblock wifi
 WIFIHELPER
-    chmod 755 "$helper" 2>/dev/null || true
+    [ "$?" = 0 ] || staged=no
+    chmod 755 "$helper.new" 2>/dev/null || true
 
-    cat > "$unit" << 'WIFIUNIT'
+    cat > "$unit.new" << 'WIFIUNIT'
 [Unit]
 Description=Unblock WiFi RF-kill (ROCK 4C+)
 DefaultDependencies=no
@@ -894,18 +1049,19 @@ ExecStart=/usr/local/sbin/sentryusb-unblock-wifi
 [Install]
 WantedBy=multi-user.target
 WIFIUNIT
+    [ "$?" = 0 ] || staged=no
 
     # A silent write failure would leave the bug unfixed while reporting success.
-    if ! grep -q "$helper" "$unit" 2>/dev/null || [ ! -x "$helper" ]; then
+    if [ "$staged" != yes ] || ! mv -f "$helper.new" "$helper" || ! mv -f "$unit.new" "$unit" \
+        || ! grep -q "$helper" "$unit" 2>/dev/null || [ ! -x "$helper" ]; then
+        rm -f "$helper.new" "$unit.new" 2>/dev/null || true
         err "rfkill-wifi: install failed (read-only fs? check remountfs_rw)"
-        _relock
         return 1
     fi
 
     systemctl enable rfkill-unblock-wifi.service 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
     "$helper" 2>/dev/null || true   # take effect now, not just next boot
-    _relock
     log "rfkill-wifi: WiFi unblock boot service installed (ROCK 4C+)"
 }
 
@@ -946,18 +1102,11 @@ apply_rclone_config_mutable_migration() {
         return 0
     fi
 
-    local ro_before=no
-    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
-    if [ "$ro_before" = yes ]; then
-        [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 \
-            || mount -o remount,rw / 2>/dev/null || true
-    fi
-    _rclone_relock() {
-        [ "$ro_before" = yes ] || return 0
-        sync
-        mount -o remount,ro / 2>/dev/null || true
-    }
+    with_root_rw _rclone_config_migration_write
+}
 
+# The part of the patch above that writes; shares its variables.
+_rclone_config_migration_write() {
     mkdir -p /mutable/configs /root/.config 2>/dev/null || true
 
     if [ -L /root/.config/rclone ]; then
@@ -971,6 +1120,7 @@ apply_rclone_config_mutable_migration() {
             # conflicts — it holds the freshest OAuth tokens. cp -n never
             # overwrites; copy anything only present on the root side.
             cp -an /root/.config/rclone/. /mutable/configs/rclone/ 2>/dev/null || true
+            sync -f /mutable/configs 2>/dev/null || true
             rm -rf /root/.config/rclone
         else
             mv /root/.config/rclone /mutable/configs/
@@ -983,8 +1133,9 @@ apply_rclone_config_mutable_migration() {
         ln -s /mutable/configs/rclone /root/.config/rclone
     fi
     chmod 700 /mutable/configs/rclone 2>/dev/null || true
+    # with_root_rw flushes the system drive only; the tokens now live here.
+    sync -f /mutable/configs 2>/dev/null || true
 
-    _rclone_relock
 
     if [ -L /root/.config/rclone ] && [ -d /mutable/configs/rclone ]; then
         log "rclone-config: migrated to /mutable/configs/rclone"
@@ -1021,22 +1172,18 @@ apply_rclone_watchdog_fix() {
         return 0
     fi
 
-    local ro_before=no
-    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
-    if [ "$ro_before" = yes ]; then
-        [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 \
-            || mount -o remount,rw / 2>/dev/null || true
-    fi
-    _rclone_wd_relock() {
-        [ "$ro_before" = yes ] || return 0
-        sync
-        mount -o remount,ro / 2>/dev/null || true
-    }
+    with_root_rw _rclone_watchdog_write
+}
 
+# The part of the patch above that writes; shares its variables.
+_rclone_watchdog_write() {
     # Staged + atomic rename: a power loss or disk-full mid-write must never
     # leave a truncated live script (archiveloop invokes these every cycle,
     # and a half-written file containing the marker would make the next
     # patch run report "already patched").
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > /root/bin/archive-clips.sh.new <<'RCLONECLIPS_EOF'
 #!/bin/bash -eu
 
@@ -1116,6 +1263,7 @@ done
 # Stop the monitor so it doesn't leak past archive completion.
 kill %1 || true
 RCLONECLIPS_EOF
+    [ "$?" = 0 ] || staged=no
 
     cat > /root/bin/archive-is-reachable.sh.new <<'RCLONEREACH_EOF'
 #!/bin/bash -eu
@@ -1125,20 +1273,19 @@ RCLONECLIPS_EOF
 # Mode for slow mobile links; default matches the original 1s probe.
 ping -q -w "${ARCHIVE_PING_TIMEOUT:-1}" -c 1 "$1" > /dev/null 2>&1
 RCLONEREACH_EOF
+    [ "$?" = 0 ] || staged=no
 
     chmod 755 /root/bin/archive-clips.sh.new /root/bin/archive-is-reachable.sh.new 2>/dev/null || true
 
-    if ! bash -n /root/bin/archive-clips.sh.new 2>/dev/null \
+    if [ "$staged" != yes ] || ! bash -n /root/bin/archive-clips.sh.new 2>/dev/null \
        || ! bash -n /root/bin/archive-is-reachable.sh.new 2>/dev/null; then
         err "rclone-watchdog: staged script failed bash -n (disk full? truncated write?)"
         rm -f /root/bin/archive-clips.sh.new /root/bin/archive-is-reachable.sh.new
-        _rclone_wd_relock
         return 1
     fi
 
     mv /root/bin/archive-clips.sh.new /root/bin/archive-clips.sh
     mv /root/bin/archive-is-reachable.sh.new /root/bin/archive-is-reachable.sh
-    _rclone_wd_relock
     log "rclone-watchdog: archive scripts refreshed (probe ARCHIVE_SERVER, scoped kill)"
 }
 
@@ -1187,21 +1334,17 @@ apply_mounted_archive_watchdog() {
         grep -q -- '--no-o --no-g' "$clips" 2>/dev/null && variant=nfs
     fi
 
-    local ro_before=no
-    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
-    if [ "$ro_before" = yes ]; then
-        [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 \
-            || mount -o remount,rw / 2>/dev/null || true
-    fi
-    _mounted_wd_relock() {
-        [ "$ro_before" = yes ] || return 0
-        sync
-        mount -o remount,ro / 2>/dev/null || true
-    }
+    with_root_rw _mounted_archive_watchdog_write
+}
 
+# The part of the patch above that writes; shares its variables.
+_mounted_archive_watchdog_write() {
     # Staged + atomic rename, monitor first: archive-clips.sh sources it
     # by absolute path, so the helper must be live before the script that
     # needs it.
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > /root/bin/mounted-archive-monitor.sh.new <<'MOUNTEDMON_EOF'
 #!/bin/bash -eu
 
@@ -1296,6 +1439,7 @@ function connectionmonitor {
   done
 }
 MOUNTEDMON_EOF
+    [ "$?" = 0 ] || staged=no
 
     if [ "$variant" = nfs ]; then
         cat > "$clips.new" <<'NFSCLIPS_EOF'
@@ -1347,6 +1491,7 @@ rm -rf "$ARCHIVE_MOUNT/${rsynctmp:?}" || true
 
 kill %1 || true
 NFSCLIPS_EOF
+        [ "$?" = 0 ] || staged=no
     else
         cat > "$clips.new" <<'CIFSCLIPS_EOF'
 #!/bin/bash -eu
@@ -1397,24 +1542,23 @@ rm -rf "$ARCHIVE_MOUNT/${rsynctmp:?}" || true
 
 kill %1 || true
 CIFSCLIPS_EOF
+        [ "$?" = 0 ] || staged=no
     fi
 
     chmod 755 /root/bin/mounted-archive-monitor.sh.new "$clips.new" 2>/dev/null || true
 
-    if ! bash -n /root/bin/mounted-archive-monitor.sh.new 2>/dev/null \
+    if [ "$staged" != yes ] || ! bash -n /root/bin/mounted-archive-monitor.sh.new 2>/dev/null \
        || ! bash -n "$clips.new" 2>/dev/null \
        || ! grep -q 'MOUNTED_ARCHIVE_MONITOR_V1' /root/bin/mounted-archive-monitor.sh.new \
        || ! grep -qx "# MOUNTED_ARCHIVE_VARIANT=$variant" "$clips.new" \
        || ! grep -q 'MOUNTED_ARCHIVE_CLIPS_V2' "$clips.new"; then
         err "mounted-watchdog: staged script failed verification (disk full? truncated write?)"
         rm -f /root/bin/mounted-archive-monitor.sh.new "$clips.new"
-        _mounted_wd_relock
         return 1
     fi
 
     mv /root/bin/mounted-archive-monitor.sh.new /root/bin/mounted-archive-monitor.sh
     mv "$clips.new" "$clips"
-    _mounted_wd_relock
     log "mounted-watchdog: $variant archive-clips.sh refreshed (dual-signal monitor, scoped kill, share-assigned ownership)"
 }
 
@@ -1434,18 +1578,10 @@ apply_4cplus_wifi_nvram_fix() {
         log "4c+ wifi nvram: board .txt not the AP6256 relink — leaving as-is"
         return 0
     fi
-    # Re-lock only if we unlocked (leave root as found).
-    local ro_before=no
-    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
-    if rm -f "$link" 2>/dev/null; then
+    if with_root_rw rm -f "$link" 2>/dev/null; then
         log "4c+ wifi nvram: removed AP6256 relink → generic fallback (REBOOT to apply)"
     else
         err "4c+ wifi nvram: could not remove $link (read-only fs? check remountfs_rw)"
-    fi
-    if [ "$ro_before" = yes ]; then
-        sync
-        mount -o remount,ro / 2>/dev/null || true
     fi
 }
 
@@ -1480,7 +1616,14 @@ apply_clip_time_age_block() {
         warn "eviction-by-age: unrecognised candidate block in $f — leaving untouched"
         return 0
     fi
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
+    with_root_rw _clip_time_age_write
+}
+
+# The part of the patch above that writes; shares its variables.
+_clip_time_age_write() {
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > "$block" <<'CTA_EOF'
     # Candidates = snapshot dirs that actually hold a snap.bin, oldest
     # first. CLIP_TIME_AGE: age is the newest clip timestamp in the
@@ -1520,6 +1663,7 @@ apply_clip_time_age_block() {
       LC_ALL=C sort -t $'\t' -k1,1n -k2,2
     )
 CTA_EOF
+    [ "$?" = 0 ] || staged=no
     awk -v start="$start" -v blockfile="$block" '
       skipping == 0 && $0 == start {
         while ((getline l < blockfile) > 0) print l
@@ -1536,7 +1680,7 @@ CTA_EOF
     local rc=$?
     rm -f "$block"
     sed -i 's/(oldest by snap\.bin mtime)"/(oldest by footage time)"/' "$f.new" 2>/dev/null || true
-    if [ "$rc" != 0 ] || ! grep -q 'CLIP_TIME_AGE' "$f.new" || ! bash -n "$f.new" 2>/dev/null; then
+    if [ "$staged" != yes ] || [ "$rc" != 0 ] || ! grep -q 'CLIP_TIME_AGE' "$f.new" || ! bash -n "$f.new" 2>/dev/null; then
         err "eviction-by-age: clip-time block swap failed verification — $f left as-is"
         rm -f "$f.new"
         return 1
@@ -1587,11 +1731,17 @@ apply_snapshot_eviction_by_age() {
         warn "eviction-by-age: unknown local variant of $f — leaving untouched"
         return 0
     fi
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
+    with_root_rw _snapshot_eviction_write
+}
 
+# The part of the patch above that writes; shares its variables.
+_snapshot_eviction_write() {
     # Whole-file staged replace (this script was byte-stable since the
     # port, so the fingerprint above proves we know exactly what we are
     # replacing). Atomic rename so archiveloop can never see a torn file.
+    # "staged": every byte was written. An empty script, or one cut off between
+    # two commands, passes bash -n.
+    local staged=yes
     cat > "$f.new" <<'MFS_EOF'
 #!/bin/bash -eu
 
@@ -1738,8 +1888,9 @@ then
 fi
 manage_free_space "$reserve"
 MFS_EOF
-    if ! bash -n "$f.new" 2>/dev/null; then
-        err "eviction-by-age: staged replacement failed bash -n — aborting"
+    [ "$?" = 0 ] || staged=no
+    if [ "$staged" != yes ] || ! bash -n "$f.new" 2>/dev/null; then
+        err "eviction-by-age: staged replacement failed verification (disk full?) — aborting"
         rm -f "$f.new"
         return 1
     fi
@@ -1770,8 +1921,11 @@ apply_snapshot_slot_pick_hardening() {
         warn "slot-pick: unknown local variant of $f — leaving untouched"
         return 0
     fi
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
+    with_root_rw _snapshot_slot_pick_write
+}
 
+# The part of the patch above that writes; shares its variables.
+_snapshot_slot_pick_write() {
     local result
     result="$(python3 - "$f" 2>&1 <<'SLOT_PYEOF'
 import sys
@@ -1905,60 +2059,11 @@ apply_inode_reserve_cap() {
             log "inode-reserve-cap: $f has no v3.20.x inode floor — nothing to do"
             continue
         fi
-        [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
-        # After the line that closes the floor's `fi`, add the cap. awk
-        # keeps indentation consistent with the surrounding block.
-        awk '
-          BEGIN { done = 0 }
-          {
-            print
-            if (!done && $0 ~ /^[[:space:]]*ireserve=20000$/) {
-              floor_indent = $0; sub(/[^ ].*$/, "", floor_indent)
-              base = substr(floor_indent, 1, length(floor_indent) - 2)
-              getline nextline
-              print nextline                       # the closing fi
-              print base "# INODE_RESERVE_CAP_APPLIED: the floor above can exceed the"
-              print base "# whole inode table on single-disk installs (~11.8k), making"
-              print base "# the target unreachable and draining the snapshot store."
-              print base "if [ \"$" TOTVAR "\" -gt 0 ] && [ \"$ireserve\" -gt $((" TOTVAR " / 4)) ]"
-              print base "then"
-              print base "  ireserve=$((" TOTVAR " / 4))"
-              print base "fi"
-              print base "if [ \"$ireserve\" -ge \"$" TOTVAR "\" ]"
-              print base "then"
-              print base "  ireserve=0"
-              print base "fi"
-              done = 1
-            }
-          }
-        ' TOTVAR="$(basename "$f" | grep -q archiveloop && echo imutable || echo itotal)" "$f" > "$f.new"
-        awk_rc=$?
-        # Every step is checked: this patch exists to stop active data
-        # loss, so reporting success while the destructive legacy manager
-        # is still installed is the one outcome we must never produce.
-        # A failure here returns nonzero so run_patch counts it and the
-        # updater surfaces it, rather than rebooting on a false success.
-        if [ "$awk_rc" -ne 0 ]; then
-            rm -f "$f.new"
-            warn "inode-reserve-cap: awk failed (rc=$awk_rc) on $f — left untouched"
+        if with_root_rw _inode_reserve_cap_write; then
+            patched=1
+        else
             failed=1
-            continue
         fi
-        if ! bash -n "$f.new" 2>/dev/null || ! grep -q 'INODE_RESERVE_CAP_APPLIED' "$f.new"; then
-            rm -f "$f.new"
-            warn "inode-reserve-cap: generated $f failed verification — left untouched"
-            failed=1
-            continue
-        fi
-        chmod --reference="$f" "$f.new" 2>/dev/null || chmod +x "$f.new"
-        if ! mv "$f.new" "$f"; then
-            rm -f "$f.new"
-            warn "inode-reserve-cap: could not replace $f — left untouched"
-            failed=1
-            continue
-        fi
-        log "inode-reserve-cap: patched $f"
-        patched=1
     done
     if [ "$patched" = "1" ]; then
         # The running archiveloop still holds the old floor in memory; the
@@ -1969,6 +2074,59 @@ apply_inode_reserve_cap() {
     [ "$failed" = "0" ]
 }
 
+# Writes the cap into one script ($f); shares the variables above.
+_inode_reserve_cap_write() {
+    # After the line that closes the floor's `fi`, add the cap. awk
+    # keeps indentation consistent with the surrounding block.
+    awk '
+      BEGIN { done = 0 }
+      {
+        print
+        if (!done && $0 ~ /^[[:space:]]*ireserve=20000$/) {
+          floor_indent = $0; sub(/[^ ].*$/, "", floor_indent)
+          base = substr(floor_indent, 1, length(floor_indent) - 2)
+          getline nextline
+          print nextline                       # the closing fi
+          print base "# INODE_RESERVE_CAP_APPLIED: the floor above can exceed the"
+          print base "# whole inode table on single-disk installs (~11.8k), making"
+          print base "# the target unreachable and draining the snapshot store."
+          print base "if [ \"$" TOTVAR "\" -gt 0 ] && [ \"$ireserve\" -gt $((" TOTVAR " / 4)) ]"
+          print base "then"
+          print base "  ireserve=$((" TOTVAR " / 4))"
+          print base "fi"
+          print base "if [ \"$ireserve\" -ge \"$" TOTVAR "\" ]"
+          print base "then"
+          print base "  ireserve=0"
+          print base "fi"
+          done = 1
+        }
+      }
+    ' TOTVAR="$(basename "$f" | grep -q archiveloop && echo imutable || echo itotal)" "$f" > "$f.new"
+    awk_rc=$?
+    # Every step is checked: this patch exists to stop active data
+    # loss, so reporting success while the destructive legacy manager
+    # is still installed is the one outcome we must never produce.
+    # A failure here returns nonzero so run_patch counts it and the
+    # updater surfaces it, rather than rebooting on a false success.
+    if [ "$awk_rc" -ne 0 ]; then
+        rm -f "$f.new"
+        warn "inode-reserve-cap: awk failed (rc=$awk_rc) on $f — left untouched"
+        return 1
+    fi
+    if ! bash -n "$f.new" 2>/dev/null || ! grep -q 'INODE_RESERVE_CAP_APPLIED' "$f.new"; then
+        rm -f "$f.new"
+        warn "inode-reserve-cap: generated $f failed verification — left untouched"
+        return 1
+    fi
+    chmod --reference="$f" "$f.new" 2>/dev/null || chmod +x "$f.new"
+    if ! mv "$f.new" "$f"; then
+        rm -f "$f.new"
+        warn "inode-reserve-cap: could not replace $f — left untouched"
+        return 1
+    fi
+    log "inode-reserve-cap: patched $f"
+}
+
 apply_malloc_arena_cap() {
     local unit=/etc/systemd/system/sentryusb.service
     [ -f "$unit" ] || { log "malloc-arena: no server unit — skipping"; return 0; }
@@ -1976,8 +2134,7 @@ apply_malloc_arena_cap() {
         log "malloc-arena: already set"
         return 0
     fi
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
-    if sed -i '/^\[Service\]/a Environment=MALLOC_ARENA_MAX=2' "$unit"; then
+    if with_root_rw sed -i '/^\[Service\]/a Environment=MALLOC_ARENA_MAX=2' "$unit"; then
         systemctl daemon-reload 2>/dev/null || true
         # Takes effect on the service's next restart — the OTA flow
         # restarts it right after this script anyway.
@@ -2054,7 +2211,7 @@ apply_auto_www_media_hold() {
     fi
     rm -f "$map.sentryusb-new" 2>/dev/null || true
     if [ "$ro_before" = yes ]; then
-        sync
+        sync -f / 2>/dev/null || true
         mount -o remount,ro / 2>/dev/null || true
     fi
     if [ "$written" != yes ]; then
@@ -2072,10 +2229,17 @@ apply_status_led_cleanup() {
     [ -x /opt/sentryusb/sentryusb-current ] && binary=/opt/sentryusb/sentryusb-current
     [ -x "$binary" ] || return 0
     "$binary" --help 2>/dev/null | grep -q 'status-led-restore' || return 0
-    local dir=/etc/systemd/system/sentryusb.service.d
-    [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1 || true
-    mkdir -p "$dir" || return 1
-    printf '[Service]\nExecStopPost=-%s status-led-restore\n' "$binary" > "$dir/status-led.conf" || return 1
+    local conf=/etc/systemd/system/sentryusb.service.d/status-led.conf
+    local want="[Service]
+ExecStopPost=-$binary status-led-restore"
+    if [ "$(cat "$conf" 2>/dev/null)" = "$want" ]; then
+        log "status-led: abnormal-exit cleanup already installed"
+        return 0
+    fi
+    if ! with_root_rw write_text_file "$conf" "$want"; then
+        err "status-led: failed to write $conf (read-only fs?)"
+        return 1
+    fi
     systemctl daemon-reload 2>/dev/null || true
     log "status-led: abnormal-exit cleanup installed"
 }
@@ -2126,7 +2290,7 @@ connection.auth-retries = 0'
         local written=no
         [ "$(cat "$dropin" 2>/dev/null)" = "$want" ] && written=yes
         if [ "$ro_before" = yes ]; then
-            sync
+            sync -f / 2>/dev/null || true
             mount -o remount,ro / 2>/dev/null || true
         fi
         if [ "$written" != yes ]; then
@@ -2145,6 +2309,180 @@ connection.auth-retries = 0'
         done
     fi
     return 0
+}
+
+# ── Saved Wi-Fi networks never look never-joined after a restart ────────
+#
+# /var/lib/NetworkManager is a tmpfs on Sentry USB (fix-readonly-networking.sh,
+# make-root-fs-readonly.sh), so NetworkManager's "timestamps" file, its record
+# of when each saved network was last joined, is gone after every restart and
+# every saved network looks never joined. When joining a never-joined network
+# times out (a car arriving home on a weak signal), NetworkManager asks for a
+# new password instead of retrying the saved one; with nobody to ask it fails
+# "no-secrets" and stops joining that network by itself until something
+# re-arms it. connection.auth-retries = 0 (above) does not change that.
+#
+# A small script, run by NetworkManager.service before it starts, gives every
+# saved Wi-Fi client network that has no time yet the time 1 (long ago). Times
+# NetworkManager wrote itself stay. The file is GLib key-file text: a
+# [timestamps] group with one "<connection uuid>=<seconds since 1970>" line per
+# connection. Takes effect from the next start of NetworkManager (a restart);
+# until then archiveloop's backstop joins the saved network when it is in range.
+apply_nm_timestamps() {
+    local nm_dir=${SENTRYUSB_NM_DIR:-/etc/NetworkManager}
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local helper=${SENTRYUSB_SBIN_DIR:-/usr/local/sbin}/sentryusb-nm-timestamps
+    local dropin=$systemd_dir/NetworkManager.service.d/sentryusb-timestamps.conf
+    local want_helper want_dropin
+    if [ ! -d "$nm_dir" ]; then
+        log "nm-timestamps: NetworkManager not in use"
+        return 0
+    fi
+    want_helper=$(cat <<'NMTIMESTAMPS'
+#!/bin/sh
+# Managed by Sentry USB. NetworkManager.service runs this before it starts.
+# /var/lib/NetworkManager is a tmpfs, so NetworkManager's record of when each
+# saved network was last joined is gone after a restart and every saved
+# network looks never joined. Joining a never-joined network that times out
+# makes NetworkManager ask for a new password, and with nobody to ask it stops
+# joining that network. This gives each saved Wi-Fi client network without a
+# time the time 1 (long ago); times NetworkManager wrote stay.
+umask 077
+file=${SENTRYUSB_NM_TIMESTAMPS:-/var/lib/NetworkManager/timestamps}
+dirs=${SENTRYUSB_NM_PROFILE_DIRS:-/etc/NetworkManager/system-connections /run/NetworkManager/system-connections /usr/lib/NetworkManager/system-connections}
+uuids=$(
+  for dir in $dirs; do
+    for profile in "$dir"/*.nmconnection; do
+      [ -f "$profile" ] || continue
+      awk '
+        { sub(/\r$/, "") }
+        /^[ \t]*[#;]/ { next }
+        /^[ \t]*\[/ { section = $0; gsub(/^[ \t]*\[|\][ \t]*$/, "", section); next }
+        {
+          i = index($0, "="); if (!i) next
+          key = substr($0, 1, i - 1); value = substr($0, i + 1)
+          gsub(/^[ \t]+|[ \t]+$/, "", key); gsub(/^[ \t]+|[ \t]+$/, "", value)
+          if (section == "connection" && key == "uuid") uuid = value
+          if (section == "connection" && key == "type") type = value
+          if ((section == "wifi" || section == "802-11-wireless") && key == "mode") mode = value
+        }
+        END {
+          if ((type == "wifi" || type == "802-11-wireless") && mode != "ap" && uuid ~ /^[0-9A-Fa-f-]+$/) print uuid
+        }' "$profile" 2>/dev/null
+    done
+  done | sort -u
+)
+[ -n "$uuids" ] || exit 0
+mkdir -p "${file%/*}" 2>/dev/null || exit 0
+old=$file
+[ -f "$old" ] || old=/dev/null
+awk -v want="$uuids" '
+  function add(k) { for (k in need) if (need[k]) { print k "=1"; need[k] = 0 } }
+  BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) if (w[i] != "") need[w[i]] = 1 }
+  { sub(/\r$/, "") }
+  /^[ \t]*\[/ {
+    if (group) add()
+    group = ($0 ~ /^[ \t]*\[timestamps\][ \t]*$/)
+    if (group) seen = 1
+    print; next
+  }
+  group {
+    i = index($0, "=")
+    if (i) {
+      key = substr($0, 1, i - 1); value = substr($0, i + 1)
+      if (key in need) { if (value + 0 > 0) need[key] = 0; else next }
+    }
+  }
+  { print }
+  END { if (!seen) print "[timestamps]"; add() }
+' "$old" > "$file.sentryusb-new" 2>/dev/null || { rm -f "$file.sentryusb-new"; exit 0; }
+if cmp -s "$file.sentryusb-new" "$file"; then
+  rm -f "$file.sentryusb-new"
+else
+  mv -f "$file.sentryusb-new" "$file" || rm -f "$file.sentryusb-new"
+fi
+exit 0
+NMTIMESTAMPS
+)
+    want_dropin='# Managed by Sentry USB: saved Wi-Fi networks never look never-joined
+# after a restart (/var/lib/NetworkManager is a tmpfs).
+[Service]
+ExecStartPre=-/usr/local/sbin/sentryusb-nm-timestamps'
+    if [ "$(cat "$helper" 2>/dev/null)" = "$want_helper" ] && [ -x "$helper" ] \
+        && [ "$(cat "$dropin" 2>/dev/null)" = "$want_dropin" ]; then
+        log "nm-timestamps: already current"
+        return 0
+    fi
+    if ! with_root_rw _nm_timestamps_write; then
+        err "nm-timestamps: failed to write $helper or $dropin (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    log "nm-timestamps: saved Wi-Fi networks count as joined before after every restart (from the next one)"
+}
+
+# The part of the patch above that writes; shares its variables.
+_nm_timestamps_write() {
+    write_text_file "$helper" "$want_helper" && chmod 755 "$helper" \
+        && write_text_file "$dropin" "$want_dropin"
+}
+
+# ── Wi-Fi keeper (run/wifi-keeper) ───────────────────────────────────────
+#
+# Asks NetworkManager to join a saved network that is in range while Wi-Fi is
+# not connected, whatever the archive loop is doing; restarts the network
+# services, and as a last resort the Pi, when only that can help. The script
+# itself comes with the other archive scripts (apply_archive_runtime). Same
+# text as WIFI_KEEPER_SERVICE in crates/setup/src/system.rs. Enabled when first
+# installed; switched off later it stays off. Runs from the next boot (an
+# update ends in one).
+apply_wifi_keeper() {
+    local nm_dir=${SENTRYUSB_NM_DIR:-/etc/NetworkManager}
+    local unit=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}/sentryusb-wifi-keeper.service
+    local want='[Unit]
+Description=Sentry USB Wi-Fi keeper (rejoins saved networks by itself)
+ConditionPathExists=/root/bin/wifi-keeper
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /root/bin/wifi-keeper
+Restart=on-failure
+RestartSec=10
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target'
+    if [ ! -d "$nm_dir" ]; then
+        log "wifi-keeper: NetworkManager not in use"
+        return 0
+    fi
+    if [ -L "$unit" ]; then
+        log "wifi-keeper: the service is masked — leaving it alone"
+        return 0
+    fi
+    if [ "$(cat "$unit" 2>/dev/null)" = "$want" ]; then
+        log "wifi-keeper: service already current"
+        return 0
+    fi
+    local is_new=no
+    [ -f "$unit" ] || is_new=yes
+    if ! with_root_rw _wifi_keeper_write; then
+        err "wifi-keeper: could not install $unit (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    log "wifi-keeper: installed; runs from the next boot"
+}
+
+# The part of the patch above that writes; shares its variables.
+_wifi_keeper_write() {
+    write_text_file "$unit" "$want" || return 1
+    if [ "$is_new" = yes ] && ! systemctl enable sentryusb-wifi-keeper.service 2>/dev/null; then
+        # Without its link it would never start: install it again next time.
+        rm -f "$unit" 2>/dev/null || true
+        return 1
+    fi
 }
 
 # ── Optional /mutable bind mounts in fstab (all boards) ─────────────────
@@ -2190,6 +2528,12 @@ apply_fstab_bind_nofail() {
         return 0
     fi
 
+    # Only options change, so a result with fewer lines is a failed one.
+    if [ -z "$want" ] || [ "${want//[!$'\n']/}" != "${current//[!$'\n']/}" ]; then
+        err "fstab-nofail: the new $fstab is not complete; it was left unchanged"
+        return 1
+    fi
+
     # Root is read-only on a deployed unit: unlock root only (not boot),
     # write, then lock back. When the caller (updater, migration) already
     # opened root, leave it to the caller to lock it again.
@@ -2224,7 +2568,7 @@ apply_fstab_bind_nofail() {
     # a writable root when the car cuts power is what read-only prevents.
     local relocked=yes
     if [ "$ro_before" = yes ]; then
-        sync
+        sync -f / 2>/dev/null || true
         if ! mount -o remount,ro / 2>/dev/null \
             || ! findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)'; then
             relocked=no
@@ -2311,7 +2655,7 @@ Mechanism=zram'
     local written=no
     [ "$(cat "$dropin" 2>/dev/null)" = "$want" ] && written=yes
     if [ "$ro_before" = yes ]; then
-        sync
+        sync -f / 2>/dev/null || true
         # This may not succeed if swap started while root was writable just
         # now; the restart that follows an update puts it right.
         mount -o remount,ro / 2>/dev/null || true
@@ -2440,7 +2784,7 @@ apply_swap_file_removed() {
     fi
     rm -f "$swap_file" 2>/dev/null || true
     if [ "$ro_before" = yes ]; then
-        sync
+        sync -f / 2>/dev/null || true
         mount -o remount,ro / 2>/dev/null || true
     fi
     if [ -e "$swap_file" ]; then
@@ -2465,7 +2809,9 @@ apply_swap_file_removed() {
 # unmounted, with a bounded stop. Once the loop has stopped it also takes the
 # drives back from the car (ExecStopPost): the USB gadget keeps the disk
 # images open, which kept /backingfiles from being unmounted, so the footage
-# partition was left for the next boot to recover. Same text as ARCHIVE_SERVICE in
+# partition was left for the next boot to recover. However often the loop ends,
+# it is started again (StartLimitIntervalSec=0): systemd used to give up after
+# five quick ends, and the car had no drive. Same text as ARCHIVE_SERVICE in
 # crates/setup/src/system.rs. A unit someone has edited (another ExecStart)
 # is left alone.
 apply_archive_service_shutdown() {
@@ -2476,6 +2822,7 @@ DefaultDependencies=no
 After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount
 Conflicts=shutdown.target
 Before=shutdown.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -2483,6 +2830,7 @@ ExecStart=/bin/bash /root/bin/archiveloop
 ExecStopPost=-/usr/bin/timeout -k 2 15 /bin/bash /root/bin/disable_gadget.sh
 ExecStopPost=-/usr/bin/timeout -k 1 2 /opt/sentryusb/sentryusb shutdown-trace note archive service stopped; drive release step finished or timed out
 Restart=always
+RestartSec=5
 TimeoutStopSec=25
 
 [Install]
@@ -2508,7 +2856,7 @@ WantedBy=backingfiles.mount'
     local written=no
     [ "$(cat "$unit" 2>/dev/null)" = "$want" ] && written=yes
     if [ "$ro_before" = yes ]; then
-        sync
+        sync -f / 2>/dev/null || true
         mount -o remount,ro / 2>/dev/null || true
     fi
     if [ "$written" != yes ]; then
@@ -2620,7 +2968,7 @@ apply_boot_services_off() {
         todo="$todo cloud-init"
     fi
     if [ "$ro_before" = yes ]; then
-        sync
+        sync -f / 2>/dev/null || true
         mount -o remount,ro / 2>/dev/null || true
     fi
     if [ -n "$failed" ]; then
@@ -2692,7 +3040,7 @@ Nice=10'
         fi
     done
     if [ "$ro_before" = yes ]; then
-        sync
+        sync -f / 2>/dev/null || true
         mount -o remount,ro / 2>/dev/null || true
     fi
     systemctl daemon-reload 2>/dev/null || true
@@ -2744,7 +3092,7 @@ apply_server_unit_trim() {
     fi
     rm -f "$unit.sentryusb-new" 2>/dev/null || true
     if [ "$ro_before" = yes ]; then
-        sync
+        sync -f / 2>/dev/null || true
         mount -o remount,ro / 2>/dev/null || true
     fi
     if [ "$written" != yes ]; then
@@ -2756,22 +3104,491 @@ apply_server_unit_trim() {
     return 0
 }
 
+# ── Stuck-Pi recovery (sentryusb stuck-guard) ───────────────────────────
+#
+# The hardware watchdog only restarts a Pi whose kernel or systemd hangs. A
+# Pi whose card stopped answering, or whose services all hang, stayed dead
+# until someone pulled the plug. The stuck-guard service restarts it after
+# about 5 minutes. Same text as STUCK_GUARD_SERVICE in
+# crates/setup/src/system.rs. Only with a program that has the command.
+# Enabled when first installed; switched off later it stays off. Not started
+# here: this runs in the middle of an update, which ends in a reboot.
+apply_stuck_guard() {
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local program=${SENTRYUSB_PROGRAM:-/opt/sentryusb/sentryusb}
+    local unit=$systemd_dir/sentryusb-stuck-guard.service
+    local want='[Unit]
+Description=Sentry USB recovery (restarts a Pi that stopped working)
+
+[Service]
+Type=simple
+Environment=MALLOC_ARENA_MAX=1 TOKIO_WORKER_THREADS=1
+ExecStart=/opt/sentryusb/sentryusb stuck-guard
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=0 2
+TimeoutStopSec=5
+Nice=-5
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target'
+
+    if [ -L "$unit" ]; then
+        log "stuck-guard: the service is masked — leaving it alone"
+        return 0
+    fi
+    if [ "$(cat "$unit" 2>/dev/null)" = "$want" ]; then
+        log "stuck-guard: service already current"
+        return 0
+    fi
+    if ! timeout 10 "$program" --help 2>/dev/null | grep -q 'stuck-guard'; then
+        log "stuck-guard: the installed program doesn't have it yet — skipping"
+        return 0
+    fi
+    local is_new=no written=yes
+    [ -f "$unit" ] || is_new=yes
+
+    with_root_rw _stuck_guard_write || written=no
+    systemctl daemon-reload 2>/dev/null || true
+    if [ "$written" != yes ]; then
+        err "stuck-guard: could not install $unit (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    log "stuck-guard: installed; runs from the next boot"
+    return 0
+}
+
+# The part of the patch above that writes; shares its variables.
+_stuck_guard_write() {
+    write_text_file "$unit" "$want" || return 1
+    if [ "$is_new" = yes ] && ! systemctl enable sentryusb-stuck-guard.service 2>/dev/null; then
+        # Without its link it would never start: install it again next time.
+        rm -f "$unit" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+# ── Clock: the router's time server, name lookups, an early retry ───────
+#
+# Some routers block outbound UDP 123: the clock never synced and car control
+# refused every command. And /etc/resolv.conf points into /tmp on the
+# read-only system, while the time services run with a private, empty /tmp,
+# so they could not look up a server given by name. This installs
+#   - a NetworkManager script that gives systemd-timesyncd one list of time
+#     servers (those set on the Pi, the gateway, the router's offer, internet
+#     servers), those that answer first, and restarts an unsynced time service
+#     when a connection comes up (same text as setup/pi/nm-timesync.sh);
+#   - PrivateTmp=no for each installed time service, only where resolv.conf
+#     points into /tmp.
+# Time servers set on the Pi (the Time server setting, or someone's own file
+# such as 50-local.conf) are never touched and are first in the list. Fresh
+# installs get the same from crates/setup/src/readonly.rs.
+apply_time_sync() {
+    local nm_dir=${SENTRYUSB_NM_DIR:-/etc/NetworkManager}
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local unit_dirs=${SENTRYUSB_UNIT_DIRS:-/usr/lib/systemd/system /lib/systemd/system}
+    local resolv=${SENTRYUSB_RESOLV_CONF:-/etc/resolv.conf}
+    local script=$nm_dir/dispatcher.d/60-sentryusb-timesync
+    local want_script want_dns
+    want_script=$(cat <<'TIMESYNC'
+#!/bin/bash
+# Managed by Sentry USB. NetworkManager runs this when a connection changes.
+# 1. Gives systemd-timesyncd one list of time servers, in this order: those
+#    set on the Pi (a file someone wrote, the Time server setting), the main
+#    gateway, what the router offers (DHCP), then internet servers of several
+#    operators, the last ones by address for when names cannot be looked up.
+#    It goes into a file under /run, gone after a restart; files on the disk
+#    are only read.
+# 2. timesyncd asks one server at a time and waits 10 s for a silent one. So
+#    while the clock is not synced all are asked at once first (Sentry USB's
+#    program, 2.5 s at most), and those that answer go to the front; one whose
+#    time is not that of the others goes to the end. Without the program or an
+#    answer the order stays as it is, or is the plain one for a new list.
+#    One that answers alone is used: better than no clock. But not when its
+#    time is behind what the Pi knows has passed, or years ahead: that one is
+#    left out until a later round finds its time right.
+# 3. Restarts the time service when a connection comes up and the clock is
+#    not synced yet, so it tries at once.
+# 4. A synced clock may have its time from a single server that is wrong. So
+#    after each new connection the clock is compared once with what several
+#    servers agree on, as soon as they answer. Only a clock that is clearly
+#    off (5 s) makes a synced time service start over. Only for timesyncd.
+# Runs after 50-write-resolv-conf, so names can be looked up.
+# Sentry USB's own calls: "sentryusb-rebuild" makes the list for what is
+# connected now and restarts nothing; "sentryusb-retry" does 2 and 3 again
+# while timesyncd has not synced the clock, and is quiet when that is no use;
+# with "long" it takes a lone server only the Pi's saved time speaks against;
+# "sentryusb-compare" does 4 when it is still to be done;
+# "sentryusb-check" makes the list again, and says "changed", only when the
+# servers set on the Pi are not the ones it was made with.
+umask 022
+iface="${1:-}"
+action="${2:-}"
+patient="${3:-}"
+state=${SENTRYUSB_TIMESYNC_STATE:-/run/sentryusb-timesync}
+conf=${SENTRYUSB_TIMESYNCD_CONF:-/etc/systemd/timesyncd.conf}
+runtime=${SENTRYUSB_TIMESYNCD_RUNTIME:-/run/systemd/timesyncd.conf.d}
+program=${SENTRYUSB_PROGRAM:-/opt/sentryusb/sentryusb}
+# Read after the other files, so its empty NTP= line clears what they named
+# and the list below holds. They are all in it, and the server looks whether
+# they changed (sentryusb-check).
+dropin=$runtime/90-sentryusb-dhcp.conf
+# There while the clock is still to be compared for this connection; holds how
+# often that was tried.
+pending=$state/compare
+answered=""
+wrong=""
+doubtful=""
+refused=""
+clock=""
+
+# Several events, the server and archiveloop may call this at once.
+one_at_a_time() {
+  mkdir -p "$state" && exec 9> "$state/lock" && flock -w 20 9
+} 2>/dev/null
+
+unsynced() {
+  [ "$(timeout 5 timedatectl show -p NTPSynchronized --value 2>/dev/null)" = no ]
+}
+
+# Those of the words given that are addresses a time server can have.
+addresses() {
+  local word
+  set -f
+  for word in $1; do
+    [[ "$word" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || continue
+    case "$word" in 0.*|127.*|22[4-9].*|2[3-5][0-9].*) continue ;; esac
+    echo "$word"
+  done
+  set +f
+}
+
+# Remember the time servers ($2) the router offers on interface $1.
+record() {
+  local name=${1//[^A-Za-z0-9_.-]/_} list
+  list=$(addresses "$2" | paste -sd ' ' -)
+  if [ -n "$list" ]; then
+    mkdir -p "$state" && echo "$list" > "$state/dhcp-$name"
+  else
+    rm -f "$state/dhcp-$name"
+  fi
+}
+
+# The gateway of the default route that is used first.
+gateway() {
+  local found
+  found=$(ip -4 route show default 2>/dev/null | awk '
+    / (linkdown|dead)( |$)/ { next }
+    { via = ""; metric = 0
+      for (i = 1; i < NF; i++) {
+        if ($i == "via") via = $(i + 1)
+        if ($i == "metric") metric = $(i + 1) + 0
+      }
+      if (via != "" && (best == "" || metric < low)) { best = via; low = metric } }
+    END { print best }')
+  [ -n "$found" ] || case "$action" in up|dhcp4-change) found=${IP4_GATEWAY:-} ;; esac
+  addresses "$found"
+}
+
+# The servers set on the Pi, read the way systemd does: the main file, then
+# the others by name, one in /etc instead of the same name in /run; an empty
+# NTP= clears those before it. After the Time server setting its file repeats
+# the usual ones, which belong at the end.
+own_servers() {
+  local file name files=()
+  [ ! -r "$conf" ] || files+=("$conf")
+  while IFS= read -r name; do
+    file=$conf.d/$name
+    [ -e "$file" ] || file=$runtime/$name
+    [ ! -r "$file" ] || [ "$file" = "$dropin" ] || files+=("$file")
+  done < <(for file in "$conf.d"/*.conf "$runtime"/*.conf; do [ ! -e "$file" ] || echo "${file##*/}"; done | LC_ALL=C sort -u)
+  awk '
+    FNR == 1 { section = ""; lines = 0 }
+    { gsub(/^[ \t]+|[ \t\r]+$/, "") }
+    /^\[/ { section = $0; next }
+    section == "[Time]" && /^NTP[ \t]*=/ {
+      sub(/^NTP[ \t]*=[ \t]*/, "")
+      if ($0 == "") { count = 0; next }
+      if (FILENAME ~ /\/60-sentryusb-time-server\.conf$/ && lines++) next
+      for (i = 1; i <= NF; i++) if ($i ~ /^[A-Za-z0-9:][A-Za-z0-9_.:%-]*$/) list[count++] = $i
+    }
+    END { for (i = 0; i < count; i++) print list[i] }' "${files[@]}" /dev/null
+}
+
+# Asks all servers given at once; sets "answered" to those with the time,
+# "wrong" to those whose time is not that of the others, and when no two agree
+# "doubtful" to those behind the time the Pi saved and "refused" to those older
+# than the program or years ahead. "clock" is right or off when several agree, else empty.
+ask() {
+  local said
+  systemctl -q is-active systemd-timesyncd.service 2>/dev/null || return 0
+  [ -x "$program" ] || return 0
+  said=$(timeout -k 1 4 "$program" ask-time-servers -- "$@" 2>/dev/null)
+  answered=$(sed -n 's/^answered //p' <<< "$said")
+  wrong=$(sed -n 's/^wrong //p' <<< "$said")
+  doubtful=$(sed -n 's/^doubtful //p' <<< "$said")
+  refused=$(sed -n 's/^refused //p' <<< "$said")
+  clock=$(sed -n 's/^clock //p' <<< "$said")
+  # The saved time may be the wrong one. It must not keep the only server there
+  # is away for ever.
+  if [ -n "$patient" ] && [ -z "$answered" ]; then answered=$doubtful doubtful=""; fi
+}
+
+words() { tr -s ' ' '\n' <<< "$1" | awk NF | sort; }
+
+# The servers set on the Pi that the runtime file was made with.
+own_before() { sed -n 's/^# own=//p' "$dropin" 2>/dev/null; }
+
+# Write the runtime file when it is not right. Succeeds only when its list
+# changed. Asks the servers with "ask", or when the clock is not synced.
+rebuild() {
+  local own router offered fallback have out want servers rest
+  own=$(own_servers | paste -sd ' ' -)
+  router=$(gateway)
+  offered=$(cat "$state"/dhcp-* 2>/dev/null | tr -s ' ' '\n')
+  fallback=$(timeout 5 timedatectl show-timesync -p FallbackNTPServers --value 2>/dev/null)
+  [ -n "$fallback" ] || fallback="0.debian.pool.ntp.org 1.debian.pool.ntp.org 2.debian.pool.ntp.org 3.debian.pool.ntp.org"
+  # The addresses are Cloudflare's and NIST's, for when no name works yet.
+  mapfile -t servers < <({
+    tr -s ' ' '\n' <<< "$own"
+    echo "$router"
+    echo "$offered"
+    tr -s ' ' '\n' <<< "$fallback"
+    printf '%s\n' time.cloudflare.com time.google.com time.nist.gov 162.159.200.1 129.6.15.28
+  } | awk 'NF && !seen[$0]++')
+  if [ "${1:-}" = ask ] || unsynced; then ask "${servers[@]}"; fi
+  have=$(sed -n 's/^NTP=\(.\)/\1/p' "$dropin" 2>/dev/null)
+  out=$(words "$(sed -n 's/^# left-out=//p' "$dropin" 2>/dev/null)" | grep -Fx -f <(printf '%s\n' "${servers[@]}") | paste -sd ' ' -)
+  if [ -n "$answered" ]; then
+    mapfile -t servers < <(
+      { grep -Fx -f <(printf '%s\n' "${servers[@]}") <<< "$answered"
+        printf '%s\n' "${servers[@]}" | grep -vFx -f <(echo "${wrong:- }")
+        printf '%s\n' "${servers[@]}"; } | awk 'NF && !seen[$0]++')
+  elif [ "$own" = "$(own_before)" ] && [ "$(words "$have $out")" = "$(words "${servers[*]}")" ]; then
+    # Nobody was asked or answered: the order from when they did is better.
+    read -ra servers <<< "$have $out"
+  fi
+  # Left out until the next answers say something else: at the end of the list
+  # timesyncd would still come to it while the others are silent.
+  if [ -n "$answered$doubtful$refused" ]; then
+    out=$(printf '%s\n' "$doubtful" "$refused" | awk NF | paste -sd ' ' -)
+  fi
+  mapfile -t rest < <(printf '%s\n' "${servers[@]}" | grep -vFx -f <(words "${out:--}"))
+  if [ "${#rest[@]}" -gt 0 ]; then servers=("${rest[@]}"); else out=""; fi
+  want="# Managed by Sentry USB: all time servers in the order they are tried, those that answered first.
+# own=$own
+# left-out=$out
+# gateway=$router
+# router=$(paste -sd ' ' - <<< "$offered")
+[Time]
+NTP=
+NTP=${servers[*]}"
+  [ "$(cat "$dropin" 2>/dev/null)" != "$want" ] || return 1
+  mkdir -p "$runtime" && printf '%s\n' "$want" > "$dropin.new" && mv -f "$dropin.new" "$dropin" || return 1
+  [ "$have" != "${servers[*]}" ]
+}
+
+# Restart the time service in use.
+restart() {
+  local unit
+  for unit in systemd-timesyncd ntpsec ntp chrony; do
+    systemctl -q is-active "$unit.service" 2>/dev/null || continue
+    # Several events in a row must not run into systemd's start limit.
+    systemctl reset-failed "$unit.service" 2>/dev/null
+    systemctl --no-block try-restart "$unit.service" 2>/dev/null
+    echo "restarted $unit"
+    return 0
+  done
+}
+
+# Only when the clock is surely not synced.
+nudge() { if unsynced; then restart; fi; }
+
+# From now on the clock is to be compared, see 4 above.
+compare_later() {
+  systemctl -q is-active systemd-timesyncd.service || return 0
+  mkdir -p "$state" && echo 0 > "$pending"
+} 2>/dev/null
+
+# Compare a synced clock with what several servers agree on. Five rounds at
+# most, as elsewhere no two may ever answer; a clock that was off is looked at
+# once more.
+compare() {
+  local tries
+  [ -e "$pending" ] || return 0
+  systemctl -q is-active systemd-timesyncd.service 2>/dev/null || return 0
+  tries=$(cat "$pending" 2>/dev/null)
+  [[ "$tries" =~ ^[0-4]$ ]] || tries=4
+  rebuild ask
+  if [ "$clock" = right ] || [ "$tries" = 4 ]; then rm -f "$pending"; else echo $((tries + 1)) > "$pending"; fi
+  if [ "$clock" = off ]; then restart; fi
+}
+
+case "$action" in
+  up|dhcp4-change)
+    one_at_a_time
+    # A renewed address is no new connection.
+    [ "$action" != up ] || compare_later
+    record "$iface" "${DHCP4_NTP_SERVERS:-}"
+    rebuild
+    nudge
+    ;;
+  connectivity-change)
+    if [ "${CONNECTIVITY_STATE:-}" = FULL ]; then
+      one_at_a_time
+      if unsynced; then
+        rebuild
+        nudge
+      else
+        compare
+      fi
+    fi
+    ;;
+  down)
+    one_at_a_time
+    record "$iface" ""
+    if rebuild; then nudge; fi
+    ;;
+  sentryusb-rebuild)
+    one_at_a_time
+    if offered=$(timeout 5 nmcli -t -f GENERAL.DEVICE,DHCP4 device show 2>/dev/null); then
+      rm -f "$state"/dhcp-*
+      device=""
+      while IFS= read -r line; do
+        case "$line" in
+          GENERAL.DEVICE:*) device=${line#*:} ;;
+          DHCP4.OPTION*:ntp_servers\ =\ *) record "$device" "${line#*:ntp_servers = }" ;;
+        esac
+      done <<< "$offered"
+    fi
+    compare_later
+    rebuild ask
+    ;;
+  sentryusb-retry)
+    systemctl -q is-active systemd-timesyncd.service 2>/dev/null || exit 0
+    one_at_a_time
+    unsynced || exit 0
+    if rebuild ask || [ -n "$answered" ]; then nudge; fi
+    ;;
+  sentryusb-compare)
+    one_at_a_time
+    unsynced || compare
+    ;;
+  sentryusb-check)
+    [ -e "$dropin" ] || exit 0
+    one_at_a_time
+    if [ "$(own_servers | paste -sd ' ' -)" != "$(own_before)" ]; then
+      compare_later
+      if rebuild ask; then echo changed; fi
+    fi
+    ;;
+esac
+exit 0
+TIMESYNC
+) || want_script=""
+    want_dns=$(cat <<'TIMEDNS'
+# Managed by Sentry USB: /etc/resolv.conf points into /tmp, which the time
+# service must see to look up its servers.
+[Service]
+PrivateTmp=no
+TIMEDNS
+) || want_dns=""
+    if [ -z "$want_script" ] || [ -z "$want_dns" ]; then
+        err "time-sync: could not prepare the files — nothing was changed"
+        return 1
+    fi
+
+    local need_script=no
+    if [ -d "$nm_dir" ] && { [ "$(cat "$script" 2>/dev/null)" != "$want_script" ] || [ ! -x "$script" ]; }; then
+        need_script=yes
+    fi
+    local units="" unit dir
+    case "$(readlink "$resolv" 2>/dev/null)" in
+        /tmp/*)
+            for unit in systemd-timesyncd ntpsec ntp chrony; do
+                [ "$(cat "$systemd_dir/$unit.service.d/sentryusb-dns.conf" 2>/dev/null)" != "$want_dns" ] || continue
+                for dir in "$systemd_dir" $unit_dirs; do
+                    # An alias (ntp for ntpsec) is a symlink; only real units count.
+                    if [ -f "$dir/$unit.service" ] && [ ! -L "$dir/$unit.service" ]; then
+                        units="$units $unit"
+                        break
+                    fi
+                done
+            done ;;
+    esac
+    if [ "$need_script" = no ] && [ -z "$units" ]; then
+        log "time-sync: already current"
+        return 0
+    fi
+
+    local failed=""
+    with_root_rw _time_sync_write
+    if [ -n "$failed" ]; then
+        err "time-sync: could not write$failed (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+
+    # Take effect now where the clock is not synced; a synced time service
+    # keeps running and reads this at its next start.
+    systemctl daemon-reload 2>/dev/null || true
+    if [ -x "$script" ]; then
+        timeout 40 "$script" none sentryusb-rebuild >/dev/null 2>&1 || true
+    fi
+    if [ "$(timeout 5 timedatectl show -p NTPSynchronized --value 2>/dev/null)" = no ]; then
+        for unit in systemd-timesyncd ntpsec ntp chrony; do
+            systemctl -q is-active "$unit.service" 2>/dev/null || continue
+            systemctl --no-block try-restart "$unit.service" 2>/dev/null || true
+            break
+        done
+    fi
+    log "time-sync: several time servers are used, the gateway among them, and they can be looked up by name"
+    return 0
+}
+
+# The part of the patch above that writes; shares its variables. What could
+# not be written is listed in "failed".
+_time_sync_write() {
+    local conf
+    if [ "$need_script" = yes ]; then
+        if ! { mkdir -p "$nm_dir/dispatcher.d" && printf '%s\n' "$want_script" > "$script.sentryusb-new" \
+            && chmod 755 "$script.sentryusb-new" && mv -f "$script.sentryusb-new" "$script"; } 2>/dev/null; then
+            rm -f "$script.sentryusb-new" 2>/dev/null || true
+            failed="$failed $script"
+        fi
+    fi
+    for unit in $units; do
+        conf="$systemd_dir/$unit.service.d/sentryusb-dns.conf"
+        write_text_file "$conf" "$want_dns" || failed="$failed $conf"
+    done
+    return 0
+}
+
 # The offline refresh comes first; then cap inode reserves to prevent data loss
-# on single-disk installs
-# running v3.20.0-v3.20.8, and the updater bounds this whole script
-# with a 30s timeout. A patch that starves behind slower ones would
-# let the device reboot onto the uncapped scripts and keep deleting
-# snapshots. It is two small awk passes, so it costs nothing here.
+# on single-disk installs running v3.20.0-v3.20.8. It is two small awk
+# passes, so it costs nothing here.
+#
+# The program that runs this script stops it after 120 s (TIMEOUT in
+# crates/api/src/runtime_patches.rs). Older programs allow only 30 s, and the
+# first run after an update is started by the older program. What comes last is
+# what gets cut off, so a patch that matters goes before apply_ble_adv_helper,
+# the only one that downloads (up to 20 s on a stalled connection).
 run_patch apply_archive_runtime
 run_patch apply_auto_www_media_hold
 run_patch apply_status_led_cleanup
 run_patch apply_inode_reserve_cap
 run_patch apply_fstab_bind_nofail
+run_patch apply_hardware_watchdog
+run_patch apply_server_stop_timeout
 run_patch apply_ble_nonfatal_adv
+run_patch apply_stuck_guard
+run_patch apply_time_sync
+run_patch apply_nm_timestamps
+run_patch apply_wifi_keeper
 run_patch apply_ble_adv_helper
 run_patch apply_eatt_disable
 run_patch apply_backingfiles_bfq
-run_patch apply_hardware_watchdog
 run_patch apply_archive_mount_lock_scripts
 run_patch apply_rfkill_unblock_wifi
 run_patch apply_4cplus_wifi_nvram_fix
@@ -2792,7 +3609,8 @@ run_patch apply_boot_priority_dropins
 run_patch apply_server_unit_trim
 run_patch apply_bounded_stops
 
-# Future patches that must survive an OTA update get appended here. Each
+# Future patches that must survive an OTA update get appended here, or before
+# apply_ble_adv_helper if they must not be cut off (see above). Each
 # one self-checks board / precondition / marker so the whole script stays
 # a safe no-op on non-applicable systems.
 

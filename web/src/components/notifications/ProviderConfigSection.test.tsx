@@ -3,6 +3,7 @@ import test from 'node:test'
 import { act, createElement, StrictMode } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { Window } from 'happy-dom'
+import { reloadHeld } from '../../lib/holdReload.ts'
 import { ProviderConfigSection } from './ProviderConfigSection.tsx'
 
 async function mount(run: (container: HTMLElement, win: Window) => Promise<void>) {
@@ -63,10 +64,16 @@ test('current JSON endpoint stays editable and a server failure does not become 
     return fail ? new Response('', { status: 500 }) : Response.json({ values: { NOTIFICATION_TITLE: 'Current title' } })
   }
   try {
-    await mount(async container => {
+    await mount(async (container, win) => {
       const title = container.querySelector<HTMLInputElement>('input')!
       assert.equal(title.value, 'Current title'); assert.equal(title.readOnly, false)
       assert.ok(container.textContent?.includes('Save delivery settings'))
+      assert.equal(reloadHeld(), false)
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')!.set!.call(title, 'New title')
+        title.dispatchEvent(new win.Event('input', { bubbles: true }) as unknown as Event)
+      })
+      assert.equal(reloadHeld(), true, 'an updated page must not reload itself over unsaved changes')
     })
     fail = true
     await mount(async container => {

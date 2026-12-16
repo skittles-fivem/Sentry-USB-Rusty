@@ -11,7 +11,7 @@ use sentryusb_carlink::encoding::Ulid;
 use sentryusb_carlink::envelope::{self, Topic};
 use sentryusb_carlink::json::Obj;
 use sentryusb_carlink::keys::{KeyRole, PiKey, PublicKey};
-use sentryusb_carlink::payload::{CarCodeProof, LogBatch, LogEntry, LogKind, Req, Res, ResStatus, Status, Will};
+use sentryusb_carlink::payload::{CarCodeProof, LogBatch, LogEntry, LogKind, Req, Res, ResStatus, Status, StatusLimits, Will};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -431,7 +431,6 @@ fn the_car_code_switch_makes_rotate_key_need_a_code() {
 #[test]
 fn log_sync_answers_then_hands_out_paced_batches() {
     let mut pi = Pi::paired();
-    // Paced under the I.4 cap of 10 envelopes a minute.
     for i in 1..=25u64 {
         pi.env.advance(7_000);
         let now = pi.env.now_ms();
@@ -545,6 +544,88 @@ fn pairing_checks_the_tick_the_fingerprint_the_vin_and_a_replace() {
 }
 
 #[test]
+fn the_status_says_why_bluetooth_or_schedules_are_off() {
+    use sentryusb_carlink::payload::{BleState, BleWhy, SchedOff};
+    let mut pi = Pi::paired();
+    pi.up();
+    let pk = pi.pi_pub();
+    let next = |pi: &mut Pi| {
+        pi.env.advance(2_000);
+        pi.core.status_if_due(&*pi.env).unwrap().map(|o| match o {
+            Out::Status { bytes, .. } => {
+                assert!(bytes.len() <= Topic::Status.size_cap());
+                open_status(&bytes, &pk)
+            }
+            _ => panic!(),
+        })
+    };
+    let set_ble = |pi: &Pi, ble, why| {
+        let mut c = pi.env.car.lock().unwrap();
+        (c.ble, c.ble_why) = (ble, why);
+    };
+    set_ble(&pi, BleState::Error, None);
+    let s = next(&mut pi).unwrap();
+    assert_eq!((s.ble, s.ble_why, s.sched_off), (BleState::Error, None, None));
+    // A changed reason alone makes a status, at most one per 2 s.
+    for why in BleWhy::ALL {
+        set_ble(&pi, BleState::Error, Some(why));
+        let s = next(&mut pi).unwrap();
+        assert_eq!((s.ble, s.ble_why), (BleState::Error, Some(why)));
+        // It flaps: not within 2 s, and back again means nothing to send.
+        set_ble(&pi, BleState::Error, None);
+        assert!(pi.core.status_if_due(&*pi.env).unwrap().is_none(), "too soon");
+        set_ble(&pi, BleState::Error, Some(why));
+        assert!(next(&mut pi).is_none(), "nothing changed");
+    }
+    // Only ever next to `error`.
+    for ble in [BleState::Connected, BleState::NoKey] {
+        set_ble(&pi, ble, Some(BleWhy::Paused));
+        assert_eq!(next(&mut pi).unwrap().ble_why, None);
+    }
+
+    // No zone while the Schedules switch is off: the switch is the reason.
+    let info = Arc::new(Mutex::new(super::sched::SchedInfo::default()));
+    pi.core.set_sched_info(Arc::clone(&info));
+    let tz = |unknown| info.lock().unwrap().tz_unknown = unknown;
+    let groups = |pi: &mut Pi, on| {
+        let g = [("schedules".to_string(), on), ("charging".to_string(), true)].into();
+        pi.core.set_settings(&SettingsUpdate { groups: Some(g), ..Default::default() }, &*pi.env).unwrap();
+    };
+    tz(true);
+    groups(&mut pi, false);
+    let s = next(&mut pi).unwrap();
+    assert_eq!((s.allow, s.sched_off), (vec!["charging".to_string()], None));
+    groups(&mut pi, true);
+    let s = next(&mut pi).unwrap();
+    assert_eq!((s.allow, s.sched_off), (vec!["charging".to_string()], Some(SchedOff::TzUnknown)));
+    tz(false);
+    let s = next(&mut pi).unwrap();
+    assert_eq!((s.allow, s.sched_off), (vec!["charging".to_string(), "schedules".to_string()], None));
+
+    // The longest status still fits its envelope with room to spare.
+    pi.master(true);
+    info.lock().unwrap().warmup = Some(sentryusb_carlink::payload::WarmupLive {
+        state: sentryusb_carlink::payload::WarmupState::Error,
+        test: false,
+        how: None,
+        msg: Some("\u{1F697}".repeat(200)),
+        pack_min_dc: Some(-289),
+        pack_max_dc: Some(-289),
+        in_window: false,
+        plugged_in: Some(false),
+        held: true,
+        since_ms: T0,
+        age_ms: Some(T0),
+    });
+    set_ble(&pi, BleState::Error, Some(BleWhy::RepairRequired));
+    pi.env.advance(2_000);
+    let Some(Out::Status { bytes, .. }) = pi.core.status_if_due(&*pi.env).unwrap() else { panic!() };
+    let s = open_status(&bytes, &pk);
+    assert!(s.warmup.is_some() && s.ble_why.is_some());
+    assert!(bytes.len() + 800 <= Topic::Status.size_cap(), "{}", bytes.len());
+}
+
+#[test]
 fn master_off_logs_a_kill_and_status_follows_the_switches() {
     let mut pi = Pi::paired();
     let first = pi.up();
@@ -568,8 +649,66 @@ fn master_off_logs_a_kill_and_status_follows_the_switches() {
     assert!(matches!(logs(&outs, &pk)[0].kind, LogKind::Kill { .. }));
     let bad = SettingsUpdate { groups: Some([("basic".to_string(), true)].into()), ..Default::default() };
     assert_eq!(pi.core.set_settings(&bad, &*pi.env).unwrap_err().status, 400);
-    let bad = SettingsUpdate { opening_per_h: Some(4), ..Default::default() };
+    let bad = LimitsUpdate { all_per_min: Some(Some(0)), ..Default::default() };
+    let bad = SettingsUpdate { limits: Some(bad), ..Default::default() };
     assert_eq!(pi.core.set_settings(&bad, &*pi.env).unwrap_err().status, 400);
+}
+
+/// D.7: `access_used_hour` is a pure count, with no limit set and above 3.
+#[test]
+fn the_status_counts_openings_without_a_limit() {
+    let mut pi = Pi::paired();
+    let u = SettingsUpdate { master_on: Some(true), groups: Some([("access".to_string(), true)].into()), ..Default::default() };
+    pi.core.set_settings(&u, &*pi.env).unwrap();
+    for i in 1..=8u64 {
+        let r = req(i, i, "unlock", Obj::new(), 2);
+        let now = pi.env.now_ms();
+        let outs = pi.handle(&seal_req(&r, &sm_key(), now));
+        let job = outs.iter().find_map(|o| if let Out::Run(j) = o { Some(j.clone()) } else { None }).expect("runs");
+        let done = super::exec::CarResult {
+            status: ResStatus::Refused,
+            code: "not_in_park".into(),
+            msg: None,
+            woke: false,
+            attempts: 0,
+            before: Obj::new(),
+            after: Obj::new(),
+            may_have_run: false,
+            sched: None,
+        };
+        pi.core.finish_car(&job, &done, &*pi.env).unwrap();
+    }
+    assert_eq!(pi.up().access_used_hour, 8);
+}
+
+/// D.7 `limits`: always sent, as really in force, and a change is sent as soon
+/// as a status may go out.
+#[test]
+fn the_status_shows_the_limits_and_a_change_is_sent_at_once() {
+    let mut pi = Pi::paired();
+    assert_eq!(pi.up().limits, Some(StatusLimits::default()));
+    let set = |pi: &mut Pi, l: LimitsUpdate| {
+        pi.core.set_settings(&SettingsUpdate { limits: Some(l), ..Default::default() }, &*pi.env).unwrap();
+        pi.env.advance(2_000);
+        let pk = pi.pi_pub();
+        pi.core.status_if_due(&*pi.env).unwrap().map(|o| match o {
+            Out::Status { bytes, .. } => open_status(&bytes, &pk).limits.unwrap(),
+            o => panic!("{o:?}"),
+        })
+    };
+    let l = LimitsUpdate { opening_per_h: Some(Some(0)), ..Default::default() };
+    let mut want = StatusLimits { opening_per_h: Some(0), ..Default::default() };
+    assert_eq!(set(&mut pi, l), Some(want));
+    let l = LimitsUpdate { risky_per_h: Some(Some(6)), all_per_min: Some(Some(30)), ..Default::default() };
+    (want.risky_per_h, want.all_per_min) = (Some(6), Some(30));
+    assert_eq!(set(&mut pi, l.clone()), Some(want));
+    assert_eq!(set(&mut pi, l), None, "nothing changed");
+    // After a restart too: what is in force, not what was typed.
+    let mut pi = pi.reopen();
+    assert_eq!(pi.up().limits, Some(want));
+    let l = LimitsUpdate { opening_per_h: Some(None), ..Default::default() };
+    want.opening_per_h = None;
+    assert_eq!(set(&mut pi, l), Some(want));
 }
 
 #[test]
@@ -605,7 +744,7 @@ fn the_service_reports_a_failed_state_and_connects_nothing() {
     let v = svc.view();
     assert_eq!(v.state, "failed");
     assert!(svc.link_config().is_none());
-    assert_eq!(svc.set_settings(SettingsUpdate::default()).unwrap_err().code, "not_running");
+    assert_eq!(svc.set_settings_now(SettingsUpdate::default()).unwrap_err().code, "not_running");
 }
 
 #[test]
@@ -1156,7 +1295,7 @@ async fn a_shared_sched_follows_the_first_status_and_a_pi_change_is_logged_then_
     let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
     svc.pair(pair_req(&sm_key())).unwrap();
     let u = SettingsUpdate { master_on: Some(true), groups: Some([("schedules".to_string(), true)].into()), ..Default::default() };
-    svc.set_settings(u).unwrap();
+    svc.set_settings_now(u).unwrap();
     let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
@@ -1235,7 +1374,7 @@ async fn a_change_of_pi_invalid_alone_publishes_with_the_same_ver() {
     let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
     svc.pair(pair_req(&sm_key())).unwrap();
     let u = SettingsUpdate { master_on: Some(true), groups: Some([("schedules".to_string(), true)].into()), ..Default::default() };
-    svc.set_settings(u).unwrap();
+    svc.set_settings_now(u).unwrap();
     svc.sched_tick();
     let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1291,7 +1430,7 @@ async fn an_sm_edit_publishes_the_new_sched_before_its_final() {
     let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
     svc.pair(pair_req(&sm_key())).unwrap();
     let u = SettingsUpdate { master_on: Some(true), groups: Some([("schedules".to_string(), true)].into()), ..Default::default() };
-    svc.set_settings(u).unwrap();
+    svc.set_settings_now(u).unwrap();
     svc.sched_tick();
     let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1382,7 +1521,7 @@ async fn a_car_item_edit_publishes_the_new_sched_before_its_final() {
     let svc = Service::for_tests_with(&dir.path().join("ctl"), env.clone(), Arc::new(car.clone()), None);
     svc.pair(pair_req(&sm_key())).unwrap();
     let groups = sentryusb_carlink::registry::Group::SWITCHABLE.iter().map(|g| (g.as_str().to_string(), true)).collect();
-    svc.set_settings(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
+    svc.set_settings_now(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
     svc.sched_tick();
     let pk = svc.with_core(|c, _| Ok(c.pi_public().unwrap())).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1540,12 +1679,15 @@ fn finals(outs: &[Out], pi: &PublicKey) -> Vec<(Ulid, bool, Res)> {
 
 #[test]
 fn a_store_failure_after_the_receipt_stops_the_service_and_the_restart_answers() {
-    // Writes while handling a ping: 1 received, 2 caps/idem, 3 accepted, 4 final.
-    for fail_at in 1..=4u64 {
+    // Writes while handling a ping: 1 received, 2 accepted, 3 final; a wake:
+    // 1 received, 2 its count and `idem`, 3 accepted.
+    for (verb, fail_at) in ["ping", "wake"].into_iter().flat_map(|v| (1..=3u64).map(move |n| (v, n))) {
         let mut h = hooked();
         h.pi.core.pair(&pair_req(&sm_key()), &*h.pi.env).unwrap();
+        let u = SettingsUpdate { master_on: Some(true), groups: Some([("security".to_string(), true)].into()), ..Default::default() };
+        h.pi.core.set_settings(&u, &*h.pi.env).unwrap();
         let pk = h.pi.pi_pub();
-        let r = req(1, 1, "ping", Obj::new(), 0);
+        let r = req(1, 1, verb, Obj::new(), 0);
         h.arm.store(fail_at, Ordering::SeqCst);
         let e = h.pi.core.handle_req(&seal_req(&r, &sm_key(), T0), &*h.pi.env).unwrap_err();
         h.arm.store(0, Ordering::SeqCst);
@@ -1898,6 +2040,7 @@ fn a_state_that_cannot_open_is_retried_and_can_be_reset_locally() {
         svc.pair(pair_req(&sm_key())).unwrap();
     }
     let head = std::fs::read(root.join("log/cmd.log")).unwrap();
+    std::fs::write(root.join("limits.json"), b"{broken").unwrap();
     std::fs::write(root.join("pairing.json"), b"{broken").unwrap();
     let svc = Service::for_tests(&root, env.clone());
     assert_eq!(svc.view().state, "failed");
@@ -1909,6 +2052,7 @@ fn a_state_that_cannot_open_is_retried_and_can_be_reset_locally() {
     assert!(svc.link_config().is_none());
     // The local reset: unpaired, everything off, the log kept and extended.
     let v = svc.reset().unwrap();
+    assert!(!root.join("limits.json").exists());
     assert_eq!(v.state, "ok");
     assert!(v.paired.is_none() && !v.control_on && v.groups.iter().all(|g| !g.on));
     assert!(svc.link_config().is_none());
@@ -1959,7 +2103,7 @@ fn log_sync_waits_while_a_log_message_is_still_queued() {
     let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
     svc.pair(pair_req(&sm_key())).unwrap();
     for i in 0..60u64 {
-        svc.set_settings(SettingsUpdate { master_on: Some(i % 2 == 0), ..Default::default() }).unwrap();
+        svc.set_settings_now(SettingsUpdate { master_on: Some(i % 2 == 0), ..Default::default() }).unwrap();
     }
     svc.outbox().clear();
     let epoch = svc.with_core(|c, _| c.begin_connection().map(|p| p.epoch)).unwrap();
@@ -2113,4 +2257,64 @@ async fn a_silent_broker_is_closed_after_the_silence_limit() {
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(host.events.lock().unwrap().iter().any(|e| matches!(e, LinkEvent::Down { error: Some(m), .. } if m.contains("stopped answering"))));
     task.abort();
+}
+
+// ------------------------------------------------------------------ the settings revision
+
+/// Every way these settings change moves the revision, a write that fails too:
+/// the change may be on the disk by then.
+#[test]
+fn a_change_that_fails_half_way_moves_the_revision_and_a_refused_one_does_not() {
+    let mut h = hooked();
+    let first = h.pi.core.settings_rev();
+    let mut seen = vec![first.clone()];
+    let mut moved = |core: &Core, what: &str| {
+        let rev = core.settings_rev();
+        assert!(!seen.contains(&rev), "{what}");
+        seen.push(rev);
+    };
+    let on = SettingsUpdate { master_on: Some(true), ..Default::default() };
+    assert_eq!(h.pi.core.set_settings(&on, &*h.pi.env).unwrap_err().code, "not_paired");
+    assert_eq!(h.pi.core.settings_rev(), first, "nothing was changed");
+    h.pi.core.pair(&pair_req(&sm_key()), &*h.pi.env).unwrap();
+    moved(&h.pi.core, "pairing");
+    h.pi.core.set_settings(&on, &*h.pi.env).unwrap();
+    moved(&h.pi.core, "master on");
+    h.arm.store(1, Ordering::SeqCst);
+    let off = SettingsUpdate { master_on: Some(false), ..Default::default() };
+    assert_eq!(h.pi.core.set_settings(&off, &*h.pi.env).unwrap_err().status, 500);
+    moved(&h.pi.core, "an off that was not saved");
+    assert!(h.pi.core.unpair(&*h.pi.env).is_err());
+    moved(&h.pi.core, "an unpair that failed");
+    h.arm.store(0, Ordering::SeqCst);
+    h.pi.core.unpair(&*h.pi.env).unwrap();
+    moved(&h.pi.core, "unpair");
+    h.arm.store(1, Ordering::SeqCst);
+    assert!(h.pi.core.pair(&pair_req(&sm_key()), &*h.pi.env).is_err());
+    moved(&h.pi.core, "a pairing that failed");
+}
+
+/// A state that stopped and opened again, by itself or by the reset, counts
+/// from a new start: a page from before it is stale.
+#[test]
+fn a_reopened_or_reset_state_has_a_new_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Arc::new(FakeEnv::new(T0));
+    let svc = Service::for_tests(&dir.path().join("ctl"), env.clone());
+    let first = svc.view().settings_rev;
+    assert!(first.is_some());
+    let on = |rev: &Option<String>| SettingsUpdate { relock_s: Some(90), settings_rev: rev.clone(), ..Default::default() };
+    let stop = || svc.with_core(|_, _| Err::<(), _>(super::core::CoreError { fatal: true, msg: "stopped".into() })).unwrap_err();
+    stop();
+    assert_eq!(svc.view().settings_rev, None);
+    env.advance(super::REOPEN_MS + 1);
+    svc.retry_open();
+    let second = svc.view().settings_rev;
+    assert!(second.is_some() && second != first);
+    assert_eq!(svc.set_settings(on(&first)).unwrap_err().code, "stale");
+    stop();
+    let third = svc.reset().unwrap().settings_rev;
+    assert!(third.is_some() && third != second && third != first);
+    assert_eq!(svc.set_settings(on(&second)).unwrap_err().code, "stale");
+    svc.set_settings(on(&third)).unwrap();
 }

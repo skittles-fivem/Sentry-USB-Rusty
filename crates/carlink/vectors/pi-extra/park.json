@@ -3302,7 +3302,7 @@
     }
    },
    "out": {
-    "stop": "release"
+    "stop": "retry"
    }
   },
   {
@@ -3385,7 +3385,7 @@
     }
    },
    "out": {
-    "stop": "release"
+    "stop": "retry"
    }
   },
   {
@@ -3501,7 +3501,7 @@
     }
    },
    "out": {
-    "stop": "release"
+    "stop": "retry"
    }
   },
   {
@@ -3584,7 +3584,7 @@
     }
    },
    "out": {
-    "stop": "release"
+    "stop": "retry"
    }
   },
   {
@@ -3664,6 +3664,265 @@
     "drive": {
      "read": "failed"
     }
+   },
+   "out": {
+    "stop": "send"
+   }
+  },
+  {
+   "name": "heat_stop: climate, BCS failed, drive failed",
+   "op": "heat_stop",
+   "in": {
+    "how": "climate",
+    "bcs": {
+     "read": "failed"
+    },
+    "drive": {
+     "read": "failed"
+    },
+    "past_cap": false
+   },
+   "out": {
+    "stop": "retry"
+   }
+  },
+  {
+   "name": "heat_stop: climate, past the cap, BCS failed, drive failed",
+   "op": "heat_stop",
+   "in": {
+    "how": "climate",
+    "bcs": {
+     "read": "failed"
+    },
+    "drive": {
+     "read": "failed"
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "give_up"
+   }
+  },
+  {
+   "name": "heat_stop: climate, past the cap, awake, no drive read",
+   "op": "heat_stop",
+   "in": {
+    "how": "climate",
+    "bcs": {
+     "read": "ok",
+     "value": {
+      "asleep": false,
+      "locked": true,
+      "user_present": false
+     }
+    },
+    "drive": {
+     "read": "not_taken"
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "give_up"
+   }
+  },
+  {
+   "name": "heat_stop: climate, past the cap, no reads at all",
+   "op": "heat_stop",
+   "in": {
+    "how": "climate",
+    "bcs": {
+     "read": "not_taken"
+    },
+    "drive": {
+     "read": "not_taken"
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "give_up"
+   }
+  },
+  {
+   "name": "heat_stop: climate, past the cap, Invalid at standstill",
+   "op": "heat_stop",
+   "in": {
+    "how": "climate",
+    "bcs": {
+     "read": "ok",
+     "value": {
+      "asleep": false,
+      "locked": true,
+      "user_present": false
+     }
+    },
+    "drive": {
+     "read": "ok",
+     "value": {
+      "shift_state": "Invalid",
+      "speed": 0
+     }
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "release"
+   }
+  },
+  {
+   "name": "heat_stop: climate, past the cap, asleep, drive read failed",
+   "op": "heat_stop",
+   "in": {
+    "how": "climate",
+    "bcs": {
+     "read": "ok",
+     "value": {
+      "asleep": true,
+      "locked": true,
+      "user_present": false
+     }
+    },
+    "drive": {
+     "read": "failed"
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "nothing"
+   }
+  },
+  {
+   "name": "heat_stop: max, BCS failed, drive failed",
+   "op": "heat_stop",
+   "in": {
+    "how": "max",
+    "bcs": {
+     "read": "failed"
+    },
+    "drive": {
+     "read": "failed"
+    },
+    "past_cap": false
+   },
+   "out": {
+    "stop": "retry"
+   }
+  },
+  {
+   "name": "heat_stop: max, past the cap, BCS failed, drive failed",
+   "op": "heat_stop",
+   "in": {
+    "how": "max",
+    "bcs": {
+     "read": "failed"
+    },
+    "drive": {
+     "read": "failed"
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "give_up"
+   }
+  },
+  {
+   "name": "heat_stop: max, past the cap, awake, no drive read",
+   "op": "heat_stop",
+   "in": {
+    "how": "max",
+    "bcs": {
+     "read": "ok",
+     "value": {
+      "asleep": false,
+      "locked": true,
+      "user_present": false
+     }
+    },
+    "drive": {
+     "read": "not_taken"
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "give_up"
+   }
+  },
+  {
+   "name": "heat_stop: max, past the cap, no reads at all",
+   "op": "heat_stop",
+   "in": {
+    "how": "max",
+    "bcs": {
+     "read": "not_taken"
+    },
+    "drive": {
+     "read": "not_taken"
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "give_up"
+   }
+  },
+  {
+   "name": "heat_stop: max, past the cap, Invalid at standstill",
+   "op": "heat_stop",
+   "in": {
+    "how": "max",
+    "bcs": {
+     "read": "ok",
+     "value": {
+      "asleep": false,
+      "locked": true,
+      "user_present": false
+     }
+    },
+    "drive": {
+     "read": "ok",
+     "value": {
+      "shift_state": "Invalid",
+      "speed": 0
+     }
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "release"
+   }
+  },
+  {
+   "name": "heat_stop: max, past the cap, asleep, drive read failed",
+   "op": "heat_stop",
+   "in": {
+    "how": "max",
+    "bcs": {
+     "read": "ok",
+     "value": {
+      "asleep": true,
+      "locked": true,
+      "user_present": false
+     }
+    },
+    "drive": {
+     "read": "failed"
+    },
+    "past_cap": true
+   },
+   "out": {
+    "stop": "nothing"
+   }
+  },
+  {
+   "name": "heat_stop: manual, past the cap, no reads at all",
+   "op": "heat_stop",
+   "in": {
+    "how": "manual",
+    "bcs": {
+     "read": "not_taken"
+    },
+    "drive": {
+     "read": "not_taken"
+    },
+    "past_cap": true
    },
    "out": {
     "stop": "send"

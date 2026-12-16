@@ -16,6 +16,7 @@ import {
 import { Modal } from "@/components/ui/Modal"
 import { SegPicker } from "@/components/ui/SegPicker"
 import { Toggle } from "@/components/ui/Toggle"
+import { useHoldReload } from "@/lib/holdReload"
 import { settingsHref } from "@/lib/settings/areas"
 import { useUnits } from "@/lib/units"
 import { cn } from "@/lib/utils"
@@ -48,7 +49,7 @@ import {
   fToInput,
   formatAge,
   formatCoords,
-  formatTempC,
+  formatReadingC,
   formatTempF,
   formatUnixClock,
   gearText,
@@ -368,6 +369,7 @@ export default function Schedules() {
         onDelete={s => setDeleting({ kind: "battery-heat", schedule: s })}
         onRun={s => void batteryAction(`battery-heat-${s.id}`, `/api/battery-heat/${s.id}/run`, { method: "POST" })}
         onStop={s => void batteryAction(`battery-heat-${s.id}`, `/api/battery-heat/${s.id}/stop`, { method: "POST" })}
+        onSeen={id => void batteryAction(`battery-heat-${id}`, `/api/battery-heat/${id}/seen`, { method: "POST" })}
         onAdd={() => setEditor({ kind: "battery-heat-new", schedule: null })}
       />
 
@@ -1008,7 +1010,7 @@ function useBatteryHeat() {
   return { state, reload, adopt }
 }
 
-function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, onRun, onStop, onAdd }: {
+function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, onRun, onStop, onSeen, onAdd }: {
   state: BatteryListState
   sync: SyncState
   busyKey: string | null
@@ -1017,6 +1019,7 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
   onDelete: (s: BatteryHeatSchedule) => void
   onRun: (s: BatteryHeatSchedule) => void
   onStop: (s: BatteryHeatSchedule) => void
+  onSeen: (id: number) => void
   onAdd: () => void
 }) {
   const { tempF } = useUnits()
@@ -1034,6 +1037,23 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
       </p>
       {state.kind === "loading" && <p className="t-sm text-slate-500">Loading…</p>}
       {state.kind === "error" && <p className="t-sm text-red-300" role="alert">{state.message}</p>}
+      {data?.stopping?.map(({ id, name }) => (
+        <div key={id} className="mb-3 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-sm text-amber-300" role="status">
+          “{name.trim() || "Battery heat"}” was deleted. The Pi is still trying to stop its heating.
+        </div>
+      ))}
+      {data?.stopFailed?.map(({ id, name, at }) => {
+        const title = name.trim() || "Battery heat"
+        return (
+          <div key={id} className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
+            <span>“{title}” was deleted, but the Pi could not confirm that its heating stopped ({formatNextRun(at)}). Check the car.</span>
+            <button type="button" className={secondaryButton} disabled={busyKey === `battery-heat-${id}`} onClick={() => onSeen(id)}
+              aria-label={`Dismiss the message about ${title}`}>
+              OK
+            </button>
+          </div>
+        )
+      })}
       {data && data.items.length === 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="t-sm text-slate-500">No battery heat schedules.</p>
@@ -1063,6 +1083,9 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
                   <div className={cn("t-xs mt-0.5", status.state === "error" ? "text-red-300" : status.state === "heating" ? "text-orange-300" : "text-slate-400")}>
                     {batteryHeatStatusText(status)}{next}
                   </div>
+                  {status.maybeHeating && (
+                    <div className="t-xs mt-0.5 text-orange-300">The car did not answer a start and refused the stop, so it may be heating. The Pi asks it to stop again every 10 minutes</div>
+                  )}
                   {needsFixing && (
                     <div className="t-xs mt-0.5 text-amber-300">Needs fixing: edit and save it. Until then it doesn't run and isn't shared with Sentry Mate.</div>
                   )}
@@ -1071,11 +1094,12 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
                   )}
                   <OriginBadge sync={sync} id={syncId("battery-heat", s.id)} />
                 </div>
-                {running ? (
+                {(running || status.maybeHeating) && (
                   <button type="button" className={secondaryButton} disabled={busy} onClick={() => onStop(s)} aria-label={`Stop ${title}`}>
                     Stop
                   </button>
-                ) : (
+                )}
+                {!running && (
                   <button type="button" className={secondaryButton} disabled={busy} onClick={() => onRun(s)} aria-label={`Run ${title} now`}>
                     Run now
                   </button>
@@ -1185,6 +1209,8 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
   const [clearPass, setClearPass] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
+  // The last save ended the hold of a "Stop heating" (Q122).
+  const [holdLifted, setHoldLifted] = useState(false)
   const [saving, setSaving] = useState(false)
 
   const saved = server?.settings ?? null
@@ -1194,6 +1220,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
   const merged: WinterSettings = { ...draft, lowF: lowF ?? Number.NaN, highF: highF ?? Number.NaN, targetF: targetF ?? Number.NaN }
   const changes = saved ? winterChanges(saved, merged) : {}
   const dirty = Object.keys(changes).length > 0 || pass !== "" || clearPass
+  useHoldReload(dirty)
   // Polls must not overwrite what the user is typing.
   const dirtyRef = useRef(dirty)
   useEffect(() => { dirtyRef.current = dirty })
@@ -1258,6 +1285,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
     else if (clearPass) body.mqttPass = ""
     setSaving(true)
     setSaveError(null)
+    setHoldLifted(false)
     try {
       const res = await fetch("/api/winter-precondition", {
         method: "PUT",
@@ -1269,6 +1297,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
       setPass("")
       setClearPass(false)
       adopt(reply as unknown as WinterResponse, true)
+      setHoldLifted((reply as unknown as WinterResponse).holdLifted === true)
       onChanged()
     } catch {
       setSaveError("Couldn't reach the Pi. Try again.")
@@ -1277,7 +1306,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
     }
   }
 
-  const set = (patch: Partial<WinterSettings>) => { setDraft(d => ({ ...d, ...patch })); setSaveError(null) }
+  const set = (patch: Partial<WinterSettings>) => { setDraft(d => ({ ...d, ...patch })); setSaveError(null); setHoldLifted(false) }
   const unit = tempF ? "°F" : "°C"
   const status = server?.status
 
@@ -1421,6 +1450,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
           </details>
 
           {saveError && <p className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">{saveError}</p>}
+          {holdLifted && <p className="text-sm text-emerald-300" role="status">Saved. Heating may start now.</p>}
 
           <div className="flex justify-end gap-2">
             <button type="button" className={secondaryButton} onClick={revert} disabled={!dirty || saving}>Cancel</button>
@@ -1436,6 +1466,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
                 {winterStateText(status, tempF)}
                 {winterTestText(status) && <span className="text-orange-300"> · {winterTestText(status)}</span>}
                 {winterHeldText(status) && <span className="text-slate-400" data-testid="winter-held"> · {winterHeldText(status)}</span>}
+                {status.maybeHeating && <span className="text-orange-300"> · The car did not answer a start, so it may be heating. The Pi tries again or stops it</span>}
                 {status.state === "not-in-park" && <span className="text-slate-500"> · heating starts only once the car is in Park</span>}
               </dd>
               <dt className="text-slate-500">Mode</dt>
@@ -1454,8 +1485,8 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
                 {status.packTempMinC == null
                   ? "No reading yet"
                   : <>
-                      {formatTempC(status.packTempMinC, tempF)} coldest
-                      {status.packTempMaxC != null && <> · {formatTempC(status.packTempMaxC, tempF)} warmest</>}
+                      {formatReadingC(status.packTempMinC, tempF)} coldest
+                      {status.packTempMaxC != null && <> · {formatReadingC(status.packTempMaxC, tempF)} warmest</>}
                       {status.tempAgeSecs != null && <span className="text-slate-500"> · {formatAge(status.tempAgeSecs)}{status.canLive ? "" : " (car asleep)"}</span>}
                     </>}
               </dd>

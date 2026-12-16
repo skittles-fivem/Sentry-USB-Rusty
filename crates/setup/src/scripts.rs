@@ -135,6 +135,7 @@ const SEND_LIVE_ACTIVITY: &str = include_str!("../../../run/send-live-activity")
 const SEND_PUSH_MESSAGE: &str = include_str!("../../../run/send-push-message");
 const TEMPERATURE_MONITOR: &str = include_str!("../../../run/temperature_monitor");
 const WAITFORIDLE: &str = include_str!("../../../run/waitforidle");
+const WIFI_KEEPER: &str = include_str!("../../../run/wifi-keeper");
 
 pub(crate) fn archive_runtime_scripts() -> &'static [(&'static str, &'static str)] {
     &[
@@ -147,6 +148,7 @@ pub(crate) fn archive_runtime_scripts() -> &'static [(&'static str, &'static str
         ("send-push-message", SEND_PUSH_MESSAGE),
         ("temperature_monitor", TEMPERATURE_MONITOR),
         ("waitforidle", WAITFORIDLE),
+        ("wifi-keeper", WIFI_KEEPER),
         ("archiveloop", ARCHIVELOOP),
     ]
 }
@@ -187,6 +189,7 @@ pub async fn install_runtime_scripts(emitter: &crate::SetupEmitter) -> Result<bo
         ("send-push-message", SEND_PUSH_MESSAGE),
         ("temperature_monitor", TEMPERATURE_MONITOR),
         ("waitforidle", WAITFORIDLE),
+        ("wifi-keeper", WIFI_KEEPER),
     ];
 
     // Skip the phase entirely if every script is already present and

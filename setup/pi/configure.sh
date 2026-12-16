@@ -397,6 +397,7 @@ function install_archive_scripts () {
   copy_script run/system-temperature.sh "$install_path"
   copy_script run/archiveloop "$install_path"
   copy_script run/waitforidle "$install_path"
+  copy_script run/wifi-keeper "$install_path"
   copy_script run/remountfs_rw "$install_path"
   copy_script run/awake_start "$install_path"
   copy_script run/awake_stop "$install_path"
@@ -848,6 +849,7 @@ DefaultDependencies=no
 After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount
 Conflicts=shutdown.target
 Before=shutdown.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -855,6 +857,7 @@ ExecStart=/bin/bash /root/bin/archiveloop
 ExecStopPost=-/usr/bin/timeout -k 2 15 /bin/bash /root/bin/disable_gadget.sh
 ExecStopPost=-/usr/bin/timeout -k 1 2 /opt/sentryusb/sentryusb shutdown-trace note archive service stopped; drive release step finished or timed out
 Restart=always
+RestartSec=5
 TimeoutStopSec=25
 
 [Install]
@@ -862,3 +865,23 @@ WantedBy=backingfiles.mount
 EOF
 
 systemctl enable sentryusb-archive.service
+
+# Same text as WIFI_KEEPER_SERVICE in crates/setup/src/system.rs.
+cat << EOF > /etc/systemd/system/sentryusb-wifi-keeper.service
+[Unit]
+Description=Sentry USB Wi-Fi keeper (rejoins saved networks by itself)
+ConditionPathExists=/root/bin/wifi-keeper
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /root/bin/wifi-keeper
+Restart=on-failure
+RestartSec=10
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl enable sentryusb-wifi-keeper.service

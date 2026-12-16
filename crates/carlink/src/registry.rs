@@ -312,7 +312,7 @@ pub struct Resolved {
     pub wake: Wake,
     /// E.1 Pi-only: changes only Pi data, no BLE send.
     pub pi_only: bool,
-    /// I.4 opening verb (counts against the opening cap).
+    /// I.4 opening verb (counts against the opening limit).
     pub opening: bool,
     /// `resend(verb, args)` (I.5).
     pub resend: Resend,
@@ -327,6 +327,26 @@ impl Resolved {
     /// A car verb: makes a BLE send (not a system verb, not a Pi-only case).
     pub fn touches_car(&self) -> bool {
         !self.row.is_system() && !self.pi_only
+    }
+
+    /// Safety first: each of these can only stop, lock or end something, never
+    /// open, start or move anything, so refusing one could only leave the car
+    /// open or acting.
+    pub fn first(&self) -> bool {
+        match self.row.verb {
+            "cancel" | "lock" | "trunk-stop" | "warmup-test-stop" => true,
+            // `stop` is the only T0 action of `tonneau`.
+            "tonneau" => self.tier == 0,
+            _ => false,
+        }
+    }
+
+    /// I.4: counted against the owner's limits and refused `rate_limited` by
+    /// them. Not [`Resolved::first`], and not `ping` and `log-sync`, which
+    /// Sentry Mate sends itself and which do nothing to the car.
+    // SPEC-Q27, SPEC-Q126
+    pub fn limited(&self) -> bool {
+        !self.first() && !matches!(self.row.verb, "ping" | "log-sync")
     }
 
     /// D.3 `est_ms`: what one BLE send of this verb may take, for the check
@@ -430,9 +450,6 @@ pub const ONCE: &[&str] = &[
     "key-add",
     "key-temporary",
 ];
-
-/// The S edits of I.4 (30/h).
-pub const S_EDITS: &[&str] = &["sched-add", "sched-edit", "sched-delete", "warmup-set"];
 
 /// The E.3 notes' list of T2 rows (`tonneau` and `sunroof` only for their
 /// opening args). A test checks the table against it.

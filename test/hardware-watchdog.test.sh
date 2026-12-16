@@ -1,201 +1,197 @@
 #!/usr/bin/env bash
-# The runtime patches that bound a reboot (watchdog drop-in named to win over
-# Raspberry Pi's, target job timeouts, stop timeouts, shutdown trace), run
-# against fake folders with stubbed tools; never touches the real system.
+# The runtime patches that arm the hardware watchdog, bound a hanging restart
+# and bound the web server's stop, run against fake folders with stubbed
+# tools; never touches the real system.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+fail() { echo "FAIL: $1"; exit 1; }
 
 python3 - "$root/setup/pi/apply-runtime-patches.sh" "$scratch/patch.sh" <<'PY'
 import re, sys
 source = open(sys.argv[1]).read()
-out = ''
-for name in ('apply_hardware_watchdog', 'apply_bounded_stops'):
+out = []
+for name in ['with_root_rw', 'write_text_file', 'apply_hardware_watchdog', '_hardware_watchdog_write', 'apply_server_stop_timeout', '_server_unit_restore']:
     match = re.search(r'^' + name + r'\(\) \{.*?^\}', source, re.M | re.S)
     assert match, name + ' is missing'
-    assert 'run_patch ' + name in source, name + ' is not in the run list'
-    out += match[0] + '\n'
-open(sys.argv[2], 'w').write(out)
+    out.append(match[0])
+for name in ['apply_hardware_watchdog', 'apply_server_stop_timeout']:
+    assert len(re.findall(r'^run_patch ' + name + r'$', source, re.M)) == 1, name + ' is not in the run list once'
+# Re-executing systemd in the middle of an update is never worth it.
+code = '\n'.join(l for l in source.splitlines() if not l.lstrip().startswith('#'))
+assert 'daemon-reexec' not in code
+open(sys.argv[2], 'w').write('\n'.join(out) + '\n')
 PY
 
-bin=$scratch/bin; mkdir -p "$bin"; calls=$scratch/calls; : > "$calls"
-cat > "$bin/findmnt" <<'STUB'
+bin=$scratch/bin; mkdir -p "$bin"; calls=$scratch/calls; : > "$calls"; state=$scratch/root-state; echo ro > "$state"
+cat > "$bin/findmnt" <<STUB
 #!/bin/sh
-echo "ro,noatime"
+echo "\$(cat "$state"),noatime"
 STUB
-for tool in mount systemctl busctl; do
-  cat > "$bin/$tool" <<STUB
+cat > "$bin/mount" <<STUB
 #!/bin/sh
-echo "$tool \$*" >> "$calls"
+echo "mount \$*" >> "$calls"
+case "\$*" in *remount,rw*) echo rw > "$state" ;; *remount,ro*) echo ro > "$state" ;; esac
 STUB
+for tool in systemctl sync; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$tool" "$calls" > "$bin/$tool"
 done
-cat > "$bin/sync" <<STUB
+# BUSCTL_FAIL: no D-Bus. Otherwise the running watchdog is Raspberry Pi OS's minute.
+cat > "$bin/busctl" <<STUB
 #!/bin/sh
-echo "sync \$*" >> "$calls"
+echo "busctl \$*" >> "$calls"
+[ -z "\${BUSCTL_FAIL:-}" ] || { echo "Failed to connect to bus" >&2; exit 1; }
+[ "\$1" != get-property ] || echo "t 60000000"
 STUB
 chmod +x "$bin"/*
 export PATH="$bin:$PATH"
 
 log() { echo "[patches] $1"; }
+warn() { echo "[patches] WARN $1" >&2; }
 err() { echo "[patches] ERROR $1" >&2; }
 source "$scratch/patch.sh"
 
-export SENTRYUSB_SYSTEM_CONF_DIR=$scratch/system.conf.d
-export SENTRYUSB_SYSTEMD_DIR=$scratch/etc-systemd
-mkdir -p "$SENTRYUSB_SYSTEM_CONF_DIR" "$SENTRYUSB_SYSTEMD_DIR"
-printf '[Manager]\nRuntimeWatchdogSec=15\n' > "$SENTRYUSB_SYSTEM_CONF_DIR/10-sentryusb-watchdog.conf"
+export SENTRYUSB_SYSTEM_CONF_DIR=$scratch/etc/system.conf.d SENTRYUSB_SYSTEMD_DIR=$scratch/etc/system
+conf=$SENTRYUSB_SYSTEM_CONF_DIR/99-sentryusb-watchdog.conf
+old=$SENTRYUSB_SYSTEM_CONF_DIR/10-sentryusb-watchdog.conf
+reboot=$SENTRYUSB_SYSTEMD_DIR/reboot.target.d/99-sentryusb.conf
+poweroff=$SENTRYUSB_SYSTEMD_DIR/poweroff.target.d/99-sentryusb.conf
+no_staged() { [ -z "$(find "$scratch/etc" -name '*.sentryusb-new')" ] || fail 'a staged file is left'; }
+line() { grep -nxF -- "$1" "$calls" | head -1 | cut -d: -f1; }
 
-# ── Watchdog ──
-# 1. The old 10- file (which lost to Raspberry Pi's 40- file) is replaced by a 99- one.
-apply_hardware_watchdog | grep -q 'RebootWatchdogSec=2min'
-new=$SENTRYUSB_SYSTEM_CONF_DIR/99-sentryusb-watchdog.conf
-[ ! -e "$SENTRYUSB_SYSTEM_CONF_DIR/10-sentryusb-watchdog.conf" ]
-grep -qx '\[Manager\]' "$new"
-grep -qx 'RuntimeWatchdogSec=15' "$new"
-grep -qx 'RebootWatchdogSec=2min' "$new"
-grep -qx 'DefaultTimeoutStopSec=30s' "$new"
-# Sorts after Raspberry Pi's drop-in, so it wins.
-last=$(printf '%s\n' 40-rpi-enable-watchdog.conf "$(basename "$new")" | LC_ALL=C sort | tail -1)
-[ "$last" = 99-sentryusb-watchdog.conf ]
-grep -qx 'JobTimeoutAction=reboot-force' "$SENTRYUSB_SYSTEMD_DIR/reboot.target.d/99-sentryusb.conf"
-grep -qx 'JobTimeoutSec=3min' "$SENTRYUSB_SYSTEMD_DIR/reboot.target.d/99-sentryusb.conf"
-grep -qx 'JobTimeoutAction=poweroff-force' "$SENTRYUSB_SYSTEMD_DIR/poweroff.target.d/99-sentryusb.conf"
-# Root unlocked and locked again, synced with -f; systemd reloaded, never re-executed;
-# the running systemd gets the reboot bound for the reboot that ends the update.
-[ "$(head -1 "$calls")" = 'mount -o remount,rw /' ]
-grep -qx 'mount -o remount,ro /' "$calls"
-grep -qx 'sync -f /' "$calls"
-! grep -qx 'sync' "$calls" || exit 1
-grep -qx 'systemctl daemon-reload' "$calls"
-! grep -q 'daemon-reexec' "$calls" || exit 1
-grep -q '^busctl set-property .* RebootWatchdogUSec t 120000000$' "$calls"
-! ls "$SENTRYUSB_SYSTEM_CONF_DIR"/*.sentryusb-new 2>/dev/null || exit 1
+# 1. The file of earlier releases gives way to the new ones.
+mkdir -p "$SENTRYUSB_SYSTEM_CONF_DIR"
+printf '[Manager]\nRuntimeWatchdogSec=15\n' > "$old"
+apply_hardware_watchdog | grep -q 'from the next start'
+[ ! -e "$old" ] || fail 'the old file is still there'
+[ "$(cat "$conf")" = '# Managed by Sentry USB: a hung Pi restarts by itself.
+[Manager]
+RuntimeWatchdogSec=15s
+RebootWatchdogSec=2min' ] || fail 'watchdog text'
+[ "$(grep -v '^#' "$reboot")" = '[Unit]
+JobTimeoutSec=5min
+JobTimeoutAction=reboot-force' ] || fail 'reboot.target text'
+[ "$(grep -v '^#' "$poweroff")" = '[Unit]
+JobTimeoutSec=5min
+JobTimeoutAction=poweroff-force' ] || fail 'poweroff.target text'
+no_staged
 
-# 2. Running again is a no-op.
+# 2. systemd takes the last name in byte order over all its folders: ours must
+#    come after Raspberry Pi OS's.
+last=$(printf '%s\n' "$(basename "$conf")" 40-rpi-enable-watchdog.conf | LC_ALL=C sort | tail -1)
+[ "$last" = 99-sentryusb-watchdog.conf ] || fail 'the 40- file still wins'
+
+# 3. Root only is unlocked and locked again; only root is flushed.
+[ "$(grep '^mount' "$calls")" = 'mount -o remount,rw /
+mount -o remount,ro /' ] || fail 'mounts'
+[ "$(grep '^sync' "$calls")" = 'sync -f /' ] || fail 'sync'
+[ "$(cat "$state")" = ro ]
+
+# 4. The running watchdog is pinned before the reload, which would otherwise
+#    switch it to 15 s in the middle of the update; the limit on a restart is
+#    live right away.
+manager='org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager'
+pin=$(line "busctl set-property $manager RuntimeWatchdogUSec t 60000000")
+reload=$(line 'systemctl daemon-reload')
+limit=$(line "busctl set-property $manager RebootWatchdogUSec t 120000000")
+[ -n "$pin" ] && [ -n "$reload" ] && [ -n "$limit" ] || fail 'a live step is missing'
+[ "$pin" -lt "$reload" ] || fail 'pinned after the reload'
+! grep -q daemon-reexec "$calls" || fail 'daemon-reexec'
+
+# 5. Running again is a no-op.
 : > "$calls"
 apply_hardware_watchdog | grep -q 'already current'
-[ ! -s "$calls" ]
+[ ! -s "$calls" ] || fail 'the second run did something'
 
-# 3. A failing busctl (older systemd) does not fail the patch.
-rm "$SENTRYUSB_SYSTEMD_DIR/reboot.target.d/99-sentryusb.conf"
-printf '#!/bin/sh\nexit 1\n' > "$bin/busctl"
+# 6. Only the old file came back (an older release ran again): repaired.
+printf '[Manager]\nRuntimeWatchdogSec=15\n' > "$old"
 apply_hardware_watchdog >/dev/null
-[ -s "$SENTRYUSB_SYSTEMD_DIR/reboot.target.d/99-sentryusb.conf" ]
+[ ! -e "$old" ]
 
-# 4. A write failure is reported, root is locked again, and the old file is kept
-#    (never no watchdog setting at all).
-printf '[Manager]\nRuntimeWatchdogSec=15\n' > "$SENTRYUSB_SYSTEM_CONF_DIR/10-sentryusb-watchdog.conf"
-rm -rf "$SENTRYUSB_SYSTEMD_DIR/poweroff.target.d"; : > "$SENTRYUSB_SYSTEMD_DIR/poweroff.target.d"
-: > "$calls"
-if apply_hardware_watchdog 2>/dev/null; then echo 'FAIL: write failure not reported'; exit 1; fi
-[ -e "$SENTRYUSB_SYSTEM_CONF_DIR/10-sentryusb-watchdog.conf" ]
-[ "$(grep '^mount' "$calls" | tail -1)" = 'mount -o remount,ro /' ]
-rm -f "$SENTRYUSB_SYSTEMD_DIR/poweroff.target.d"
+# 7. Without D-Bus the patch still succeeds and nothing is pinned.
+rm -f "$reboot"; : > "$calls"
+BUSCTL_FAIL=1 apply_hardware_watchdog >/dev/null || fail 'a failing busctl failed the patch'
+[ -f "$reboot" ]
+! grep -q 'set-property.*RuntimeWatchdogUSec' "$calls" || fail 'pinned an unknown value'
+grep -qx 'systemctl daemon-reload' "$calls"
 
-# ── Bounded stops and the shutdown trace ──
-fake_bin=$scratch/sentryusb
-printf '#!/bin/sh\necho "Commands: gadget snapshot"\n' > "$fake_bin"; chmod +x "$fake_bin"
-export SENTRYUSB_BINARY=$fake_bin
-export SENTRYUSB_SHUTDOWN_HOOK_DIR=$scratch/system-shutdown
-# 5. A binary without the trace: stops bounded, no trace unit.
-: > "$calls"
-apply_bounded_stops | grep -q 'no shutdown trace yet'
-sd=$SENTRYUSB_SYSTEMD_DIR
-grep -qx 'TimeoutStopSec=20' "$sd/sentryusb.service.d/99-sentryusb-stop.conf"
-grep -qx 'TimeoutStopSec=10' "$sd/sentryusb-ble.service.d/99-sentryusb-stop.conf"
-grep -qx 'TimeoutStopSec=10' "$sd/sentryusb-ble-adv.service.d/99-sentryusb-stop.conf"
-for m in mnt-archive mnt-musicarchive; do
-    grep -qx 'ForceUnmount=yes' "$sd/$m.mount.d/99-sentryusb-stop.conf"
-    grep -qx 'LazyUnmount=yes' "$sd/$m.mount.d/99-sentryusb-stop.conf"
-    grep -qx 'TimeoutSec=20s' "$sd/$m.mount.d/99-sentryusb-stop.conf"
-done
-[ ! -e "$sd/sentryusb-shutdown-trace.service" ]
-grep -qx 'mount -o remount,ro /' "$calls"
-# The telemetry sampler keeps its own, longer stop (it releases the radio).
-[ ! -e "$sd/sentryusb-telemetry.service.d/99-sentryusb-stop.conf" ]
+# 8. Root the caller already opened stays open.
+rm -f "$reboot"; : > "$calls"; echo rw > "$state"
+apply_hardware_watchdog >/dev/null
+! grep -q '^mount' "$calls" || fail 'remounted a root that was open'
+echo ro > "$state"
 
-# 6. A binary with the trace: the unit is installed and wanted by the shutdown targets.
-printf '#!/bin/sh\necho "Commands: shutdown-trace reboot-guard"\n' > "$fake_bin"
-apply_bounded_stops | grep -q 'shutdowns traced'
-grep -qx 'ExecStart=/opt/sentryusb/sentryusb shutdown-trace watch' "$sd/sentryusb-shutdown-trace.service"
-for t in reboot poweroff halt; do
-    [ "$(readlink "$sd/$t.target.wants/sentryusb-shutdown-trace.service")" = "$sd/sentryusb-shutdown-trace.service" ]
-done
-# 7. Idempotent.
+# 9. A write failure is reported, root is locked again, and the old file only
+#    goes once the new one is there.
+printf '[Manager]\nRuntimeWatchdogSec=15\n' > "$old"
+rm -f "$conf"; mkdir "$conf"; mkdir "$conf/in-the-way"
+if apply_hardware_watchdog > /dev/null 2> "$scratch/err"; then fail 'write failure not reported'; fi
+grep -q "could not write $conf" "$scratch/err" || fail 'the error does not name the file'
+[ -f "$old" ] || fail 'the old file went without a replacement'
+[ "$(cat "$state")" = ro ] || fail 'root left open after a failure'
+rm -rf "$conf"
+
+# ── The web server's stop ───────────────────────────────────────────────
+unit=$SENTRYUSB_SYSTEMD_DIR/sentryusb.service
+apply_server_stop_timeout | grep -q 'no server unit'
+printf '[Unit]\nDescription=SentryUSB Web Server\n\n[Service]\nType=simple\nExecStart=/opt/sentryusb/sentryusb --port 80\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n' > "$unit"
+cp "$unit" "$scratch/unit-before"
 : > "$calls"
-apply_bounded_stops | grep -q 'already current'
+apply_server_stop_timeout | grep -q 'within 20 s'
+awk '/^\[Service\]$/{s=1;next} /^\[/{s=0} s && $0 == "TimeoutStopSec=20" {n++} END{exit n != 1}' "$unit" || fail 'TimeoutStopSec is not in [Service] once'
+grep -vx 'TimeoutStopSec=20' "$unit" | cmp -s - "$scratch/unit-before" || fail 'the rest of the unit changed'
+grep -qx 'systemctl daemon-reload' "$calls"
+[ "$(cat "$state")" = ro ]
+: > "$calls"
+apply_server_stop_timeout | grep -q 'already set'
 [ ! -s "$calls" ]
+# A value someone chose stays.
+sed -i 's/^TimeoutStopSec=.*/TimeoutStopSec=45/' "$unit"
+apply_server_stop_timeout | grep -q 'already set'
+grep -qx 'TimeoutStopSec=45' "$unit"
+no_staged
 
-# 8. The final guard: an executable systemd-shutdown hook (it runs after the
-#    hardware watchdog is no longer any help, right before the kernel's device
-#    shutdown). It returns at once and leaves a detached timer that writes the
-#    sysrq key (b reboot, o power off) after the delay; nothing for kexec/halt.
-hook=$SENTRYUSB_SHUTDOWN_HOOK_DIR/sentryusb-final-guard
-[ -x "$hook" ]
-head -1 "$hook" | grep -qx '#!/bin/sh'
-trig=$scratch/sysrq-trigger
-for case in 'reboot b' 'poweroff o'; do
-    set -- $case
-    : > "$trig"
-    start=$(date +%s)
-    SENTRYUSB_SYSRQ_TRIGGER=$trig SENTRYUSB_FINAL_GUARD_SECONDS=1 "$hook" "$1"
-    [ $(( $(date +%s) - start )) -le 1 ] || { echo "FAIL: the final guard waited for its timer ($1)"; exit 1; }
-    [ ! -s "$trig" ] || { echo "FAIL: the final guard fired at once ($1)"; exit 1; }
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s "$trig" ] && break; sleep 0.2; done
-    [ "$(cat "$trig")" = "$2" ] || { echo "FAIL: the final guard wrote '$(cat "$trig")' for $1"; exit 1; }
+# A sed that fails, and one that says it worked but gives nothing or half the
+# unit, never replace it.
+for answer in 'exit 1' 'exit 137' 'exit 0' "printf '[Unit]\\n\\n[Service]\\n'"; do
+    cp "$scratch/unit-before" "$unit"
+    printf '#!/bin/sh\n%s\n' "$answer" > "$bin/sed"; chmod +x "$bin/sed"; hash -r
+    rc=0; apply_server_stop_timeout > "$scratch/out" 2> "$scratch/err" || rc=$?
+    rm "$bin/sed"; hash -r
+    [ "$rc" = 1 ] || fail "sed '$answer': reported as done"
+    cmp -s "$unit" "$scratch/unit-before" || fail "sed '$answer': the unit changed"
+    grep -q 'left alone' "$scratch/err"
+    no_staged
 done
-for arg in kexec halt ''; do
-    : > "$trig"
-    SENTRYUSB_SYSRQ_TRIGGER=$trig SENTRYUSB_FINAL_GUARD_SECONDS=0 "$hook" "$arg"
-    sleep 0.5
-    [ ! -s "$trig" ] || { echo "FAIL: the final guard acted for '$arg'"; exit 1; }
-done
-#    A hook that lost its executable bit is put back.
-chmod 644 "$hook"
-apply_bounded_stops | grep -q 'final guard installed'
-[ -x "$hook" ]
 
-# ── Archive loop exit trap is bounded and traced ──
-grep -q "timeout -k 2 10 /root/bin/awake_stop" "$root/run/archiveloop"
-grep -q 'shutdown_note "archiveloop: stopping ($SHUTDOWN_WHY)"' "$root/run/archiveloop"
-grep -q 'shutdown_note "archiveloop: stopped ($SHUTDOWN_WHY)"' "$root/run/archiveloop"
-# The next boot reports how far the previous shutdown got, and adds its own
-# boot line: a boot line still last at the next boot means nothing was
-# recorded (power cut or crash), never a stale line from a service restart.
-eval "$(awk '/^function log_previous_shutdown / {keep=1} keep {print} keep && /^}/ {exit}' "$root/run/archiveloop")"
-eval "$(awk '/^function shutdown_why / {keep=1} keep {print} keep && /^}/ {exit}' "$root/run/archiveloop")"
-plog=$scratch/archiveloop.log; slog=$scratch/shutdown.log
-log() { printf '%s\n' "$*" >> "$plog"; }
-shutdown_note() { printf '2026-12-16 10:00:00 up=3.0s %s\n' "$*" >> "$slog"; }
-export SHUTDOWN_LOG=$slog SHUTDOWN_LOG_MARKER=$scratch/prev-logged BOOT_ID_FILE=$scratch/boot_id
-echo 1111-boot > "$BOOT_ID_FILE"
-: > "$plog"; rm -f "$slog"
-log_previous_shutdown
-[ ! -s "$plog" ]                                     # first boot: nothing to report
-grep -qx '2026-12-16 10:00:00 up=3.0s boot 1111-boot' "$slog"
-log_previous_shutdown                                # once per boot
-[ "$(grep -c boot "$slog")" = 1 ]
-# Next boot after a power cut: only the boot line is there.
-rm -f "$SHUTDOWN_LOG_MARKER"; echo 2222-boot > "$BOOT_ID_FILE"
-log_previous_shutdown
-grep -q 'Previous shutdown: nothing recorded after the boot at 2026-12-16 10:00:00 (power cut or crash?)' "$plog"
-# Next boot after a reboot that got as far as the trace.
-printf '2026-12-16 11:00:00 up=99.0s kernel: usb 1-1.2: USB disconnect\n' >> "$slog"
-rm -f "$SHUTDOWN_LOG_MARKER"; : > "$plog"
-log_previous_shutdown
-grep -qx 'Previous shutdown last reached: 2026-12-16 11:00:00 up=99.0s kernel: usb 1-1.2: USB disconnect' "$plog"
-# The exit trap names the reason for the stop.
-timeout() { while [ "${1#-}" != "$1" ]; do [ "$1" = -k ] && shift; shift; done; shift; "$@"; }
-systemctl() { echo "$fake_state"; }
-fake_state=stopping; [ "$(shutdown_why)" = 'system shutting down' ]
-fake_state=running; [ "$(shutdown_why)" = 'service stop or restart, not a shutdown' ]
-unset -f timeout systemctl log shutdown_note
+# No patch writes an empty file.
+if write_text_file "$unit" ''; then fail 'an empty text was written'; fi
+cmp -s "$unit" "$scratch/unit-before" || fail 'an empty text replaced a file'
 
-# Fresh-install server units carry the bound too.
-grep -qx 'TimeoutStopSec=20' "$root/install-pi.sh"
-grep -qx 'TimeoutStopSec=20' "$root/setup/pi/setup-sentryusb"
-grep -qx 'TimeoutStopSec=10' "$root/server/ble/sentryusb-ble.service"
-grep -qx 'TimeoutStopSec=10' "$root/setup/pi/sentryusb-ble-adv.service"
+# The single newline an earlier version left is the standard unit again: the
+# one setup-sentryusb writes, with the program picker where there is one.
+export SENTRYUSB_PROGRAM=$scratch/program SENTRYUSB_PICKER=$scratch/picker
+echo > "$unit"
+if apply_server_stop_timeout > /dev/null 2> "$scratch/err"; then fail 'restored without a program to run'; fi
+[ "$(stat -c %s "$unit")" = 1 ]
+printf '#!/bin/sh\n' > "$SENTRYUSB_PROGRAM"; chmod +x "$SENTRYUSB_PROGRAM"; cp -p "$SENTRYUSB_PROGRAM" "$SENTRYUSB_PICKER"
+awk "/sentryusb.service << 'EOF'/{s=1;next} s && /^EOF\$/{exit} s && !/^#/" "$root/setup/pi/setup-sentryusb" > "$scratch/standard"
+grep -q '^ExecStart=' "$scratch/standard"
+: > "$calls"
+apply_server_stop_timeout | grep -q 'the standard one is back'
+grep -vx 'ExecStartPre=/usr/local/bin/sentryusb-pick-binary' "$unit" | cmp -s - "$scratch/standard" || fail 'not the standard unit'
+grep -qx 'ExecStartPre=/usr/local/bin/sentryusb-pick-binary' "$unit" || fail 'the program picker is missing'
+grep -qx 'systemctl daemon-reload' "$calls"
+[ "$(cat "$state")" = ro ]
+rm "$SENTRYUSB_PICKER"; echo > "$unit"
+apply_server_stop_timeout > /dev/null
+cmp -s "$unit" "$scratch/standard" || fail 'picker line without a picker'
+apply_server_stop_timeout | grep -q 'already set'
+# An empty file is how systemd masks a unit.
+: > "$unit"
+if apply_server_stop_timeout > /dev/null 2>&1; then fail 'an empty unit passed'; fi
+[ ! -s "$unit" ] || fail 'a masked unit was replaced'
+no_staged
 
-echo "hardware watchdog and bounded stops: ok"
+echo "hardware watchdog: ok"

@@ -5,6 +5,7 @@ import { MemoryRouter, useLocation } from "react-router-dom"
 import { Window } from "happy-dom"
 import { AreaScopeContext, type AreaScope } from "../components/settings/rows/rowContext.ts"
 import { AdvancedGroup, SettingRow, SettingsBlock, SettingsGroup } from "../components/settings/rows/SettingsRows.tsx"
+import { reloadHeld } from "../lib/holdReload.ts"
 import { configDraft, resetConfigDraftForTests } from "../lib/settings/configDraft.ts"
 import Settings from "./Settings.tsx"
 
@@ -58,6 +59,21 @@ async function page(width: number, run: (page: Page) => Promise<void>) {
   }
   resetConfigDraftForTests()
   const { createRoot } = await import("react-dom/client")
+  // The page loads an area when it is opened. Loaded here first, so that opening
+  // one takes no longer on a slow machine than settle() waits. (An area with a
+  // map cannot load in these tests; none of them opens one.)
+  await Promise.allSettled([
+    import("./settings/areas/CarArea.tsx"),
+    import("./settings/areas/CarlinkArea.tsx"),
+    import("./settings/areas/DisplayArea.tsx"),
+    import("./settings/areas/FootageArea.tsx"),
+    import("./settings/areas/IntegrationsArea.tsx"),
+    import("./settings/areas/NetworkArea.tsx"),
+    import("./settings/areas/NotificationsArea.tsx"),
+    import("./settings/areas/SecurityArea.tsx"),
+    import("./settings/areas/SystemArea.tsx"),
+    import("./settings/areas/UpdatesArea.tsx"),
+  ])
   const container = win.document.createElement("div") as unknown as HTMLElement
   win.document.body.append(container as never)
   const root = createRoot(container)
@@ -292,6 +308,15 @@ test("applying saves the whole draft, starts setup, and leaves nothing pending",
   assert.ok(dom.document.querySelector("[role=dialog][aria-label='Setup progress']"), "the setup progress takes over")
   assert.deepEqual(configDraft.pending(), [])
   assert.equal(configDraft.getState().original.TIME_ZONE, "auto")
+}))
+
+test("staged changes keep an updated page from reloading itself, also away from Settings", async () => page(1400, async (dom) => {
+  await dom.render(settings("/settings?area=integrations"))
+  await act(async () => configDraft.stage("TIME_ZONE", "auto"))
+  await dom.render(createElement("p"))
+  assert.equal(reloadHeld(), true)
+  await act(async () => configDraft.discard())
+  assert.equal(reloadHeld(), false)
 }))
 
 test("changes can be left for the next restart, which the page then shows until it happens", async () => page(1400, async (dom) => {

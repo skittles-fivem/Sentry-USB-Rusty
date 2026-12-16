@@ -13,6 +13,8 @@ Under **Automatic** you can also choose:
 
 While a pre-release is installed, Settings → Updates also offers **Revert to Stable**, which installs the latest stable release.
 
+After an update, a page that was open reloads itself and shows the new version. If you were typing or had a dialog open, it says **Sentry USB was updated** with a **Reload** button instead.
+
 ## Install updates automatically
 
 Turn on **Install stable updates automatically** under **Settings → Updates → Automatic**. It's off until you turn it on.

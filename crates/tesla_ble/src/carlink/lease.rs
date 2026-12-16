@@ -19,7 +19,8 @@
 //! ([`mono_ms`]), the same clock in the API, the helper and the daemon. The lease
 //! never decides whether a command may run (the Park gate is the API's); it only
 //! reads and sends, and refuses to write a frame after `not_after` or once the
-//! lease is cancelled.
+//! lease is cancelled. A caller that is gone (end of input with no `bye`)
+//! cancels its lease, but for a heating stop (see [`serve_lines`]).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -332,6 +333,13 @@ async fn write_line<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, v: &T) -> Re
 /// task, so it takes effect while an op waits on the car), and end on `bye`, end
 /// of input, `limits.idle` without an op or `limits.total` in all. The caller has
 /// already written the [`LeaseStart`] line.
+///
+/// End of input with no `bye` before it: the caller is gone, so `cancel` is set
+/// and nothing more is written for it. One exception: a heating stop it already
+/// asked for still goes out within its own `not_after` (about 2 s), or a Stop
+/// pressed right before the API restarts would be lost and the car heat on.
+/// `{"op":"cancel"}` stops that one too. A frame already written keeps its
+/// answer: the flag is only looked at before a write.
 pub async fn serve_lines<R, W, C>(
     reader: R,
     writer: &mut W,
@@ -345,24 +353,60 @@ where
     W: AsyncWrite + Unpin,
     C: LeaseCar,
 {
+    serve_lines_with(reader, writer, car, via, limits, cancel, |_, _| {}).await
+}
+
+/// [`serve_lines`], telling `on_sent` every `send` and how it ended, before its
+/// reply goes out.
+pub async fn serve_lines_with<R, W, C>(
+    reader: R,
+    writer: &mut W,
+    car: &C,
+    via: &str,
+    limits: Limits,
+    cancel: Arc<AtomicBool>,
+    mut on_sent: impl FnMut(&CarCmd, &SendOutcome),
+) -> LeaseEnd
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+    C: LeaseCar,
+{
     let (tx, mut rx) = mpsc::channel::<Item>(64);
     let reader_cancel = Arc::clone(&cancel);
+    // Set by `{"op":"cancel"}` alone: what a heating stop looks at.
+    let asked = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
+    let reader_asked = Arc::clone(&asked);
     let reading = tokio::spawn(async move {
         let mut reader = reader;
+        let mut bye = false;
         loop {
             let item = match read_line_limited(&mut reader, LINE_MAX).await {
-                Ok(None) => return,
+                Ok(None) => {
+                    if !bye {
+                        reader_cancel.store(true, Ordering::SeqCst);
+                    }
+                    return;
+                }
                 Ok(Some(line)) if line.trim().is_empty() => continue,
                 Ok(Some(line)) => match serde_json::from_str::<OpLine>(&line) {
                     Ok(OpLine { op: Op::Cancel, .. }) => {
+                        reader_asked.store(true, Ordering::SeqCst);
                         reader_cancel.store(true, Ordering::SeqCst);
                         continue;
                     }
                     Ok(l) if l.n.is_none() => Item::Bad("op without n".into()),
-                    Ok(l) => Item::Line(l),
+                    Ok(l) => {
+                        bye |= l.op == Op::Bye;
+                        Item::Line(l)
+                    }
                     Err(e) => Item::Bad(format!("not an op: {e}")),
                 },
-                Err(msg) => Item::Bad(msg),
+                // The connection broke, or the input ended inside a line.
+                Err(msg) => {
+                    reader_cancel.store(true, Ordering::SeqCst);
+                    Item::Bad(msg)
+                }
             };
             let bad = matches!(item, Item::Bad(_));
             if tx.send(item).await.is_err() || bad {
@@ -395,9 +439,17 @@ where
         };
         let n = line.n.unwrap_or(0);
         let bye = line.op == Op::Bye;
+        let sending = match &line.op {
+            Op::Send { cmd, .. } => Some(cmd.clone()),
+            _ => None,
+        };
+        let flag = if sending.as_ref().is_some_and(CarCmd::is_heat_stop) { &asked } else { &cancel };
         let t0 = mono_ms();
-        let r = serve_op(car, line.op, &cancel, via).await;
+        let r = serve_op(car, line.op, flag, via).await;
         let t1 = mono_ms();
+        if let (Some(cmd), Reply::Send(o)) = (&sending, &r) {
+            on_sent(cmd, o);
+        }
         if let Err(e) = write_line(writer, &OpReply { n, t0, t1, r }).await {
             break LeaseEnd::Write(e);
         }
@@ -478,6 +530,8 @@ mod tests {
         log: Mutex<Vec<String>>,
         /// How long a send waits on "the car" before checking the guard.
         send_delay_ms: u64,
+        /// How long "the car" takes to answer a written frame.
+        reply_delay_ms: u64,
     }
 
     fn bcs() -> Bcs {
@@ -506,6 +560,7 @@ mod tests {
                 return SendOutcome::NotSent(ns);
             }
             self.log.lock().unwrap().push(format!("send {:?} {}", action.domain, hex::encode(&action.inner)));
+            tokio::time::sleep(Duration::from_millis(self.reply_delay_ms)).await;
             SendOutcome::Replied(CarReply::Ok)
         }
         async fn domain_sessions(&self) -> (bool, bool) {
@@ -629,13 +684,13 @@ mod tests {
         // A not_after already in the past.
         let past = mono_ms().saturating_sub(1);
         let input = format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{{\"n\":4,\"op\":\"bye\"}}\n",
             format_args!(r#"{{"n":1,"op":"send","cmd":{{"c":"lock"}},"not_after":{past}}}"#),
             format_args!(r#"{{"n":2,"op":"wake","not_after":{past}}}"#),
             format_args!(r#"{{"n":3,"op":"send","cmd":{{"c":"set_charge_limit","pct":49}},"not_after":{}}}"#, mono_ms() + 60_000),
         );
         let (end, replies) = run_lease(input, &car, LIMITS).await;
-        assert_eq!(end, LeaseEnd::Eof);
+        assert_eq!(end, LeaseEnd::Bye);
         assert_eq!(replies[0].r, Reply::Send(SendOutcome::NotSent(NotSent::Guard)));
         assert_eq!(replies[1].r, Reply::Send(SendOutcome::NotSent(NotSent::Guard)));
         assert!(matches!(&replies[2].r, Reply::Err { kind: ErrKind::Invalid, .. }));
@@ -669,6 +724,66 @@ mod tests {
         let r: OpReply = serde_json::from_str(&first).unwrap();
         assert_eq!(r.r, Reply::Send(SendOutcome::NotSent(NotSent::Cancelled)));
         assert!(cancel.load(Ordering::SeqCst));
+    }
+
+    /// One send whose caller writes `then` 50 ms later and goes away: how the
+    /// lease ended, the sends `on_sent` was told, and the car's log.
+    async fn a_caller_that_goes(car: &FakeCar, cmd: &str, then: &[u8]) -> (LeaseEnd, Vec<(CarCmd, SendOutcome)>, Vec<String>) {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_r, mut server_w) = tokio::io::split(server);
+        let (_client_r, mut client_w) = tokio::io::split(client);
+        let far = mono_ms() + 60_000;
+        let mut told = Vec::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let serve = serve_lines_with(BufReader::new(server_r), &mut server_w, car, "t", LIMITS, cancel, |c, o| {
+            told.push((c.clone(), o.clone()));
+        });
+        let caller = async {
+            client_w.write_all(format!("{{\"n\":1,\"op\":\"send\",\"cmd\":{cmd},\"not_after\":{far}}}\n").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client_w.write_all(then).await.unwrap();
+            client_w.shutdown().await.unwrap();
+        };
+        let (end, ()) = tokio::join!(serve, caller);
+        let log = car.log.lock().unwrap().clone();
+        (end, told, log)
+    }
+
+    #[tokio::test]
+    async fn nothing_is_written_for_a_caller_that_is_gone() {
+        let trunk = CarCmd::Closure { part: crate::carlink::cmd::ClosurePart::Trunk, mv: crate::carlink::cmd::ClosureMove::Open };
+        let json = serde_json::to_string(&trunk).unwrap();
+        // Gone while the send waits for the link; also gone inside a line.
+        for then in [&b""[..], &b"{\"n\":2"[..]] {
+            let car = FakeCar { send_delay_ms: 300, ..Default::default() };
+            let (_, told, log) = a_caller_that_goes(&car, &json, then).await;
+            assert_eq!(told, [(trunk.clone(), SendOutcome::NotSent(NotSent::Cancelled))]);
+            assert_eq!(log, ["not sent Cancelled"]);
+        }
+        // A `bye` is no caller that is gone, even with a send still waiting.
+        let car = FakeCar { send_delay_ms: 300, ..Default::default() };
+        let (end, told, _) = a_caller_that_goes(&car, &json, b"{\"n\":2,\"op\":\"bye\"}\n").await;
+        assert_eq!((end, told), (LeaseEnd::Bye, vec![(trunk.clone(), SendOutcome::Replied(CarReply::Ok))]));
+        // A frame already written keeps its answer.
+        let car = FakeCar { reply_delay_ms: 300, ..Default::default() };
+        let (end, told, log) = a_caller_that_goes(&car, &json, b"").await;
+        assert_eq!((end, told), (LeaseEnd::Eof, vec![(trunk, SendOutcome::Replied(CarReply::Ok))]));
+        assert_eq!(log.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_heating_stop_outlives_its_caller_but_not_a_cancel() {
+        for stop in [CarCmd::BatteryPrecondition { on: false }, CarCmd::Climate { on: false }, CarCmd::DefrostMax { on: false }] {
+            let json = serde_json::to_string(&stop).unwrap();
+            let car = FakeCar { send_delay_ms: 300, ..Default::default() };
+            let (_, told, _) = a_caller_that_goes(&car, &json, b"").await;
+            assert_eq!(told, [(stop.clone(), SendOutcome::Replied(CarReply::Ok))]);
+            let car = FakeCar { send_delay_ms: 300, ..Default::default() };
+            let (_, told, _) = a_caller_that_goes(&car, &json, b"{\"op\":\"cancel\"}\n").await;
+            assert_eq!(told, [(stop, SendOutcome::NotSent(NotSent::Cancelled))]);
+        }
+        // A heating start is like any other command.
+        assert!(!CarCmd::Climate { on: true }.is_heat_stop());
     }
 
     #[tokio::test]

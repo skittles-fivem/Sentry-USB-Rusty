@@ -36,7 +36,8 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderName, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::release_download::{FetchError, Source};
@@ -681,7 +682,7 @@ pub async fn upload(
 
 /// GET /api/system/update-file: `{"staged": …}`, the upload waiting to be
 /// installed as the upload answered it, or null.
-pub async fn status(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+pub async fn status() -> ([(HeaderName, &'static str); 1], Json<serde_json::Value>) {
     let lock = STAGE.clone().try_lock_owned().ok();
     let record = tokio::task::spawn_blocking(move || {
         let (dir, now) = (stage_dir(), chrono::Utc::now().timestamp());
@@ -695,7 +696,7 @@ pub async fn status(State(_s): State<AppState>) -> (StatusCode, Json<serde_json:
     .ok()
     .flatten();
     let staged = record.map(|r| r.summary(&crate::update::read_current_version()));
-    (StatusCode::OK, Json(serde_json::json!({"staged": staged})))
+    ([(CACHE_CONTROL, "no-store")], Json(serde_json::json!({"staged": staged})))
 }
 
 /// DELETE /api/system/update-file: discards the staged upload.
@@ -807,10 +808,8 @@ pub(crate) fn keep_source(opt: &Path, staged: &Path, version: &str) -> std::io::
     let kept = kept_source(opt, version).ok_or_else(|| std::io::Error::other("invalid version"))?;
     remove_kept_sources(opt);
     std::fs::rename(staged, &kept)?;
-    match std::fs::remove_file(opt.join(format!(".migrated-{version}"))) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(kept),
-    }
+    crate::update_attempt::forget_migration(opt, version)?;
+    Ok(kept)
 }
 
 /// Writes the runtime-patches helper carried by a kept source to `dest`.

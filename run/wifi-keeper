@@ -1,0 +1,525 @@
+#!/bin/bash
+# Brings the Pi back onto a saved Wi-Fi network, whatever the archive loop is
+# doing. Runs as sentryusb-wifi-keeper.service, on its own: neither the archive
+# loop nor the web server has to be alive. Once a minute, and only while no
+# Wi-Fi network is connected:
+#
+#  1. Join. A Wi-Fi interface that is plainly disconnected and sees a saved
+#     network is asked to join it (NetworkManager can stop trying a network
+#     until somebody asks). With several to choose from, a failed one goes to
+#     the back of the queue. Nothing is disconnected or reset first.
+#  2. Restart the network services, when NetworkManager does not answer or
+#     calls every Wi-Fi interface unavailable for 5 minutes, or when a saved
+#     network in range could not be joined 15 times in a row. Then again after
+#     30 minutes at the earliest, an hour, two, four.
+#  3. Restart the Pi, the last resort, only when something shows that the
+#     adapter or its driver is at fault (restart_evidence) and never because
+#     no network is in range, or one in range that cannot be joined: that is
+#     as likely a changed password or a weak signal. After 45 minutes without
+#     any link, with the car not writing to its drive for 10 minutes and
+#     nothing else running (restart_blocked). At most two in a row without
+#     Wi-Fi working in between, and after one the next needs 6 hours of
+#     running time.
+#
+# Adapter resets are the link watchdog's (run/archiveloop); both use the same
+# lock. This script makes no iw or ip call: those can hang for good on a stuck
+# Wi-Fi driver. nmcli only talks to NetworkManager and can always be ended.
+# WIFI_LINK_WATCHDOG=no in sentryusb.conf leaves only 1. Times are uptimes: the
+# clock is often wrong while offline.
+set -u
+
+RUN_DIR=${WIFI_KEEPER_RUN:-/run}
+SYS_DIR=${WIFI_KEEPER_SYS:-/sys}
+PROC_DIR=${WIFI_KEEPER_PROC:-/proc}
+TMP_DIR=${WIFI_KEEPER_TMP:-/tmp}
+DATA_DIR=${WIFI_KEEPER_DATA:-/mutable}
+LOG_FILE=${LOG_FILE:-$DATA_DIR/archiveloop.log}
+CONFIGS=${WIFI_LINK_CONFIGS:-/root/sentryusb.conf /boot/firmware/sentryusb.conf /boot/sentryusb.conf}
+SETUP_MARKERS=${WIFI_LINK_SETUP_MARKERS:-/sentryusb/SENTRYUSB_SETUP_STARTED /boot/firmware/SENTRYUSB_SETUP_STARTED /boot/SENTRYUSB_SETUP_STARTED}
+PROFILE_DIRS=${WIFI_KEEPER_PROFILES:-/etc/NetworkManager/system-connections /run/NetworkManager/system-connections}
+LOCK_FILE=$RUN_DIR/sentryusb_wifi_watchdog.lock
+# Restarts in a row without Wi-Fi working in between; there since the last one.
+RESTARTS_FILE=$DATA_DIR/sentryusb_wifi_restarts
+
+log() {
+  local when
+  printf -v when '%(%a %b %e %H:%M:%S %Z %Y)T' -1
+  echo "Wi-Fi: $*"
+  { echo "$when: Wi-Fi: $*" >> "$LOG_FILE"; } 2>/dev/null || true
+}
+
+uptime_now() {
+  local up
+  read -r up _ < "$PROC_DIR/uptime"
+  echo "${up%%.*}"
+}
+
+# The value of a setting in the first settings file there is.
+setting() {
+  local conf
+  for conf in $CONFIGS; do
+    [ -f "$conf" ] || continue
+    # shellcheck source=/dev/null
+    ( set +eu; unset "$1"; . "$conf" >/dev/null 2>&1; printf '%s' "${!1:-}" )
+    return
+  done
+}
+enabled() { case $(setting WIFI_LINK_WATCHDOG) in [Nn][Oo]|[Ff][Aa][Ll][Ss][Ee]|0|[Oo][Ff][Ff]) return 1 ;; esac; }
+travel_mode() { case $(setting TRAVEL_MODE_ENABLED) in [Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|1|[Oo][Nn]) return 0 ;; esac; return 1; }
+
+reset_state() {
+  REASON='' JOIN_FAILED=no OFFLINE_SINCE=-1 ONLINE_SINCE=-1 TRIES=0 HIDDEN_TRIES=0 JOIN_FAILS=0 SERVICES_BAD_SINCE=-1 LOCK_BUSY_SINCE=-1
+  SERVICES_AT=-1 SERVICES_FIRST=-1 SERVICES_WAIT=1800 ADAPTER_GONE_SINCE=-1 QUIET_SINCE=-1 WRITTEN='' NOTED='' TICKS=0
+  declare -gA BOUND_MISSING=()
+}
+
+# ── What is there ───────────────────────────────────────────────────────────
+
+# Wi-Fi interfaces the kernel has, the hotspot's excluded.
+interfaces() {
+  local dir
+  for dir in "$SYS_DIR"/class/net/*; do
+    [ "${dir##*/}" != ap0 ] || continue
+    if [ -e "$dir/wireless" ] || [ -e "$dir/phy80211" ]; then echo "${dir##*/}"; fi
+  done
+}
+
+# NM_OK: NetworkManager answered. DEVICES: its DEVICE:TYPE:STATE lines.
+read_devices() {
+  NM_OK=no
+  if DEVICES=$(timeout -k 1 10 nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null); then NM_OK=yes; fi
+}
+wifi_in_state() { grep -E "^[^:]+:wifi:($1)" <<< "$DEVICES" | grep -v '^ap0:' | cut -d: -f1; }
+wifi_connected() { [ -n "$(wifi_in_state connected)" ]; }
+# Connected, or NetworkManager is at it.
+wifi_busy() { [ -n "$(wifi_in_state connect)" ]; }
+
+# Without NetworkManager's word: a default route over an interface that is up,
+# whose router answers a ping or at least an address lookup.
+route_works() {
+  local iface dest gw mask state ip _
+  while read -r iface dest gw _ _ _ _ mask _; do
+    [ "$dest$mask" = 0000000000000000 ] && [ "$gw" != 00000000 ] && [ "$iface" != ap0 ] || continue
+    read -r state 2>/dev/null < "$SYS_DIR/class/net/$iface/operstate" || continue
+    [ "$state" = up ] || continue
+    ip=$((16#${gw:6:2})).$((16#${gw:4:2})).$((16#${gw:2:2})).$((16#${gw:0:2}))
+    timeout -k 1 10 ping -n -q -c 3 -W 2 "$ip" >/dev/null 2>&1 && return 0
+    awk -v ip="$ip" -v dev="$iface" '$1 == ip && $3 == "0x2" && $6 == dev {found = 1} END {exit !found}' \
+      "$PROC_DIR/net/arp" 2>/dev/null && return 0
+  done < "$PROC_DIR/net/route"
+  return 1
+}
+
+online() {
+  if [ "$NM_OK" = yes ] && grep -Eq '^[^:]+:(wifi|ethernet):connected' <<< "$(grep -v '^ap0:' <<< "$DEVICES")"; then
+    return 0
+  fi
+  route_works 2>/dev/null
+}
+
+# nmcli's terse output escapes ':' and '\' with a backslash.
+unescape() { sed 's/\\\(.\)/\1/g' <<< "$1"; }
+
+# The saved Wi-Fi networks that connect by themselves, side by side: UUIDS,
+# SSIDS, BOUND (the interface one is tied to, or empty), HIDDEN.
+read_profiles() {
+  local uuid type auto settings mode bound ssid hidden
+  UUIDS=() SSIDS=() BOUND=() HIDDEN=()
+  while IFS=: read -r uuid type auto; do
+    [ "$type" = 802-11-wireless ] && [ "$auto" = yes ] || continue
+    settings=$(timeout -k 1 5 nmcli -g 802-11-wireless.mode,connection.interface-name,802-11-wireless.ssid,802-11-wireless.hidden \
+      connection show uuid "$uuid" 2>/dev/null) || continue
+    { read -r mode; read -r bound; read -r ssid; read -r hidden; } <<< "$settings"
+    [ "$mode" != ap ] && [ -n "$ssid" ] || continue
+    UUIDS+=("$uuid") SSIDS+=("$(unescape "$ssid")") BOUND+=("$bound") HIDDEN+=("$hidden")
+  done < <(timeout -k 1 5 nmcli -t -f UUID,TYPE,AUTOCONNECT connection show 2>/dev/null)
+  [ "${#UUIDS[@]}" -gt 0 ]
+}
+
+# Whether a Wi-Fi network is saved at all; from the files when NetworkManager
+# can't say.
+wifi_saved() {
+  local dir file
+  if [ "$NM_OK" = yes ]; then read_profiles; return; fi
+  for dir in $PROFILE_DIRS; do
+    for file in "$dir"/*.nmconnection; do
+      [ -f "$file" ] && grep -Eq '^type *= *(wifi|802-11-wireless)' "$file" && ! grep -Eq '^mode *= *ap' "$file" && return 0
+    done
+  done
+  return 1
+}
+
+# The interface and adapter that last had a working link, as the link watchdog
+# keeps them (run/archiveloop, wifi_link_remember).
+known() { sed -n "s/^$1=//p" "$DATA_DIR/sentryusb_wifi_link.state" 2>/dev/null | head -n 1; }
+# It was a USB adapter, and no USB adapter gives an interface any more: off the
+# bus, or its driver stopped.
+adapter_gone() {
+  local iface dir
+  [ -n "$(known usb)" ] || return 1
+  for iface in $(interfaces); do
+    dir=$(readlink -f "$SYS_DIR/class/net/$iface/device" 2>/dev/null) || continue
+    [[ $dir != */usb[0-9]* ]] || return 1
+  done
+  return 0
+}
+
+# ── When to keep out of the way ─────────────────────────────────────────────
+
+away_mode() {
+  local flag=$DATA_DIR/sentryusb_away_mode.json left
+  [ ! -e "$SYS_DIR/class/net/ap0" ] || return 0
+  [ -f "$flag" ] || return 1
+  grep -q '"mode":[[:space:]]*"auto"' "$flag" 2>/dev/null && return 0
+  left=$(grep -o '"remaining_sec":[[:space:]]*[0-9]*' "$flag" 2>/dev/null | grep -o '[0-9]*$')
+  [ "${left:-0}" -gt 0 ]
+}
+
+# Setup runs while a STARTED marker exists and no FINISHED one. "unfinished":
+# also when it stopped with an error, which the server writes beside it.
+setup_running() {
+  local marker started=no
+  for marker in $SETUP_MARKERS; do
+    [ ! -e "${marker%_STARTED}_FINISHED" ] || return 1
+    [ "${1:-}" = unfinished ] || [ ! -e "${marker%_STARTED}_ERROR" ] || return 1
+    [ ! -e "$marker" ] || started=yes
+  done
+  [ "$started" = yes ]
+}
+
+# The updater holds a flock on this file. Looked up, not taken: a probe could
+# make an update starting right then fail.
+update_running() {
+  local dev inode key
+  read -r dev inode < <(stat -c '%d %i' "$TMP_DIR/sentryusb-update.lock" 2>/dev/null) || return 1
+  key=$(printf '%02x:%02x:%s' $(( ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000) )) $(( (dev & 0xff) | ((dev >> 12) & 0xffffff00) )) "$inode")
+  grep -Eq "FLOCK .* $key " "$PROC_DIR/locks" 2>/dev/null
+}
+
+firmware_running() {
+  local state=$DATA_DIR/wifi-firmware/state.json at
+  grep -q '"state"[[:space:]]*:[[:space:]]*"running"' "$state" 2>/dev/null || return 1
+  at=$(stat -c %Y "$state" 2>/dev/null) || return 1
+  [ $(( $(date +%s) - at )) -lt 900 ]
+}
+
+# Why Wi-Fi must be left alone now; fails when nothing speaks against it.
+# Travel Mode only protects the car's drive, which a join never touches.
+blocked() {
+  if away_mode; then echo 'the Away Mode hotspot is on'
+  elif setup_running; then echo 'setup is running'
+  elif update_running; then echo 'an update is installing'
+  elif firmware_running; then echo 'the Wi-Fi firmware is being changed'
+  else return 1; fi
+}
+
+# ── 1. Join ─────────────────────────────────────────────────────────────────
+
+# JOINS: every "interface uuid" that could be tried now, best first.
+# IN_RANGE: whether a saved network shows in a scan; "unknown" when none does
+# but an interface gave no list, or none can scan (a stuck adapter, or one
+# just reset).
+find_joins() {
+  local iface list line i last now=$1
+  JOINS=() IN_RANGE=no
+  [ -n "$(wifi_in_state disconnected)" ] || IN_RANGE=unknown
+  last=$(known iface)
+  for i in "${!UUIDS[@]}"; do
+    if [ -n "${BOUND[$i]}" ] && [ ! -e "$SYS_DIR/class/net/${BOUND[$i]}" ]; then
+      : "${BOUND_MISSING[${UUIDS[$i]}]:=$now}"
+    else
+      unset "BOUND_MISSING[${UUIDS[$i]}]"
+    fi
+  done
+  for iface in $(wifi_in_state disconnected | awk -v last="$last" '$0 == last {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}'); do
+    # NetworkManager may refuse a scan right after another one.
+    list=$(timeout -k 1 25 nmcli -t -f SSID device wifi list --rescan auto ifname "$iface" 2>/dev/null ||
+      timeout -k 1 10 nmcli -t -f SSID device wifi list --rescan no ifname "$iface" 2>/dev/null) || list=''
+    [ -n "$list" ] || [ "$IN_RANGE" = yes ] || IN_RANGE=unknown
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      line=$(unescape "$line")
+      for i in "${!UUIDS[@]}"; do
+        [ "${SSIDS[$i]}" = "$line" ] && usable_on "$i" "$iface" "$now" && IN_RANGE=yes && add_join "$iface ${UUIDS[$i]}"
+      done
+    done <<< "$list"
+    # A hidden network never shows its name: just try it now and then.
+    if [ $((TICKS % 10)) -eq 0 ]; then
+      for i in "${!UUIDS[@]}"; do
+        [ "${HIDDEN[$i]}" = yes ] && usable_on "$i" "$iface" "$now" && add_join "$iface ${UUIDS[$i]}" hidden
+      done
+    fi
+  done
+}
+add_join() {
+  local join
+  for join in ${JOINS[@]+"${JOINS[@]}"}; do [ "${join% hidden}" != "$1" ] || return 0; done
+  JOINS+=("$1${2:+ $2}")
+}
+# Saved network $1 may be used on $2: not tied to another interface, or tied
+# to one that has been missing for 5 minutes.
+usable_on() {
+  local bound=${BOUND[$1]} since
+  [ -z "$bound" ] || [ "$bound" = "$2" ] && return 0
+  since=${BOUND_MISSING[${UUIDS[$1]}]:-}
+  [ -n "$since" ] && [ $(($3 - since)) -ge 300 ]
+}
+
+# JOIN_FAILS: failed joins in a row with a saved network in range. Starts over
+# when none is in range any more, not while NetworkManager tries by itself in
+# between or a scan shows nothing at all.
+join() {
+  local now=$1 iface uuid hidden rc=0 i pick unseen=()
+  # Its own attempt is not cut short.
+  if wifi_busy; then return 1; fi
+  find_joins "$now"
+  [ "$IN_RANGE" != no ] || JOIN_FAILS=0
+  [ "${#JOINS[@]}" -gt 0 ] || return 1
+  pick=$((TRIES % ${#JOINS[@]}))
+  # A hidden one is only listed now and then, so it goes first, whatever else
+  # is in range and fails.
+  for i in "${!JOINS[@]}"; do [[ ${JOINS[$i]} != *' hidden' ]] || unseen+=("$i"); done
+  if [ "${#unseen[@]}" -gt 0 ]; then
+    pick=${unseen[$((HIDDEN_TRIES % ${#unseen[@]}))]}
+    HIDDEN_TRIES=$((HIDDEN_TRIES + 1))
+  fi
+  read -r iface uuid hidden <<< "${JOINS[$pick]}"
+  (
+    flock -n 9 || exit 75
+    # The scans take a while, and the same scan can make NetworkManager join by
+    # itself: asking again would drop that connection. Look once more.
+    read_devices 9>&-
+    [ "$NM_OK" = yes ] && ! wifi_busy && wifi_in_state disconnected | grep -qxF "$iface" || exit 76
+    if blocked >/dev/null; then exit 76; fi
+    for i in "${!UUIDS[@]}"; do
+      [ "${UUIDS[$i]}" = "$uuid" ] && [ -n "${BOUND[$i]}" ] && [ "${BOUND[$i]}" != "$iface" ] || continue
+      # In NetworkManager's memory only: gone after a restart.
+      log "the interface a saved network is tied to (${BOUND[$i]}) is missing; letting it use $iface until the next restart"
+      timeout -k 1 10 nmcli connection modify --temporary uuid "$uuid" connection.interface-name '' >/dev/null 2>&1 9>&-
+    done
+    timeout -k 2 35 nmcli --wait 30 connection up uuid "$uuid" ifname "$iface" >/dev/null 2>&1 9>&-
+  ) 9> "$LOCK_FILE" || rc=$?
+  case $rc in
+    0)
+      log "$iface was not connected; it joined a saved network after asking NetworkManager"
+      TRIES=0 JOIN_FAILS=0 ;;
+    75) ;;   # a recovery of the link watchdog is at work
+    76) return 0 ;;   # nothing to do any more
+    *)
+      TRIES=$((TRIES + 1))
+      # Not known to be in range at all.
+      if [ -n "$hidden" ]; then return 1; fi
+      JOIN_FAILS=$((JOIN_FAILS + 1)) JOIN_FAILED=yes
+      if [ "$JOIN_FAILS" -le 3 ] || [ $((JOIN_FAILS % 30)) -eq 0 ]; then
+        log "a saved network is in range but $iface does not connect (attempt $JOIN_FAILS); trying again in a minute"
+      fi ;;
+  esac
+  return "$rc"
+}
+
+# ── 2. Restart the network services ─────────────────────────────────────────
+
+# Every Wi-Fi interface NetworkManager knows is "unavailable".
+all_unavailable() { [ "$NM_OK" = yes ] && [ -n "$(wifi_in_state unavailable)" ] && [ -z "$(wifi_in_state 'connect|disconnected|deactivating')" ]; }
+
+# Sets REASON; fails when they are fine.
+services_reason() {
+  local now=$1
+  REASON=''
+  if [ "$NM_OK" = no ] || all_unavailable; then
+    [ "$SERVICES_BAD_SINCE" -ge 0 ] || SERVICES_BAD_SINCE=$now
+  else
+    SERVICES_BAD_SINCE=-1
+  fi
+  if [ "$SERVICES_BAD_SINCE" -ge 0 ] && [ $((now - SERVICES_BAD_SINCE)) -ge 300 ]; then
+    REASON='NetworkManager calls the Wi-Fi unavailable'
+    [ "$NM_OK" = yes ] || REASON='NetworkManager does not answer'
+  elif [ "$JOIN_FAILED" = yes ] && [ "$JOIN_FAILS" -ge 15 ]; then
+    REASON="a saved network in range could not be joined $JOIN_FAILS times in a row"
+  else
+    return 1
+  fi
+}
+
+restart_services() {
+  local now=$1 reason=$2 rc=0
+  if [ "$SERVICES_AT" -ge 0 ] && [ $((now - SERVICES_AT)) -lt "$SERVICES_WAIT" ]; then return 1; fi
+  # Switched off or masked by somebody: theirs.
+  timeout -k 1 10 systemctl --quiet is-enabled NetworkManager.service 2>/dev/null || return 1
+  # It may have connected since the tick began, or be at it, or a hotspot,
+  # setup or update has started: a restart would cut that off.
+  read_devices
+  if online || blocked >/dev/null; then return 1; fi
+  if [ "$NM_OK" = yes ] && wifi_busy; then return 1; fi
+  (
+    flock -n 9 || exit 75
+    log "offline for $(( (now - OFFLINE_SINCE) / 60 )) min and $reason; restarting the network services"
+    {
+      timeout -k 1 10 rfkill unblock wifi
+      timeout -k 2 40 systemctl restart wpa_supplicant.service
+      timeout -k 2 100 systemctl restart NetworkManager.service
+      timeout -k 1 10 nmcli radio wifi on
+    } >/dev/null 2>&1 9>&-
+    exit 0
+  ) 9> "$LOCK_FILE" || rc=$?
+  [ "$rc" = 0 ] || return 1
+  if [ "$SERVICES_AT" -ge 0 ]; then
+    SERVICES_WAIT=$((SERVICES_WAIT * 2))
+    [ "$SERVICES_WAIT" -le 14400 ] || SERVICES_WAIT=14400
+  fi
+  SERVICES_AT=$now
+  # The first of this outage.
+  [ "$SERVICES_FIRST" -ge 0 ] || SERVICES_FIRST=$now
+}
+
+# ── 3. Restart the Pi ───────────────────────────────────────────────────────
+
+# What shows that the adapter or its driver is at fault, not the place. Failed
+# joins do not: a changed password or a weak signal looks the same, and the link
+# watchdog resets the adapter for those.
+restart_evidence() {
+  local now=$1
+  if [ -e "$RUN_DIR/sentryusb_wifi_link.wedged" ]; then echo 'the Wi-Fi driver hangs'
+  elif [ "$LOCK_BUSY_SINCE" -ge 0 ] && [ $((now - LOCK_BUSY_SINCE)) -ge 1800 ]; then echo 'a Wi-Fi recovery step hangs'
+  elif [ "$ADAPTER_GONE_SINCE" -ge 0 ] && [ $((now - ADAPTER_GONE_SINCE)) -ge 1800 ]; then echo 'the Wi-Fi adapter has disappeared'
+  elif [ "$SERVICES_BAD_SINCE" -ge 0 ] && [ $((now - SERVICES_BAD_SINCE)) -ge 600 ] && [ "$SERVICES_FIRST" -ge 0 ] && [ $((now - SERVICES_FIRST)) -ge 300 ]; then
+    echo 'restarting the network services did not help'
+  else return 1; fi
+}
+
+# Follows how much the car writes to its drive (bytes written by the gadget's
+# file-storage process, as run/waitforidle does). Anything unclear counts as
+# writing.
+watch_car() {
+  local now=$1 pid written=''
+  pid=$(pgrep -x file-storage | head -n 1)
+  if [ -n "$pid" ]; then
+    written=$(awk '/^write_bytes/ {print $2}' "$PROC_DIR/$pid/io" 2>/dev/null)
+    if [[ ! $written =~ ^[0-9]+$ ]] || [[ ! $WRITTEN =~ ^[0-9]+$ ]] || [ "$written" -lt "$WRITTEN" ] || [ $((written - WRITTEN)) -gt 1048576 ]; then
+      QUIET_SINCE=$now
+    fi
+  fi
+  WRITTEN=$written
+  [ "$QUIET_SINCE" -ge 0 ] || QUIET_SINCE=$now
+}
+
+driving() {
+  local gate=$DATA_DIR/sentryusb-ble-gate.txt
+  grep -Eq '^[[:space:]]*shift_state=(Drive|Reverse|Neutral|D|R|N)[[:space:]]*$' "$gate" 2>/dev/null &&
+    ! grep -Eq '^[[:space:]]*shift_state_stale=true[[:space:]]*$' "$gate"
+}
+
+# Work that asked not to be cut short (crates/config/src/health_hold.rs).
+held() {
+  local now=$1 file until
+  for file in "$RUN_DIR"/sentryusb-health-hold/*; do
+    read -r until 2>/dev/null < "$file" || continue
+    [[ $until =~ ^[0-9]+$ ]] && [ "$until" -gt "$now" ] && [ $((until - now)) -le 7200 ] && return 0
+  done
+  return 1
+}
+
+restart_blocked() {
+  local now=$1 reason
+  if reason=$(blocked); then echo "$reason"
+  elif setup_running unfinished; then echo 'setup is not finished'
+  elif travel_mode; then echo 'Travel Mode is on'
+  elif held "$now"; then echo 'storage work is running'
+  elif pgrep -f '/make_snapshot\.sh' >/dev/null || pgrep -x '(e2|exfat|xfs_|dos)?fsck.*|xfs_repair|mkfs.*' >/dev/null; then echo 'a snapshot or a disk check is running'
+  # Nothing is sent without a link; two hours is more than the rest takes.
+  elif [ -e "$TMP_DIR/archive-cycle" ] && [ $((now - OFFLINE_SINCE)) -lt 7200 ]; then echo 'an archive is running'
+  elif driving; then echo 'the car is being driven'
+  elif [ $((now - QUIET_SINCE)) -lt 600 ]; then echo 'the car is writing to its drive'
+  else return 1; fi
+}
+
+write_restarts() {
+  mountpoint -q "$DATA_DIR" || return 1
+  { echo "$1" > "$RESTARTS_FILE.new" && sync "$RESTARTS_FILE.new" && mv -f "$RESTARTS_FILE.new" "$RESTARTS_FILE" && sync "$DATA_DIR"; } 2>/dev/null &&
+    [ "$(cat "$RESTARTS_FILE" 2>/dev/null)" = "$1" ]
+}
+
+# One line per reason for not restarting, not one a minute.
+note() { [ "$NOTED" = "$1" ] || { NOTED=$1; log "$1"; }; }
+
+restart_pi() {
+  local now=$1 why reason count=0 up=3600
+  [ $((now - OFFLINE_SINCE)) -ge 2700 ] || return 1
+  why=$(restart_evidence "$now") || return 1
+  if [ -e "$RESTARTS_FILE" ]; then
+    up=21600
+    count=$(cat "$RESTARTS_FILE" 2>/dev/null)
+    [[ $count =~ ^[0-9]$ ]] || count=2
+  fi
+  if [ "$count" -ge 2 ]; then
+    note "still offline ($why), and two restarts did not help; not restarting the Pi again"; return 1
+  fi
+  if [ "$now" -lt "$up" ]; then return 1; fi
+  if reason=$(restart_blocked "$now"); then
+    note "still offline ($why); the Pi would be restarted, but $reason"; return 1
+  fi
+  # It may have connected since the tick began.
+  read_devices
+  if online; then return 1; fi
+  # Counted before, or a Pi that forgets would restart for ever.
+  if ! write_restarts $((count + 1)); then
+    note "still offline ($why); not restarting the Pi: the restart could not be recorded"; return 1
+  fi
+  log "offline for $(( (now - OFFLINE_SINCE) / 60 )) min ($why); restarting the Pi"
+  timeout -k 1 60 systemctl reboot
+  sleep 900
+}
+
+# ── Every minute ────────────────────────────────────────────────────────────
+
+settle_online() {
+  local now=$1 count
+  [ "$ONLINE_SINCE" -ge 0 ] || ONLINE_SINCE=$now
+  OFFLINE_SINCE=-1 TRIES=0 JOIN_FAILS=0 SERVICES_BAD_SINCE=-1 LOCK_BUSY_SINCE=-1 ADAPTER_GONE_SINCE=-1
+  SERVICES_FIRST=-1 SERVICES_WAIT=1800 QUIET_SINCE=-1 WRITTEN='' NOTED=''
+  [ -e "$RESTARTS_FILE" ] && [ $((now - ONLINE_SINCE)) -ge 600 ] || return 0
+  count=$(cat "$RESTARTS_FILE" 2>/dev/null)
+  if [ "$count" != 0 ]; then write_restarts 0 || true
+  elif [ "$now" -ge 21600 ]; then rm -f "$RESTARTS_FILE"; fi
+}
+
+tick() {
+  local now online=no
+  now=$(uptime_now)
+  JOIN_FAILED=no
+  TICKS=$((TICKS + 1))
+  read_devices
+  if online; then
+    online=yes
+    settle_online "$now"
+    # A cable counts as online, but Wi-Fi is still asked to join.
+    [ "$NM_OK" = yes ] && ! wifi_connected || return 0
+  fi
+  if ! wifi_saved || blocked >/dev/null; then
+    # Not offline in the sense meant here: starts over when this ends.
+    OFFLINE_SINCE=-1 JOIN_FAILS=0 SERVICES_BAD_SINCE=-1 QUIET_SINCE=-1 WRITTEN=''
+    return 0
+  fi
+  if [ "$NM_OK" = yes ] && [ "$now" -ge 120 ]; then join "$now" && return 0; fi
+  [ "$online" = no ] || return 0
+
+  ONLINE_SINCE=-1
+  [ "$OFFLINE_SINCE" -ge 0 ] || OFFLINE_SINCE=$now
+  watch_car "$now"
+  if adapter_gone; then [ "$ADAPTER_GONE_SINCE" -ge 0 ] || ADAPTER_GONE_SINCE=$now; else ADAPTER_GONE_SINCE=-1; fi
+  if ( flock -n 9 ) 9> "$LOCK_FILE"; then LOCK_BUSY_SINCE=-1; elif [ "$LOCK_BUSY_SINCE" -lt 0 ]; then LOCK_BUSY_SINCE=$now; fi
+  enabled || return 0
+  if services_reason "$now" && restart_services "$now" "$REASON"; then return 0; fi
+  restart_pi "$now" || true
+}
+
+main() {
+  command -v nmcli >/dev/null 2>&1 || { echo 'NetworkManager is not in use; nothing to do'; exit 0; }
+  reset_state
+  while true; do
+    tick
+    sleep 60
+  done
+}
+
+[ -n "${WIFI_KEEPER_TEST:-}" ] || main

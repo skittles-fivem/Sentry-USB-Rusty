@@ -8,6 +8,7 @@ import {
   RotateLeftIcon,
   UploadIcon,
 } from "@/components/icons"
+import { useHoldReload } from "@/lib/holdReload"
 import { errorMessage } from "@/lib/utils"
 
 export interface FileEntry {
@@ -49,6 +50,7 @@ export default function MultiFileUploader({
   onUpload,
 }: MultiFileUploaderProps) {
   const [files, setFiles] = useState<FileEntry[]>([])
+  useHoldReload(files.some((f) => f.status !== "done"))
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
   const [uploadingAll, setUploadingAll] = useState(false)

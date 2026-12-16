@@ -104,6 +104,33 @@ function log_boot_uptime_probes () {
   rm -f "$BOOT_UPTIME_PROBES" 2>/dev/null || true
 }
 
+# Sign of life for the stuck-Pi recovery (crates/sentryusb/src/stuck_guard.rs):
+# a file in /run touched every 30 s. touch and sleep are separate programs on
+# purpose, so it also shows that programs can still be started.
+LOOP_ALIVE_FILE=${LOOP_ALIVE_FILE:-/run/sentryusb-archiveloop.alive}
+function loop_heartbeat () {
+  echo -n loopheartbeat > /proc/self/comm || true
+  while true
+  do
+    touch "$LOOP_ALIVE_FILE" 2>/dev/null || true
+    sleep 30 || true
+  done
+}
+
+# health_hold NAME SECONDS: ask the stuck-Pi recovery not to restart the Pi
+# while NAME runs; health_unhold NAME ends it early. The file holds the uptime
+# at which it ends (crates/config/src/health_hold.rs). Never fails.
+HEALTH_HOLD_DIR=${HEALTH_HOLD_DIR:-/run/sentryusb-health-hold}
+function health_hold () {
+  local up
+  { mkdir -p "$HEALTH_HOLD_DIR" && read -r up _ < /proc/uptime &&
+    echo "$(( ${up%%.*} + $2 ))" > "$HEALTH_HOLD_DIR/.$1.new" &&
+    mv -f "$HEALTH_HOLD_DIR/.$1.new" "$HEALTH_HOLD_DIR/$1"; } 2>/dev/null || true
+}
+function health_unhold () {
+  rm -f "$HEALTH_HOLD_DIR/$1" 2>/dev/null || true
+}
+
 # One-line boot forensics: distinguishes a car power-cut from a PMIC
 # brownout or watchdog reset when reconstructing an incident later.
 # power_reset is a Pi 5 PMIC flag (all zeros = clean power-on); throttled
@@ -1060,12 +1087,15 @@ function connect_usb_drives_to_host_locked() {
     else
       IMAGES_CHECKED_GADGET_DOWN=0
       boot_mark fsck2_start
+      health_hold fsck 600 2>/dev/null || true
       if ! fix_errors_in_images
       then
+        health_unhold fsck 2>/dev/null || true
         BOOT_MEDIA_SYNCED=0
         log "ERROR: a disk image may still be mounted; not presenting the drive"
         return 1
       fi
+      health_unhold fsck 2>/dev/null || true
       boot_mark fsck2_done
     fi
   else
@@ -1719,31 +1749,24 @@ function wifi_cycle () {
   # radio as wlan0 and locks it to the AP channel, preventing wlan0 from
   # scanning other channels to find the home network.  Without ap0,
   # NetworkManager handles reconnection on its own.
-  if ! iw dev ap0 info &>/dev/null; then
+  if ! timeout -k 1 5 iw dev ap0 info &>/dev/null; then
     return
   fi
 
-  log "Tearing down ap0 to free radio for wlan0 reconnect..."
-  nmcli con down SENTRYUSB_AP 2>/dev/null || true
-  iw dev ap0 del 2>/dev/null || true
+  log "Tearing down ap0 to free the radio for the Wi-Fi client..."
+  timeout -k 1 30 nmcli con down SENTRYUSB_AP 2>/dev/null || true
+  timeout -k 1 5 iw dev ap0 del 2>/dev/null || true
   sleep 2
 
-  # Disconnect and reconnect wlan0
-  nmcli device disconnect wlan0 2>/dev/null || true
-  sleep 2
-  nmcli device connect wlan0 2>/dev/null || true
-
-  # Wait up to 30 seconds for wlan0 to connect
-  local i
-  for i in $(seq 1 30); do
-    local state
-    state=$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | grep "^wlan0:" | cut -d: -f2) || true
-    if [ "${state:-}" = "connected" ]; then
-      log "wlan0 reconnected after ${i}s"
-      break
-    fi
-    sleep 1
-  done
+  # Bring the saved client connection up on the real client interface (a
+  # USB adapter may not be wlan0). Never disconnect it first: a disconnect
+  # stops NetworkManager from joining by itself until something re-arms it.
+  local rc=0
+  wifi_station_nudge || rc=$?
+  case $rc in
+    0) log "$WIFI_STATION_IF reconnected" ;;
+    2) log "$WIFI_STATION_IF did not reconnect yet; trying again while waiting for the archive" ;;
+  esac
 
   # Recreate ap0 and bring the AP back ONLY while an Away Mode session is
   # active. In normal mode the whole point of the cycle is to remove ap0 so
@@ -1790,10 +1813,10 @@ function wait_for_archive_to_be_reachable () {
     if ! away_mode_active; then
       # Normal mode: AP is off, scan freely
       if (( scan_counter % 30 == 0 )); then
-        nmcli device wifi rescan 2>/dev/null || true
+        timeout -k 1 10 nmcli device wifi rescan 2>/dev/null || true
       fi
       # wifi_cycle only needed if ap0 somehow still exists
-      if (( scan_counter % 300 == 0 )) && iw dev ap0 info &>/dev/null; then
+      if (( scan_counter % 300 == 0 )) && [ -e "${WIFI_SYSFS:-/sys}/class/net/ap0" ]; then
         log "Archive still unreachable after ${scan_counter}s, cycling WiFi..."
         wifi_cycle
       fi
@@ -2094,11 +2117,14 @@ function disconnect_usb_drives_from_host_locked () {
       return 1
     fi
     boot_mark fsck1_start
+    health_hold fsck 600 2>/dev/null || true
     if ! fix_errors_in_images
     then
+      health_unhold fsck 2>/dev/null || true
       log "ERROR: a disk image may still be mounted; not mounting it again"
       return 1
     fi
+    health_unhold fsck 2>/dev/null || true
     boot_mark fsck1_done
     # Boot only: let the connect that follows under the same lock hold skip
     # its second pass, but only if every image was checked unattached.
@@ -5816,21 +5842,63 @@ function restore_clock_from_checkpoint () {
   fi
 }
 
+# The network script that asks every time server at once and hands the ones
+# that answer to systemd-timesyncd (setup/pi/nm-timesync.sh).
+TIME_SYNC_HOOK=/etc/NetworkManager/dispatcher.d/60-sentryusb-timesync
+
+function clock_is_synced () {
+  [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
+}
+
+# A clock that is stepped counts as not synced until the NTP daemon sets it
+# again, and car control waits for that. So where systemd-timesyncd runs, it
+# gets the servers that answer and some seconds to set the clock itself.
+function set_time_with_timesyncd () {
+  systemctl -q is-active systemd-timesyncd.service 2>/dev/null || return 1
+  retry_timesyncd
+  for _ in {1..10}
+  do
+    if clock_is_synced
+    then
+      log "Clock set by systemd-timesyncd"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Does nothing where systemd-timesyncd is not used or the clock is synced.
+function retry_timesyncd () {
+  [ ! -x "$TIME_SYNC_HOOK" ] || timeout 40 "$TIME_SYNC_HOOK" none sentryusb-retry &> /dev/null || true
+}
+
 function set_time () {
   # Never step a clock an NTP daemon disciplines right now (systemd's
   # NTPSynchronized: adjtimex ok and maxerror < 16 s). Sentry Mate car control
   # relies on that clock (car-control contract D.4); stepping it is allowed
   # only while it is not synced.
-  if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
+  if clock_is_synced
   then
     save_clock_checkpoint || true
     return
   fi
   log "Trying to set time..."
+  if set_time_with_timesyncd
+  then
+    save_clock_checkpoint || true
+    return
+  fi
   local -r uptime_start=$(awk '{print $1}' /proc/uptime)
   local -r clocktime_start=$(date +%s.%N)
   for _ in {1..5}
   do
+    # The NTP daemon may have been faster during a retry.
+    if clock_is_synced
+    then
+      save_clock_checkpoint || true
+      return
+    fi
     if ntpdig -S time.google.com || sntp -S 129.6.15.28
     # Fall back to NIST time server if DNS resolution fails (DNS over TLS & Cert is invalid because of wrong time)
     then
@@ -5840,6 +5908,8 @@ function set_time () {
       # step itself. A slow answer points at the network, not the clock.
       log "$(awk "BEGIN {printf \"Clock corrected by %.2f seconds (the time server took %.1f seconds to answer)\", ($clocktime_end-$clocktime_start)-($uptime_end-$uptime_start), $uptime_end-$uptime_start}")"
       save_clock_checkpoint || true
+      # timesyncd has to set the clock once more for it to count as synced.
+      retry_timesyncd
       return
     fi
     log "sntp failed, retrying..."
@@ -6925,11 +6995,14 @@ function wifichecker {
 #   3. reload of the interface's own driver module (or, for the built-in
 #      Broadcom chip, the existing chip reset / brcmfmac reload)
 # Attempts back off 10 min, 20, 40, then hourly, and the backoff resets
-# after 30 min of working link. A step that hangs in the kernel stops all
-# further attempts until the next boot. It never reboots and never touches
-# the USB gadget (the car's drive) or Bluetooth.
+# after 30 min of working link. Between attempts, a link that is connected
+# but dead gets step 1 alone every 5 min. A step that hangs in the kernel
+# stops all further attempts until the next boot. It never reboots (the last
+# resort, run/wifi-keeper, may) and never touches the USB gadget (the car's
+# drive) or Bluetooth. Joining a saved network that is in range while nothing
+# is connected is run/wifi-keeper's as well.
 # A gateway that has never answered ping on this boot (a router that drops
-# ICMP) can't fail the check, and neither can a network without a gateway;
+# ICMP) can't fail the check as long as it answers the address lookup, and neither can a network without a gateway;
 # iputils arping, when installed, is tried before a failed ping counts, and
 # a link that received a lot of data since the last check counts as working.
 # Without iw, association is read from the interface's operstate. Needs
@@ -6940,7 +7013,7 @@ function wifi_link_init {
   WIFI_LINK_STREAK=0 WIFI_LINK_FIRST_FAIL=0 WIFI_LINK_NOTED='' WIFI_LINK_SCAN_AFTER=0
   WIFI_LINK_HEALTHY_SINCE=-1 WIFI_LINK_GW_OK='' WIFI_LINK_FAIL_REASON='' WIFI_LINK_EVIDENCE=''
   WIFI_LINK_HEALTHY_IF='' WIFI_LINK_REASONS='' WIFI_LINK_BOUND_IF='' WIFI_LINK_ARPING=''
-  WIFI_LINK_NEXT=0 WIFI_LINK_BACKOFF=600 WIFI_LINK_FREE_UUID=''
+  WIFI_LINK_NEXT=0 WIFI_LINK_BACKOFF=600 WIFI_LINK_EMPTY_SINCE=-1 WIFI_LINK_SOFT_NEXT=0 WIFI_LINK_FREE_UUID=''
   WIFI_LINK_SSIDS=()
   declare -gA WIFI_LINK_RX=()
   file="$(wifi_link_runtime)/sentryusb_wifi_link.gateway"
@@ -7008,7 +7081,8 @@ function wifi_link_runtime {
 
 # Boot-scoped memory of the interface that last had a working link, its USB
 # device, driver and connection, so recovery still knows what to reset
-# after the adapter's interface vanished.
+# after the adapter's interface vanished. A copy in /mutable is used until the
+# first working link of a boot: an adapter missing since the start has none.
 #
 # The USB adapter's identity is kept apart (usb_* keys, WIFI_LINK_A_*): the
 # built-in Wi-Fi taking over as the working link must not make the watchdog
@@ -7022,6 +7096,7 @@ function wifi_link_state_load {
   WIFI_LINK_A_IF='' WIFI_LINK_A_ID='' WIFI_LINK_A_SERIAL='' WIFI_LINK_A_MAC='' WIFI_LINK_A_PATH='' WIFI_LINK_A_SPEED=''
   WIFI_LINK_A_DRIVER='' WIFI_LINK_A_MODULE=''
   file="$(wifi_link_runtime)/sentryusb_wifi_link.state"
+  [ -r "$file" ] || file=${WIFI_LINK_SAVED_STATE:-/mutable/sentryusb_wifi_link.state}
   [ -r "$file" ] || return 0
   while IFS='=' read -r key value; do
     case $key in
@@ -7045,7 +7120,7 @@ function wifi_link_state_load {
 }
 
 function wifi_link_state_save {
-  local file
+  local file saved
   file="$(wifi_link_runtime)/sentryusb_wifi_link.state"
   (
     umask 077
@@ -7055,6 +7130,10 @@ function wifi_link_state_save {
       "$WIFI_LINK_A_IF" "$WIFI_LINK_A_ID" "$WIFI_LINK_A_SERIAL" "$WIFI_LINK_A_MAC" "$WIFI_LINK_A_PATH" "$WIFI_LINK_A_SPEED" \
       "$WIFI_LINK_A_DRIVER" "$WIFI_LINK_A_MODULE"
   ) > "$file.tmp" 2>/dev/null && mv -f "$file.tmp" "$file" 2>/dev/null || true
+  # Read by run/wifi-keeper too, and used until the first working link of a boot.
+  saved=${WIFI_LINK_SAVED_STATE:-/mutable/sentryusb_wifi_link.state}
+  [ -r "$file" ] || return 0
+  cmp -s "$file" "$saved" 2>/dev/null || { cp "$file" "$saved.tmp" && mv -f "$saved.tmp" "$saved"; } 2>/dev/null || true
   return 0
 }
 
@@ -7329,6 +7408,10 @@ function wifi_link_healthy {
   if [ -n "$rx" ] && [[ $prev =~ ^[0-9]+$ ]] && [ $((rx - prev)) -ge "${WIFI_LINK_RX_BUSY:-262144}" ]; then
     return 0
   fi
+  # Not even the address lookup got an answer: no router is that quiet.
+  case $(timeout -k 1 2 ip -4 neigh show "$gateway" dev "$iface" 2>/dev/null) in
+    *FAILED*|*INCOMPLETE*) WIFI_LINK_FAIL_REASON='gateway not answering'; return 1 ;;
+  esac
   # A gateway that never answered ping on this boot may just drop ICMP.
   # Remembered across archiveloop restarts (in /run) and interface renames.
   [ "$WIFI_LINK_GW_OK" = "$gateway" ] || return 0
@@ -7386,9 +7469,12 @@ function wifi_link_unescape {
 # tied to another interface or another MAC address and, unless $2 is "any",
 # not active on another device (taking one would drop the link that device
 # carries). WIFI_LINK_FREE_UUID is then the first such connection.
+# WIFI_LINK_CLIENT_UUIDS, _SSIDS and _IFS list the same connections side by
+# side (the interface empty when the connection is not tied to one).
 function wifi_link_client_configured {
   local only=${1:-} which=${2:-free} uuid type autoconnect settings mode bound ssid found=1 mac='' pmac dev active=''
   WIFI_LINK_BOUND_IF='' WIFI_LINK_SSIDS=() WIFI_LINK_FREE_UUID=''
+  WIFI_LINK_CLIENT_UUIDS=() WIFI_LINK_CLIENT_SSIDS=() WIFI_LINK_CLIENT_IFS=()
   if [ -n "$only" ]; then
     read -r mac 2>/dev/null < "${WIFI_SYSFS:-/sys}/class/net/$only/address" || mac=''
     active=$(timeout -k 1 5 nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null) || active=''
@@ -7412,7 +7498,11 @@ function wifi_link_client_configured {
       [ -n "$WIFI_LINK_FREE_UUID" ] || WIFI_LINK_FREE_UUID=$uuid
     fi
     found=0
-    if [ -n "$ssid" ]; then WIFI_LINK_SSIDS+=("$(wifi_link_unescape "$ssid")"); fi
+    if [ -n "$ssid" ]; then
+      ssid=$(wifi_link_unescape "$ssid")
+      WIFI_LINK_SSIDS+=("$ssid")
+      WIFI_LINK_CLIENT_UUIDS+=("$uuid") WIFI_LINK_CLIENT_SSIDS+=("$ssid") WIFI_LINK_CLIENT_IFS+=("$bound")
+    fi
     if [ -n "$bound" ] && [ "$bound" != ap0 ] && [ -z "$WIFI_LINK_BOUND_IF" ]; then
       WIFI_LINK_BOUND_IF=$bound
     fi
@@ -7420,14 +7510,23 @@ function wifi_link_client_configured {
   return "$found"
 }
 
-# The interface to recover: the one that last had a working link, else
+# The interface to recover: the one that last had a working link (by its
+# USB adapter when that came back under another name), else
 # the one a client connection is tied to, else the only Wi-Fi interface,
 # else the one NetworkManager is trying to connect, else the only USB
 # Wi-Fi adapter. With several and no way to tell, nothing is recovered.
 function wifi_link_target {
   local list candidate pick='' count=0
   if [ -n "${WIFI_PREF_TARGET:-}" ]; then printf '%s\n' "$WIFI_PREF_TARGET"; return 0; fi
-  if [ -n "$WIFI_LINK_IF" ]; then printf '%s\n' "$WIFI_LINK_IF"; return 0; fi
+  if [ -n "$WIFI_LINK_IF" ]; then
+    if [ -n "$WIFI_LINK_ID" ]; then
+      for candidate in "$WIFI_LINK_IF" $(wifi_link_interfaces); do
+        pick=$(wifi_link_usb_device "$candidate") || continue
+        if [ "$(wifi_link_usb_id "$pick" || true)" = "$WIFI_LINK_ID" ]; then printf '%s\n' "$candidate"; return 0; fi
+      done
+    fi
+    printf '%s\n' "$WIFI_LINK_IF"; return 0
+  fi
   if [ -n "$WIFI_LINK_BOUND_IF" ]; then printf '%s\n' "$WIFI_LINK_BOUND_IF"; return 0; fi
   list=$(wifi_link_interfaces)
   [ -n "$list" ] || return 1
@@ -7462,17 +7561,22 @@ function wifi_link_scan {
 # home most of the time). $1 interface, $2 why the last check failed,
 # $3 now, $4 time of the adapter's last kernel fault. Sets
 # WIFI_LINK_EVIDENCE either way; fails when nothing points at a fault.
+# The out-of-range check comes before the kernel fault: driving away logs
+# timeouts and errors too, and an adapter that scans and sees networks,
+# none of them saved, is simply away from home whatever it logged.
 function wifi_link_fault_evidence {
-  local iface=$1 why=$2 now=$3 hint=$4 list line ssid other
+  local iface=$1 why=$2 now=$3 hint=$4 list line ssid other fresh=no
   WIFI_LINK_EVIDENCE=''
   case $why in
     'not associated'|'no working link') ;;
     *) WIFI_LINK_EVIDENCE=$why; return 0 ;;   # missing, or associated without IPv4 or gateway
   esac
-  if [ $((now - hint)) -le 300 ]; then WIFI_LINK_EVIDENCE='the adapter logged a fault'; return 0; fi
+  [ $((now - hint)) -gt 300 ] || fresh=yes
   case $(wifi_link_nm_state "$iface" || true) in
     unavailable) WIFI_LINK_EVIDENCE='NetworkManager reports it unavailable'; return 0 ;;
-    unmanaged) WIFI_LINK_EVIDENCE='NetworkManager does not manage it'; return 1 ;;
+    unmanaged)
+      if [ "$fresh" = yes ]; then WIFI_LINK_EVIDENCE='the adapter logged a fault'; return 0; fi
+      WIFI_LINK_EVIDENCE='NetworkManager does not manage it'; return 1 ;;
   esac
   if ! list=$(wifi_link_scan "$iface"); then
     WIFI_LINK_EVIDENCE='it cannot scan for networks'; return 0
@@ -7487,22 +7591,28 @@ function wifi_link_fault_evidence {
       done
     done <<< "$list"
   fi
-  if [ -n "$list" ]; then WIFI_LINK_EVIDENCE='no saved network is in range'; return 1; fi
-  # Nothing at all in range: suspicious only when another Wi-Fi interface
-  # does see networks.
+  if [ -n "$list" ]; then WIFI_LINK_EMPTY_SINCE=-1; WIFI_LINK_EVIDENCE='no saved network is in range'; return 1; fi
+  # Nothing at all in range: suspicious after a fault from the adapter, when
+  # another Wi-Fi interface does see networks, or when it lasts.
+  if [ "$fresh" = yes ]; then WIFI_LINK_EVIDENCE='the adapter logged a fault and sees no networks'; return 0; fi
   for other in $(wifi_link_interfaces); do
     [ "$other" != "$iface" ] || continue
     if [ -n "$(timeout -k 1 10 nmcli -t -f SSID device wifi list --rescan no ifname "$other" 2>/dev/null)" ]; then
       WIFI_LINK_EVIDENCE="it sees no networks while $other does"; return 0
     fi
   done
+  [ "$WIFI_LINK_EMPTY_SINCE" -ge 0 ] || WIFI_LINK_EMPTY_SINCE=$now
+  if [ $((now - WIFI_LINK_EMPTY_SINCE)) -ge 1800 ]; then
+    WIFI_LINK_EMPTY_SINCE=-1
+    WIFI_LINK_EVIDENCE='it has seen no networks at all for 30 minutes'; return 0
+  fi
   WIFI_LINK_EVIDENCE='no Wi-Fi networks are in range'
   return 1
 }
 
 # Prints why no recovery may run now (hotspot, Travel Mode, setup, update).
 function wifi_link_block_reason {
-  local marker started=no finished=no lock dev inode key
+  local marker started=no finished=no failed=no lock dev inode key
   if [ -e "${WIFI_SYSFS:-/sys}/class/net/ap0" ] || away_mode_active; then
     echo 'the Away Mode hotspot is active'; return 0
   fi
@@ -7510,12 +7620,15 @@ function wifi_link_block_reason {
     echo 'Travel Mode is on'; return 0
   fi
   # Setup is running while a STARTED marker exists and no FINISHED one
-  # (the same rule as the web API).
+  # (the same rule as the web API). A run that stopped with an error left its
+  # STARTED marker, for good if it is never repeated; the next run removes the
+  # ERROR marker first.
   for marker in ${WIFI_LINK_SETUP_MARKERS:-/sentryusb/SENTRYUSB_SETUP_STARTED /boot/firmware/SENTRYUSB_SETUP_STARTED /boot/SENTRYUSB_SETUP_STARTED}; do
     [ ! -e "$marker" ] || started=yes
     [ ! -e "${marker%_STARTED}_FINISHED" ] || finished=yes
+    [ ! -e "${marker%_STARTED}_ERROR" ] || failed=yes
   done
-  if [ "$started" = yes ] && [ "$finished" = no ]; then echo 'setup is running'; return 0; fi
+  if [ "$started" = yes ] && [ "$finished" = no ] && [ "$failed" = no ]; then echo 'setup is running'; return 0; fi
   # The updater holds a flock on this file while it installs. Look it up in
   # /proc/locks (device major:minor:inode, hex major and minor) rather than
   # taking the lock: even a brief probe could make an update starting at
@@ -8038,6 +8151,13 @@ function wifi_link_observe_kernel {
     *) return 1 ;;
   esac
   case $lower in *brcmfmac*) return 1 ;; esac
+  # mac80211's own lines when the network fades (the car drives away, or
+  # a weak signal) say nothing about the adapter.
+  case $lower in
+    *": authentication with "*" timed out"*|*": association with "*" timed out"*|*": connection to ap "*" lost"*|\
+    *": deauthenticated from "*"(reason: "*|*": disassociated from "*"(reason: "*|*": deauthenticating from "*"(reason: "*)
+      return 1 ;;
+  esac
   if [ $((now - ${WIFI_LINK_STATE_READ:--1000})) -ge 60 ]; then
     wifi_link_state_load
     WIFI_LINK_STATE_READ=$now
@@ -8054,6 +8174,18 @@ function wifi_link_observe_kernel {
   return 1
 }
 
+# Connected but dead while the backoff holds the resets back: NetworkManager
+# sees nothing wrong, so ask it to connect the same network again, at most
+# every 5 minutes. Under the recovery lock, without cooldown or backoff.
+function wifi_link_soft_reconnect {
+  local iface=$1 now=$2 why=$3 rc=0
+  [ "$now" -ge "$WIFI_LINK_SOFT_NEXT" ] || return 0
+  ( flock -n 9 || exit 75; wifi_link_reconnect "$iface" ) 9>"$(wifi_link_runtime)/sentryusb_wifi_watchdog.lock" || rc=$?
+  [ "$rc" != 75 ] || return 0
+  WIFI_LINK_SOFT_NEXT=$(( $(wifi_watchdog_uptime) + 300 ))
+  log "Wi-Fi link watchdog: $iface is connected but dead ($why); asked NetworkManager to connect it again"
+}
+
 function wifi_link_tick {
   local now reason target why elapsed hint=-1000 need=5 span=120
   now=$(wifi_watchdog_uptime)
@@ -8068,6 +8200,7 @@ function wifi_link_tick {
       wifi_link_remember "$WIFI_LINK_HEALTHY_IF"
     fi
     [ "$WIFI_LINK_HEALTHY_SINCE" -ge 0 ] || WIFI_LINK_HEALTHY_SINCE=$now
+    WIFI_LINK_EMPTY_SINCE=-1
     if [ -n "$WIFI_LINK_NOTED" ]; then log "Wi-Fi link watchdog: $WIFI_LINK_HEALTHY_IF works again"; fi
     wifi_link_reset_streak
     wifi_link_backoff_maybe_reset "$now"
@@ -8123,6 +8256,9 @@ function wifi_link_tick {
   wifi_link_backoff_read
   if [ "$now" -lt "$WIFI_LINK_NEXT" ]; then
     wifi_link_note backoff "no working link on $target ($why); waiting for the recovery backoff"
+    case $why in
+      'no IPv4 address'|'gateway not answering') wifi_link_soft_reconnect "$target" "$now" "$why" || true ;;
+    esac
     return 0
   fi
   if wifi_link_cooldown_active "$now"; then
@@ -8140,6 +8276,60 @@ function wifi_link_tick {
   [ "$WIFI_LINK_EVIDENCE" = "$why" ] || why="$why; $WIFI_LINK_EVIDENCE"
   wifi_recovery_guarded wifi_link_recover "$target" "$elapsed" "$why" || true
   wifi_link_reset_streak
+}
+
+# The saved client connection to bring up on $1, given the network names it
+# sees ($2, one per line as nmcli -t prints them): the first one in range
+# that is not tied to another interface. Needs wifi_link_client_configured.
+function wifi_station_profile_in_range {
+  local iface=$1 list=$2 line i
+  [ "${#WIFI_LINK_CLIENT_UUIDS[@]}" -gt 0 ] || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    line=$(wifi_link_unescape "$line")
+    for i in "${!WIFI_LINK_CLIENT_UUIDS[@]}"; do
+      [ "${WIFI_LINK_CLIENT_SSIDS[$i]}" = "$line" ] || continue
+      [ -z "${WIFI_LINK_CLIENT_IFS[$i]}" ] || [ "${WIFI_LINK_CLIENT_IFS[$i]}" = "$iface" ] || continue
+      printf '%s\n' "${WIFI_LINK_CLIENT_UUIDS[$i]}"
+      return 0
+    done
+  done <<< "$list"
+  return 1
+}
+
+# Asks NetworkManager to bring saved connection $2 up on $1 and waits up to
+# 30 s. Nothing is disconnected first. It takes the Wi-Fi recovery lock, so
+# it never runs during a recovery (75 then), but it neither waits for nor
+# adds to the recovery cooldown and backoff.
+function wifi_station_join {
+  local iface=$1 uuid=$2
+  (
+    flock -n 9 || exit 75
+    timeout -k 2 35 nmcli --wait 30 connection up uuid "$uuid" ifname "$iface" >/dev/null 2>&1
+  ) 9>"$(wifi_link_runtime)/sentryusb_wifi_watchdog.lock"
+}
+
+# When the Wi-Fi client interface (found as the link watchdog finds it) is
+# plainly disconnected and sees a saved network, bring that connection up.
+# For wifi_cycle; run/wifi-keeper does the same once a minute. Sets
+# WIFI_STATION_IF. Returns 0 joined, 2 tried and failed, 75 a
+# recovery holds the lock, 1 nothing to do. A connection in progress (any
+# state but "disconnected") is left alone.
+function wifi_station_nudge {
+  local list uuid rc=0
+  WIFI_STATION_IF=''
+  command -v nmcli >/dev/null 2>&1 || return 1
+  wifi_link_state_load
+  wifi_link_client_configured || return 1
+  WIFI_STATION_IF=$(wifi_link_target) || return 1
+  [ "$(wifi_link_nm_state "$WIFI_STATION_IF" || true)" = disconnected ] || return 1
+  list=$(wifi_link_scan "$WIFI_STATION_IF") || return 1
+  uuid=$(wifi_station_profile_in_range "$WIFI_STATION_IF" "$list") || return 1
+  wifi_station_join "$WIFI_STATION_IF" "$uuid" || rc=$?
+  case $rc in
+    0|75) return "$rc" ;;
+    *) return 2 ;;
+  esac
 }
 
 function wifilinkchecker {
@@ -8613,6 +8803,7 @@ boot_mark archiveloop_start
 log_boot_uptime_probes
 log_boot_reason &
 log_previous_shutdown || true
+loop_heartbeat &
 
 set_sys_param /proc/sys/vm/dirty_background_bytes DIRTY_BACKGROUND_BYTES 65536
 set_sys_param /proc/sys/vm/dirty_ratio DIRTY_RATIO 80
@@ -8654,7 +8845,14 @@ function camdiskworkers {
     # `|| true` is load-bearing: the script runs under -e, and wait -n
     # returns the dead worker's nonzero status — without the guard the
     # supervisor itself dies before it can log, reap, or restart.
-    wait -n || true
+    # The loop too: after a restart, bash 5.2's `wait -n` still returns for
+    # the workers killed below (`wait` does not clear them), and taking that
+    # for a new crash killed and restarted healthy workers every 10 s.
+    while kill -0 "$snap_pid" 2>/dev/null && kill -0 "$cfi_pid" 2>/dev/null &&
+          kill -0 "$fsm_pid" 2>/dev/null && kill -0 "$gsw_pid" 2>/dev/null
+    do
+      wait -n || true
+    done
     log "cam-disk worker exited unexpectedly; restarting snapshot/space/watchdog workers"
     kill "$snap_pid" "$cfi_pid" "$fsm_pid" "$gsw_pid" 2>/dev/null || true
     wait 2>/dev/null || true
@@ -8675,14 +8873,31 @@ www_media_unhold
 release_exfat_reclaim_mount "Unmounting $EXFAT_RECLAIM_MOUNT left by an interrupted reclaim" ||
   log "ERROR: disk images stay unpresented until $EXFAT_RECLAIM_MOUNT is released"
 
+# The Wi-Fi watchdogs never end by themselves either. One that ends at once
+# (a kernel log that can't be followed) is tried less and less often.
+function keep_running {
+  local pause=10 started
+  while true
+  do
+    started=$(wifi_watchdog_uptime)
+    "$1" &
+    wait $! || true
+    if [ $(( $(wifi_watchdog_uptime) - started )) -ge 600 ]; then pause=10; fi
+    log "$1 ended; starting it again in $pause s"
+    sleep "$pause"
+    pause=$((pause * 2))
+    [ "$pause" -le 3600 ] || pause=3600
+  done
+}
+
 if ! has_cam_disk
 then
   log "cam disk not present yet; snapshot/space/watchdog workers will start when it appears"
 fi
 camdiskworkers &
 logrotator &
-wifichecker &
-wifilinkchecker &
+keep_running wifichecker &
+keep_running wifilinkchecker &
 timesyncloop &
 kmsgmirror &
 

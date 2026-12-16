@@ -29,7 +29,7 @@
 //!   detached timer that restarts through sysrq 90 s later, skipping the
 //!   device shutdown a stuck USB Wi-Fi driver would hang.
 //!
-//! The trace: `sentryusb-shutdown-trace.service` is wanted by reboot.target and
+//! The trace: `sentryusb-shutdown-log.service` is wanted by reboot.target and
 //! poweroff.target, so systemd starts it as a shutdown begins. It appends the
 //! pending systemd jobs (whenever they change) and new kernel messages to
 //! /mutable/shutdown.log, every 2 s in one append that is synced and closed
@@ -719,12 +719,12 @@ mod tests {
 
     #[test]
     fn every_reboot_and_power_off_in_the_server_goes_through_the_bounded_path() {
-        // The Reboot and Shut down buttons, both update paths and the storage
-        // repair: a plain `reboot` would skip the guard and the shutdown log.
+        // The Reboot and Shut down buttons and the storage repair: a plain
+        // `reboot` would skip the guard and the shutdown log. Both update
+        // paths restart through crate::update_restart (its own retries,
+        // forced restart and update-log trace); checked below.
         let sources = [
             ("system.rs", include_str!("system.rs")),
-            ("update.rs", include_str!("update.rs")),
-            ("auto_update.rs", include_str!("auto_update.rs")),
             ("storage_repair.rs", include_str!("storage_repair.rs")),
         ];
         for (name, src) in sources {
@@ -733,6 +733,9 @@ mod tests {
                 assert!(!src.contains(raw), "{name} still calls {raw} directly");
             }
             assert!(src.contains("crate::power::request_"), "{name} does not use crate::power");
+        }
+        for (name, src) in [("update.rs", include_str!("update.rs")), ("auto_update.rs", include_str!("auto_update.rs"))] {
+            assert!(src.contains("crate::update_restart::restart("), "{name} does not restart through crate::update_restart");
         }
         let system = include_str!("system.rs");
         assert!(system.contains("crate::power::request_reboot(\"Reboot button in the web UI\")"));

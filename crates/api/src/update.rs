@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderName, StatusCode};
 
 use crate::router::AppState;
 use crate::status::get_sbc_model;
@@ -18,6 +19,9 @@ static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct UpdateGuard {
     _lock: sentryusb_drives::archive_mount_lock::ArchiveMountGuard,
+    /// No stuck-Pi restart halfway through an install. Short, so an update
+    /// that hangs the Pi still gets recovered.
+    _hold: sentryusb_config::health_hold::Hold,
 }
 impl Drop for UpdateGuard {
     fn drop(&mut self) { UPDATE_RUNNING.store(false, Ordering::SeqCst); }
@@ -27,7 +31,10 @@ pub(crate) async fn acquire_update() -> anyhow::Result<UpdateGuard> {
     let result = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
         std::path::Path::new("/tmp/sentryusb-update.lock"), std::time::Duration::ZERO)).await;
     match result {
-        Ok(Ok(lock)) => Ok(UpdateGuard { _lock: lock }),
+        Ok(Ok(lock)) => Ok(UpdateGuard {
+            _lock: lock,
+            _hold: sentryusb_config::health_hold::take("update", std::time::Duration::from_secs(30 * 60)),
+        }),
         _ => { UPDATE_RUNNING.store(false, Ordering::SeqCst); anyhow::bail!("Update already in progress or lock unavailable") }
     }
 }
@@ -78,8 +85,8 @@ fn hash_serial(serial: &str) -> String {
     hex::encode(digest(&SHA256, format!("{}{}", serial, TELEMETRY_SALT).as_bytes()).as_ref())
 }
 
-/// GET /api/system/check-internet
-pub async fn check_internet(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+/// Whether the Pi reaches the internet now (two seconds at most).
+pub(crate) async fn internet_reachable() -> bool {
     use futures_util::future::select_ok;
     use std::time::Duration;
     use tokio::net::TcpStream;
@@ -98,7 +105,12 @@ pub async fn check_internet(State(_s): State<AppState>) -> (StatusCode, Json<ser
             Ok(())
         }),
     ];
-    let connected = select_ok(probes).await.is_ok();
+    select_ok(probes).await.is_ok()
+}
+
+/// GET /api/system/check-internet
+pub async fn check_internet(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let connected = internet_reachable().await;
     (StatusCode::OK, Json(serde_json::json!({"connected": connected})))
 }
 
@@ -140,20 +152,27 @@ pub(crate) async fn start_install(
         Err(e) => return crate::json_error(StatusCode::CONFLICT, &e.to_string()),
     };
     match crate::update_attempt::load(&crate::update_attempt::current_path()) {
-        Ok(Some(a)) if !a.terminal() => return crate::json_error(StatusCode::CONFLICT, "Previous automatic update is being verified at startup"),
+        Ok(Some(a)) => if let Some(why) = a.blocks_update(read_boot_id().as_deref()) {
+            return crate::json_error(StatusCode::CONFLICT, why);
+        },
         Err(_) => {
             if let Err(e) = crate::update_attempt::preserve_before_manual_repair(&crate::update_attempt::current_path()) {
                 return crate::json_error(StatusCode::CONFLICT, &format!("Cannot preserve update recovery record before manual repair: {e}"));
             }
             tracing::warn!("Preserved unreadable automatic-update receipt; explicit manual repair may proceed");
         },
-        _ => {},
+        Ok(None) => {},
     }
 
     let hub = hub.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        hub.broadcast("update_status", serde_json::json!({"status": "running"}));
+        crate::update_log::status(&hub, serde_json::json!({"status": "running"}));
+        tracing::info!("Installing {} over {}", match &origin {
+            Origin::Release(Some(version)) => format!("release {version}"),
+            Origin::Release(None) => "the latest release".to_string(),
+            Origin::File(staged) => format!("update file {}", staged.version()),
+        }, read_current_version());
 
         let result = self_update(&hub, &origin).await;
 
@@ -161,37 +180,30 @@ pub(crate) async fn start_install(
             Ok(msg) => {
                 // A successful explicit manual update supersedes a failed
                 // automatic attempt; its outcome queue remains independent.
-                if let Err(e) = crate::update_attempt::clear_after_manual_repair(&crate::update_attempt::current_path()) {
-                    hub.broadcast("update_status", serde_json::json!({"status":"error", "error":format!("Installed files but could not clear superseded recovery state: {e}")}));
-                    return;
-                }
+                clear_superseded(std::path::Path::new("/opt/sentryusb"), &crate::update_attempt::current_path(),
+                    &crate::update_attempt::StartCounter::system()).await;
                 // The upload is installed; what the startup migration needs
                 // from it is already beside the programs.
                 if let Origin::File(staged) = &origin {
                     staged.discard();
                 }
-                hub.broadcast("update_status", serde_json::json!({
+                crate::update_log::status(&hub, serde_json::json!({
                     "status": "complete",
                     "output": msg
                 }));
 
                 // Allow each WebSocket status to reach the client before rebooting.
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                hub.broadcast("update_status", serde_json::json!({
+                crate::update_log::status(&hub, serde_json::json!({
                     "status": "restarting",
                     "message": "Restarting Pi to apply update…"
                 }));
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-                match crate::power::request_reboot("update installed").await {
-                    Ok(_) => {
-                        let e = await_reboot().await;
-                        hub.broadcast("update_status", serde_json::json!({"status":"error", "error":e.to_string()}));
-                    }
-                    Err(e) => hub.broadcast("update_status", serde_json::json!({"status":"error", "error":e.to_string()})),
-                }
+                after_failed_restart(&hub, crate::update_restart::restart(async {}).await,
+                    crate::update_restart::notify_not_restarted()).await;
             }
-            Err(e) => hub.broadcast("update_status", serde_json::json!({
+            Err(e) => crate::update_log::status(&hub, serde_json::json!({
                 "status": "error",
                 "error": e.to_string()
             })),
@@ -201,19 +213,37 @@ pub(crate) async fn start_install(
     (StatusCode::OK, Json(serde_json::json!({"status": "started"})))
 }
 
-/// Returns only if a requested reboot never got under way. Shutdown can stop
-/// this server long after the deadline (its graceful drain waits on open
-/// connections), so a system still stopping is progressing, not failed.
-pub(crate) async fn await_reboot() -> anyhow::Error {
-    await_reboot_with(std::time::Duration::from_secs(90), std::time::Duration::from_secs(5), system_stopping).await
+/// The record of an earlier automatic update is bookkeeping: if it can't be
+/// removed (a full or read-only data drive), the new files are installed all
+/// the same, so the Pi still restarts. The next start settles the record.
+async fn clear_superseded(root: &std::path::Path, record: &std::path::Path, counter: &crate::update_attempt::StartCounter) {
+    let clearing = crate::auto_update::superseded_by_manual_install(root, record, counter);
+    match tokio::time::timeout(std::time::Duration::from_secs(20), clearing).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("The record of an earlier automatic update could not be removed, restarting anyway: {e:#}"),
+        Err(_) => tracing::warn!("The record of an earlier automatic update could not be removed, restarting anyway: the card does not answer"),
+    }
+}
+
+/// A restart that did not happen: on the page if it still listens, and as a
+/// notification, as that takes minutes to find out.
+async fn after_failed_restart(hub: &sentryusb_ws::Hub, e: anyhow::Error, notify: impl std::future::Future<Output = ()>) {
+    crate::update_log::status(hub, serde_json::json!({"status":"error", "error":e.to_string()}));
+    notify.await;
+}
+
+/// Returns only if a requested reboot never got under way within `deadline`.
+/// Shutdown can stop this server long after it (its graceful drain waits on
+/// open connections), so a system still stopping is progressing, not failed.
+pub(crate) async fn await_reboot(deadline: std::time::Duration) {
+    await_reboot_with(deadline, std::time::Duration::from_secs(5), system_stopping).await
 }
 
 async fn await_reboot_with<F: std::future::Future<Output = bool>>(
     deadline: std::time::Duration, poll: std::time::Duration, mut stopping: impl FnMut() -> F,
-) -> anyhow::Error {
+) {
     tokio::time::sleep(deadline).await;
     while stopping().await { tokio::time::sleep(poll).await; }
-    anyhow::anyhow!("Device did not reboot after update")
 }
 
 async fn system_stopping() -> bool {
@@ -390,10 +420,7 @@ async fn download_with_progress(
     dest: &str,
 ) -> Result<(), crate::release_download::FetchError> {
     let notify = |message: &str| {
-        hub.broadcast(
-            "update_status",
-            serde_json::json!({"status": "downloading", "message": message, "percent": null}),
-        );
+        crate::update_log::status(hub, serde_json::json!({"status": "downloading", "message": message, "percent": null}));
     };
     let mut last_percent: i64 = -1;
     let mut last_emit = std::time::Instant::now();
@@ -409,16 +436,13 @@ async fn download_with_progress(
                 last_percent = p;
             }
             last_emit = std::time::Instant::now();
-            hub.broadcast(
-                "update_status",
-                serde_json::json!({
-                    "status": "downloading",
-                    "message": if source.is_local() { "Unpacking update…" } else { "Downloading update…" },
-                    "percent": percent,
-                    "bytes_done": done,
-                    "bytes_total": total,
-                }),
-            );
+            crate::update_log::status(hub, serde_json::json!({
+                "status": "downloading",
+                "message": if source.is_local() { "Unpacking update…" } else { "Downloading update…" },
+                "percent": percent,
+                "bytes_done": done,
+                "bytes_total": total,
+            }));
         }
     };
     crate::release_download::download(source, std::path::Path::new(dest), &notify, &mut progress).await
@@ -505,13 +529,10 @@ impl Files<'_> {
 }
 
 async fn self_update(hub: &sentryusb_ws::Hub, origin: &Origin) -> anyhow::Result<String> {
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "checking", "message": match origin {
-            Origin::Release(_) => "Checking release…",
-            Origin::File(_) => "Checking update file…",
-        }}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "checking", "message": match origin {
+        Origin::Release(_) => "Checking release…",
+        Origin::File(_) => "Checking update file…",
+    }}));
     let suffix = detect_release_suffix().await?;
     install(hub, origin, &suffix, &Layout::system()).await
 }
@@ -528,7 +549,7 @@ async fn install(
     use crate::release_download::{self as rd, FetchError};
 
     let checking = |message: &str| {
-        hub.broadcast("update_status", serde_json::json!({"status": "checking", "message": message}));
+        crate::update_log::status(hub, serde_json::json!({"status": "checking", "message": message}));
     };
 
     let files = match origin {
@@ -587,12 +608,13 @@ async fn install(
     }
 
     // Try overlay-aware, standard, and legacy remount forms for supported images.
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "remounting", "message": "Preparing filesystem…"}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "remounting", "message": "Preparing filesystem…"}));
     // Writable until this function returns, whether it installed or failed.
-    let rw = layout.live.then(sentryusb_config::rootfs::WritableRoot::acquire);
+    let rw = if layout.live {
+        Some(tokio::task::spawn_blocking(sentryusb_config::rootfs::WritableRoot::acquire).await?)
+    } else {
+        None
+    };
     if rw.as_ref().is_some_and(|rw| !rw.is_held()) {
         anyhow::bail!("Couldn't make the filesystem writable for the update. {UNCHANGED}");
     }
@@ -628,10 +650,7 @@ async fn install(
         anyhow::bail!("{e}. {UNCHANGED}");
     }
 
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "installing", "message": "Installing update…"}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "installing", "message": "Installing update…"}));
     sentryusb_shell::run("chmod", &["+x", tmp]).await?;
     // Check the staged executable before replacing the working binary.
     let target_help = sentryusb_shell::run_with_timeout(
@@ -684,7 +703,7 @@ async fn install(
     // Activate the target's bundled archive scripts for the next boot without
     // depending on GitHub again or restarting the currently running archive.
     if target_help.contains("refresh-archive-scripts") {
-        hub.broadcast("update_status", serde_json::json!({
+        crate::update_log::status(hub, serde_json::json!({
             "status": "updating_scripts", "message": "Updating archive scripts…"
         }));
         if let Err(error) = sentryusb_shell::run_with_timeout(
@@ -697,12 +716,9 @@ async fn install(
     }
 
     // Keep the optional telemetry sampler on the main binary's release and ABI.
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "installing", "message": "Installing components…"}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "installing", "message": "Installing components…"}));
     let installing = |message: &str| {
-        hub.broadcast("update_status", serde_json::json!({"status": "installing", "message": message}));
+        crate::update_log::status(hub, serde_json::json!({"status": "installing", "message": message}));
     };
     let telemetry_name = format!("sentryusb-tesla-telemetry-{suffix}");
     // Stage beside the destination for an atomic rename.
@@ -887,14 +903,13 @@ async fn install(
     };
 
     if !tag.is_empty() {
-        let _ = std::fs::write(layout.opt.join("version"), &tag);
+        if let Err(e) = record_version(&layout.opt, &tag) {
+            install_warnings.push(format!("The installed version could not be recorded ({e:#}). Install it again."));
+        }
     }
 
     // Refresh and reapply hardware-specific runtime patches after the binary swap.
-    hub.broadcast(
-        "update_status",
-        serde_json::json!({"status": "updating_scripts", "message": "Updating scripts…"}),
-    );
+    crate::update_log::status(hub, serde_json::json!({"status": "updating_scripts", "message": "Updating scripts…"}));
     let patches_path = layout.local_bin.join("sentryusb-apply-runtime-patches").to_string_lossy().into_owned();
     let patches_path = patches_path.as_str();
     // Pin the helper to the installed tag. With no tag, retain an existing
@@ -1036,13 +1051,7 @@ async fn install(
     }
 
     if std::path::Path::new(patches_path).exists() {
-        match sentryusb_shell::run_with_timeout(
-            std::time::Duration::from_secs(30),
-            patches_path,
-            &[],
-        )
-        .await
-        {
+        match crate::runtime_patches::run(patches_path).await {
             Ok(_) => tracing::info!("update.rs: runtime-patches re-applied successfully"),
             Err(e) => install_warnings.push(format!(
                 "runtime-patches re-apply FAILED: {e} — board-specific fixes \
@@ -1051,6 +1060,10 @@ async fn install(
             )),
         }
     }
+
+    // Read-only again, and flushed to the card, before the caller restarts.
+    // A slow card holds up this task, not a worker thread.
+    let _ = tokio::task::spawn_blocking(move || drop(rw)).await;
 
     if install_warnings.is_empty() {
         Ok(format!(
@@ -1080,6 +1093,16 @@ async fn install(
     }
 }
 
+/// Records `version` as installed, once its programs are in place. A power cut
+/// on the way leaves the version before it with its own marker, or the new one
+/// with none, so that its startup migration brings the scripts.
+fn record_version(opt: &std::path::Path, version: &str) -> anyhow::Result<()> {
+    crate::update_attempt::forget_migration(opt, version)?;
+    crate::update_attempt::write_durably(&opt.join("version"), version.as_bytes())?;
+    crate::update_attempt::forget_other_migrations(opt, version);
+    Ok(())
+}
+
 /// Reads the per-boot identifier used to verify that an update rebooted.
 pub(crate) fn read_boot_id() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -1088,7 +1111,21 @@ pub(crate) fn read_boot_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub async fn get_version() -> (StatusCode, Json<serde_json::Value>) {
+/// The version this process was started from. An install replaces the version
+/// file some time before the reboot, and until then this program still serves
+/// its own web page.
+static RUNNING_VERSION: OnceLock<String> = OnceLock::new();
+
+/// Notes the running version. Call before anything can install another one.
+pub fn note_running_version() {
+    running_version_in(&RUNNING_VERSION, read_current_version);
+}
+
+fn running_version_in(noted: &OnceLock<String>, read: impl FnOnce() -> String) -> &str {
+    noted.get_or_init(read)
+}
+
+pub async fn get_version() -> ([(HeaderName, &'static str); 1], Json<serde_json::Value>) {
     let version = env!("CARGO_PKG_VERSION");
     let sbc_model = get_sbc_model();
 
@@ -1109,8 +1146,10 @@ pub async fn get_version() -> (StatusCode, Json<serde_json::Value>) {
         None
     };
 
-    (StatusCode::OK, Json(serde_json::json!({
+    ([(CACHE_CONTROL, "no-store")], Json(serde_json::json!({
         "version": installed.trim(),
+        // An open page reloads when this one changes, not when the file does.
+        "running_version": running_version_in(&RUNNING_VERSION, read_current_version),
         "release_signature": crate::release_signature::status(),
         "binary_version": version,
         "sbc_model": sbc_model,
@@ -1118,6 +1157,10 @@ pub async fn get_version() -> (StatusCode, Json<serde_json::Value>) {
         "boot_id": read_boot_id(),
         "developer_build": developer_build,
         "device_mark": device_mark,
+        // Its startup steps never worked and automatic updates stopped
+        // trying: Settings offers to install the same version again.
+        "install_again": crate::update_attempt::gave_up_on(&crate::update_attempt::current_path(),
+            &crate::update_attempt::StartCounter::system(), installed.trim()),
     })))
 }
 
@@ -1480,23 +1523,16 @@ fn find_latest_releases(releases: &[ReleaseInfo]) -> (Option<&ReleaseInfo>, Opti
 }
 
 /// Returns the last cached update check; live progress uses the WebSocket channel.
-pub async fn get_update_status(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
-    match std::fs::read_to_string(UPDATE_CHECK_CACHE) {
-        Ok(s) => match serde_json::from_str::<serde_json::Value>(&s) {
-            Ok(v) => (StatusCode::OK, Json(v)),
-            Err(_) => (
-                StatusCode::OK,
-                Json(serde_json::json!({"update_available": false})),
-            ),
-        },
-        Err(_) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "update_available": false,
-                "checked_at": "",
-            })),
-        ),
-    }
+pub async fn get_update_status() -> ([(HeaderName, &'static str); 1], Json<serde_json::Value>) {
+    let found = match std::fs::read_to_string(UPDATE_CHECK_CACHE) {
+        Ok(s) => serde_json::from_str::<serde_json::Value>(&s)
+            .unwrap_or_else(|_| serde_json::json!({"update_available": false})),
+        Err(_) => serde_json::json!({
+            "update_available": false,
+            "checked_at": "",
+        }),
+    };
+    ([(CACHE_CONTROL, "no-store")], Json(found))
 }
 
 /// What the last update check found, without checking again.
@@ -1552,6 +1588,34 @@ fn cached_update_in(cache: &serde_json::Value, current: &str, prerelease_channel
 #[cfg(test)]
 mod developer_build_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_old_record_that_cannot_be_removed_does_not_stop_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("attempt.json");
+        let counter = crate::update_attempt::StartCounter::beside(&record);
+        // A folder in its place can't be removed as a file.
+        std::fs::create_dir(&record).unwrap();
+        assert!(crate::auto_update::superseded_by_manual_install(dir.path(), &record, &counter).await.is_err());
+        clear_superseded(dir.path(), &record, &counter).await;
+        // Nor does anything between the install and the restart give up.
+        let source = include_str!("update.rs");
+        let after = source.split_once("let result = self_update(&hub, &origin).await;").unwrap().1;
+        let until_restart = after.split_once("crate::update_restart::restart(").unwrap().0;
+        assert!(!until_restart.contains("return"));
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_did_not_happen_is_told_on_the_page_and_as_a_notification() {
+        let hub = sentryusb_ws::Hub::new();
+        let mut page = hub.subscribe();
+        let notified = std::cell::Cell::new(false);
+        after_failed_restart(&hub, anyhow::anyhow!(crate::update_restart::NOT_RESTARTED), async { notified.set(true) }).await;
+        assert!(notified.get());
+        let message: serde_json::Value = serde_json::from_slice(&page.try_recv().unwrap()).unwrap();
+        assert_eq!((&message["type"], &message["data"]["error"]),
+            (&serde_json::json!("update_status"), &serde_json::json!(crate::update_restart::NOT_RESTARTED)));
+    }
 
     #[test]
     fn a_d_after_the_patch_number_marks_a_developer_build() {
@@ -1645,6 +1709,39 @@ mod cached_update_tests {
 }
 
 #[cfg(test)]
+mod version_answer_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn the_running_version_stays_when_an_install_replaces_the_file() {
+        let noted = OnceLock::new();
+        assert_eq!(running_version_in(&noted, || "v3.28.10-test.1".into()), "v3.28.10-test.1");
+        assert_eq!(running_version_in(&noted, || "v3.28.10-test.2".into()), "v3.28.10-test.1");
+    }
+
+    #[tokio::test]
+    async fn the_version_answer_names_the_running_version_and_is_never_kept() {
+        let response = get_version().await.into_response();
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(reply["running_version"].as_str().is_some_and(|version| !version.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn the_other_version_answers_are_never_kept() {
+        for (name, response) in [
+            ("update-status", get_update_status().await.into_response()),
+            ("update-file", crate::update_file::status().await.into_response()),
+            ("setup/status", crate::setup::get_setup_status().await.into_response()),
+        ] {
+            assert_eq!(response.headers().get(CACHE_CONTROL).map(|value| value.as_bytes()), Some(&b"no-store"[..]), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod hardware_identity_tests {
     use super::*;
 
@@ -1672,8 +1769,7 @@ mod hardware_identity_tests {
         assert!(tokio::time::timeout(ms(50), pending).await.is_err());
         // Shutdown never began, or was abandoned: report the failure.
         let polls = std::cell::Cell::new(0);
-        let e = await_reboot_with(ms(1), ms(1), || { polls.set(polls.get() + 1); async { polls.get() < 3 } }).await;
-        assert_eq!(e.to_string(), "Device did not reboot after update");
+        await_reboot_with(ms(1), ms(1), || { polls.set(polls.get() + 1); async { polls.get() < 3 } }).await;
         assert_eq!(polls.get(), 3);
     }
 }
@@ -1891,6 +1987,7 @@ mod install_from_file_tests {
             let origin = pi.upload(&zip).await;
             // An earlier build of the same number was installed and migrated.
             std::fs::write(pi.layout.opt.join(".migrated-2026.49.5d"), "migrated\n").unwrap();
+            std::fs::write(pi.layout.opt.join(".migrated-v2026.49.4"), "migrated\n").unwrap();
 
             let hub = sentryusb_ws::Hub::new();
             let mut updates = hub.subscribe();
@@ -1917,6 +2014,7 @@ mod install_from_file_tests {
             let listing = std::process::Command::new("tar").arg("-tzf").arg(&kept).output().unwrap();
             assert!(String::from_utf8(listing.stdout).unwrap().lines().any(|l| l == "sentryusb-2026.49.5d/run/archiveloop"));
             assert!(!pi.has("opt/sentryusb/.migrated-2026.49.5d"));
+            assert!(!pi.has("opt/sentryusb/.migrated-v2026.49.4"), "nor are the version before's scripts in place any more");
             for leftover in [".sentryusb-update.new", ".update-file-source.new", ".sentryusb-tesla-telemetry-update.new", ".sentryusb-ble-action-update.new"] {
                 assert!(!pi.has(&format!("opt/sentryusb/{leftover}")), "{leftover}");
             }
@@ -1947,6 +2045,32 @@ mod install_from_file_tests {
 
             // Installing leaves the upload to the caller, which discards it on success.
             assert!(pi.staged_zip().exists());
+        }
+    }
+
+    /// "Revert to Stable" to a version installed before, and "Install again"
+    /// of the one in place.
+    #[test]
+    fn a_version_installed_a_second_time_migrates_a_second_time() {
+        for target in ["v2026.49.3", "v2026.49.4"] {
+            let pi = pi(true);
+            let opt = &pi.layout.opt;
+            let markers = || ["v2026.49.3", "v2026.49.4"].map(|v| pi.has(&format!("opt/sentryusb/.migrated-{v}")));
+            for version in ["v2026.49.3", "v2026.49.4"] {
+                std::fs::write(opt.join(format!(".migrated-{version}")), "migrated\n").unwrap();
+            }
+            // Cut off (here: failing) at the version file: the new version's
+            // marker is gone before it, the one before's still there.
+            std::fs::rename(opt.join("version"), opt.join("saved")).unwrap();
+            std::fs::create_dir_all(opt.join("version/blocked")).unwrap();
+            assert!(record_version(opt, target).is_err());
+            assert_eq!(markers(), ["v2026.49.3", "v2026.49.4"].map(|v| v != target));
+            std::fs::remove_dir_all(opt.join("version")).unwrap();
+            std::fs::rename(opt.join("saved"), opt.join("version")).unwrap();
+
+            record_version(opt, target).unwrap();
+            assert_eq!(pi.read("opt/sentryusb/version"), target);
+            assert_eq!(markers(), [false, false]);
         }
     }
 

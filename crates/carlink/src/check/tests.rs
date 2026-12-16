@@ -1,6 +1,7 @@
 //! Every I.3 branch, and the order between neighbouring checks.
 
 use super::*;
+use crate::caps::Limits;
 use crate::carcode::{step_of, totp};
 use crate::encoding::hex_lower;
 use crate::json::{Obj, ParseOptions, parse_object};
@@ -35,7 +36,7 @@ fn obj(s: &str) -> Obj {
 }
 
 fn all_groups() -> Settings {
-    Settings { master_on: true, groups: Group::SWITCHABLE.into_iter().collect(), opening_per_h: 3, ..Settings::default() }
+    Settings { master_on: true, groups: Group::SWITCHABLE.into_iter().collect(), ..Settings::default() }
 }
 
 impl Fx {
@@ -200,8 +201,8 @@ fn dropped(o: &Outcome) -> &DropReason {
 #[test]
 fn accept_and_persist() {
     let mut f = Fx::new();
-    let a = accepted(&f.send("lock", "{}")).clone();
-    assert_eq!(a.req.verb, "lock");
+    let a = accepted(&f.send("wake", "{}")).clone();
+    assert_eq!(a.req.verb, "wake");
     assert_eq!(f.store.last_seq(&f.sm.public().kid()), 1);
     assert_eq!(f.store.caps().used(crate::caps::Bucket::All, f.now), 1);
     // State survives a reopen.
@@ -629,9 +630,41 @@ fn car_code_single_use_survives_later_refusal_and_locks() {
     accepted(&f.with_cc("unlock", &code, SLOT));
 }
 
+/// The owner's limits of a test.
+fn limits(f: &mut Fx, opening_per_h: Option<u32>, risky_per_h: Option<u32>, all_per_min: Option<u32>) {
+    f.settings(|s| s.limits = Limits { opening_per_h, risky_per_h, all_per_min });
+}
+
+const WARMUP_SET: &str = r#"{"base_version":0,"on":true,"mode":"range","low_dc":-50,"high_dc":50,"target_dc":156,"how":"manual","start":240,"end":420,"days":127}"#;
+
+/// No limit is set by default: nothing is refused, however much is sent at once.
 #[test]
-fn caps_opening_t2_and_all() {
+fn nothing_is_limited_by_default() {
     let mut f = Fx::new();
+    for (v, a) in [
+        ("unlock", "{}"),
+        ("sentry-off", "{}"),
+        ("wake", "{}"),
+        ("honk", "{}"),
+        ("flash", "{}"),
+        ("ping", "{}"),
+        ("warmup-test-start", "{}"),
+        ("warmup-set", WARMUP_SET),
+    ] {
+        for _ in 0..40 {
+            accepted(&f.send(v, a));
+        }
+    }
+    // Still counted: the status shows the openings, and a limit set now sees them.
+    assert_eq!(f.store.caps().used(crate::caps::Bucket::Opening, f.now), 40);
+    limits(&mut f, Some(40), None, None);
+    refused(&f.send("unlock", "{}"), "rate_limited");
+}
+
+#[test]
+fn limits_opening_risky_and_all() {
+    let mut f = Fx::new();
+    limits(&mut f, Some(3), Some(6), None);
     for _ in 0..3 {
         accepted(&f.send("unlock", "{}"));
         f.now += 61_000;
@@ -641,59 +674,73 @@ fn caps_opening_t2_and_all() {
     refused(&f.send("tonneau", r#"{"action":"open"}"#), "rate_limited");
     // Not opening: tonneau close.
     accepted(&f.send("tonneau", r#"{"action":"close"}"#));
-    // T2 6/h: 3 opening sends so far; 3 more T2 non-opening ones, then refused.
+    // Risky 6/h: the 3 openings count, 3 more that open nothing, then refused.
     for _ in 0..3 {
         accepted(&f.send("sentry-off", "{}"));
         f.now += 61_000;
     }
     refused(&f.send("sentry-off", "{}"), "rate_limited");
-    // An hour after the first: one opening slot is free again.
+    // The counters survive a restart.
+    f.reopen();
+    refused(&f.send("sentry-off", "{}"), "rate_limited");
+    // An hour after the first: one is free again.
     f.now = T0 + 3_600_000;
     accepted(&f.send("unlock", "{}"));
 
-    // All verbs 10/min.
+    // The risky limit alone also holds the openings.
     let mut g = Fx::new();
-    for _ in 0..10 {
-        accepted(&g.send("ping", "{}"));
-    }
-    refused(&g.send("ping", "{}"), "rate_limited");
-    // wake 2/min, honk/flash 4 per 10 min.
-    let mut g = Fx::new();
-    accepted(&g.send("wake", "{}"));
-    accepted(&g.send("wake", "{}"));
-    refused(&g.send("wake", "{}"), "rate_limited");
-    let mut g = Fx::new();
-    for v in ["honk", "flash", "honk", "flash"] {
-        accepted(&g.send(v, "{}"));
-        g.now += 61_000;
-    }
-    refused(&g.send("honk", "{}"), "rate_limited");
-    // Opening cap set to 0 on the Pi.
-    let mut g = Fx::new();
-    g.settings(|s| s.opening_per_h = 0);
+    limits(&mut g, None, Some(1), None);
+    accepted(&g.send("unlock", "{}"));
     refused(&g.send("unlock", "{}"), "rate_limited");
-    accepted(&g.send("lock", "{}"));
+    accepted(&g.send("wake", "{}"));
+
+    // All commands per minute.
+    let mut g = Fx::new();
+    limits(&mut g, None, None, Some(10));
+    for _ in 0..10 {
+        accepted(&g.send("wake", "{}"));
+    }
+    refused(&g.send("wake", "{}"), "rate_limited");
+    refused(&g.send("honk", "{}"), "rate_limited");
+    g.reopen();
+    refused(&g.send("wake", "{}"), "rate_limited");
+    g.now += 60_000;
+    accepted(&g.send("wake", "{}"));
+}
+
+/// 0, set by hand before or after the change, blocks every opening command.
+#[test]
+fn zero_openings_stays_blocked() {
+    let root = |f: &Fx| f.dir.path().join("ctl").join(crate::state::SETTINGS);
+    let mut f = Fx::new();
+    std::fs::write(root(&f), r#"{"v":1,"master_on":true,"groups":["access","security"],"opening_per_h":0,"relock_s":60}"#).unwrap();
+    f.reopen();
+    for (v, a) in [
+        ("unlock", "{}"),
+        ("frunk-open", "{}"),
+        ("trunk-open", "{}"),
+        ("windows-vent", "{}"),
+        ("homelink", "{}"),
+        ("remote-start", "{}"),
+        ("tonneau", r#"{"action":"open"}"#),
+        ("sunroof", r#"{"action":"vent"}"#),
+    ] {
+        refused(&f.send(v, a), "rate_limited");
+    }
+    accepted(&f.send("lock", "{}"));
+    accepted(&f.send("sentry-off", "{}"));
+    // The default of the same versions is no limit.
+    std::fs::write(root(&f), r#"{"v":1,"master_on":true,"groups":["access"],"opening_per_h":3,"relock_s":60}"#).unwrap();
+    f.reopen();
+    for _ in 0..10 {
+        accepted(&f.send("unlock", "{}"));
+    }
 }
 
 #[test]
-fn caps_s_edits_and_warmup_test() {
+fn refusals_are_not_counted() {
     let mut f = Fx::new();
-    for _ in 0..6 {
-        accepted(&f.send("warmup-test-start", "{}"));
-        f.now += 61_000;
-    }
-    refused(&f.send("warmup-test-start", "{}"), "rate_limited");
-    let w = r#"{"base_version":0,"on":true,"mode":"range","low_dc":-50,"high_dc":50,"target_dc":156,"how":"manual","start":240,"end":420,"days":127}"#;
-    for _ in 0..30 {
-        accepted(&f.send("warmup-set", w));
-        f.now += 7000;
-    }
-    refused(&f.send("warmup-set", w), "rate_limited");
-}
-
-#[test]
-fn refusals_count_no_cap() {
-    let mut f = Fx::new();
+    limits(&mut f, None, None, Some(2));
     accepted(&f.send("wake", "{}"));
     f.local.busy = true;
     for _ in 0..3 {
@@ -819,17 +866,111 @@ fn late_fields_keep_their_i3_position() {
     refused(&f.run_bytes(&f.seal(s.as_bytes())), "unknown_verb");
 }
 
-/// SPEC-Q27: a full "all verbs" bucket never refuses the kill path.
+/// What no limit holds back and none counts (SPEC-Q126).
+const EXEMPT: [(&str, &str); 7] = [
+    ("ping", "{}"),
+    ("cancel", r#"{"all":true}"#),
+    ("log-sync", r#"{"from_n":1}"#),
+    ("lock", "{}"),
+    ("trunk-stop", "{}"),
+    ("tonneau", r#"{"action":"stop"}"#),
+    ("warmup-test-stop", "{}"),
+];
+
 #[test]
-fn cancel_is_never_rate_limited() {
+fn exempt_commands_are_never_limited_and_never_counted() {
     let mut f = Fx::new();
-    for v in ["lock", "honk", "wake", "lock", "flash", "wake", "lock", "honk", "lock", "ping"] {
-        accepted(&f.send(v, "{}"));
+    limits(&mut f, Some(0), Some(0), Some(1));
+    // Not counted: the one command a minute is still there after all of them.
+    for (v, a) in EXEMPT {
+        for _ in 0..3 {
+            accepted(&f.send(v, a));
+        }
     }
-    refused(&f.send("lock", "{}"), "rate_limited");
-    refused(&f.send("ping", "{}"), "rate_limited");
+    assert_eq!(f.store.caps(), &crate::caps::Caps::default());
+    accepted(&f.send("wake", "{}"));
+    // Not held back: with every limit used up they still pass.
+    for (v, a) in EXEMPT {
+        accepted(&f.send(v, a));
+    }
+    // Everything else is refused, the near names too.
+    for (v, a) in [
+        ("wake", "{}"),
+        ("auto-secure", "{}"),
+        ("trunk-close", "{}"),
+        ("tonneau", r#"{"action":"close"}"#),
+        ("tonneau", r#"{"action":"open"}"#),
+        ("sunroof", r#"{"action":"close"}"#),
+        ("warmup-test-start", "{}"),
+        ("charge-stop", "{}"),
+    ] {
+        refused(&f.send(v, a), "rate_limited");
+    }
+    assert_eq!(f.store.caps().used(crate::caps::Bucket::All, f.now), 1);
+    // The other checks still hold for them.
+    f.local.busy = true;
+    refused(&f.send("lock", "{}"), "busy");
     accepted(&f.send("cancel", r#"{"all":true}"#));
-    accepted(&f.send("cancel", r#"{"all":true}"#));
+    f.settings(|s| s.master_on = false);
+    refused(&f.send("lock", "{}"), "control_off");
+}
+
+/// `checks.json` asks a lookup that says "a set limit is used up": the cases
+/// Sentry Mate will add, on [`decide`] itself.
+#[test]
+fn decide_with_caps_ok_false() {
+    struct Full;
+    impl Lookups for Full {
+        type Error = StateError;
+        fn id_cache(&self, _: &Ulid) -> Cached {
+            Cached::No
+        }
+        fn received(&mut self, _: Ulid, _: u64, _: Option<String>, _: Option<String>) -> Result<(), StateError> {
+            Ok(())
+        }
+        fn car_code(&mut self, _: &str, _: &str, _: u64) -> Result<(CcOutcome, bool), StateError> {
+            panic!("no car code here")
+        }
+        fn caps_ok(&self, _: &Resolved, _: u64) -> bool {
+            false
+        }
+        fn idem_earlier(&self, _: &str, _: &Ulid, _: u64) -> Option<String> {
+            None
+        }
+        fn executor_busy(&self) -> bool {
+            false
+        }
+        fn store_queue_full(&self) -> bool {
+            false
+        }
+    }
+    let mut f = Fx::new();
+    let sm = f.sm.public();
+    let mut run = |v: &str, a: &str| {
+        let r = f.req(v, a);
+        let bytes = f.seal(&r.to_bytes());
+        let view = View {
+            sm_kid: &sm.kid(),
+            sm_pub: &sm,
+            car: CAR,
+            vin_h: VIN_H,
+            last_seq: 0,
+            clock: Clock { now_ms: f.now, synced: true },
+            control_on: true,
+            car_code_switch: false,
+            allow: &Group::SWITCHABLE,
+            supported: &|_| true,
+        };
+        decide(&view, &mut Full, &bytes).unwrap()
+    };
+    for (v, a) in EXEMPT {
+        let d = run(v, a);
+        assert!(matches!(d, Decision::Accept { .. }), "{v}: {d:?}");
+    }
+    for a in [r#"{"action":"close"}"#, r#"{"action":"open"}"#] {
+        let d = run("tonneau", a);
+        assert!(matches!(&d, Decision::Refuse { status: ResStatus::Refused, code, .. } if code == "rate_limited"), "{d:?}");
+    }
 }
 
 /// A failed state write: Err, no panic, nothing changed in memory; the
@@ -870,7 +1011,7 @@ fn failed_write_changes_nothing() {
     // A failure in a later write (caps/idem) leaves the counters as they were.
     let used = f.store.caps().used(crate::caps::Bucket::All, f.now);
     f.fail_writes.store(true, Ordering::SeqCst);
-    let r = f.req("lock", "{}");
+    let r = f.req("wake", "{}");
     assert!(check(&f.seal(&r.to_bytes()), &mut f.store, clock, &f.local).is_err());
     assert_eq!(f.store.caps().used(crate::caps::Bucket::All, f.now), used);
 }
@@ -1034,13 +1175,15 @@ fn interrupted_unpair_is_finished_on_open() {
 #[test]
 fn pairing_turns_master_off() {
     let mut f = Fx::new();
+    limits(&mut f, Some(1), Some(2), Some(30));
+    let kept = f.store.settings().limits;
     assert!(f.store.settings().master_on);
     let other = PiKey::from_seed(&[9; 32]);
     f.store.set_pairing(Some(Pairing { car: CAR.into(), vin_h: VIN_H.into(), sm_pub: other.public() })).unwrap();
     assert!(!f.store.settings().master_on);
-    // SPEC-Q63: every group goes off too; the opening cap is kept.
+    // SPEC-Q63: every group goes off too; the limits are kept.
     assert!(f.store.settings().groups.is_empty());
-    assert_eq!(f.store.settings().opening_per_h, all_groups().opening_per_h);
+    assert_eq!(f.store.settings().limits, kept);
     f.reopen();
     assert!(!f.store.settings().master_on);
     assert!(f.store.settings().groups.is_empty());
@@ -1051,12 +1194,13 @@ fn pairing_turns_master_off() {
 #[test]
 fn clock_step_back_through_check() {
     let mut f = Fx::new();
+    limits(&mut f, None, None, Some(10));
     f.now = 2_000_000_000_000;
     for _ in 0..10 {
-        accepted(&f.send("ping", "{}"));
+        accepted(&f.send("wake", "{}"));
     }
     f.now = T0 + 120_000;
-    refused(&f.send("ping", "{}"), "rate_limited");
+    refused(&f.send("wake", "{}"), "rate_limited");
     f.now += 60_000;
-    accepted(&f.send("ping", "{}"));
+    accepted(&f.send("wake", "{}"));
 }

@@ -34,6 +34,8 @@ mod tests_exec;
 mod tests_sched;
 #[cfg(test)]
 mod tests_v12;
+#[cfg(test)]
+mod tests_state;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -263,9 +265,20 @@ impl Service {
         #[cfg(not(test))]
         let warm: Arc<dyn warmup::WarmupCtl> = Arc::new(warmup::ProdWarm);
         let mut core = core;
-        if let Ok(c) = core.as_mut() {
-            c.set_sched_info(store.info());
-            c.set_warm(Arc::clone(&warm));
+        match core.as_mut() {
+            Ok(c) => {
+                c.set_sched_info(store.info());
+                c.set_warm(Arc::clone(&warm));
+            }
+            // D.3's failed state can outlive a restart: the state of a paired
+            // Pi that does not open here is that state again (the same reopen
+            // every 60 s ends it), so heating starts stay blocked. A Pi that is
+            // not paired has no command behind the failure: nothing is blocked.
+            Err(_) if root.join(sentryusb_carlink::state::PAIRING).exists() => {
+                warm.block_starts(true);
+                warm.end_sm_tests(None);
+            }
+            Err(_) => {}
         }
         let svc = Service {
             root: root.to_path_buf(),
@@ -355,10 +368,22 @@ impl Service {
                 // failed state the owner's master switch can no longer reach it.
                 core.stop_flags(&StopScope::All);
                 *g = Err(format!("Car control stopped: {}", e.msg));
-                drop(g);
+                // D.3: no heating start of any kind while the service is in
+                // this state, and a test run Sentry Mate started ends. The
+                // stops of heating the Pi started still go out. Switched under
+                // the core's lock, like the state: a reopen at the same moment
+                // cannot leave the starts blocked (or allowed) for good. The
+                // same goes for the link: a reopen's link is never switched
+                // off by the failure before it.
+                self.warm.block_starts(true);
                 self.stop(&StopScope::All);
                 self.link_cfg.send_replace(None);
                 self.outbox.clear();
+                // Last (it waits for the disk), and still under the lock, as
+                // the core's own calls are: a test accepted after a reopen is
+                // not ended.
+                self.warm.end_sm_tests(None);
+                drop(g);
                 Err(e.msg)
             }
             Err(e) => Err(e.msg),
@@ -432,19 +457,14 @@ impl Service {
     }
 
     async fn run_job(&'static self, job: Job) {
-        let fx = ServiceFx(self);
-        // S.3 (v1.3.2): a Stop's hold is taken right after `accepted`, and a
-        // heating start being sent is waited for, both before the BLE is
-        // waited for: that start may need the BLE itself, so the Stop must
-        // not hold it while it waits. The executor takes the hold again (no
-        // harm) before its checks.
-        let early = exec::stop_waits_for_start(&job, &*self.port, &*self.env, &job.cancel, &fx).await;
-        let r = match early {
-            Some(r) => r,
-            None => {
-                let _g = self.ble.lock().await;
-                exec::run(&job, &*self.port, &*self.env, &job.cancel, &fx).await
-            }
+        let fx = ServiceFx(self, self.cache());
+        // The two test verbs wait for what is on its way, and for the shared
+        // manual turn, before they take the BLE (S.3, v1.3.2).
+        let r = if matches!(job.resolved.row.verb, "warmup-test-start" | "warmup-test-stop") {
+            exec::run_warmup(&job, &*self.port, &*self.env, &job.cancel, &fx, &self.ble).await
+        } else {
+            let _g = self.ble.lock().await;
+            exec::run(&job, &*self.port, &*self.env, &job.cancel, &fx).await
         };
         let _ = tokio::task::spawn_blocking(move || self.job_done(&job, r)).await;
     }
@@ -468,15 +488,17 @@ impl Service {
                 }
             }
             "sentry-on" if done => self.clear_hold("Sentry Mate turned Sentry Mode on"),
-            // I.6, answer Q90: an unlock that ended `done` starts its watch,
-            // also when a cancel arrived first (a cancel never prevents one).
-            "unlock" if done => {
+            // I.6, answer Q90: an unlock that ended `done`, or that may have
+            // run (a written try with no usable answer), starts its watch, also
+            // when a cancel arrived first (a cancel never prevents one).
+            "unlock" if done || r.may_have_run => {
                 let window = self.with_core(|c, _| Ok(c.relock_s())).unwrap_or(sentryusb_carlink::state::RELOCK_DEFAULT_S);
                 self.start_watch(job.head.id, WatchKind::Unlock, u64::from(window) * 1000, None, saved);
             }
-            // I.6, answer Q96: a remote-start the car ran always gets its
-            // re-lock (master off and unpair still keep it from starting).
-            "remote-start" if done => {
+            // I.6, answer Q96: a remote-start the car ran, or may have run,
+            // always gets its re-lock (master off and unpair still keep it from
+            // starting).
+            "remote-start" if done || r.may_have_run => {
                 self.start_watch(job.head.id, WatchKind::RemoteStart, sidefx::REMOTE_START_WINDOW_MS, None, saved);
             }
             // I.6, SPEC-Q97: the unlock watch ends once a lock has worked, not
@@ -543,7 +565,7 @@ impl Service {
             env: Arc::clone(&self.env),
             ble: Arc::clone(&self.ble),
             stop: Arc::clone(&stop),
-            fx: Arc::new(ServiceFx(me)),
+            fx: Arc::new(ServiceFx(me, me.cache())),
             progress,
         };
         h.spawn(async move {
@@ -848,7 +870,26 @@ impl Service {
 
     // ------------------------------------------------------------ periodic work
 
+    /// The status cache of the pairing (None when the service is stopped).
+    fn cache(&self) -> Option<Arc<Mutex<sidefx::CarCache>>> {
+        lock(&self.core).as_ref().ok().map(|c| c.cache())
+    }
+
+    /// Before a status is built: take the telemetry daemon's readings. Its
+    /// file and the BLE key's VIN are read without the core's lock.
+    fn refresh_readings(&self) {
+        if !self.with_core(|c, _| Ok(c.is_paired())).unwrap_or(false) {
+            return;
+        }
+        let (readings, vin, mono) = (self.env.readings(), self.env.vin(), self.env.mono_ms());
+        let _ = self.with_core(|c, _| {
+            c.take_readings(readings.as_ref(), vin.as_deref(), mono);
+            Ok(())
+        });
+    }
+
     fn status_tick(&self) {
+        self.refresh_readings();
         if let Ok(o) = self.with_core(|c, e| c.status_if_due(e)) {
             self.dispatch(o.into_iter().collect());
         }
@@ -949,10 +990,13 @@ impl Service {
                 core.set_warm(Arc::clone(&self.warm));
                 let cfg = core.link_config();
                 *g = Ok(core);
-                drop(g);
+                self.warm.block_starts(false);
+                // Under the core's lock too: a new failure right after this
+                // switches the link off after it was switched on, not before.
                 self.outbox.clear();
                 *lock(&self.log_job) = None;
                 self.link_cfg.send_replace(cfg);
+                drop(g);
                 self.changed(outs);
             }
             Err(e) => {
@@ -980,11 +1024,16 @@ impl Service {
 
     pub(crate) fn view(&self) -> View {
         let g = lock(&self.core);
-        let mut v = match g.as_ref() {
+        let v = match g.as_ref() {
             Ok(core) => core.view(&*self.env),
             Err(e) => failed_view(e, &*self.env, &self.root),
         };
         drop(g);
+        self.with_connection(v)
+    }
+
+    /// The core's view plus the link's part.
+    fn with_connection(&self, mut v: View) -> View {
         let c = lock(&self.conn).clone();
         if v.paired.is_some() && v.state == "ok" {
             v.connection.state = if c.state.is_empty() { "off" } else { c.state };
@@ -1068,6 +1117,7 @@ impl Service {
                 let noted = core.note_reset(&*self.env);
                 let cfg = core.link_config();
                 *g = Ok(core);
+                self.warm.block_starts(false);
                 drop(g);
                 self.link_cfg.send_replace(cfg);
                 self.changed(outs);
@@ -1102,9 +1152,22 @@ impl Service {
     }
 
     pub(crate) fn set_settings(&self, req: SettingsUpdate) -> Result<View, UiError> {
-        let outs = self.ui(|c, e| c.set_settings(&req, e))?;
+        // The answer is made under the same lock: its revision is this
+        // change's own, never that of a newer change the page has not seen.
+        let (outs, v) = self.ui(|c, e| {
+            c.check_settings_rev(&req)?;
+            let was = c.settings_rev();
+            let outs = c.set_settings(&req, e)?;
+            Ok((outs, View { settings_rev_was: Some(was), ..c.view(e) }))
+        })?;
         self.changed(outs);
-        Ok(self.view())
+        Ok(self.with_connection(v))
+    }
+
+    /// [`Service::set_settings`] as a page that shows the current state sends it.
+    #[cfg(test)]
+    pub(crate) fn set_settings_now(&self, req: SettingsUpdate) -> Result<View, UiError> {
+        self.set_settings(SettingsUpdate { settings_rev: self.view().settings_rev, ..req })
     }
 
     /// B.5 Add person: the QR's URI and the secret are shown once.
@@ -1208,7 +1271,7 @@ fn failed_view(error: &str, env: &dyn Env, root: &Path) -> View {
         clock_synced: env.clock_synced(),
         control_on: false,
         groups: Vec::new(),
-        opening_per_h: 0,
+        limits: LimitsView::default(),
         car_codes: CarCodesView { required: false, slots: Vec::new(), max: sentryusb_carlink::carcode::MAX_SLOTS },
         verbs: core::supported_verbs(&verbs::CarFacts::default()),
         drops: DropsView::default(),
@@ -1218,6 +1281,8 @@ fn failed_view(error: &str, env: &dyn Env, root: &Path) -> View {
         sentry_hold: sidefx::hold_state(root).map(|since_ms| SentryHoldView { since_ms }),
         busy: None,
         relock_watches: 0,
+        settings_rev: None,
+        settings_rev_was: None,
     }
 }
 
@@ -1230,6 +1295,7 @@ impl Host for HostRef {
     }
 
     fn subscribed(&self, epoch: u64) -> Result<Option<Vec<u8>>, String> {
+        self.0.refresh_readings();
         let first = self.0.with_core(|c, e| c.subscribed(epoch, e))?;
         // I.2, answers Q46/Q59: every new connection re-publishes the results
         // the broker never acknowledged (after the first status).
@@ -1308,8 +1374,10 @@ async fn service_loop(svc: &'static Service, mut events: mpsc::UnboundedReceiver
     }
 }
 
-/// The executor's side effects, on the service.
-struct ServiceFx(&'static Service);
+/// The executor's side effects, on the service, and the status cache as it was
+/// when the command or watch began: after an unpair or a VIN change the core has
+/// a new one, so a read still out cannot put the old car's values into it.
+struct ServiceFx(&'static Service, Option<Arc<Mutex<sidefx::CarCache>>>);
 
 impl SideFx for ServiceFx {
     fn sched(&self) -> Option<&sched::SchedStore> {
@@ -1341,9 +1409,9 @@ impl SideFx for ServiceFx {
     }
 
     fn observed(&self, r: &Observed<'_>) {
-        let cache = lock(&self.0.core).as_ref().ok().map(|c| c.cache());
-        if let Some(cache) = cache {
-            cache.lock().unwrap_or_else(|e| e.into_inner()).observe(r);
+        if let Some(cache) = &self.1 {
+            let now = self.0.env.mono_ms();
+            lock(cache).observe(r, now);
         }
         if let Observed::Drive { drive, .. } = r
             && sidefx::left_park(drive.shift)

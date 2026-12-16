@@ -44,6 +44,7 @@ printf 'password: SECRET_HOME_WIFI_PASSWORD\n' > "$scratch/etc/netplan/10-wifi.y
 touch "$scratch/backingfiles/cam_disk.bin"
 printf 'state_age=12s cam_age=3600s\n' > "$scratch/mutable/sentryusb-ble.log"
 printf 'dwc2: mock stalled endpoint\n' > "$scratch/mutable/kernel.log"
+printf '[restart] mock update step\n' > "$scratch/mutable/sentryusb-update.log"
 for i in 1 2 3 4; do printf 'STALL_EVIDENCE_%s\n' "$i" > "$scratch/mutable/gadget_stall_20261009_00000$i.log"; done
 for i in $(seq 1 1100); do printf 'ARCHIVE_LINE_%s\n' "$i"; done > "$scratch/mutable/archiveloop.log"
 mtime=$(($(date +%s) - 3600))
@@ -129,7 +130,7 @@ report=$(cat "$scratch/report")
 [[ $report == *'cam_last_write_secs=36'* && $report == *'write_bytes: 4096'* ]]
 [[ $(printf '%s\n' "$report" | awk '/Sample UTC:/ {n++} END {print n}') == 2 ]]
 [[ $report == *'throttled=0x50000'* && $report == *'PMIC rail measurements unavailable'* ]]
-[[ $report == *'dwc2: mock stalled endpoint'* && $report == *'state_age=12s'* ]]
+[[ $report == *'dwc2: mock stalled endpoint'* && $report == *'state_age=12s'* && $report == *'[restart] mock update step'* ]]
 [[ $report == *'STALL_EVIDENCE_4'* && $report == *'STALL_EVIDENCE_2'* && $report != *'STALL_EVIDENCE_1'* ]]
 [[ $report == *'ARCHIVE_LINE_1100'* && $report != *$'ARCHIVE_LINE_100\n'* ]]
 [[ $report == *'systemd 257 (mock)'* && $report == *'ap0: routable'* ]]

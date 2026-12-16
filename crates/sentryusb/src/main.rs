@@ -18,6 +18,8 @@ use tracing::info;
 mod embed;
 mod https;
 mod migrate;
+mod stuck_guard;
+mod update_trace;
 
 #[derive(Parser)]
 #[command(name = "sentryusb", about = "SentryUSB server")]
@@ -59,6 +61,19 @@ enum Command {
     },
     /// Restore LED triggers after an abnormal server exit (systemd cleanup).
     StatusLedRestore,
+    /// Restart the Pi when it is powered but has stopped working (a dead
+    /// card, hung services). Runs as sentryusb-stuck-guard.service.
+    StuckGuard,
+    /// Ask time servers all at once, for 2.5 s at most, and print those that
+    /// have the time as "answered SERVER", in the order given, then those that
+    /// have another time than the others as "wrong SERVER". When no two agree,
+    /// "doubtful" are those behind the time the Pi saved, and "refused" those
+    /// older than this program or years ahead; when several do, "clock right" or
+    /// "clock off" tells about the Pi's own. Called by setup/pi/nm-timesync.sh.
+    AskTimeServers {
+        #[arg(required = true)]
+        servers: Vec<String>,
+    },
     /// Run one command with root and boot writable, then put back whichever
     /// was read-only, coordinated with every other writer on the Pi.
     WritableRoot {
@@ -90,7 +105,7 @@ enum Command {
     /// the public key into the repository variable SENTRYUSB_RELEASE_PUBKEY.
     ReleaseKeyGenerate,
     /// The shutdown trace in /mutable/shutdown.log: `watch` runs from the start
-    /// of a shutdown (sentryusb-shutdown-trace.service), `note` adds one line.
+    /// of a shutdown (sentryusb-shutdown-log.service), `note` adds one line.
     ShutdownTrace {
         #[command(subcommand)]
         action: ShutdownTraceAction,
@@ -176,12 +191,10 @@ async fn main() {
     let t0 = std::time::Instant::now();
 
     // Initialize tracing
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "sentryusb=info,sentryusb_api=info,sentryusb_drives=info,tower_http=info".into()),
-        )
-        .init();
+    update_trace::init(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "sentryusb=info,sentryusb_api=info,sentryusb_drives=info,tower_http=info".into()),
+    );
 
     macro_rules! phase {
         ($name:expr) => {
@@ -206,6 +219,18 @@ async fn main() {
     }
 
     info!("SentryUSB server starting on port {}", args.port);
+
+    sentryusb_api::update::note_running_version();
+
+    // Guards are dropped on worker threads here; a stalled card must not keep
+    // one, and the restore goes on behind it.
+    sentryusb_config::rootfs::set_release_wait(std::time::Duration::from_secs(5));
+    if !args.dev {
+        sentryusb_api::update_log::start();
+        let version = std::fs::read_to_string("/opt/sentryusb/version").unwrap_or_default();
+        sentryusb_api::update_log::line("start", &format!("Sentry USB started, installed version {}",
+            match version.trim() { "" => "unknown", version => version }));
+    }
 
     // Only the server owns LEDs; short-lived gadget/snapshot commands do not.
     let led = if args.dev { None } else {
@@ -280,6 +305,8 @@ async fn main() {
         // only once the owner paired this Pi on its own page; commands stay
         // refused until the owner turns them on there.
         sentryusb_api::carlink::spawn();
+        // Notes whether the clock is synced, for the Time server setting.
+        sentryusb_api::time_sync::spawn();
     }
 
     // Drive store (SQLite)
@@ -701,6 +728,25 @@ async fn run_subcommand(cmd: Command) -> i32 {
             }
         }
         Command::StatusLedRestore => { sentryusb_status_led::restore(); 0 }
+        Command::StuckGuard => stuck_guard::run(),
+        Command::AskTimeServers { servers } => {
+            let round = sentryusb_api::time_sync::ask_all(&servers, 123, sentryusb_api::time_sync::Floor::read(built())).await;
+            let lists = [
+                ("answered", round.answered),
+                ("wrong", round.wrong),
+                ("doubtful", round.doubtful),
+                ("refused", round.refused),
+            ];
+            for (what, servers) in lists {
+                for server in servers {
+                    println!("{what} {server}");
+                }
+            }
+            if let Some(off) = round.clock_off {
+                println!("clock {}", if off { "off" } else { "right" });
+            }
+            0
+        }
         Command::WritableRoot { command } => {
             let rw = sentryusb_config::rootfs::WritableRoot::acquire();
             if !rw.is_held() {
@@ -874,5 +920,33 @@ mod snapshot_lock_tests {
         assert!(!flocked_names_make_snapshot(Some("")));
         assert!(!flocked_names_make_snapshot(Some("/root/bin/manage_free_space.sh")));
         assert!(!flocked_names_make_snapshot(Some("/root/bin/make_snapshot.sh.bak")));
+    }
+}
+
+/// When this program was built, in unix seconds (build.rs).
+fn built() -> u64 {
+    env!("SENTRYUSB_BUILT").parse().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_program_knows_when_it_was_built() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!((1_767_225_600..=now).contains(&built()), "{}", built());
+    }
+
+    /// The network script calls it by this name.
+    #[test]
+    fn the_network_script_can_ask_time_servers() {
+        let script = include_str!("../../../setup/pi/nm-timesync.sh");
+        assert!(script.contains("\"$program\" ask-time-servers -- \"$@\""));
+        for word in ["answered", "wrong", "doubtful", "refused", "clock"] {
+            assert!(script.contains(&format!("{word}=$(sed -n 's/^{word} //p'")), "{word}");
+        }
+        let args = Args::try_parse_from(["sentryusb", "ask-time-servers", "--", "192.0.2.1", "pool.example"]).unwrap();
+        assert!(matches!(args.command, Some(Command::AskTimeServers { servers }) if servers == ["192.0.2.1", "pool.example"]));
     }
 }

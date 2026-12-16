@@ -469,7 +469,8 @@ fn sed_delete_line_matching<F: Fn(&str) -> bool>(path: &str, pred: F) -> Result<
 /// over Bluetooth, which must not hold up a restart. Once the loop has
 /// stopped, `ExecStopPost` takes the drives back from the car: the USB gadget
 /// keeps the disk images open, which kept /backingfiles from being unmounted
-/// and left the footage partition for the next boot to recover.
+/// and left the footage partition for the next boot to recover. However often
+/// the loop ends, systemd starts it again.
 /// apply_archive_service_shutdown in setup/pi/apply-runtime-patches.sh
 /// writes the same text on units that are already set up.
 pub(crate) const ARCHIVE_SERVICE: &str = r#"[Unit]
@@ -478,6 +479,7 @@ DefaultDependencies=no
 After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount
 Conflicts=shutdown.target
 Before=shutdown.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -485,6 +487,7 @@ ExecStart=/bin/bash /root/bin/archiveloop
 ExecStopPost=-/usr/bin/timeout -k 2 15 /bin/bash /root/bin/disable_gadget.sh
 ExecStopPost=-/usr/bin/timeout -k 1 2 /opt/sentryusb/sentryusb shutdown-trace note archive service stopped; drive release step finished or timed out
 Restart=always
+RestartSec=5
 TimeoutStopSec=25
 
 [Install]
@@ -497,48 +500,130 @@ pub fn install_archive_service() -> Result<()> {
     Ok(())
 }
 
-// ── Bounded shutdown ─────────────────────────────────────────────────────
-//
-// A reboot that hangs while stopping (a service, a share whose server is gone,
-// a USB driver stuck in its disconnect path) left the Pi dead until someone
-// pulled the power. These files bound every phase; apply_hardware_watchdog
-// and apply_bounded_stops in setup/pi/apply-runtime-patches.sh write the same
-// text on units that are already set up (a test keeps them identical).
-
-/// /etc/systemd/system.conf.d/99-sentryusb-watchdog.conf. Named 99- so it is
-/// read after Raspberry Pi's /usr/lib/systemd/system.conf.d/40-rpi-enable-
-/// watchdog.conf (RuntimeWatchdogSec=1m): system.conf drop-ins are applied in
-/// file-name order across directories, and the last one wins. The old name
-/// (10-) lost to it, so Sentry USB's 15 s never took effect.
-/// RebootWatchdogSec bounds systemd-shutdown's own phase (killing what is
-/// left, the final unmounts) to 2 min instead of 10. It does not cover the
-/// kernel's device shutdown after that: the Pi's watchdog driver stops the
-/// watchdog in its reboot notifier first. FINAL_GUARD_HOOK covers that.
-/// DefaultTimeoutStopSec bounds every unit's stop to 30 s unless the unit
-/// says otherwise; this applies to every unit on the Pi (Samba,
-/// NetworkManager and the rest drop from systemd's default 90 s to 30 s).
-pub(crate) const WATCHDOG_DROPIN: &str = "# Managed by Sentry USB. Named 99- so it is read after Raspberry Pi's
-# 40-rpi-enable-watchdog.conf: system.conf drop-ins apply in file-name order.
+/// systemd's own settings: the hardware watchdog, and the limit on the last
+/// phase of a restart. The 99- name makes it the last file systemd reads, after
+/// Raspberry Pi OS's 40-rpi-enable-watchdog.conf; the 10- file of earlier
+/// releases lost to that one. apply_hardware_watchdog in
+/// setup/pi/apply-runtime-patches.sh writes the same three texts on Pis that
+/// are already set up, and explains the values.
+pub(crate) const WATCHDOG_DROPIN: &str = "\
+# Managed by Sentry USB: a hung Pi restarts by itself.
 [Manager]
-RuntimeWatchdogSec=15
+RuntimeWatchdogSec=15s
 RebootWatchdogSec=2min
-DefaultTimeoutStopSec=30s
 ";
 
-/// reboot.target.d/99-sentryusb.conf: a reboot whose stops take longer than
-/// this is forced through (no more unit stops; the watchdog covers the rest).
-pub(crate) const REBOOT_TARGET_DROPIN: &str = "# Managed by Sentry USB: a reboot held up by a hung stop is forced through.
+/// Bounds the phase of a restart in which services stop (systemd: 30 minutes).
+pub(crate) const REBOOT_TARGET_DROPIN: &str = "\
+# Managed by Sentry USB: a restart that hangs is forced after 5 minutes.
 [Unit]
-JobTimeoutSec=3min
+JobTimeoutSec=5min
 JobTimeoutAction=reboot-force
 ";
 
-/// poweroff.target.d/99-sentryusb.conf, the same for a power-off.
-pub(crate) const POWEROFF_TARGET_DROPIN: &str = "# Managed by Sentry USB: a power-off held up by a hung stop is forced through.
+/// The same for a power-off.
+pub(crate) const POWEROFF_TARGET_DROPIN: &str = "\
+# Managed by Sentry USB: a power-off that hangs is forced after 5 minutes.
 [Unit]
-JobTimeoutSec=3min
+JobTimeoutSec=5min
 JobTimeoutAction=poweroff-force
 ";
+
+/// Installs the watchdog settings under `systemd_dir` (/etc/systemd) and
+/// removes the file of earlier releases.
+pub fn install_hardware_watchdog(systemd_dir: &Path) -> Result<()> {
+    for (path, text) in [
+        ("system.conf.d/99-sentryusb-watchdog.conf", WATCHDOG_DROPIN),
+        ("system/reboot.target.d/99-sentryusb.conf", REBOOT_TARGET_DROPIN),
+        ("system/poweroff.target.d/99-sentryusb.conf", POWEROFF_TARGET_DROPIN),
+    ] {
+        let path = systemd_dir.join(path);
+        if std::fs::read_to_string(&path).is_ok_and(|now| now == text) {
+            continue;
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, text).with_context(|| format!("could not write {}", path.display()))?;
+    }
+    match std::fs::remove_file(systemd_dir.join("system.conf.d/10-sentryusb-watchdog.conf")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// The stuck-Pi recovery (`sentryusb stuck-guard`, crates/sentryusb).
+///
+/// It restarts a Pi that stopped working while systemd still runs. Ordinary
+/// dependencies: systemd stops it early in a shutdown, so it never acts
+/// during one. Nothing follows from the guard itself failing. Exit 0 means it
+/// is switched off in sentryusb.conf, 2 that an older program without it was
+/// installed: neither is started again.
+/// apply_stuck_guard in setup/pi/apply-runtime-patches.sh and
+/// setup/pi/setup-sentryusb write the same text.
+pub(crate) const STUCK_GUARD_SERVICE: &str = r#"[Unit]
+Description=Sentry USB recovery (restarts a Pi that stopped working)
+
+[Service]
+Type=simple
+Environment=MALLOC_ARENA_MAX=1 TOKIO_WORKER_THREADS=1
+ExecStart=/opt/sentryusb/sentryusb stuck-guard
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=0 2
+TimeoutStopSec=5
+Nice=-5
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target
+"#;
+
+/// Rejoins saved Wi-Fi networks by itself (run/wifi-keeper), whatever state
+/// the archive loop and the web server are in. apply_wifi_keeper in
+/// setup/pi/apply-runtime-patches.sh and setup/pi/configure.sh write the same
+/// text.
+pub(crate) const WIFI_KEEPER_SERVICE: &str = r#"[Unit]
+Description=Sentry USB Wi-Fi keeper (rejoins saved networks by itself)
+ConditionPathExists=/root/bin/wifi-keeper
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /root/bin/wifi-keeper
+Restart=on-failure
+RestartSec=10
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
+"#;
+
+/// Installs and enables the Wi-Fi keeper; it starts with the next boot.
+pub async fn install_wifi_keeper() -> Result<()> {
+    std::fs::write("/etc/systemd/system/sentryusb-wifi-keeper.service", WIFI_KEEPER_SERVICE)?;
+    let _ = sentryusb_shell::run("systemctl", &["daemon-reload"]).await;
+    let _ = sentryusb_shell::run("systemctl", &["enable", "sentryusb-wifi-keeper.service"]).await;
+    Ok(())
+}
+
+/// Installs and enables the stuck-Pi recovery; it starts with the next boot.
+pub async fn install_stuck_guard() -> Result<()> {
+    std::fs::write("/etc/systemd/system/sentryusb-stuck-guard.service", STUCK_GUARD_SERVICE)?;
+    let _ = sentryusb_shell::run("systemctl", &["daemon-reload"]).await;
+    let _ = sentryusb_shell::run("systemctl", &["enable", "sentryusb-stuck-guard.service"]).await;
+    Ok(())
+}
+
+// ── Bounded shutdown ─────────────────────────────────────────────────────
+//
+// A reboot that hangs while stopping (a share whose server is gone, a USB
+// driver stuck in its disconnect path) left the Pi dead until someone pulled
+// the power. install_hardware_watchdog bounds the targets and systemd's last
+// phase; these bound the shares and Bluetooth daemons, record how far a
+// shutdown gets, and cover the kernel's device shutdown. apply_bounded_stops
+// in setup/pi/apply-runtime-patches.sh writes the same text on units that
+// are already set up (a test keeps them identical).
 
 /// <mount>.d/99-sentryusb-stop.conf for the archive shares: a share whose
 /// server is gone (Wi-Fi already down) is unmounted lazily and forcibly, and
@@ -549,13 +634,6 @@ pub(crate) const MOUNT_STOP_DROPIN: &str = "# Managed by Sentry USB: an unreacha
 TimeoutSec=20s
 ForceUnmount=yes
 LazyUnmount=yes
-";
-
-/// sentryusb.service.d/99-sentryusb-stop.conf: the web server's graceful
-/// drain waits on open connections; 20 s is plenty.
-pub(crate) const SERVER_STOP_DROPIN: &str = "# Managed by Sentry USB: bounded stop, so a restart never waits on it.
-[Service]
-TimeoutStopSec=20
 ";
 
 /// The Bluetooth daemons' stop drop-in (the telemetry sampler sets its own 20 s).
@@ -634,22 +712,19 @@ pub fn install_final_guard_at(dir: &std::path::Path) -> Result<()> {
 pub(crate) fn shutdown_files(etc: &std::path::Path) -> Vec<(std::path::PathBuf, &'static str)> {
     let sd = etc.join("systemd/system");
     let mut files = vec![
-        (etc.join("systemd/system.conf.d/99-sentryusb-watchdog.conf"), WATCHDOG_DROPIN),
-        (sd.join("reboot.target.d/99-sentryusb.conf"), REBOOT_TARGET_DROPIN),
-        (sd.join("poweroff.target.d/99-sentryusb.conf"), POWEROFF_TARGET_DROPIN),
         (sd.join("mnt-archive.mount.d/99-sentryusb-stop.conf"), MOUNT_STOP_DROPIN),
         (sd.join("mnt-musicarchive.mount.d/99-sentryusb-stop.conf"), MOUNT_STOP_DROPIN),
-        (sd.join("sentryusb.service.d/99-sentryusb-stop.conf"), SERVER_STOP_DROPIN),
         (sd.join("sentryusb-ble.service.d/99-sentryusb-stop.conf"), BLE_STOP_DROPIN),
         (sd.join("sentryusb-ble-adv.service.d/99-sentryusb-stop.conf"), BLE_STOP_DROPIN),
-        (sd.join("sentryusb-shutdown-trace.service"), SHUTDOWN_TRACE_SERVICE),
+        (sd.join("sentryusb-shutdown-log.service"), SHUTDOWN_TRACE_SERVICE),
     ];
     files.sort();
     files
 }
 
-/// Installs the bounded shutdown (watchdog, target and stop timeouts, the
-/// shutdown trace) under `etc`, removing the old watchdog drop-in name.
+/// Installs the bounded stops of the shares and Bluetooth daemons and the
+/// shutdown log unit under `etc` (the watchdog and target limits:
+/// install_hardware_watchdog).
 pub fn install_bounded_shutdown_at(etc: &std::path::Path) -> Result<()> {
     for (path, text) in shutdown_files(etc) {
         if let Some(dir) = path.parent() {
@@ -657,12 +732,11 @@ pub fn install_bounded_shutdown_at(etc: &std::path::Path) -> Result<()> {
         }
         std::fs::write(&path, text)?;
     }
-    let _ = std::fs::remove_file(etc.join("systemd/system.conf.d/10-sentryusb-watchdog.conf"));
-    let unit = etc.join("systemd/system/sentryusb-shutdown-trace.service");
+    let unit = etc.join("systemd/system/sentryusb-shutdown-log.service");
     for target in ["reboot.target", "poweroff.target", "halt.target"] {
         let wants = etc.join(format!("systemd/system/{target}.wants"));
         std::fs::create_dir_all(&wants)?;
-        let link = wants.join("sentryusb-shutdown-trace.service");
+        let link = wants.join("sentryusb-shutdown-log.service");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&unit, &link)?;
     }
@@ -1293,23 +1367,9 @@ mod bounded_shutdown_tests {
     use super::*;
 
     #[test]
-    fn the_watchdog_drop_in_sorts_after_raspberry_pis() {
-        let files = shutdown_files(std::path::Path::new("/etc"));
-        let name = files.iter().find(|(p, _)| p.to_string_lossy().contains("system.conf.d")).unwrap()
-            .0.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.as_str() > "40-rpi-enable-watchdog.conf");
-        assert!(WATCHDOG_DROPIN.lines().any(|l| l == "RuntimeWatchdogSec=15"));
-        assert!(WATCHDOG_DROPIN.lines().any(|l| l == "RebootWatchdogSec=2min"));
-        assert!(WATCHDOG_DROPIN.lines().any(|l| l == "DefaultTimeoutStopSec=30s"));
-        assert!(REBOOT_TARGET_DROPIN.contains("JobTimeoutAction=reboot-force"));
-        assert!(POWEROFF_TARGET_DROPIN.contains("JobTimeoutAction=poweroff-force"));
-    }
-
-    #[test]
     fn the_update_patch_writes_the_same_text() {
         let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
-        for text in [WATCHDOG_DROPIN, REBOOT_TARGET_DROPIN, POWEROFF_TARGET_DROPIN, MOUNT_STOP_DROPIN,
-                     SERVER_STOP_DROPIN, BLE_STOP_DROPIN, SHUTDOWN_TRACE_SERVICE, FINAL_GUARD_HOOK] {
+        for text in [MOUNT_STOP_DROPIN, BLE_STOP_DROPIN, SHUTDOWN_TRACE_SERVICE, FINAL_GUARD_HOOK] {
             assert!(patch.contains(text.trim_end()), "apply-runtime-patches.sh has another text for:\n{text}");
         }
     }
@@ -1347,21 +1407,18 @@ mod bounded_shutdown_tests {
     }
 
     #[test]
-    fn install_writes_every_file_and_removes_the_old_watchdog_name() {
+    fn install_writes_every_file() {
         let dir = std::env::temp_dir().join(format!("sentryusb-bounded-shutdown-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let etc = dir.as_path();
-        std::fs::create_dir_all(etc.join("systemd/system.conf.d")).unwrap();
-        std::fs::write(etc.join("systemd/system.conf.d/10-sentryusb-watchdog.conf"), "[Manager]\nRuntimeWatchdogSec=15\n").unwrap();
         install_bounded_shutdown_at(etc).unwrap();
         install_bounded_shutdown_at(etc).unwrap(); // twice is fine
-        assert!(!etc.join("systemd/system.conf.d/10-sentryusb-watchdog.conf").exists());
         for (path, text) in shutdown_files(etc) {
             assert_eq!(std::fs::read_to_string(path).unwrap(), text);
         }
         for t in ["reboot", "poweroff", "halt"] {
-            let link = etc.join(format!("systemd/system/{t}.target.wants/sentryusb-shutdown-trace.service"));
-            assert!(std::fs::read_link(&link).unwrap().ends_with("sentryusb-shutdown-trace.service"));
+            let link = etc.join(format!("systemd/system/{t}.target.wants/sentryusb-shutdown-log.service"));
+            assert!(std::fs::read_link(&link).unwrap().ends_with("sentryusb-shutdown-log.service"));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1393,5 +1450,94 @@ mod archive_service_tests {
         let legacy = include_str!("../../../setup/pi/configure.sh");
         assert!(patch.contains(ARCHIVE_SERVICE.trim_end()), "apply-runtime-patches.sh has another unit text");
         assert!(legacy.contains(ARCHIVE_SERVICE), "configure.sh has another unit text");
+    }
+}
+
+#[cfg(test)]
+mod hardware_watchdog_tests {
+    use super::{install_hardware_watchdog, POWEROFF_TARGET_DROPIN, REBOOT_TARGET_DROPIN, WATCHDOG_DROPIN};
+
+    #[test]
+    fn the_patch_and_the_legacy_setup_write_the_same_texts() {
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        let legacy = include_str!("../../../setup/pi/setup-sentryusb");
+        for (text, variable, path) in [
+            (WATCHDOG_DROPIN, "want", "/etc/systemd/system.conf.d/99-sentryusb-watchdog.conf"),
+            (REBOOT_TARGET_DROPIN, "want_reboot", "/etc/systemd/system/reboot.target.d/99-sentryusb.conf"),
+            (POWEROFF_TARGET_DROPIN, "want_poweroff", "/etc/systemd/system/poweroff.target.d/99-sentryusb.conf"),
+        ] {
+            // The patch writes the variable and one newline.
+            let body = text.strip_suffix('\n').unwrap();
+            assert!(!body.ends_with('\n') && !body.contains('\''));
+            assert!(patch.contains(&format!("    local {variable}='{body}'\n")), "apply-runtime-patches.sh has another text for {path}");
+            assert!(legacy.contains(&format!("cat > {path} << 'EOF'\n{text}EOF\n")), "setup-sentryusb has another text for {path}");
+        }
+    }
+
+    #[test]
+    fn fresh_installs_stop_the_web_server_within_20_seconds() {
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        assert!(patch.contains("TimeoutStopSec=20' \"$unit\""));
+        for script in [include_str!("../../../setup/pi/setup-sentryusb"), include_str!("../../../install-pi.sh")] {
+            let unit = script.split("cat > /etc/systemd/system/sentryusb.service << 'EOF'\n").nth(1)
+                .and_then(|rest| rest.split("\nEOF\n").next()).unwrap();
+            assert_eq!(unit.lines().filter(|l| l.starts_with("TimeoutStopSec=")).collect::<Vec<_>>(), ["TimeoutStopSec=20"]);
+        }
+    }
+
+    #[test]
+    fn installs_the_files_and_removes_the_old_one() {
+        let root = std::env::temp_dir().join(format!("sentryusb-watchdog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("system.conf.d/10-sentryusb-watchdog.conf");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "[Manager]\nRuntimeWatchdogSec=15\n").unwrap();
+        // Twice: the second run changes nothing.
+        for _ in 0..2 {
+            install_hardware_watchdog(&root).unwrap();
+            assert!(!old.exists());
+            let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+            assert_eq!(read("system.conf.d/99-sentryusb-watchdog.conf"), WATCHDOG_DROPIN);
+            assert_eq!(read("system/reboot.target.d/99-sentryusb.conf"), REBOOT_TARGET_DROPIN);
+            assert_eq!(read("system/poweroff.target.d/99-sentryusb.conf"), POWEROFF_TARGET_DROPIN);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod wifi_keeper_service_tests {
+    use super::WIFI_KEEPER_SERVICE;
+
+    #[test]
+    fn the_wifi_keeper_service_is_the_same_everywhere_and_does_not_depend_on_the_archive_loop() {
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        let legacy = include_str!("../../../setup/pi/configure.sh");
+        assert!(patch.contains(WIFI_KEEPER_SERVICE.trim_end()), "apply-runtime-patches.sh has another unit text");
+        assert!(legacy.contains(WIFI_KEEPER_SERVICE), "configure.sh has another unit text");
+        for other in ["sentryusb-archive", "sentryusb.service", "mutable.mount", "backingfiles", "FailureAction", "StartLimitAction"] {
+            assert!(!WIFI_KEEPER_SERVICE.contains(other), "{other}");
+        }
+        // The script it runs is installed by setup and by every update.
+        assert!(crate::scripts::archive_runtime_scripts().iter().any(|(name, text)| *name == "wifi-keeper" && text.contains("tick()")));
+    }
+}
+
+#[cfg(test)]
+mod stuck_guard_service_tests {
+    use super::STUCK_GUARD_SERVICE;
+
+    #[test]
+    fn the_stuck_guard_service_is_the_same_everywhere_and_never_restarts_the_pi_by_failing() {
+        let has = |line: &str| STUCK_GUARD_SERVICE.lines().any(|l| l == line);
+        assert!(has("ExecStart=/opt/sentryusb/sentryusb stuck-guard") && has("Restart=always") && has("RestartSec=10"));
+        assert!(has("OOMScoreAdjust=-900") && has("Nice=-5"));
+        assert!(!STUCK_GUARD_SERVICE.contains("FailureAction") && !STUCK_GUARD_SERVICE.contains("StartLimitAction"));
+        // Stopped early in a shutdown, like any service.
+        assert!(!STUCK_GUARD_SERVICE.contains("DefaultDependencies"));
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        let shell_setup = include_str!("../../../setup/pi/setup-sentryusb");
+        assert!(patch.contains(STUCK_GUARD_SERVICE.trim_end()), "apply-runtime-patches.sh has another unit text");
+        assert!(shell_setup.contains(STUCK_GUARD_SERVICE), "setup-sentryusb has another unit text");
     }
 }

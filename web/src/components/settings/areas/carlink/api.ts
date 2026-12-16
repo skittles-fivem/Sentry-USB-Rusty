@@ -61,7 +61,7 @@ export interface View {
   clock_synced: boolean
   control_on: boolean
   groups: { name: GroupName; on: boolean }[]
-  opening_per_h: number
+  limits: Limits
   car_codes: { required: boolean; slots: { id: string; label: string; locked_until_ms: number | null }[]; max: number }
   verbs: string[]
   drops: { count: number; reasons: Record<string, number> }
@@ -73,8 +73,33 @@ export interface View {
   sentry_hold: { since_ms: number | null } | null
   /** I.6 relock watches running now; master off and unpair drop them. */
   relock_watches: number
+  /** The revision of the switches, limits and relock seconds; a change of them names the one it was made on. Null: an older Pi. */
+  settings_rev: string | null
+  /** Only in the answer to such a change: the revision it was made on top of. */
+  settings_rev_was: string | null
   /** The car command running now. */
   busy: { id: string; verb: string } | null
+}
+
+/** The owner's limits on Sentry Mate's commands (I.4); null is "No limit". */
+export interface Limits {
+  opening_per_h: number | null
+  risky_per_h: number | null
+  all_per_min: number | null
+}
+export type LimitName = keyof Limits
+
+/** The ranges the Pi takes. */
+export const LIMITS: Record<LimitName, { min: number; max: number }> = {
+  opening_per_h: { min: 0, max: 100 },
+  risky_per_h: { min: 0, max: 100 },
+  all_per_min: { min: 1, max: 100 },
+}
+
+/** Typed text as a limit, or null when it is not a whole number in range. */
+export function limitNumber(name: LimitName, text: string): number | null {
+  const value = Number(text)
+  return /^\d{1,3}$/.test(text) && value >= LIMITS[name].min && value <= LIMITS[name].max ? value : null
 }
 
 export const RELOCK_MIN_S = 30
@@ -123,6 +148,9 @@ export class CarlinkError extends Error {
     this.code = code
   }
 }
+
+/** A call without any answer: the Pi may have got it, or may still get it. */
+export class NoAnswer extends Error {}
 
 const BAD = "Sentry Mate control sent an answer this page does not understand."
 
@@ -185,8 +213,12 @@ export function parseView(value: unknown): View {
     if (!(GROUP_NAMES as readonly string[]).includes(name)) fail()
     return { name: name as GroupName, on: bool(g.on) }
   })
-  const opening = num(v.opening_per_h)
-  if (!Number.isInteger(opening) || opening > 3) fail()
+  const l = obj(v.limits)
+  const limit = (name: LimitName): number | null => {
+    if (l[name] === null) return null
+    return limitNumber(name, String(num(l[name]))) ?? fail()
+  }
+  const limits = { opening_per_h: limit("opening_per_h"), risky_per_h: limit("risky_per_h"), all_per_min: limit("all_per_min") }
   const relock = num(v.relock_s)
   if (!Number.isInteger(relock) || relock < RELOCK_MIN_S || relock > RELOCK_MAX_S) fail()
   const hold = v.sentry_hold === null || v.sentry_hold === undefined ? null : { since_ms: numOrNull(obj(v.sentry_hold).since_ms) }
@@ -217,7 +249,7 @@ export function parseView(value: unknown): View {
     clock_synced: bool(v.clock_synced),
     control_on: bool(v.control_on),
     groups,
-    opening_per_h: opening,
+    limits,
     car_codes: {
       required: bool(cc.required),
       slots: list(cc.slots).map((item) => {
@@ -234,6 +266,8 @@ export function parseView(value: unknown): View {
     sentry_hold: hold,
     busy,
     relock_watches: v.relock_watches === undefined ? 0 : num(v.relock_watches),
+    settings_rev: strOrNull(v.settings_rev),
+    settings_rev_was: strOrNull(v.settings_rev_was),
   }
 }
 
@@ -264,9 +298,14 @@ export function parseLogVerify(value: unknown): LogVerify {
   return { ok: bool(v.ok), entries: num(v.entries), error: strOrNull(v.error) }
 }
 
+/** How long a call may go without an answer. */
+const ANSWER_MS = 15_000
+
 /**
  * One call to a carlink route. A change sends JSON (the routes refuse
  * anything else); a refusal becomes a `CarlinkError` with the route's words.
+ * A lost connection must not hold back the changes that wait behind this one,
+ * so every call has a time limit, but for the log's (a long log takes its time).
  */
 export async function carlink<T>(
   method: "GET" | "POST" | "PUT" | "DELETE", path: string, parse: (value: unknown) => T, body?: unknown,
@@ -276,8 +315,14 @@ export async function carlink<T>(
     init.headers = { "Content-Type": "application/json" }
     init.body = JSON.stringify(body ?? {})
   }
-  const response = await fetch(`/api/carlink${path}`, init)
-  const data: unknown = await response.json().catch(() => null)
+  const limit = path.startsWith("/log") ? null : AbortSignal.timeout(ANSWER_MS)
+  init.signal = limit
+  const failed = (err: unknown): never => {
+    if (limit?.aborted) throw new NoAnswer("The Pi did not answer in time. Check what this page shows, then try again.")
+    throw new NoAnswer(err instanceof Error ? err.message : String(err))
+  }
+  const response = await fetch(`/api/carlink${path}`, init).catch(failed)
+  const data: unknown = await response.json().catch((err: unknown) => limit?.aborted ? failed(err) : null)
   if (!response.ok) {
     const answer = data && typeof data === "object" ? data as Record<string, unknown> : {}
     const message = typeof answer.error === "string" && answer.error ? answer.error : "Sentry Mate control did not answer. Try again."

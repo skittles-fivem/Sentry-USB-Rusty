@@ -29,6 +29,17 @@ use super::{HostRef, Service, link::Host as _};
 
 // ------------------------------------------------------------------ the executor alone
 
+/// Sentry Mate's "battery heating off" also settles what battery heat still
+/// says about a schedule whose heating it could not stop, deleted or not.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_battery_heating_off_settles_check_the_car() {
+    let _g = crate::winter_precondition::test_runtime().await;
+    assert_eq!(crate::battery_heat::test_stop_failed(true), 2);
+    let t = t();
+    t.run("battery-precondition", r#"{"on":false}"#).await;
+    assert_eq!(crate::battery_heat::test_stop_failed(false), 0);
+}
+
 struct T {
     env: Arc<FakeEnv>,
     car: SimCar,
@@ -477,6 +488,22 @@ async fn results_carry_the_rows_keys() {
     let t = super::tests_exec::t();
     t.env.car.lock().unwrap().ble = sentryusb_carlink::payload::BleState::NoKey;
     assert_eq!(sc(&t.run("lock", "{}").await), (ResStatus::Failed, "no_session"));
+
+    // The health gate's refusal names its reason; without one, the plain text.
+    use sentryusb_carlink::payload::{BleState, BleWhy};
+    let mut seen = std::collections::BTreeSet::new();
+    for why in BleWhy::ALL.into_iter().map(Some).chain([None]) {
+        let t = super::tests_exec::t();
+        {
+            let mut c = t.env.car.lock().unwrap();
+            (c.ble, c.ble_why) = (BleState::Error, why);
+        }
+        let r = t.run("lock", "{}").await;
+        assert_eq!(sc(&r), (ResStatus::Failed, "ble_down"));
+        let msg = r.msg.clone().unwrap();
+        assert_eq!(msg == "Bluetooth on the Pi is not working", why.is_none(), "{msg}");
+        assert!(seen.insert(msg));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -638,7 +665,8 @@ async fn a_cancel_after_a_send_with_no_answer_is_failed() {
     assert_eq!((sc(&r), r.attempts), ((ResStatus::Failed, "timeout"), 1));
     assert_eq!(r.msg.as_deref(), Some("cancelled after a send with no reply; it may have happened"));
     assert_eq!(t.car.sends().len(), 1);
-    // After a "not run" answer the cancel is `cancelled` (nothing ran).
+    // After a "not run" answer the code is `cancelled`, but the first send
+    // may still have run, and the final says so.
     let t = super::tests_exec::t();
     t.car.outcomes([
         SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no reply".into() },
@@ -654,6 +682,198 @@ async fn a_cancel_after_a_send_with_no_answer_is_failed() {
     }));
     let r = t.run("climate-on", "{}").await;
     assert_eq!((sc(&r), r.attempts), ((ResStatus::Cancelled, "cancelled"), 2));
+    assert_eq!(r.msg.as_deref(), Some("cancelled after a send with no reply; it may have happened"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_once_verb_cancelled_after_a_send_with_no_answer_says_so() {
+    const CANCELLED: &str = "cancelled after a send with no reply; it may have happened";
+    for (verb, args) in [("trunk-open", "{}"), ("trunk-close", "{}"), ("tonneau", r#"{"action":"open"}"#)] {
+        for (why, code) in [(UnknownWhy::Timeout, "timeout"), (UnknownWhy::Transport, "ble_error")] {
+            for cancelled in [true, false] {
+                let t = t();
+                t.car.outcomes([SendOutcome::Unknown { why, msg: "no reply".into() }]);
+                let c = Arc::clone(&t.cancel);
+                if cancelled {
+                    *t.car.0.on_send.lock().unwrap() = Some(Box::new(move |_| c.set()));
+                }
+                let r = t.run(verb, args).await;
+                assert_eq!((sc(&r), r.attempts), ((ResStatus::Failed, code), 1), "{verb}");
+                assert_eq!(r.msg.as_deref(), Some(if cancelled { CANCELLED } else { MAYBE }), "{verb}");
+                assert!(r.may_have_run);
+                assert_eq!(t.car.sends().len(), 1, "{verb} resent");
+            }
+        }
+    }
+}
+
+fn no_reply() -> SendOutcome {
+    SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no reply".into() }
+}
+
+const MAYBE: &str = "no usable reply from the car; it may have happened";
+const MAYBE_TAIL: &str = "; a send got no usable reply; it may have happened";
+
+#[tokio::test(start_paused = true)]
+async fn the_last_try_after_a_send_with_no_answer_says_it_may_have_happened() {
+    let busy = || SendOutcome::NotExecuted("BUSY".into());
+    let connect = || SendOutcome::NotSent(NotSent::Connect("no link".into()));
+    let handshake = || SendOutcome::NotSent(NotSent::Handshake("no session".into()));
+    let guard = || SendOutcome::NotSent(NotSent::Guard);
+    for (outcomes, code, cause, attempts) in [
+        (vec![no_reply(), no_reply(), no_reply()], "timeout", "no reply", 3),
+        (vec![busy(), busy(), no_reply()], "timeout", "no reply", 3),
+        // A later try that was not run or not sent does not clear the first.
+        (vec![no_reply(), busy(), busy()], "ble_error", "BUSY", 3),
+        (vec![no_reply(), connect(), connect()], "ble_down", "no link", 1),
+        (vec![no_reply(), busy(), handshake()], "no_session", "no session", 2),
+        (vec![no_reply(), guard(), guard(), guard()], "ble_error", "the car could not be reached in time", 1),
+    ] {
+        let t = t();
+        t.car.outcomes(outcomes);
+        let r = t.run("climate-on", "{}").await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Failed, code), attempts), "{cause}");
+        assert_eq!(r.msg, Some(format!("{cause}{MAYBE_TAIL}")));
+        assert!(r.may_have_run);
+    }
+    // With no such send the words stay away.
+    for (outcomes, cause) in [(vec![busy(), busy(), busy()], "BUSY"), (vec![connect(), connect(), connect()], "no link")] {
+        let t = t();
+        t.car.outcomes(outcomes);
+        assert_eq!(t.run("climate-on", "{}").await.msg.as_deref(), Some(cause));
+    }
+    // And from a `done`.
+    let t = t();
+    t.car.outcomes([no_reply()]);
+    let r = t.run("climate-on", "{}").await;
+    assert_eq!((r.status, r.attempts, r.msg), (ResStatus::Done, 2, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_after_a_send_with_no_answer_says_it_may_have_happened() {
+    for outcomes in [vec![no_reply(), no_reply(), no_reply()], vec![no_reply(), SendOutcome::NotExecuted("BUSY".into())]] {
+        let t = t();
+        t.car.outcomes(outcomes);
+        let job = t.job("lock", "{}", 5_500);
+        let r = t.run_job(&job).await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Expired, "expired"), 2));
+        assert_eq!(r.msg.as_deref(), Some(MAYBE));
+    }
+    let t = t();
+    t.car.outcomes((0..3).map(|_| SendOutcome::NotExecuted("BUSY".into())));
+    let job = t.job("lock", "{}", 5_500);
+    let r = t.run_job(&job).await;
+    assert_eq!((sc(&r), r.msg.as_deref()), ((ResStatus::Expired, "expired"), None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_send_with_no_answer_says_it_may_have_happened() {
+    // The Park gate on the retry.
+    for (moves, code) in [(true, "not_in_park"), (false, "gear_unknown")] {
+        let t = t();
+        t.car.outcomes([no_reply()]);
+        *t.car.0.on_send.lock().unwrap() = Some(Box::new(move |s| if moves { s.shift = Some(ShiftFull::D) } else { s.drive_fail = 2 }));
+        let r = t.run("climate-on", "{}").await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Refused, code), 1));
+        assert_eq!(r.msg.as_deref(), Some(MAYBE));
+    }
+    // The car's own refusal: its words stay, within 200 characters.
+    for (said, kept) in [("vehicle is moving".to_string(), 17), ("\u{e9}".repeat(300), 200 - MAYBE_TAIL.len())] {
+        let t = t();
+        t.car.outcomes([no_reply(), SendOutcome::Replied(CarReply::Refused(said.clone()))]);
+        let r = t.run("climate-on", "{}").await;
+        assert_eq!((sc(&r), r.attempts), ((ResStatus::Refused, "car_refused"), 2));
+        let msg = r.msg.unwrap();
+        assert_eq!(msg, format!("{}{MAYBE_TAIL}", said.chars().take(kept).collect::<String>()));
+        assert!(msg.chars().count() <= 200);
+    }
+}
+
+/// I.5 for the `wake` verb's one frame: every end that is not `done` after a
+/// wake with no usable answer says that it may have happened; a cancel after
+/// one the car answered OK is `done`.
+#[tokio::test(start_paused = true)]
+async fn a_wake_with_no_answer_says_it_may_have_happened() {
+    const CANCELLED: &str = "cancelled after a send with no reply; it may have happened";
+    let lost = || SendOutcome::Unknown { why: UnknownWhy::Transport, msg: "link lost".into() };
+    let busy = || SendOutcome::NotExecuted("BUSY".into());
+    let ok = || SendOutcome::Replied(CarReply::Ok);
+    let woken = "the car did not wake up";
+    for (outcome, ends, status, code, msg) in [
+        (no_reply(), "cancel", ResStatus::Failed, "timeout", Some(CANCELLED.to_string())),
+        (lost(), "cancel", ResStatus::Failed, "ble_error", Some(CANCELLED.to_string())),
+        (SendOutcome::WaitingForTap, "cancel", ResStatus::Failed, "ble_error", Some(CANCELLED.to_string())),
+        (ok(), "cancel", ResStatus::Done, "ok", None),
+        (busy(), "cancel", ResStatus::Cancelled, "cancelled", None),
+        (no_reply(), "asleep", ResStatus::Failed, "wake_failed", Some(format!("{woken}{MAYBE_TAIL}"))),
+        (ok(), "asleep", ResStatus::Failed, "wake_failed", Some(woken.to_string())),
+        (no_reply(), "deadline", ResStatus::Expired, "expired", Some(MAYBE.to_string())),
+        (ok(), "deadline", ResStatus::Expired, "expired", None),
+        (no_reply(), "wakes", ResStatus::Done, "ok", None),
+    ] {
+        let t = t();
+        t.car.set(|s| {
+            s.sleep = Sleep::Asleep;
+            s.wakes_after_ms = (ends == "wakes").then_some(3000);
+        });
+        t.car.0.wake_outcomes.lock().unwrap().push_back(outcome.clone());
+        if ends == "cancel" {
+            let c = Arc::clone(&t.cancel);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(3000)).await;
+                c.set();
+            });
+        }
+        let r = t.run_job(&t.job("wake", "{}", if ends == "deadline" { 8_000 } else { 40_000 })).await;
+        assert_eq!((sc(&r), r.msg.clone(), r.attempts), ((status, code), msg, 1), "{outcome:?} {ends}");
+    }
+}
+
+/// The lease breaks while the `wake` verb's frame is out: the same as a wake
+/// with no usable answer (counted, its code, looked at again).
+#[tokio::test(start_paused = true)]
+async fn a_wake_whose_helper_breaks_is_a_send_with_no_answer() {
+    const CANCELLED: &str = "cancelled after a send with no reply; it may have happened";
+    use super::port::PortError;
+    let woken = || Some(format!("the car did not wake up{MAYBE_TAIL}"));
+    for (broke, code) in [(PortError::OpTimeout, "timeout"), (PortError::Io("the helper ended".into()), "ble_error")] {
+        for (ends, want) in [
+            ("cancel", (ResStatus::Failed, code, Some(CANCELLED.to_string()))),
+            ("asleep", (ResStatus::Failed, "wake_failed", woken())),
+            ("wakes", (ResStatus::Done, "ok", None)),
+        ] {
+            let t = t();
+            t.car.set(|s| {
+                s.sleep = Sleep::Asleep;
+                s.wakes_after_ms = (ends == "wakes").then_some(3000);
+            });
+            *t.car.0.break_wake.lock().unwrap() = Some(broke.clone());
+            if ends == "cancel" {
+                let c = Arc::clone(&t.cancel);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(3000)).await;
+                    c.set();
+                });
+            }
+            let r = t.run_job(&t.job("wake", "{}", 40_000)).await;
+            assert_eq!((sc(&r), r.msg.clone(), r.attempts), ((want.0, want.1), want.2, 1), "{broke:?} {ends}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_on_a_later_try_keeps_that_it_may_have_happened() {
+    // The code is the last written send's, as before; the words always stay.
+    for (later, want) in [
+        (vec![SendOutcome::NotSent(NotSent::Cancelled)], (ResStatus::Failed, "timeout")),
+        (vec![SendOutcome::NotExecuted("BUSY".into()), SendOutcome::NotSent(NotSent::Cancelled)], (ResStatus::Cancelled, "cancelled")),
+    ] {
+        let t = t();
+        t.car.outcomes(std::iter::once(no_reply()).chain(later));
+        let r = t.run("climate-on", "{}").await;
+        assert_eq!(sc(&r), want);
+        assert_eq!(r.msg.as_deref(), Some("cancelled after a send with no reply; it may have happened"));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -817,7 +1037,7 @@ fn rig() -> Rig {
     let v = svc.pair(pair_req(&sm_key())).unwrap();
     let pi = PublicKey::parse_text(&v.paired.unwrap().pi_key, KeyRole::Pi).unwrap();
     let groups = sentryusb_carlink::registry::Group::SWITCHABLE.iter().map(|g| (g.as_str().to_string(), true)).collect();
-    svc.set_settings(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
+    svc.set_settings_now(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
     Rig { _dir: dir, root, flag, svc, env, car, n: 0, pi }
 }
 
@@ -940,7 +1160,7 @@ async fn cancel_and_master_off_stop_the_running_command() {
 
     let id = r.send("climate-on", "{}", 0);
     tokio::time::sleep(Duration::from_millis(1000)).await;
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     r.settle().await;
     assert_eq!(r.fin(id).status, ResStatus::Cancelled);
 }
@@ -1027,7 +1247,7 @@ async fn auto_relock_ends_without_a_send() {
 async fn auto_relock_window_failed_final_read_and_refusal() {
     for secs in [30u32, 300] {
         let mut r = rig();
-        r.svc.set_settings(SettingsUpdate { relock_s: Some(secs), ..Default::default() }).unwrap();
+        r.svc.set_settings_now(SettingsUpdate { relock_s: Some(secs), ..Default::default() }).unwrap();
         r.car.set(|s| s.lock = LockState::Unlocked);
         r.send("unlock", "{}", 2);
         r.settle().await;
@@ -1036,8 +1256,8 @@ async fn auto_relock_window_failed_final_read_and_refusal() {
         let at = r.car.sends().last().unwrap().written.unwrap() - t0;
         assert!(at >= u64::from(secs) * 1000 && at <= u64::from(secs) * 1000 + 2000, "{secs}: {at}");
     }
-    assert!(rig().svc.set_settings(SettingsUpdate { relock_s: Some(29), ..Default::default() }).is_err());
-    assert!(rig().svc.set_settings(SettingsUpdate { relock_s: Some(301), ..Default::default() }).is_err());
+    assert!(rig().svc.set_settings_now(SettingsUpdate { relock_s: Some(29), ..Default::default() }).is_err());
+    assert!(rig().svc.set_settings_now(SettingsUpdate { relock_s: Some(301), ..Default::default() }).is_err());
 
     // The final BCS fails: the lock still goes.
     let mut r = rig();
@@ -1115,7 +1335,7 @@ async fn master_off_and_unpair_drop_the_watches_with_entries() {
     let id = r.send("unlock", "{}", 2);
     r.settle().await;
     tokio::time::sleep(Duration::from_millis(10_000)).await;
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     r.watches_end().await;
     assert_eq!(dropped_relocks(&r), vec![(id, "internal".to_string(), "master_off".to_string(), 0)]);
     assert!(r.relocks().iter().all(|x| x.1 == ResStatus::Failed));
@@ -1129,7 +1349,7 @@ async fn master_off_and_unpair_drop_the_watches_with_entries() {
     // Unpair after a lock try that got no answer: the last try's code, and the
     // relock entry before pair/unpaired.
     let mut r = rig();
-    r.svc.set_settings(SettingsUpdate { relock_s: Some(30), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { relock_s: Some(30), ..Default::default() }).unwrap();
     r.car.set(|s| s.lock = LockState::Unlocked);
     let id = r.send("unlock", "{}", 2);
     r.settle().await;
@@ -1166,6 +1386,125 @@ async fn remote_start_relocks_after_120_s_without_drive() {
     r.watches_end().await;
     assert!(r.relocks().is_empty());
     assert_eq!(r.car.sends().len(), 1, "only the remote-start");
+}
+
+/// I.6: the fresh check before the lock after a remote start sends nothing
+/// when a door, the trunk or the frunk is open.
+#[tokio::test(start_paused = true)]
+async fn remote_start_sends_no_lock_while_something_is_open() {
+    type Change = fn(&mut super::sim::CarState);
+    let opens: [(&str, Change); 7] = [
+        ("driver door", |s| s.closures.front_driver_door = ClosureState::Open),
+        ("passenger door", |s| s.closures.front_passenger_door = ClosureState::Ajar),
+        ("rear driver door", |s| s.closures.rear_driver_door = ClosureState::Open),
+        ("rear passenger door", |s| s.closures.rear_passenger_door = ClosureState::Open),
+        ("trunk", |s| s.closures.trunk = ClosureState::Open),
+        ("trunk closing", |s| s.closures.trunk = ClosureState::Closing),
+        ("frunk", |s| s.closures.frunk = ClosureState::Open),
+    ];
+    async fn watching() -> (Rig, Ulid) {
+        let mut r = rig();
+        let id = r.send("remote-start", "{}", 2);
+        r.settle().await;
+        r.car.set(|s| s.lock = LockState::Unlocked);
+        tokio::time::sleep(Duration::from_millis(100_000)).await;
+        assert_eq!(r.svc.watch_count(), 1);
+        (r, id)
+    }
+    for (name, open) in opens {
+        // Open at the 120 s check: no lock, no entry, the watch is over.
+        let (r, _) = watching().await;
+        r.car.set(open);
+        r.watches_end().await;
+        assert_eq!(r.locks(), 0, "{name}");
+        assert!(r.relocks().is_empty(), "{name}: {:?}", r.relocks());
+        assert!(!r.root.join("relock-remote-start.json").exists(), "{name}");
+
+        // Opened during the 30 s of tries, none of which reached the car: the same.
+        let (r, _) = watching().await;
+        r.car.set(|s| s.lease_fail = true);
+        tokio::time::sleep(Duration::from_millis(30_000)).await;
+        assert_eq!(r.svc.watch_count(), 1, "{name}: still trying");
+        r.car.set(open);
+        r.car.set(|s| s.lease_fail = false);
+        r.watches_end().await;
+        assert_eq!(r.locks(), 0, "{name}");
+        assert!(r.relocks().is_empty(), "{name}: {:?}", r.relocks());
+
+        // Opened after a lock was written: no further try, and the one written
+        // is logged, as after an unlock.
+        let (r, id) = watching().await;
+        r.car.outcomes([SendOutcome::NotExecuted("busy".into())]);
+        *r.car.0.on_send.lock().unwrap() = Some(Box::new(open));
+        r.watches_end().await;
+        assert_eq!(r.locks(), 1, "{name}: no second try");
+        assert_eq!(r.relocks(), vec![(id, ResStatus::Failed, "ble_error".to_string())], "{name}");
+    }
+}
+
+/// I.6: what does not stop the lock after a remote start.
+#[tokio::test(start_paused = true)]
+async fn remote_start_still_locks_when_nothing_reads_open() {
+    type Change = fn(&mut super::sim::CarState);
+    let cases: [(&str, Change); 5] = [
+        ("user present", |s| s.user_present = Some(true)),
+        ("unknown door", |s| s.closures.front_driver_door = ClosureState::Unknown),
+        ("failed read", |s| s.bcs_fail = 100),
+        ("charge port", |s| s.closures.charge_port = ClosureState::Open),
+        // Opened during the 120 s and closed again before their end.
+        ("trunk closed again", |s| s.closures.trunk = ClosureState::Open),
+    ];
+    for (name, change) in cases {
+        let mut r = rig();
+        let id = r.send("remote-start", "{}", 2);
+        r.settle().await;
+        r.car.set(|s| s.lock = LockState::Unlocked);
+        tokio::time::sleep(Duration::from_millis(90_000)).await;
+        r.car.set(change);
+        tokio::time::sleep(Duration::from_millis(12_000)).await;
+        assert_eq!(r.svc.watch_count(), 1, "{name}");
+        r.car.set(|s| s.closures.trunk = ClosureState::Closed);
+        r.watches_end().await;
+        assert_eq!(r.relocks(), vec![(id, ResStatus::Done, "ok".to_string())], "{name}");
+    }
+}
+
+/// I.6: an unlock or a remote start that may have run but did not end `done`
+/// gets its re-lock as after `done`; one that certainly did not run gets none.
+#[tokio::test(start_paused = true)]
+async fn an_unlock_or_remote_start_that_may_have_run_is_locked_again() {
+    let connect = || SendOutcome::NotSent(NotSent::Connect("no link".into()));
+    for (verb, record) in [("unlock", "relock-unlock.json"), ("remote-start", "relock-remote-start.json")] {
+        for (outcomes, ends, may) in [
+            (vec![no_reply(), connect(), connect()], ResStatus::Failed, true),
+            (vec![connect(), connect(), connect()], ResStatus::Failed, false),
+            (vec![SendOutcome::Replied(CarReply::Refused("no".into()))], ResStatus::Refused, false),
+        ] {
+            let mut r = rig();
+            r.car.outcomes(outcomes);
+            let id = r.send(verb, "{}", 2);
+            r.settle().await;
+            assert_eq!(r.fin(id).status, ends, "{verb}");
+            assert_eq!(r.svc.watch_count(), usize::from(may), "{verb}");
+            assert_eq!(r.root.join(record).exists(), may, "{verb}");
+            // The car did unlock: the answer was lost.
+            r.car.0.outcomes.lock().unwrap().clear();
+            r.car.set(|s| s.lock = LockState::Unlocked);
+            r.watches_end().await;
+            let want = if may { vec![(id, ResStatus::Done, "ok".to_string())] } else { vec![] };
+            assert_eq!(r.relocks(), want, "{verb}");
+            assert_eq!(r.car.state().lock == LockState::Locked, may, "{verb}");
+            // The usual end conditions hold: it never unlocked, or drives off.
+            if may {
+                r.car.outcomes([no_reply(), connect(), connect()]);
+                r.send(verb, "{}", 2);
+                r.settle().await;
+                r.car.set(|s| if verb == "unlock" { s.lock = LockState::Locked } else { s.shift = Some(ShiftFull::D) });
+                r.watches_end().await;
+                assert_eq!(r.relocks(), want, "{verb}");
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1403,7 +1742,7 @@ async fn master_off_or_unpair_between_acceptance_and_start_stops_the_command() {
         if unpair {
             r.svc.unpair().unwrap();
         } else {
-            r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+            r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
         }
         r.svc.dispatch(outs);
         r.settle().await;
@@ -1419,7 +1758,7 @@ async fn master_off_or_unpair_between_acceptance_and_start_stops_the_command() {
 #[tokio::test(start_paused = true)]
 async fn no_watch_starts_while_the_master_switch_is_off() {
     let r = rig();
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     let id = Ulid::new(T0, [9; 10]);
     assert!(!r.svc.start_watch(id, super::sidefx::WatchKind::Unlock, 60_000, None, r.env.now_ms()));
     assert_eq!(r.svc.watch_count(), 0);
@@ -1643,7 +1982,7 @@ async fn a_watch_record_from_a_command_cut_off_mid_send_is_resumed() {
     assert_eq!(r.car.state().lock, LockState::Locked);
     // Unpaired, or the master switch off: nothing resumes.
     let r = rig();
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     super::sidefx::write_watch_record(&r.root, super::sidefx::WatchKind::Unlock, id.as_str(), r.env.now_ms(), None).unwrap();
     let svc3 = Service::for_tests_with(&r.root, r.env.clone(), Arc::new(r.car.clone()), Some(r.flag.clone()));
     wait_until(|| super::sidefx::read_watch_record(&r.root, super::sidefx::WatchKind::Unlock).is_none()).await;

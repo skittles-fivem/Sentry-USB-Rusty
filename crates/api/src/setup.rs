@@ -161,8 +161,12 @@ pub fn auto_resume_setup(hub: sentryusb_ws::Hub) {
     }
 }
 
-/// GET /api/setup/status
-pub async fn get_setup_status() -> (StatusCode, Json<serde_json::Value>) {
+/// GET /api/setup/status. Never kept by the browser: it says which boot answers.
+pub async fn get_setup_status() -> impl axum::response::IntoResponse {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], setup_status().await)
+}
+
+async fn setup_status() -> (StatusCode, Json<serde_json::Value>) {
     let running = SETUP_RUNNING.load(Ordering::Relaxed);
     let finished = match setup_finished_checked() {
         Ok(finished) => finished,

@@ -12,6 +12,7 @@ use sentryusb_carlink::encoding::{ItemId, Ulid};
 use sentryusb_carlink::keys::{KeyRole, PublicKey};
 use sentryusb_carlink::payload::{How, ItemBody, LogEntry, LogKind, Origin, Res, ResStatus};
 use sentryusb_tesla_ble::carlink::cmd::CarCmd;
+use sentryusb_tesla_ble::carlink::lease::{CarReply, NotSent, SendOutcome, UnknownWhy};
 use sentryusb_tesla_ble::carlink::read::{ChargingState, ShiftFull, Sleep};
 use sentryusb_tesla_ble::schedules::{ChargeScheduleJson, PreconditionScheduleJson};
 
@@ -41,7 +42,7 @@ fn rig() -> Rig {
     let v = svc.pair(pair_req(&sm_key())).unwrap();
     let pi = PublicKey::parse_text(&v.paired.unwrap().pi_key, KeyRole::Pi).unwrap();
     let groups = sentryusb_carlink::registry::Group::SWITCHABLE.iter().map(|g| (g.as_str().to_string(), true)).collect();
-    svc.set_settings(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
+    svc.set_settings_now(SettingsUpdate { master_on: Some(true), groups: Some(groups), ..Default::default() }).unwrap();
     // The service loop's 1 s tick: sharing on (a `pi` ver) before the tests start.
     svc.sched_tick();
     Rig { _dir: dir, svc, env, car, n: 0, pi }
@@ -274,15 +275,15 @@ async fn the_queue_busy_expired_cancelled_and_dropped_at_unpair() {
     }
     assert_eq!(r.ver(), v, "nothing written");
     assert!(!r.items().iter().any(|(i, _)| matches!(i, ItemId::BatteryHeat(_))));
-    // Master off drops what is queued with `cancelled` (past the 10/min cap first).
+    // Master off drops what is queued with `cancelled`.
     r.env.advance(61_000);
     let v = r.ver();
     let a = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0);
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     assert_eq!(sc(&r.fin(a)), (ResStatus::Cancelled, "cancelled"));
     assert_eq!(r.svc.sched_queue_len(), 0);
     // Unpair drops the queue silently.
-    r.svc.set_settings(SettingsUpdate { master_on: Some(true), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(true), ..Default::default() }).unwrap();
     let b = r.send("sched-add", &format!(r#"{{"base_version":{v},{BH}}}"#), 0);
     assert_eq!(r.svc.sched_queue_len(), 1);
     let before = r.svc.outbox().snapshot().len();
@@ -307,10 +308,10 @@ async fn the_page_view_names_why_the_list_is_not_shared() {
     let v = r.svc.sched_view();
     assert!(v.shared && v.paired && v.not_shared.is_none(), "{v:?}");
     let groups = [("schedules".to_string(), false)].into_iter().collect();
-    r.svc.set_settings(SettingsUpdate { groups: Some(groups), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { groups: Some(groups), ..Default::default() }).unwrap();
     r.svc.sched_tick();
     assert_eq!(r.svc.sched_view().not_shared, Some("group_off"));
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     r.svc.sched_tick();
     assert_eq!(r.svc.sched_view().not_shared, Some("control_off"));
     r.svc.unpair().unwrap();
@@ -488,6 +489,15 @@ async fn a_car_that_does_not_keep_the_change_is_car_refused_with_a_car_ver() {
     let id = r.car.state().charge_sched[0].id;
     assert_eq!(r.origin(ItemId::Charge(id)), Some("car"));
     assert_eq!(r.ver(), v + 1);
+    // I.5 v1.3.4: an earlier try with no usable answer: the words stay, though
+    // the next one was answered OK.
+    r.car.outcomes([SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() }]);
+    let sent = r.sends().len();
+    let id = r.send("sched-add", &format!(r#"{{"base_version":{},"name":"Garage",{CH}}}"#, r.ver()), 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!((sc(&f), r.sends().len()), ((ResStatus::Refused, "car_refused"), sent + 2));
+    assert_eq!(f.msg.as_deref(), Some("The car did not keep the change; a send got no usable reply; it may have happened"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -562,6 +572,33 @@ async fn warmup_test_start_is_park_gated_and_refused_when_positively_unplugged()
     assert_fresh_reads(&r.car);
 }
 
+/// "May be heating" cannot be saved (a full disk): nothing is sent, and the
+/// final says why in plain words.
+#[tokio::test(start_paused = true)]
+async fn a_test_start_whose_mark_cannot_be_saved_is_not_sent() {
+    // Known before the car is contacted (asleep or not, it is left alone), or
+    // only right before the frame.
+    for (asleep, fills_up) in [(false, false), (true, false), (false, true)] {
+        let mut r = rig();
+        if asleep {
+            r.car.set(|s| s.sleep = Sleep::Asleep);
+        }
+        {
+            let mut st = r.svc.fake_warm.st.lock().unwrap();
+            (st.disk_full, st.disk_fills_up) = (!fills_up, fills_up);
+        }
+        let before = r.car.events().len();
+        let id = r.send("warmup-test-start", "{}", 0);
+        r.settle().await;
+        let f = r.fin(id);
+        assert_eq!((f.status, f.code.as_str()), (ResStatus::Failed, "internal"));
+        assert_eq!(f.msg.as_deref(), Some("the Pi could not save its state (storage full or read-only)"));
+        assert!(r.car.sends().is_empty());
+        assert_eq!(r.car.events().len() > before, fills_up, "{:?}", r.car.ops());
+        assert!(r.svc.fake_warm.st.lock().unwrap().maybe.is_none());
+    }
+}
+
 /// A `warmup-test-start` the car accepted makes no read after the send (the
 /// warm-up page's preconditioning status comes from telemetry): the final
 /// is not held back and no BLE time is spent past the send.
@@ -604,28 +641,45 @@ async fn a_test_while_auto_heating_or_joining_battery_heat_sends_nothing() {
     assert!(r.sends().is_empty());
 }
 
-/// A battery-heat runner holds the manual turn and waits for the BLE this
-/// job holds (a safety stop): the test verb gives up at once, sending nothing.
+/// Item 8: the test verbs wait for the shared manual turn without the BLE: a
+/// battery-heat runner that has the turn (a safety stop) gets the BLE at once.
+/// The wait ends with the turn, the deadline or a cancel.
 #[tokio::test(start_paused = true)]
-async fn a_test_verb_does_not_hold_up_a_runner_that_has_the_manual_turn() {
-    let mut r = rig();
-    let turn = std::sync::Arc::clone(&r.svc.fake_warm.turn);
-    let held = turn.lock().await;
-    // A Stop with warm-up heating on record reaches the turn (with none it
-    // is answered from the record before anything else).
-    r.svc.fake_warm.st.lock().unwrap().heating = Some(How::Climate);
+async fn a_test_verb_waits_for_the_manual_turn_without_the_ble() {
     for verb in ["warmup-test-start", "warmup-test-stop"] {
+        let mut r = rig();
+        let turn = std::sync::Arc::clone(&r.svc.fake_warm.turn);
+        // A Stop with warm-up heating on record reaches the turn (with none
+        // it is answered from the record before anything else).
+        r.svc.fake_warm.st.lock().unwrap().heating = (verb == "warmup-test-stop").then_some(How::Climate);
+        let held = Arc::clone(&turn).lock_owned().await;
+        let id = r.send(verb, "{}", 0);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(r.svc.ble_mutex().try_lock().is_ok(), "{verb}: the BLE is free for the turn's holder");
+        assert!(r.car.events().is_empty() && r.res(id).iter().all(|x| x.fin.is_none()), "{verb}: still waiting");
+        drop(held);
+        r.settle().await;
+        assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"), "{verb}");
+        assert_eq!(r.sends().len(), 1);
+
+        // Never given back: the deadline ends the wait, nothing read or sent.
+        let mut r = rig();
+        r.svc.fake_warm.st.lock().unwrap().heating = (verb == "warmup-test-stop").then_some(How::Climate);
+        let turn = std::sync::Arc::clone(&r.svc.fake_warm.turn);
+        let held = turn.lock().await;
         let id = r.send(verb, "{}", 0);
         r.settle().await;
-        let f = r.fin(id);
-        assert_eq!(sc(&f), (ResStatus::Refused, "busy"), "{verb}");
+        assert_eq!(sc(&r.fin(id)), (ResStatus::Expired, "expired"), "{verb}");
+        // And a cancel ends it at once.
+        let id = r.send(verb, "{}", 0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let c = r.send("cancel", &format!(r#"{{"ids":["{}"]}}"#, id.as_str()), 0);
+        let _ = r.fin(c);
+        r.settle().await;
+        assert_eq!(sc(&r.fin(id)), (ResStatus::Cancelled, "cancelled"), "{verb}");
+        assert!(r.car.events().is_empty());
+        drop(held);
     }
-    assert!(r.sends().is_empty());
-    drop(held);
-    r.svc.fake_warm.st.lock().unwrap().heating = None;
-    let id = r.send("warmup-test-start", "{}", 0);
-    r.settle().await;
-    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -656,13 +710,41 @@ async fn warmup_test_stop_cases() {
     assert_eq!(r.svc.fake_warm.st.lock().unwrap().stops, 2);
 }
 
+/// Review: a start with no usable answer, then a Stop the car refuses: the
+/// next Stop still sends the off instead of answering `already`.
+#[tokio::test(start_paused = true)]
+async fn a_refused_stop_does_not_end_a_start_with_no_answer() {
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().how = Some(How::Climate);
+    r.car.outcomes(vec![SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() }; 3]);
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(r.fin(id).status, ResStatus::Failed);
+    assert_eq!(r.svc.fake_warm.st.lock().unwrap().maybe, Some((How::Climate, Some(id))));
+    r.car.0.outcomes.lock().unwrap().clear();
+    let before = r.sends().len();
+
+    r.car.outcomes([SendOutcome::Replied(CarReply::Refused("no".into()))]);
+    let id = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Refused, "car_refused"));
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert!(w.maybe.is_some() && w.stops_refused == 1 && w.stops == 0);
+
+    let id = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    assert_eq!(r.sends()[before..], [CarCmd::Climate { on: false }, CarCmd::Climate { on: false }]);
+    assert!(r.svc.fake_warm.st.lock().unwrap().maybe.is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn master_off_and_unpair_end_an_sm_test() {
     let mut r = rig();
     let id = r.send("warmup-test-start", "{}", 0);
     r.settle().await;
     assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     assert!(r.svc.fake_warm.st.lock().unwrap().ending);
     assert!(r.log().iter().any(|e| matches!(&e.kind, LogKind::Kill { ids, .. } if ids.contains(&id))));
     r.svc.fake_warm.st.lock().unwrap().ending = false;
@@ -784,6 +866,23 @@ async fn a_failed_sleep_read_with_heating_on_record_is_gear_unknown() {
     assert!(r.sends().is_empty());
     let w = r.svc.fake_warm.st.lock().unwrap().clone();
     assert_eq!((w.heating, w.asleep_ends), (Some(How::Climate), 0), "the record is kept");
+}
+
+/// E.2 v1.3.4: `warmup-test-stop` with the gear unreadable: `gear_unknown`,
+/// nothing sent, and the heating stays on record (its end rules go on).
+#[tokio::test(start_paused = true)]
+async fn a_test_stop_that_cannot_read_the_gear_keeps_the_heating() {
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().heating = Some(How::Climate);
+    r.car.set(|s| s.drive_fail = 50);
+    let id = r.send("warmup-test-stop", "{}", 0);
+    r.settle().await;
+    let f = r.fin(id);
+    assert_eq!(sc(&f), (ResStatus::Refused, "gear_unknown"));
+    assert!(f.msg.as_deref().is_none_or(|m| !m.contains("may have happened")));
+    assert_eq!((f.fin.as_ref().unwrap().attempts, wakes(&r)), (0, 0));
+    assert!(r.sends().is_empty());
+    assert_eq!(r.svc.fake_warm.st.lock().unwrap().heating, Some(How::Climate));
 }
 
 /// Q110: a test start whose recorded heating ended because the car fell
@@ -916,7 +1015,7 @@ async fn a_cancel_or_master_off_that_ends_a_test_sets_the_hold() {
     let id = r.send("warmup-test-start", "{}", 0);
     r.settle().await;
     assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
-    r.svc.set_settings(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
+    r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     assert!(r.svc.fake_warm.st.lock().unwrap().held);
 }
 
@@ -1072,7 +1171,7 @@ async fn a_stop_while_a_start_is_being_sent_waits_then_sends_the_off() {
     // The hold is taken while the start is still being sent.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let w = warm.st.lock().unwrap().clone();
-    assert!(w.held && w.heating.is_none() && w.sending == 1);
+    assert!(w.held && w.heating.is_none() && w.starting() == 1);
     assert!(r.sends().is_empty(), "nothing sent while the start is out");
     r.settle().await;
     start.await.unwrap();
@@ -1089,7 +1188,7 @@ async fn a_stop_while_a_start_is_being_sent_waits_then_sends_the_off() {
     // Stop is `already` with nothing sent; the hold stays.
     let mut r = rig();
     let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
-    let sending = super::warmup::WarmupCtl::start_in_flight(warm);
+    let sending = warm.start();
     let stop = r.send("warmup-test-stop", "{}", 0);
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(r.res(stop).iter().all(|x| x.fin.is_none()), "no final while the start is out");
@@ -1127,12 +1226,12 @@ async fn a_stop_waiting_for_a_start_sends_nothing_after_its_deadline() {
     assert_eq!(sc(&r.fin(stop)), (ResStatus::Expired, "expired"));
     assert!(r.sends().is_empty() && r.car.events().is_empty(), "nothing read or sent");
     let w = warm.st.lock().unwrap().clone();
-    assert!(w.held && w.sending == 1, "the hold stays; the start is still out");
+    assert!(w.held && w.starting() == 1, "the hold stays; the start is still out");
     start.abort();
 
     let mut r = rig();
     let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
-    let sending = super::warmup::WarmupCtl::start_in_flight(warm);
+    let sending = warm.start();
     let stop = r.send("warmup-test-stop", "{}", 0);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let c = r.send("cancel", &format!(r#"{{"ids":["{}"]}}"#, stop.as_str()), 0);
@@ -1158,7 +1257,7 @@ async fn a_stop_waits_for_a_queued_start_without_holding_the_ble() {
     let t0 = tokio::time::Instant::now();
     let held_turn = Arc::clone(&turn).lock_owned().await;
     // The start: being sent from its decision, then the turn, then the BLE.
-    let sending = super::warmup::WarmupCtl::start_in_flight(warm);
+    let sending = warm.start();
     let start = {
         let (turn, ble) = (Arc::clone(&turn), Arc::clone(&ble));
         tokio::spawn(async move {
@@ -1205,7 +1304,7 @@ async fn a_test_start_counts_as_being_sent_before_its_plug_read() {
     let mut first_sent = None;
     for _ in 0..400 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if super::warmup::WarmupCtl::start_being_sent(warm) {
+        if warm.st.lock().unwrap().starting() > 0 {
             first_sent = Some(r.env.mono_ms());
             break;
         }
@@ -1213,7 +1312,7 @@ async fn a_test_start_counts_as_being_sent_before_its_plug_read() {
     let first_sent = first_sent.expect("the start is marked as being sent");
     assert!(r.sends().is_empty());
     // A Pi page Stop now.
-    super::warmup::WarmupCtl::hold_automatic(warm);
+    drop(super::warmup::WarmupCtl::stop_in_flight(warm));
     assert!(warm.st.lock().unwrap().held, "a start being sent counts as heating on record");
     r.settle().await;
     assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
@@ -1231,9 +1330,9 @@ async fn a_test_start_counts_as_being_sent_before_its_plug_read() {
 async fn a_test_started_after_the_hold_keeps_its_re_sends() {
     let r = rig();
     let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
-    let early = super::warmup::WarmupCtl::start_in_flight(warm);
-    super::warmup::WarmupCtl::hold_automatic(warm);
-    let late = super::warmup::WarmupCtl::start_in_flight(warm);
+    let early = warm.start();
+    drop(super::warmup::WarmupCtl::stop_in_flight(warm));
+    let late = warm.start();
     let id = Ulid::new(T0, [3; 10]);
     super::warmup::WarmupCtl::test_started(warm, id, How::Climate, false, Some(late.seq()));
     assert!(!warm.st.lock().unwrap().test_held_back, "began after the hold");
@@ -1259,4 +1358,243 @@ async fn a_stop_takes_the_hold_before_it_gets_the_ble() {
     r.settle().await;
     assert_eq!(sc(&r.fin(stop)), (ResStatus::Done, "ok"));
     assert_eq!(r.sends(), vec![super::heat::command(How::Climate, false)]);
+}
+
+// ---- the review of the heating commands
+
+fn no_answer() -> SendOutcome {
+    SendOutcome::Unknown { why: UnknownWhy::Timeout, msg: "no answer".into() }
+}
+
+/// Item 1: `warmup-test-start` whose frame was written with no usable answer
+/// leaves "may be heating", and a Stop then sends the off; one that certainly
+/// did not run leaves nothing. A later refusal does not undo an earlier try
+/// with no answer.
+#[tokio::test(start_paused = true)]
+async fn a_test_start_with_no_answer_can_be_stopped() {
+    let refused = || SendOutcome::Replied(CarReply::Refused("no".into()));
+    let not_written = || SendOutcome::NotSent(NotSent::Connect("out of range".into()));
+    for (what, outcomes, may) in [
+        ("not written", vec![not_written(); 8], false),
+        ("not executed", vec![SendOutcome::NotExecuted("busy".into()); 8], false),
+        ("refused", vec![refused()], false),
+        ("written, no answer", vec![no_answer(); 8], true),
+        ("no answer, then refused", vec![no_answer(), refused()], true),
+        ("no answer, then not written", [vec![no_answer()], vec![not_written(); 8]].concat(), true),
+    ] {
+        let mut r = rig();
+        r.svc.fake_warm.st.lock().unwrap().how = Some(How::Climate);
+        r.car.outcomes(outcomes);
+        let id = r.send("warmup-test-start", "{}", 0);
+        r.settle().await;
+        assert_ne!(sc(&r.fin(id)).0, ResStatus::Done, "{what}");
+        let w = r.svc.fake_warm.st.lock().unwrap().clone();
+        assert_eq!((w.heating, w.maybe), (None, may.then_some((How::Climate, Some(id)))), "{what}");
+        assert_eq!(super::warmup::WarmupCtl::wire_state(&*r.svc.fake_warm), "off", "{what}: not shown as heating");
+        r.car.0.outcomes.lock().unwrap().clear();
+        let before = r.sends().len();
+        let stop = r.send("warmup-test-stop", "{}", 0);
+        r.settle().await;
+        assert_eq!(sc(&r.fin(stop)), (ResStatus::Done, if may { "ok" } else { "already" }), "{what}");
+        let want = if may { vec![super::heat::command(How::Climate, false)] } else { vec![] };
+        assert_eq!(r.sends()[before..], want, "{what}");
+        assert_eq!(r.svc.fake_warm.st.lock().unwrap().maybe, None, "{what}");
+    }
+    // The send's op broke after the frame was written.
+    let mut r = rig();
+    r.car.break_next_send(None);
+    r.car.outcomes(vec![SendOutcome::NotSent(NotSent::Connect("x".into())); 8]);
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_ne!(sc(&r.fin(id)).0, ResStatus::Done);
+    assert!(r.svc.fake_warm.st.lock().unwrap().maybe.is_some());
+}
+
+/// Item 2: a cancel of everything while the start's frame is out: the start
+/// ran, so the final is `done`, and the test it records is ending and held
+/// back (the warm-up's next pass stops it).
+#[tokio::test(start_paused = true)]
+async fn a_cancel_while_the_test_start_is_out_ends_its_test() {
+    let mut r = rig();
+    // The frame is written; the car's answer takes its way back.
+    let written = Arc::new(tokio::sync::Notify::new());
+    let w = Arc::clone(&written);
+    *r.car.0.on_send.lock().unwrap() = Some(Box::new(move |_| w.notify_one()));
+    let id = r.send("warmup-test-start", "{}", 0);
+    written.notified().await;
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert!(w.maybe.is_some() && w.heating.is_none(), "the mark is there before the answer");
+    let c = r.send("cancel", r#"{"all":true}"#, 0);
+    let _ = r.fin(c);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert_eq!((w.heating.is_some(), w.ending, w.test_held_back), (true, true, true));
+}
+
+/// Item 2: a cancel during the reads before the plan: the held automatic
+/// heating does not become a test nobody can end.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_before_the_plan_takes_nothing_over() {
+    let mut r = rig();
+    {
+        let mut w = r.svc.fake_warm.st.lock().unwrap();
+        (w.heating, w.held) = (Some(How::Climate), true);
+    }
+    *r.car.0.read_ms.lock().unwrap() = 3000;
+    let id = r.send("warmup-test-start", "{}", 0);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let c = r.send("cancel", &format!(r#"{{"ids":["{}"]}}"#, id.as_str()), 0);
+    let _ = r.fin(c);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Cancelled, "cancelled"));
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert_eq!((w.test, w.adopted), (None, 0));
+    assert!(r.sends().is_empty());
+}
+
+/// Item 5: a `cancel` of everything, and the off switch, reach the warm-up's
+/// test also when no command of this run is there to stop (a test saved before
+/// a restart).
+#[tokio::test(start_paused = true)]
+async fn cancel_all_reaches_a_test_with_nothing_else_to_stop() {
+    let mut r = rig();
+    let before = r.svc.fake_warm.st.lock().unwrap().end_calls;
+    let log = r.log().len();
+    let c = r.send("cancel", r#"{"all":true}"#, 0);
+    assert_eq!(r.fin(c).status, ResStatus::Done);
+    assert_eq!(r.svc.fake_warm.st.lock().unwrap().end_calls, before + 1);
+    assert!(r.log().len() <= log + 1, "no empty kill entry");
+}
+
+/// Items 7 and 8: an off of the warm-up's own rules is on its way: the test
+/// start waits for it without the BLE, then plans again and sends a new start
+/// instead of answering "already" for heating that is being stopped. The same
+/// when the off begins during the reads.
+#[tokio::test(start_paused = true)]
+async fn a_test_start_waits_for_an_off_then_starts() {
+    for late in [false, true] {
+        let mut r = rig();
+        let warm: &'static super::warmup::FakeWarm = &r.svc.fake_warm;
+        {
+            let mut w = warm.st.lock().unwrap();
+            (w.heating, w.how) = (Some(How::Climate), Some(How::Climate));
+        }
+        *r.car.0.read_ms.lock().unwrap() = 1000;
+        let mut off = (!late).then(|| warm.runner_off());
+        let id = r.send("warmup-test-start", "{}", 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if late {
+            assert!(r.svc.ble_mutex().try_lock().is_err(), "reading");
+            off = Some(warm.runner_off());
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(r.svc.ble_mutex().try_lock().is_ok(), "late {late}: the BLE is free for the off");
+        assert!(r.res(id).iter().all(|x| x.fin.is_none()) && r.sends().is_empty());
+        warm.st.lock().unwrap().heating = None;
+        drop(off);
+        r.settle().await;
+        assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"), "late {late}");
+        assert_eq!(r.sends(), [super::heat::command(How::Climate, true)], "late {late}");
+        assert_fresh_reads(&r.car);
+    }
+}
+
+/// Review: other heating goes on record between the test start's plan and its
+/// frame: the frame does not go out, and the record answers.
+#[tokio::test(start_paused = true)]
+async fn a_test_start_sends_nothing_when_heating_was_recorded_meanwhile() {
+    let mut r = rig();
+    r.svc.fake_warm.st.lock().unwrap().how = Some(How::Climate);
+    *r.car.0.read_ms.lock().unwrap() = 1000;
+    let id = r.send("warmup-test-start", "{}", 0);
+    // BCS is read and the start planned; the charge read is going on.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    r.svc.fake_warm.st.lock().unwrap().heating = Some(How::Max);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "already"));
+    assert!(r.sends().is_empty());
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert_eq!((w.heating, w.test, w.maybe), (Some(How::Max), None, None));
+}
+
+/// Review: the D.3 block is switched while the core is locked, so it can never
+/// end up the other way round than the state.
+#[tokio::test(start_paused = true)]
+async fn the_start_block_changes_together_with_the_state() {
+    let r = rig();
+    let svc: &'static Service = r.svc;
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    *svc.fake_warm.on_block.lock().unwrap() = Some(Box::new(move |blocked| {
+        seen.lock().unwrap().push((blocked, svc.core.try_lock().is_err()));
+    }));
+    let fail = || svc.with_core(|_, _| Err::<(), _>(super::core::CoreError { fatal: true, msg: "test".into() }));
+    let _ = fail();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    r.env.advance(61_000);
+    svc.retry_open();
+    let _ = fail();
+    svc.reset().unwrap();
+    assert_eq!(*calls.lock().unwrap(), [(true, true), (false, true), (true, true), (false, true)]);
+}
+
+/// Review: ending the test waits for the disk, so it comes last in a fatal
+/// failure: the link is off by then, and a reopen cannot come in between (its
+/// link would be switched off, and a new test ended, for good).
+#[tokio::test(start_paused = true)]
+async fn a_fatal_failure_switches_the_link_off_before_it_ends_the_test() {
+    let r = rig();
+    let svc: &'static Service = r.svc;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    *svc.fake_warm.on_end.lock().unwrap() = Some(Box::new(move || {
+        let off = svc.link_cfg.borrow().is_none() && svc.outbox.len() == 0;
+        let blocked = svc.fake_warm.st.lock().unwrap().blocked;
+        s.lock().unwrap().push((off, blocked, svc.core.try_lock().is_err()));
+    }));
+    svc.outbox.push(super::Msg::new(sentryusb_carlink::envelope::Topic::Res, vec![1]));
+    assert!(svc.link_cfg.borrow().is_some());
+    let _ = svc.with_core(|_, _| Err::<(), _>(super::core::CoreError { fatal: true, msg: "test".into() }));
+    assert_eq!(*seen.lock().unwrap(), [(true, true, true)]);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    r.env.advance(61_000);
+    svc.retry_open();
+    assert!(svc.link_cfg.borrow().is_some(), "the reopened link stays on");
+}
+
+/// Item 9: a storage failure of the service (D.3) ends Sentry Mate's test and
+/// blocks every heating start until the state opens again; a paired Pi whose
+/// state does not open at start is in that state too, one that was never
+/// paired is not.
+#[tokio::test(start_paused = true)]
+async fn a_storage_failure_blocks_heating_starts_until_the_state_opens() {
+    let mut r = rig();
+    let id = r.send("warmup-test-start", "{}", 0);
+    r.settle().await;
+    assert_eq!(sc(&r.fin(id)), (ResStatus::Done, "ok"));
+    let _ = r.svc.with_core(|_, _| Err::<(), _>(super::core::CoreError { fatal: true, msg: "test".into() }));
+    let w = r.svc.fake_warm.st.lock().unwrap().clone();
+    assert!(w.blocked && w.ending);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    r.env.advance(61_000);
+    r.svc.retry_open();
+    assert!(!r.svc.fake_warm.st.lock().unwrap().blocked);
+
+    for paired in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ctl");
+        if paired {
+            let svc = Service::for_tests(&root, Arc::new(FakeEnv::new(T0)));
+            svc.pair(pair_req(&sm_key())).unwrap();
+            assert!(root.join(sentryusb_carlink::state::PAIRING).exists());
+            std::fs::write(root.join(sentryusb_carlink::state::PAIRING), b"not json").unwrap();
+        } else {
+            // Not a folder: the state cannot be opened.
+            std::fs::write(&root, b"").unwrap();
+        }
+        let svc = Service::for_tests(&root, Arc::new(FakeEnv::new(T0)));
+        assert!(svc.with_core(|_, _| Ok(())).is_err(), "paired {paired}: the state did not open");
+        assert_eq!(svc.fake_warm.st.lock().unwrap().blocked, paired);
+    }
 }

@@ -612,11 +612,17 @@ export TEMPERATURE_POSTARCHIVE=true
 # the adapter's driver (for the built-in Wi-Fi: resets the Wi-Fi chip, as
 # the existing Wi-Fi watchdog does), stopping as soon as the link works
 # again. Away from home it does nothing. It waits 10 minutes before trying
-# again, doubling up to an hour, never reboots the Pi, and does nothing
+# again, doubling up to an hour, and does nothing
 # while the Away Mode hotspot or Travel Mode is on, during setup or an
 # update, in the first 5 minutes after boot, or while a wired connection
 # works. The steps are in /mutable/archiveloop.log and the last diagnostics
-# in /mutable/wifi-health-latest.txt. Uncomment to turn it off.
+# in /mutable/wifi-health-latest.txt.
+# If that does not help either, SentryUSB restarts the Pi's network services,
+# and as a last resort the Pi: only when the adapter or its driver is at fault
+# (never because you are away from home), after 45 minutes without a network,
+# with the car not writing to its drive for 10 minutes and nothing else
+# running, and at most twice in a row. Uncomment to turn all of this off; a
+# saved network in range is then still joined by itself.
 # Before resetting a USB adapter or its port it finds the adapter where it is
 # now (it can come back on another port, e.g. at USB 2 speed after a USB 3
 # drop-out, which is logged); it never resets a port the adapter is not on,
@@ -649,6 +655,22 @@ export TEMPERATURE_POSTARCHIVE=true
 # (archiveloop stopped), the backup may connect by itself again.
 # With only one Wi-Fi adapter present the setting does nothing.
 # export PREFERRED_WIFI_ADAPTER=auto
+
+# Stuck-Pi recovery. A Pi can have power and still be dead: the card or drive
+# stopped answering or only gives errors, or everything on it hangs, so the car has no USB drive
+# and the web page doesn't open. SentryUSB restarts the Pi when that has
+# lasted STUCK_RECOVERY_MINUTES (3 to 60). Errors on /mutable alone, while the
+# recordings on /backingfiles can still be read, are only noted.
+# Slow work such as a long archive, a lost network or a sleeping car doesn't count, and nothing happens in the
+# first 10 minutes after boot or during setup, an update or a storage repair.
+# STUCK_RECOVERY_MAX_PER_HOUR limits the restarts; 0 only writes down when it
+# would have restarted. Each one is noted in /mutable/sentryusb-recovery.log,
+# or in /root/sentryusb-recovery.log if that drive failed. Only when neither
+# can be written (everything on one dead card) the limit can't count, and the
+# Pi may restart every 10 to 15 minutes. Changes apply from the next restart.
+#export STUCK_RECOVERY_ENABLED=true
+#export STUCK_RECOVERY_MINUTES=5
+#export STUCK_RECOVERY_MAX_PER_HOUR=2
 
 # Uncomment if you want to use different vm/cpu parameters.
 # Leave commented to use SentryUSB's defaults, or set to 'default'

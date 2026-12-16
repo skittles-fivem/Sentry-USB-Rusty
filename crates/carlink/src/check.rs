@@ -9,11 +9,13 @@
 //! [`Outcome::Accept`] it caches and publishes `accepted` (within 2 s) and runs
 //! the command. At start, before any other append, it runs
 //! [`Store::repair_log`]. Everything [`check`] must persist before a signed
-//! outcome (`last_seq` and the `received` entry; then car-code use, caps and
-//! `idem`) is written and fsynced before it returns; when a write fails,
-//! nothing changes in memory either, so a redelivery is checked afresh.
+//! outcome (`last_seq` and the `received` entry; then car-code use, the
+//! I.4 counters and `idem`) is written and fsynced before it returns; when a
+//! write fails, nothing changes in memory either, so a redelivery is checked
+//! afresh. (`ping`, `cancel` and `log-sync` use no counter and have no `idem`:
+//! for them the `received` entry is all there is to write.)
 
-use crate::caps::buckets;
+use crate::caps::{Limits, buckets};
 use crate::carcode::{self, CcOutcome, CcRule};
 use crate::encoding::{self, Ulid};
 use crate::envelope::{self, EnvelopeError, Topic};
@@ -146,9 +148,6 @@ pub const RESTART_MSG: &str = "Pi restarted during the command; it may have happ
 /// (I.3 step 16, I.5, I.7): none touches the car or changes trust.
 // SPEC-Q23: rotate-key is not among them.
 pub const SWITCH_EXEMPT: [&str; 3] = ["ping", "cancel", "log-sync"];
-/// Never refused `rate_limited` (still counted): the G.5 kill path.
-// SPEC-Q27: refusing `cancel` could only leave the car acting.
-const CAP_EXEMPT: &[&str] = &["cancel"];
 
 /// The group check of I.3: `system` always; `basic` when any group other than
 /// `schedules` is allowed; any other group when listed.
@@ -221,7 +220,7 @@ pub trait Lookups {
     /// Check and update a car-code slot (B.5): the outcome and whether this
     /// failure locked the slot.
     fn car_code(&mut self, slot: &str, code: &str, now_ms: u64) -> Result<(CcOutcome, bool), Self::Error>;
-    /// The I.4 caps would allow this command (nothing counted here).
+    /// The owner's I.4 limits allow this command (nothing counted here).
     fn caps_ok(&self, r: &Resolved, now_ms: u64) -> bool;
     /// The earlier id with the same `idem` whose record still blocks.
     fn idem_earlier(&self, idem: &str, id: &Ulid, now_ms: u64) -> Option<String>;
@@ -232,7 +231,7 @@ pub trait Lookups {
 }
 
 /// The I.3 decision before the caller's own steps (fetching a cached result,
-/// filling an orphan's head, counting caps on accept).
+/// filling an orphan's head, counting on accept).
 #[derive(Debug, Clone)]
 pub enum Decision {
     Drop(DropReason),
@@ -378,7 +377,8 @@ pub fn decide<L: Lookups>(v: &View<'_>, l: &mut L, bytes: &[u8]) -> Result<Decis
         (CcRule::Needed, _) => return Ok(refuse(head, "car_code_needed")),
         _ => {}
     }
-    if !CAP_EXEMPT.contains(&row.verb) && !l.caps_ok(&resolved, now) {
+    // 19. The owner's I.4 limits (never for an exempt command).
+    if resolved.limited() && !l.caps_ok(&resolved, now) {
         return Ok(refuse(head, "rate_limited"));
     }
     if let Some(i) = idem
@@ -406,7 +406,7 @@ struct StoreLookups<'s, 'l> {
     store: &'s mut Store,
     local: &'s Local<'l>,
     sm_kid: String,
-    opening_per_h: u32,
+    limits: Limits,
     local_now_ms: u64,
 }
 
@@ -435,7 +435,7 @@ impl Lookups for StoreLookups<'_, '_> {
         Ok(r)
     }
     fn caps_ok(&self, r: &Resolved, now_ms: u64) -> bool {
-        self.store.caps().full(&buckets(r), now_ms, self.opening_per_h).is_none()
+        self.store.caps().full(&buckets(r), now_ms, &self.limits).is_none()
     }
     fn idem_earlier(&self, idem: &str, id: &Ulid, now_ms: u64) -> Option<String> {
         self.store.idem_dup(idem, id, now_ms).map(|u| u.to_string())
@@ -475,7 +475,7 @@ pub fn check(bytes: &[u8], store: &mut Store, clock: Clock, local: &Local<'_>) -
         allow: &allow,
         supported: local.supported,
     };
-    let mut l = StoreLookups { store, local, sm_kid: sm_kid.clone(), opening_per_h: settings.opening_per_h, local_now_ms: clock.now_ms };
+    let mut l = StoreLookups { store, local, sm_kid: sm_kid.clone(), limits: settings.limits, local_now_ms: clock.now_ms };
     let d = decide(&view, &mut l, bytes)?;
     let store = l.store;
     Ok(match d {
@@ -498,7 +498,7 @@ pub fn check(bytes: &[u8], store: &mut Store, clock: Clock, local: &Local<'_>) -
         }
         Decision::Refuse { head, status, code, locked_slot } => Outcome::Refuse { head, status, code, locked_slot },
         Decision::Accept { req, resolved } => {
-            // Passed every check: count the caps, record idem (SPEC-Q24), persist.
+            // Passed every check: count it unless exempt (I.4), record idem (SPEC-Q24), persist.
             store.record_accept(&buckets(&resolved), req.idem.as_deref(), req.id, clock.now_ms)?;
             Outcome::Accept(Box::new(Accepted { req, resolved }))
         }

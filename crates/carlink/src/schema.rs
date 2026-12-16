@@ -223,6 +223,11 @@ pub fn check_status(m: &Obj) -> Result<(), SchemaError> {
         }
         need_uint(bcs, "age_ms", 0)?;
     }
+    if let Some(state) = get(veh, "state") {
+        // SM skips a member it does not know or cannot read and keeps the rest,
+        // so a member never fails the status (the writer's type is strict).
+        state.as_obj().ok_or_else(|| err("vehicle.state", "not_an_object"))?;
+    }
     if let Some(b) = get(m, "busy") {
         let b = b.as_obj().ok_or_else(|| err("busy", "not_an_object"))?;
         if !is_ulid(need_str(b, "id")?) {
@@ -246,6 +251,19 @@ pub fn check_status(m: &Obj) -> Result<(), SchemaError> {
     opt_uint(m, "sched_ver")?;
     if get(m, "relock_s").is_some_and(|r| !r.as_u64().is_some_and(|r| (30..=300).contains(&r))) {
         return Err(err("relock_s", "out_of_range"));
+    }
+    // Optional reasons; a word this build does not know is not an error.
+    for k in ["ble_why", "sched_off"] {
+        if get(m, k).is_some_and(|w| w.as_str().is_none()) {
+            return Err(err(k, "not_a_string"));
+        }
+    }
+    // I.4: the owner's limits, only from a build that sends them.
+    if let Some(l) = get(m, "limits") {
+        let l = l.as_obj().ok_or_else(|| err("limits", "not_an_object"))?;
+        for k in ["opening_per_h", "risky_per_h", "all_per_min"] {
+            opt_uint(l, k)?;
+        }
     }
     if let Some(w) = get(m, "warmup") {
         let w = w.as_obj().ok_or_else(|| err("warmup", "not_an_object"))?;

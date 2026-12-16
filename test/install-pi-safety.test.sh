@@ -33,6 +33,8 @@ load_installer_functions() {
   eval "$(awk '/^ensure_install_filesystems_writable\(\)/,/^}/' "$script")"
   eval "$(awk '/^install_release_asset\(\)/,/^}/' "$script")"
   eval "$(awk '/^install_release_bundle\(\)/,/^}/' "$script")"
+  eval "$(awk '/^update_attempt_is_finished\(\)/,/^}/' "$script")"
+  eval "$(awk '/^record_release_version\(\)/,/^}/' "$script")"
   eval "$(awk '/^readonly_reinstall_exit_notice\(\)/,/^}/' "$script")"
 }
 
@@ -87,6 +89,49 @@ set -e
   [ ! -e "$INSTALL_DIR/.sentryusb-linux-arm64-a72.new" ]
 ) >"$tmp/success.out" 2>&1
 grep -q 'Downloaded sentryusb-linux-arm64-a72' "$tmp/success.out"
+
+# Reinstalling a version by this script gives its startup steps all their tries
+# again: neither the start counts, nor the old marker, nor a finished record of
+# an automatic update holds them back. An update under way keeps its record.
+grep -A1 '^    install_release_bundle$' "$script" | grep -qx '    record_release_version' \
+  || { echo "the version is not recorded right after the programs" >&2; exit 1; }
+for phase in verified failed interrupted preparing installing awaiting_reboot verifying damaged; do
+  (
+    export SENTRYUSB_INSTALL_DIR="$tmp/record-$phase/opt" SENTRYUSB_MUTABLE_DIR="$tmp/record-$phase/mutable"
+    load_installer_functions
+    updates="$SENTRYUSB_MUTABLE_DIR/sentryusb-updates"
+    mkdir -p "$INSTALL_DIR" "$updates"
+    touch "$updates/startup-steps.json" "$INSTALL_DIR/.startup-steps.json" \
+      "$INSTALL_DIR/.migrated-v-test" "$INSTALL_DIR/.migrated-v-other" "$updates/other.json"
+    # The detail names another phase, which must not count.
+    printf '{"schema":1,"id":"auto-update-1-2","phase":"%s","detail":"\\"phase\\":\\"failed\\"","given_up":"v-test"}' \
+      "$phase" > "$updates/attempt.json"
+    [ "$phase" != damaged ] || printf '{"phase":"failed"' > "$updates/attempt.json"
+    # A failure (or power cut) at the version file leaves no old marker.
+    if (
+      # shellcheck disable=SC2329
+      mv() { exit 1; }
+      record_release_version
+    ); then :; fi
+    [ ! -e "$INSTALL_DIR/.migrated-v-test" ] && [ -e "$INSTALL_DIR/.migrated-v-other" ] || exit 1
+    record_release_version
+    [ "$(cat "$INSTALL_DIR/version")" = v-test ] || exit 1
+    [ "$(ls -A "$INSTALL_DIR")" = version ] || exit 1
+    [ ! -e "$updates/startup-steps.json" ] && [ -e "$updates/other.json" ] || exit 1
+    case "$phase" in
+      verified|failed|interrupted) [ ! -e "$updates/attempt.json" ] ;;
+      *) [ -e "$updates/attempt.json" ] ;;
+    esac
+  ) || { echo "recording the version went wrong with a record that is $phase" >&2; exit 1; }
+done
+# A new card has none of it.
+(
+  export SENTRYUSB_INSTALL_DIR="$tmp/record-new" SENTRYUSB_MUTABLE_DIR="$tmp/none"
+  load_installer_functions
+  mkdir -p "$INSTALL_DIR"
+  record_release_version
+  [ "$(ls -A "$INSTALL_DIR")" = version ] && [ ! -e "$tmp/none" ]
+)
 
 # If remounting fails, stop before claiming that installation can proceed.
 set +e

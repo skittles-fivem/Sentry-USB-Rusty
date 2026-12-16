@@ -536,6 +536,65 @@ EOF
   setup_progress "sentryusb.service updated."
 }
 
+# A hung Pi, or a restart or power-off that hangs, ends in a restart by
+# itself. Same texts as crates/setup/src/system.rs; why these values:
+# apply_hardware_watchdog in setup/pi/apply-runtime-patches.sh.
+function install_hardware_watchdog () {
+  setup_progress "Turning on the hardware watchdog..."
+  mkdir -p /etc/systemd/system.conf.d /etc/systemd/system/reboot.target.d /etc/systemd/system/poweroff.target.d
+  # 99-: Raspberry Pi OS's own 40- file would win over a lower number.
+  cat > /etc/systemd/system.conf.d/99-sentryusb-watchdog.conf << 'EOF'
+# Managed by Sentry USB: a hung Pi restarts by itself.
+[Manager]
+RuntimeWatchdogSec=15s
+RebootWatchdogSec=2min
+EOF
+  rm -f /etc/systemd/system.conf.d/10-sentryusb-watchdog.conf
+  cat > /etc/systemd/system/reboot.target.d/99-sentryusb.conf << 'EOF'
+# Managed by Sentry USB: a restart that hangs is forced after 5 minutes.
+[Unit]
+JobTimeoutSec=5min
+JobTimeoutAction=reboot-force
+EOF
+  cat > /etc/systemd/system/poweroff.target.d/99-sentryusb.conf << 'EOF'
+# Managed by Sentry USB: a power-off that hangs is forced after 5 minutes.
+[Unit]
+JobTimeoutSec=5min
+JobTimeoutAction=poweroff-force
+EOF
+}
+
+# The stuck-Pi recovery (see STUCK_GUARD_SERVICE in crates/setup/src/system.rs,
+# same text). Starts with the next boot. Skipped with a program that doesn't
+# have it yet.
+function install_stuck_guard_service () {
+  if ! timeout 10 /opt/sentryusb/sentryusb --help 2>/dev/null | grep -q 'stuck-guard'
+  then
+    return 0
+  fi
+  cat > /etc/systemd/system/sentryusb-stuck-guard.service << 'EOF'
+[Unit]
+Description=Sentry USB recovery (restarts a Pi that stopped working)
+
+[Service]
+Type=simple
+Environment=MALLOC_ARENA_MAX=1 TOKIO_WORKER_THREADS=1
+ExecStart=/opt/sentryusb/sentryusb stuck-guard
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=0 2
+TimeoutStopSec=5
+Nice=-5
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable sentryusb-stuck-guard 2>/dev/null || true
+  setup_progress "Stuck-Pi recovery installed."
+}
+
 function disable_unused_services () {
   setup_progress "Disabling unused systemd services to improve boot time..."
 
@@ -1744,6 +1803,17 @@ else
   fi
 fi
 
+# Setup stops services and formats drives: no stuck-Pi restart for up to two
+# hours (an uptime in /run; see crates/config/src/health_hold.rs). Setup ends
+# with a reboot, which clears it.
+function health_hold () {
+  local up
+  mkdir -p /run/sentryusb-health-hold
+  read -r up _ < /proc/uptime
+  echo "$(( ${up%%.*} + $2 ))" > "/run/sentryusb-health-hold/$1"
+}
+health_hold setup 7200 || true
+
 update_package_index
 
 # set time zone so we get decent timestamps in the rest of the setup log
@@ -1776,6 +1846,8 @@ get_common_scripts
 install_ble_daemon
 update_sentryusb_binary
 update_sentryusb_service
+install_hardware_watchdog
+install_stuck_guard_service
 disable_unused_services
 install_avahi_service
 

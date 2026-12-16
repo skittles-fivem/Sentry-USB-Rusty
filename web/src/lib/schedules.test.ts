@@ -193,7 +193,8 @@ test("winter states read in words", () => {
   assert.equal(winterStateText({ ...base, state: "no-data" }, true), "Waiting for Sentry Mate")
   assert.equal(winterStateText({ ...base, state: "unplugged" }, true), "Not plugged in")
   assert.equal(winterStateText({ ...base, state: "outside-window" }, true), "Outside time window")
-  assert.equal(winterStateText({ ...base, state: "waiting", packTempMinC: 11 }, true), "Waiting (battery 52°F)")
+  assert.equal(winterStateText({ ...base, state: "waiting", packTempMinC: 11 }, true), "Waiting (battery 51.8°F)")
+  assert.equal(winterStateText({ ...base, state: "waiting", packTempMinC: 9 }, false), "Waiting (battery 9.0°C)")
   assert.equal(winterStateText({ ...base, state: "cooldown" }, true), "Cooling down")
   assert.equal(winterStateText({ ...base, state: "error", lastError: "car asleep" }, true), "Error: car asleep")
   assert.match(winterStateText({ ...base, state: "heating", heatingSince: 1_700_000_000 }, true, "en-US"), /^Heating since \d/)
@@ -292,8 +293,12 @@ test("battery heat status reads in words", () => {
   assert.equal(batteryHeatStatusText({ state: "done", reason: "car-finished", nextRun: null, error: null }), "Done: the car finished")
   assert.equal(batteryHeatStatusText({ state: "done", reason: "already-warm", nextRun: null, error: null }), "Done: battery already warm")
   assert.equal(
-    batteryHeatStatusText({ state: "error", reason: "refused", detail: "The car refused manual-precondition-start: not allowed", nextRun: null, error: null }),
-    "Error: the car refused (The car refused manual-precondition-start: not allowed)",
+    batteryHeatStatusText({ state: "error", reason: "refused", detail: "The car refused to start battery heating: not allowed", nextRun: null, error: null }),
+    "Error: the car refused (The car refused to start battery heating: not allowed)",
+  )
+  assert.equal(
+    batteryHeatStatusText({ state: "error", reason: "stop-failed", detail: "Could not stop battery heating: out of range", nextRun: null, error: null }),
+    "Error: the Pi could not confirm that the heating stopped, check the car (Could not stop battery heating: out of range)",
   )
   assert.equal(batteryHeatReasonText("safety-limit"), "2-hour safety limit reached")
   assert.equal(batteryHeatReasonText(null), "")
@@ -347,7 +352,13 @@ test("a tracked test and a release read in words", () => {
   assert.equal(winterTestText({ test: true, testFrom: "sentry-mate", testEndsInSecs: 1500 }), "Test (from Sentry Mate) · ends in 25 min at the latest")
   assert.equal(winterTestText({ test: true, testFrom: "pi", testEndsInSecs: null }), "Test")
   assert.equal(lastActionText("released"), "Climate was left on because the car is not in Park")
-  assert.equal(lastActionText("climate-on"), "climate-on")
+  assert.equal(lastActionText("gave-up"), "Nothing was sent: the Pi could not tell whether the car is in Park")
+  assert.equal(lastActionText("manual-precondition-start"), "Start battery heating")
+  assert.equal(lastActionText("manual-precondition-stop"), "Stop battery heating")
+  assert.equal(lastActionText("climate-on"), "Turn climate on")
+  assert.equal(lastActionText("climate-off"), "Turn climate off")
+  assert.equal(lastActionText("precondition-max-on"), "Turn Max (Defrost) on")
+  assert.equal(lastActionText("precondition-max-off"), "Turn Max (Defrost) off")
   assert.equal(lastActionText("asleep"), "Heating ended: the car is asleep. Nothing was sent")
 })
 

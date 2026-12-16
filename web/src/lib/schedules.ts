@@ -336,6 +336,11 @@ export function formatTempC(c: number, useF: boolean): string {
   return formatTempF(cToF(c), useF)
 }
 
+/** A battery reading from the car, with one decimal (the car gives 0.5 °C steps). */
+export function formatReadingC(c: number, useF: boolean): string {
+  return useF ? `${cToF(c).toFixed(1)}°F` : `${c.toFixed(1)}°C`
+}
+
 /**
  * What a typed temperature means in °F, the unit the Pi stores. Whole
  * degrees either way, so a value typed in °C round-trips to what was typed.
@@ -412,6 +417,8 @@ export interface WinterStatus {
   /** The method that started the heating now running; it is also the one that stops it. */
   heatingMethod: WinterMethod | null
   heatingSince: number | null
+  /** The car gave no answer to a start with this method, so it may be heating. */
+  maybeHeating?: WinterMethod | null
   lastAction: string | null
   lastActionAt: number | null
   lastError: string | null
@@ -439,6 +446,8 @@ export interface WinterResponse {
   settings: WinterSettings
   status: WinterStatus
   sync?: SyncView | null
+  /** Only in the answer to a save: it ended the hold of a "Stop heating" (Q122). */
+  holdLifted?: boolean
 }
 
 /**
@@ -463,11 +472,21 @@ export function winterTestText(status: Pick<WinterStatus, "test" | "testFrom" | 
   return from + ends
 }
 
-/** The last action in words; "released" and "asleep" are explained. */
+const LAST_ACTIONS: Record<string, string> = {
+  "manual-precondition-start": "Start battery heating",
+  "manual-precondition-stop": "Stop battery heating",
+  "climate-on": "Turn climate on",
+  "climate-off": "Turn climate off",
+  "precondition-max-on": "Turn Max (Defrost) on",
+  "precondition-max-off": "Turn Max (Defrost) off",
+}
+
+/** The last action in words; "released", "gave-up" and "asleep" are explained. */
 export function lastActionText(action: string): string {
   if (action === "released") return "Climate was left on because the car is not in Park"
+  if (action === "gave-up") return "Nothing was sent: the Pi could not tell whether the car is in Park"
   if (action === "asleep") return "Heating ended: the car is asleep. Nothing was sent"
-  return action
+  return LAST_ACTIONS[action] ?? action
 }
 
 export const WINTER_DEFAULTS: WinterSettings = {
@@ -556,7 +575,7 @@ export function winterStateText(status: WinterStatus, useF: boolean, locale?: st
     case "done": return "Done for today"
     case "outside-window": return "Outside time window"
     case "waiting":
-      return status.packTempMinC == null ? "Waiting" : `Waiting (battery ${formatTempC(status.packTempMinC, useF)})`
+      return status.packTempMinC == null ? "Waiting" : `Waiting (battery ${formatReadingC(status.packTempMinC, useF)})`
     case "heating":
       return status.heatingSince == null ? "Heating" : `Heating since ${formatUnixClock(status.heatingSince, locale)}`
     case "cooldown": return "Cooling down"
@@ -656,6 +675,8 @@ export interface BatteryHeatStatus {
   at?: number | null
   nextRun: number | null
   error: string | null
+  /** The last run is over, but the car refused its stop after a start it never answered. */
+  maybeHeating?: boolean
 }
 
 export interface BatteryHeatResponse {
@@ -665,6 +686,10 @@ export interface BatteryHeatResponse {
    * until another one is deleted.
    */
   items: { schedule: BatteryHeatSchedule; status: BatteryHeatStatus; needsFixing?: boolean; overLimit?: boolean }[]
+  /** Schedules deleted while heating whose stop failed; the Pi keeps trying. */
+  stopping?: { id: number; name: string }[]
+  /** Schedules deleted while heating whose stop never got through, until the owner puts them away. */
+  stopFailed?: { id: number; name: string; at: number }[]
   maxSchedules: number
   sentryMateConfigured: boolean
   coldestF: number | null
@@ -744,6 +769,7 @@ const BATTERY_HEAT_REASONS: Record<string, string> = {
   "target": "battery reached the target",
   "already-warm": "battery already warm",
   "stopped": "stopped",
+  "stop-failed": "the Pi could not confirm that the heating stopped, check the car",
   "unplugged": "unplugged",
 }
 

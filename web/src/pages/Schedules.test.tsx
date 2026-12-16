@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act, createElement } from "react"
+import { act as reactAct, createElement } from "react"
 import { MemoryRouter } from "react-router-dom"
 import { Window } from "happy-dom"
+import { reloadHeld } from "../lib/holdReload.ts"
 import Schedules from "./Schedules.tsx"
 
 const WINTER = {
@@ -45,9 +46,34 @@ const BATTERY = {
 
 type Call = { path: string; method: string; body: unknown }
 
+/**
+ * act(), then waits until the page stops changing: what a request or a timer
+ * started can end after act() on a busy machine.
+ */
+async function act(run: () => unknown) {
+  await reactAct(async () => { await run() })
+  for (let same = 0, rounds = 0, before = ""; same < 3 && rounds < 200; rounds++) {
+    await reactAct(async () => { await new Promise(resolve => setTimeout(resolve, 2)) })
+    const now = globalThis.document?.body?.innerHTML ?? ""
+    same = now === before ? same + 1 : 0
+    before = now
+  }
+}
+
+/**
+ * An answer whose body is there at once. Reading a real Response takes several
+ * turns of the event loop, and on a busy machine act() ends before that.
+ */
+const ReadyResponse = {
+  json: (data: unknown, init?: ResponseInit) => {
+    const text = JSON.stringify(data), status = init?.status ?? 200
+    return { ok: status < 300, status, statusText: "", headers: new Headers(), text: async () => text, json: async () => JSON.parse(text) as unknown }
+  },
+}
+
 async function mount(answer: (call: Call) => Response | Promise<Response> | undefined) {
   const win = new Window({ url: "http://localhost/schedules" })
-  const values = { window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true }
+  const values = { window: win, document: win.document, navigator: win.navigator, Response: ReadyResponse, IS_REACT_ACT_ENVIRONMENT: true }
   const originals = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
   const oldFetch = globalThis.fetch
@@ -139,15 +165,18 @@ test("Bluetooth not ready points to pairing in Settings", async () => {
 test("winter settings wait for Save and send only what changed", async () => {
   const page = await mount(call => call.method === "PUT" ? Response.json(WINTER) : undefined)
   try {
-    assert.match(page.container.textContent ?? "", /Waiting \(battery 52°F\)/)
+    assert.match(page.container.textContent ?? "", /Waiting \(battery 51.8°F\)/)
+    assert.match(page.container.textContent ?? "", /51.8°F coldest · 55.4°F warmest/)
     assert.equal(page.button("Save")!.disabled, true)
     const low = page.container.querySelector<HTMLInputElement>('[aria-label="Heat when below"]')!
     assert.equal(low.value, "40")
+    assert.equal(reloadHeld(), false)
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")!.set!
       setter.call(low, "35")
       low.dispatchEvent(new page.win.Event("input", { bubbles: true }))
     })
+    assert.equal(reloadHeld(), true, "an updated page must not reload itself over it")
     await act(async () => page.button("Clear")!.click())
     assert.ok(!page.calls.some(c => c.method === "PUT"))
     await act(async () => page.button("Save")!.click())
@@ -278,6 +307,40 @@ test("a hold taken on an unsynced clock says it lasts until the clock syncs (Q11
   try {
     await winterLoaded(page)
     assert.equal(page.container.querySelector('[data-testid="winter-held"]')?.textContent, " · Stopped until the Pi's clock syncs over the internet, or until you switch the warm-up off and on")
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("a save that ends a hold says heating may start now, another one does not (Q122)", async () => {
+  for (const holdLifted of [true, false]) {
+    const page = await mount(call => call.method === "PUT" && call.path.includes("/api/winter-precondition")
+      ? Response.json({ ...WINTER, settings: { ...WINTER.settings, enabled: !WINTER.settings.enabled }, holdLifted })
+      : undefined)
+    try {
+      await winterLoaded(page)
+      const card = [...page.container.querySelectorAll("section")].find(s => (s.textContent ?? "").includes("Winter battery warm-up"))!
+      const toggle = card.querySelector<HTMLElement>('[role="switch"], input[type="checkbox"]')!
+      await act(async () => toggle.click())
+      const save = [...card.querySelectorAll("button")].find(b => b.textContent === "Save")!
+      assert.equal(save.disabled, false)
+      await act(async () => save.click())
+      for (let i = 0; i < 50 && !save.disabled; i++) await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+      assert.equal(/Heating may start now/.test(page.container.textContent ?? ""), holdLifted)
+    } finally {
+      await page.cleanup()
+    }
+  }
+})
+
+test("a start with no answer is shown as maybe heating, not as heating", async () => {
+  const maybe = { ...WINTER, status: { ...WINTER.status, maybeHeating: "climate" } }
+  const page = await mount(call => call.path.includes("/api/winter-precondition") ? Response.json(maybe) : undefined)
+  try {
+    await winterLoaded(page)
+    const text = page.container.textContent ?? ""
+    assert.match(text, /The car did not answer a start, so it may be heating/)
+    assert.doesNotMatch(text, /Heating with/)
   } finally {
     await page.cleanup()
   }
@@ -424,6 +487,58 @@ test("a heating battery heat schedule offers Stop and says until when", async ()
     assert.equal(page.container.querySelector('[aria-label="Run Work now"]'), null)
     await act(async () => page.container.querySelector<HTMLButtonElement>('[aria-label="Stop Work"]')!.click())
     assert.ok(page.calls.some(c => c.method === "POST" && c.path === "/api/battery-heat/1700000000/stop"))
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("a deleted schedule whose stop still fails says that the Pi keeps trying", async () => {
+  const stopping = { ...BATTERY, items: [], stopping: [{ id: 1700000000, name: "Work" }, { id: 1700000001, name: "" }], stopFailed: [] }
+  const page = await mount(call => call.path.startsWith("/api/battery-heat") ? Response.json(stopping) : undefined)
+  try {
+    await batteryLoaded(page)
+    const text = page.container.textContent ?? ""
+    assert.match(text, /“Work” was deleted\. The Pi is still trying to stop its heating\./)
+    assert.match(text, /“Battery heat” was deleted\./)
+    assert.doesNotMatch(text, /Check the car/)
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("a deleted schedule whose heating may still be on is said until the owner puts it away", async () => {
+  let seen = false
+  const failed = { ...BATTERY, items: [], stopFailed: [{ id: 1700000000, name: "Work", at: 1_800_000_000 }] }
+  const page = await mount(call => {
+    if (!call.path.startsWith("/api/battery-heat")) return undefined
+    seen ||= call.path.endsWith("/seen")
+    return Response.json({ ...failed, stopFailed: seen ? [] : failed.stopFailed, ok: true })
+  })
+  try {
+    await batteryLoaded(page)
+    const said = /“Work” was deleted, but the Pi could not confirm that its heating stopped \(.+\)\. Check the car\./
+    assert.match(page.container.textContent ?? "", said)
+    await act(async () => page.container.querySelector<HTMLButtonElement>('[aria-label="Dismiss the message about Work"]')!.click())
+    assert.ok(page.calls.some(c => c.method === "POST" && c.path === "/api/battery-heat/1700000000/seen"))
+    assert.doesNotMatch(page.container.textContent ?? "", said)
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("a stopped battery heat run whose stop the car refused offers Run now and Stop", async () => {
+  const refused = {
+    ...BATTERY,
+    items: [{ ...BATTERY.items[0], status: { state: "error", reason: "stopped", detail: "The car refused to stop battery heating: no", at: 1_800_000_000, maybeHeating: true, nextRun: null, error: null } }],
+  }
+  const page = await mount(call => call.path.startsWith("/api/battery-heat") ? Response.json({ ...refused, ok: true }) : undefined)
+  try {
+    await batteryLoaded(page)
+    assert.match(page.container.textContent ?? "", /so it may be heating/)
+    for (const [label, path] of [["Run Work now", "run"], ["Stop Work", "stop"]]) {
+      await act(async () => page.container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click())
+      assert.ok(page.calls.some(c => c.method === "POST" && c.path === `/api/battery-heat/1700000000/${path}`))
+    }
   } finally {
     await page.cleanup()
   }

@@ -63,10 +63,11 @@ export function useFileInstall() {
     const unsubscribe = wsClient.subscribe("update_status", (data: unknown) => {
       const message = data as { status?: string; message?: string; error?: string; percent?: number | null }
       if (message.error) {
-        cleanup()
+        stopAll()
         fail(message.error)
         return
       }
+      if (enteredReconnect) return
       if (message.status) {
         const statusMap: Record<string, UpdateStatus> = {
           checking: "checking",
@@ -115,7 +116,10 @@ export function useFileInstall() {
     function enterReconnect() {
       if (enteredReconnect) return
       enteredReconnect = true
-      cleanup()
+      // Still listening for an error: that the Pi did not restart is only
+      // known after minutes, and can come later than the limit below.
+      unsubscribeStatus()
+      if (fallbackTimer) clearTimeout(fallbackTimer)
       setUpdateStatus("reconnecting")
       setUpdateMessage("Waiting for device to come back online...")
       const norm = (value: string) => value.replace(/^v/, "")
@@ -131,6 +135,7 @@ export function useFileInstall() {
         const polled = result.version || ""
         if (norm(polled) !== norm(targetVersion)) return false
         reconnected = true
+        unsubscribe()
         setUpdateStatus("done")
         setUpdateMessage(`Update complete — now running ${polled}`)
         later(() => {
@@ -171,7 +176,7 @@ export function useFileInstall() {
 
   // The shape the release install's progress dialog reads.
   const progress: Updates = {
-    version: previousVersion, developerBuild: false, updateStatus, updateError, updateMessage, installedVersion,
+    version: previousVersion, developerBuild: false, installAgain: false, updateStatus, updateError, updateMessage, installedVersion,
     checking: false, stable: null, prerelease: null, revert: null, revertPrerelease: null, showModal, downloadPercent, installing,
     check: async () => {}, install: async () => {}, closeModal: () => setShowModal(false),
   }
