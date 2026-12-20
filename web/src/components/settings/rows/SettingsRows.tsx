@@ -212,6 +212,7 @@ const CALLOUT_TONES = {
   amber: "border-amber-400/30 bg-amber-400/[0.06] text-amber-200",
   red: "border-red-400/30 bg-red-400/[0.07] text-red-200",
   green: "border-accent/30 bg-accent/15 text-accent",
+  blue: "border-blue-400/30 bg-blue-400/[0.06] text-blue-200",
 }
 
 /** A warning or acknowledgment for a row's `below` slot. */

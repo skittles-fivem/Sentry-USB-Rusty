@@ -135,7 +135,7 @@ const RESERVE_PCT_DIVISOR: u64 = 33;
 ///
 /// The terms are additive: fixed write headroom plus a capacity-scaled
 /// cushion. This must match archiveloop's integer arithmetic.
-fn default_reserve_bytes(total: u64) -> u64 {
+pub fn default_reserve_bytes(total: u64) -> u64 {
     FIXED_RESERVE_BYTES.saturating_add(total / RESERVE_PCT_DIVISOR)
 }
 
@@ -200,6 +200,35 @@ pub fn meets_default_reserve() -> Result<bool> {
     Ok(!stalled && targets_met(free, default_reserve_bytes(total), mutable_inodes.map(|(_, f)| f), ireserve))
 }
 
+/// Cleanup stopped early and should simply run again shortly: the oldest
+/// snapshot is being read (outside emergency mode a newer one is never
+/// released ahead of it), or the space of a released snapshot is still
+/// coming back. `sentryusb space manage` exits 75 (EX_TEMPFAIL) for it, which
+/// archiveloop treats as "retry in 30 s", not as a failure.
+#[derive(Debug)]
+pub struct SpaceRetry(pub String);
+
+impl std::fmt::Display for SpaceRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SpaceRetry {}
+
+/// Options for one cleanup pass.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ManageOptions {
+    /// Free-space target in bytes; `None` = [`default_reserve_bytes`].
+    pub reserve_bytes: Option<u64>,
+    /// Emergency mode: a snapshot being read no longer holds cleanup up. The
+    /// ones not in use go first; if that is not enough, the ones in use are
+    /// released too (lazy unmount). archiveloop asks for it only when free
+    /// space is critically low, so the car's own writes never fail for want
+    /// of space.
+    pub allow_busy: bool,
+}
+
 /// Release old snapshots until `free >= reserve`.
 ///
 /// `reserve_bytes` is the caller's target (archiveloop forwards its
@@ -207,12 +236,21 @@ pub fn meets_default_reserve() -> Result<bool> {
 /// falls back to [`default_reserve_bytes`] for the same filesystem, so
 /// every entry point enforces one policy.
 pub async fn manage_free_space(reserve_bytes: Option<u64>) -> Result<()> {
-    // Serialize the entire release loop.
+    manage_free_space_with(ManageOptions { reserve_bytes, allow_busy: false }, &mut |_| {}).await
+}
+
+/// [`manage_free_space`] with options, reporting each step it takes (a
+/// release, a skipped snapshot in use) through `report` as one plain line.
+/// `sentryusb space manage` prints these, and archiveloop writes them to
+/// archiveloop.log.
+pub async fn manage_free_space_with(opts: ManageOptions, report: &mut dyn FnMut(String)) -> Result<()> {
+    // Serialize the entire release loop. A busy lock is a typed error
+    // (`SnapshotLockBusy`): the CLI exits 75 for it, a retry, not a failure.
     let _lock = super::snapshot::lock_snapshots_dir()?;
 
     let (total, free) = get_space(BACKINGFILES)?;
 
-    let (reserve, source) = match reserve_bytes {
+    let (reserve, source) = match opts.reserve_bytes {
         Some(r) => (r, "arg"),
         None => (default_reserve_bytes(total), "default"),
     };
@@ -324,59 +362,252 @@ pub async fn manage_free_space(reserve_bytes: Option<u64>) -> Result<()> {
         );
     }
 
-    // Release oldest snapshots first until both targets are met.
-    let mut recovered = false;
-    let mut guard = StallGuard::new();
-    let inode_policy_on = ireserve > 0;
-    for snap in &snapshots {
-        let inodes_before =
-            if inode_policy_on { get_inodes(MUTABLE).ok().map(|(_, f)| f) } else { None };
-        if let Err(e) = super::snapshot::release_snapshot_locked(snap).await {
-            warn!("Failed to release {}: {}", snap, e);
-            continue;
+    let mut ops = SystemOps { inode_policy_on: ireserve > 0 };
+    let targets = Targets { reserve, ireserve, allow_busy: opts.allow_busy };
+    release_oldest(&mut ops, &snapshots, targets, report).await
+}
+
+/// How long to wait for XFS to hand back the blocks of a released snapshot
+/// before judging whether another one must go. XFS frees an unlinked file's
+/// extents in the background (inode inactivation), and a heavily reflinked
+/// 1 TB image takes a while; reading free space at once would make one
+/// low-space event release several hours of footage instead of one.
+///
+/// `SETTLE_MAX_POLLS` is the budget for a whole pass, not per release: the
+/// pass holds the snapshots lock, and `make_snapshot` waits only 30 s for it.
+/// When the budget runs out with the target unmet, the pass ends with
+/// [`SpaceRetry`] (outside emergency mode) and the next one judges again.
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+const SETTLE_MAX_POLLS: u32 = 20;
+/// Polls in a row without a rise in free space that end the wait.
+const SETTLE_STABLE_POLLS: u32 = 3;
+
+/// What the release loop needs from the system, so tests can drive it.
+trait ReleaseOps {
+    /// Free bytes on /backingfiles.
+    fn free_bytes(&mut self) -> Result<u64>;
+    /// Free /mutable inodes; `None` when the inode policy is off or unreadable.
+    fn free_inodes(&mut self) -> Option<u64>;
+    /// Whether the snapshot is being read (still mounted after a plain umount).
+    async fn in_use(&mut self, name: &str) -> bool;
+    /// Lazily detach a snapshot that is in use (emergency mode only).
+    async fn detach(&mut self, name: &str);
+    /// Release a snapshot. With `idle_only`, check again right before the
+    /// release and fail with [`super::snapshot::SnapshotInUse`] if it is
+    /// being read, so a reader that came back since [`Self::in_use`] keeps it.
+    async fn release(&mut self, name: &str, idle_only: bool) -> Result<()>;
+    async fn sleep(&mut self, d: std::time::Duration);
+}
+
+struct SystemOps {
+    inode_policy_on: bool,
+}
+
+impl ReleaseOps for SystemOps {
+    fn free_bytes(&mut self) -> Result<u64> {
+        Ok(get_space(BACKINGFILES)?.1)
+    }
+    fn free_inodes(&mut self) -> Option<u64> {
+        if self.inode_policy_on { get_inodes(MUTABLE).ok().map(|(_, f)| f) } else { None }
+    }
+    async fn in_use(&mut self, name: &str) -> bool {
+        super::snapshot::snapshot_in_use(name).await
+    }
+    async fn detach(&mut self, name: &str) {
+        super::snapshot::detach_snapshot_mounts(name).await
+    }
+    async fn release(&mut self, name: &str, idle_only: bool) -> Result<()> {
+        if idle_only && super::snapshot::snapshot_in_use(name).await {
+            return Err(super::snapshot::SnapshotInUse.into());
         }
+        super::snapshot::release_snapshot_locked(name).await
+    }
+    async fn sleep(&mut self, d: std::time::Duration) {
+        tokio::time::sleep(d).await
+    }
+}
 
-        let (_, new_free) = get_space(BACKINGFILES)?;
-        let new_free_inodes =
-            if inode_policy_on { get_inodes(MUTABLE).ok().map(|(_, f)| f) } else { None };
-        info!(
-            "After releasing {}: {} bytes free (reserve {}); /mutable inodes free={:?} (reserve {})",
-            snap, new_free, reserve, new_free_inodes, ireserve
-        );
+#[derive(Debug, Clone, Copy)]
+struct Targets {
+    reserve: u64,
+    ireserve: u64,
+    allow_busy: bool,
+}
 
-        if targets_met(new_free, reserve, new_free_inodes, ireserve) {
-            recovered = true;
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+/// Wait for free space to stop rising after a release (see [`SETTLE_POLL`]).
+/// Returns the settled free bytes. Stops early once the block target is met,
+/// and takes its polls from the pass's `budget`.
+async fn settle_free_space<O: ReleaseOps>(ops: &mut O, mut free: u64, reserve: u64, budget: &mut u32) -> Result<u64> {
+    let mut stable = 0;
+    while *budget > 0 {
+        if free >= reserve {
             break;
         }
-
-        // Stall guard, mirroring manage_free_space.sh: releasing a
-        // snapshot only relieves /mutable inode pressure when it still
-        // owns clip symlinks there. If the block target is already met
-        // and several releases in a row free no inodes, the table is
-        // being eaten by something else — latch that verdict (so
-        // retrying callers don't drain the snapshot store three at a
-        // time) and stop.
-        if inode_policy_on && guard.record(new_free >= reserve, inodes_before, new_free_inodes) {
-            if let Some(f) = new_free_inodes {
-                let _ = std::fs::write(INODE_STALL_LATCH, f.to_string());
-            }
-            anyhow::bail!(
-                "inode pressure on /mutable ({:?} free, reserve {}) not relieved by \
-                 releasing snapshots — something other than clip symlinks is \
-                 consuming inodes",
-                new_free_inodes,
-                ireserve
-            );
+        *budget -= 1;
+        ops.sleep(SETTLE_POLL).await;
+        let now = ops.free_bytes()?;
+        if now > free {
+            stable = 0;
+        } else {
+            stable += 1;
+        }
+        free = free.max(now);
+        if stable >= SETTLE_STABLE_POLLS {
+            break;
         }
     }
-    if !recovered {
-        anyhow::bail!(
-            "free space still below reserve ({} bytes) with only the newest snapshot retained",
-            reserve
+    Ok(free)
+}
+
+/// What became of one release attempt.
+#[derive(Debug, PartialEq, Eq)]
+enum Released {
+    /// Released, and both targets are met.
+    Met,
+    /// Released (or failed and was skipped); the targets are not met yet.
+    NotMet,
+    /// Not released: it turned out to be in use at the last moment.
+    InUse,
+}
+
+fn in_use_retry(snap: &str, report: &mut dyn FnMut(String)) -> anyhow::Error {
+    let msg = format!(
+        "{} is being read (archive copy, viewer or share); it is the oldest snapshot left, \
+         so no newer one is released ahead of it; will retry",
+        snap
+    );
+    info!("{}", msg);
+    report(msg.clone());
+    SpaceRetry(msg).into()
+}
+
+/// Release `candidates` (oldest first, protected ones already removed) until
+/// both targets are met, strictly oldest first: a snapshot being read stops
+/// the pass with [`SpaceRetry`] rather than releasing newer footage ahead of
+/// it. In emergency mode (`allow_busy`) the ones in use are skipped instead,
+/// and released afterwards, oldest first, if the others were not enough.
+async fn release_oldest<O: ReleaseOps>(
+    ops: &mut O,
+    candidates: &[String],
+    t: Targets,
+    report: &mut dyn FnMut(String),
+) -> Result<()> {
+    let mut guard = StallGuard::new();
+    let mut budget = SETTLE_MAX_POLLS;
+    let mut busy: Vec<&String> = Vec::new();
+
+    for snap in candidates {
+        if ops.in_use(snap).await {
+            if !t.allow_busy {
+                return Err(in_use_retry(snap, report));
+            }
+            let msg = format!("{} is in use (being read), skipping it", snap);
+            info!("{}", msg);
+            report(msg);
+            busy.push(snap);
+            continue;
+        }
+        match release_one(ops, snap, t, !t.allow_busy, &mut guard, &mut budget, report).await? {
+            Released::Met => return Ok(()),
+            Released::InUse => return Err(in_use_retry(snap, report)),
+            Released::NotMet => {}
+        }
+        if budget == 0 && !t.allow_busy {
+            let msg = format!(
+                "space from released snapshots is still coming back ({} free, target {}); will check again",
+                gb(ops.free_bytes().unwrap_or(0)),
+                gb(t.reserve)
+            );
+            info!("{}", msg);
+            report(msg.clone());
+            return Err(SpaceRetry(msg).into());
+        }
+    }
+    for snap in busy {
+        let msg = format!(
+            "ERROR: {} is in use, releasing it anyway: free space is critically low and the car's recording comes first",
+            snap
         );
+        warn!("{}", msg);
+        report(msg);
+        ops.detach(snap).await;
+        if release_one(ops, snap, t, false, &mut guard, &mut budget, report).await? == Released::Met {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "free space still below reserve ({} bytes) with only the newest snapshot retained",
+        t.reserve
+    )
+}
+
+/// Release one snapshot, wait for its space to come back, and say whether
+/// both targets are now met. A failed release is reported and skipped.
+async fn release_one<O: ReleaseOps>(
+    ops: &mut O,
+    snap: &str,
+    t: Targets,
+    idle_only: bool,
+    guard: &mut StallGuard,
+    budget: &mut u32,
+    report: &mut dyn FnMut(String),
+) -> Result<Released> {
+    let inode_policy_on = t.ireserve > 0;
+    let inodes_before = if inode_policy_on { ops.free_inodes() } else { None };
+    let free_before = ops.free_bytes().unwrap_or(0);
+    if let Err(e) = ops.release(snap, idle_only).await {
+        if e.downcast_ref::<super::snapshot::SnapshotInUse>().is_some() {
+            return Ok(Released::InUse);
+        }
+        let msg = format!("could not release {}: {}", snap, e);
+        warn!("{}", msg);
+        report(msg);
+        return Ok(Released::NotMet);
     }
 
-    Ok(())
+    let first = ops.free_bytes()?;
+    let new_free = settle_free_space(ops, first, t.reserve, budget).await?;
+    let new_free_inodes = if inode_policy_on { ops.free_inodes() } else { None };
+    info!(
+        "After releasing {}: {} bytes free (reserve {}); /mutable inodes free={:?} (reserve {})",
+        snap, new_free, t.reserve, new_free_inodes, t.ireserve
+    );
+    report(format!(
+        "Released {}: {} free now, {} gained (target {})",
+        snap,
+        gb(new_free),
+        gb(new_free.saturating_sub(free_before)),
+        gb(t.reserve)
+    ));
+
+    if targets_met(new_free, t.reserve, new_free_inodes, t.ireserve) {
+        return Ok(Released::Met);
+    }
+
+    // Stall guard, mirroring manage_free_space.sh: releasing a
+    // snapshot only relieves /mutable inode pressure when it still
+    // owns clip symlinks there. If the block target is already met
+    // and several releases in a row free no inodes, the table is
+    // being eaten by something else — latch that verdict (so
+    // retrying callers don't drain the snapshot store three at a
+    // time) and stop.
+    if inode_policy_on && guard.record(new_free >= t.reserve, inodes_before, new_free_inodes) {
+        if let Some(f) = new_free_inodes {
+            let _ = std::fs::write(INODE_STALL_LATCH, f.to_string());
+        }
+        anyhow::bail!(
+            "inode pressure on /mutable ({:?} free, reserve {}) not relieved by \
+             releasing snapshots — something other than clip symlinks is \
+             consuming inodes",
+            new_free_inodes,
+            t.ireserve
+        );
+    }
+    Ok(Released::NotMet)
 }
 
 /// Get total and free bytes for a filesystem.
@@ -647,6 +878,220 @@ mod tests {
             default_reserve_bytes(large) < five_pct(large),
             "large drives must reserve LESS than the old flat 5% (keep more history)",
         );
+    }
+
+    /// A fake system for the release loop. Each release frees its size in
+    /// `steps` (XFS hands blocks back in the background), one step per poll.
+    struct FakeOps {
+        free: u64,
+        pending: Vec<u64>,
+        sizes: std::collections::HashMap<String, Vec<u64>>,
+        busy: Vec<String>,
+        detached: Vec<String>,
+        released: Vec<String>,
+        busy_at_release: Vec<String>,
+        polls: u32,
+    }
+
+    impl FakeOps {
+        fn new(free: u64) -> Self {
+            Self { free, pending: Vec::new(), sizes: Default::default(), busy: Vec::new(),
+                detached: Vec::new(), released: Vec::new(), busy_at_release: Vec::new(), polls: 0 }
+        }
+        fn snap(mut self, name: &str, steps: &[u64]) -> Self {
+            self.sizes.insert(name.to_string(), steps.to_vec());
+            self
+        }
+    }
+
+    impl ReleaseOps for FakeOps {
+        fn free_bytes(&mut self) -> Result<u64> {
+            Ok(self.free)
+        }
+        fn free_inodes(&mut self) -> Option<u64> {
+            None
+        }
+        async fn in_use(&mut self, name: &str) -> bool {
+            self.busy.iter().any(|b| b == name)
+        }
+        async fn detach(&mut self, name: &str) {
+            self.detached.push(name.to_string());
+        }
+        async fn release(&mut self, name: &str, idle_only: bool) -> Result<()> {
+            if idle_only && self.busy_at_release.iter().any(|b| b == name) {
+                return Err(crate::snapshot::SnapshotInUse.into());
+            }
+            let mut steps = self.sizes.remove(name).unwrap_or_default().into_iter();
+            // The first part is free at once, the rest comes back per poll.
+            self.free += steps.next().unwrap_or(0);
+            self.pending.extend(steps);
+            self.released.push(name.to_string());
+            Ok(())
+        }
+        async fn sleep(&mut self, _d: std::time::Duration) {
+            self.polls += 1;
+            if !self.pending.is_empty() {
+                self.free += self.pending.remove(0);
+            }
+        }
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+
+    fn targets(reserve: u64, allow_busy: bool) -> Targets {
+        Targets { reserve, ireserve: 0, allow_busy }
+    }
+
+    /// One low-space event must not release several hours: the first
+    /// release's blocks come back over a few seconds, and the loop waits
+    /// for them before judging whether another snapshot must go.
+    #[test]
+    fn waits_for_released_space_before_releasing_another() {
+        let mut ops = FakeOps::new(50 * GIB)
+            .snap("snap-000001", &[2 * GIB, 10 * GIB, 10 * GIB, 20 * GIB])
+            .snap("snap-000002", &[40 * GIB]);
+        let mut lines = Vec::new();
+        let r = run(release_oldest(&mut ops, &names(&["snap-000001", "snap-000002"]),
+            targets(80 * GIB, false), &mut |l| lines.push(l)));
+        assert!(r.is_ok(), "{:?}", r);
+        assert_eq!(ops.released, vec!["snap-000001"]);
+        assert_eq!(ops.free, 92 * GIB);
+        assert!(lines.iter().any(|l| l.starts_with("Released snap-000001: 92.0 GB free now, 42.0 GB gained")), "{:?}", lines);
+    }
+
+    /// Free space that stops rising ends the wait; a release that frees
+    /// nothing more (its blocks are shared with newer snapshots) moves on.
+    #[test]
+    fn settle_stops_when_free_space_stops_rising() {
+        let mut ops = FakeOps::new(10 * GIB)
+            .snap("snap-000001", &[GIB])
+            .snap("snap-000002", &[30 * GIB]);
+        let r = run(release_oldest(&mut ops, &names(&["snap-000001", "snap-000002"]),
+            targets(30 * GIB, false), &mut |_| {}));
+        assert!(r.is_ok(), "{:?}", r);
+        assert_eq!(ops.released, vec!["snap-000001", "snap-000002"]);
+        // Three polls without a rise after the first release, none after the second.
+        assert_eq!(ops.polls, SETTLE_STABLE_POLLS);
+    }
+
+    #[test]
+    fn settle_is_bounded() {
+        let mut ops = FakeOps::new(GIB);
+        ops.pending = vec![1; 100];
+        let mut budget = SETTLE_MAX_POLLS;
+        let free = run(settle_free_space(&mut ops, GIB, 100 * GIB, &mut budget)).unwrap();
+        assert_eq!(ops.polls, SETTLE_MAX_POLLS);
+        assert_eq!(budget, 0);
+        assert_eq!(free, GIB + u64::from(SETTLE_MAX_POLLS));
+    }
+
+    /// The wait budget is per pass (the pass holds the snapshots lock, and
+    /// make_snapshot waits only 30 s for it): once spent with the target
+    /// still unmet, the pass ends with a retry instead of releasing more.
+    #[test]
+    fn settle_budget_is_per_pass_and_ends_in_a_retry() {
+        let mut ops = FakeOps::new(GIB)
+            .snap("snap-000001", &[GIB; 24])
+            .snap("snap-000002", &[40 * GIB]);
+        let mut lines = Vec::new();
+        let r = run(release_oldest(&mut ops, &names(&["snap-000001", "snap-000002"]),
+            targets(80 * GIB, false), &mut |l| lines.push(l)));
+        let e = r.unwrap_err();
+        assert!(e.downcast_ref::<SpaceRetry>().is_some(), "{:?}", e);
+        assert_eq!(ops.released, vec!["snap-000001"]);
+        assert_eq!(ops.polls, SETTLE_MAX_POLLS);
+        assert!(lines.last().unwrap().contains("still coming back"), "{:?}", lines);
+    }
+
+    /// A snapshot being read (archive copy, viewer) is never jumped: no
+    /// newer snapshot is released ahead of it, and the pass ends with a retry
+    /// (exit 75, no alert) rather than a failure.
+    #[test]
+    fn snapshot_in_use_stops_the_pass_with_a_retry() {
+        let mut ops = FakeOps::new(5 * GIB)
+            .snap("snap-000001", &[40 * GIB])
+            .snap("snap-000002", &[40 * GIB]);
+        ops.busy = names(&["snap-000001"]);
+        let mut lines = Vec::new();
+        let r = run(release_oldest(&mut ops, &names(&["snap-000001", "snap-000002"]),
+            targets(20 * GIB, false), &mut |l| lines.push(l)));
+        let e = r.unwrap_err();
+        assert!(e.downcast_ref::<SpaceRetry>().is_some(), "{:?}", e);
+        assert!(ops.released.is_empty());
+        assert!(ops.detached.is_empty());
+        assert!(lines[0].starts_with("snap-000001 is being read"), "{:?}", lines);
+    }
+
+    /// Older snapshots not in use still go; the first one in use stops it.
+    #[test]
+    fn releases_up_to_the_first_snapshot_in_use() {
+        let mut ops = FakeOps::new(5 * GIB)
+            .snap("snap-000001", &[2 * GIB])
+            .snap("snap-000002", &[40 * GIB])
+            .snap("snap-000003", &[40 * GIB]);
+        ops.busy = names(&["snap-000002"]);
+        let r = run(release_oldest(&mut ops, &names(&["snap-000001", "snap-000002", "snap-000003"]),
+            targets(20 * GIB, false), &mut |_| {}));
+        assert!(r.unwrap_err().downcast_ref::<SpaceRetry>().is_some());
+        assert_eq!(ops.released, vec!["snap-000001"]);
+    }
+
+    /// A reader that comes back between the check and the release keeps
+    /// the snapshot (the release checks again), and nothing newer goes.
+    #[test]
+    fn snapshot_read_again_at_release_time_is_kept() {
+        let mut ops = FakeOps::new(5 * GIB)
+            .snap("snap-000001", &[40 * GIB])
+            .snap("snap-000002", &[40 * GIB]);
+        ops.busy_at_release = names(&["snap-000001"]);
+        let r = run(release_oldest(&mut ops, &names(&["snap-000001", "snap-000002"]),
+            targets(20 * GIB, false), &mut |_| {}));
+        assert!(r.unwrap_err().downcast_ref::<SpaceRetry>().is_some());
+        assert!(ops.released.is_empty());
+    }
+
+    /// Emergency mode (free space critically low): the snapshots not in use
+    /// go first; only if that is not enough is a snapshot in use detached
+    /// and released, logged as an ERROR.
+    #[test]
+    fn emergency_mode_releases_a_snapshot_in_use_last() {
+        let mut ops = FakeOps::new(GIB)
+            .snap("snap-000001", &[40 * GIB])
+            .snap("snap-000002", &[5 * GIB]);
+        ops.busy = names(&["snap-000001"]);
+        let mut lines = Vec::new();
+        let r = run(release_oldest(&mut ops, &names(&["snap-000001", "snap-000002"]),
+            targets(20 * GIB, true), &mut |l| lines.push(l)));
+        assert!(r.is_ok(), "{:?}", r);
+        assert_eq!(ops.released, vec!["snap-000002", "snap-000001"]);
+        assert_eq!(ops.detached, vec!["snap-000001"]);
+        assert!(lines.iter().any(|l| l.starts_with("ERROR: snap-000001 is in use, releasing it anyway")), "{:?}", lines);
+    }
+
+    #[test]
+    fn emergency_mode_does_not_touch_a_snapshot_in_use_when_others_suffice() {
+        let mut ops = FakeOps::new(GIB)
+            .snap("snap-000001", &[40 * GIB])
+            .snap("snap-000002", &[40 * GIB]);
+        ops.busy = names(&["snap-000001"]);
+        let r = run(release_oldest(&mut ops, &names(&["snap-000001", "snap-000002"]),
+            targets(20 * GIB, true), &mut |_| {}));
+        assert!(r.is_ok(), "{:?}", r);
+        assert_eq!(ops.released, vec!["snap-000002"]);
+        assert!(ops.detached.is_empty());
+    }
+
+    #[test]
+    fn unmet_target_after_every_candidate_is_an_error() {
+        let mut ops = FakeOps::new(GIB).snap("snap-000001", &[GIB]);
+        let r = run(release_oldest(&mut ops, &names(&["snap-000001"]), targets(20 * GIB, false), &mut |_| {}));
+        assert!(r.unwrap_err().to_string().contains("with only the newest snapshot retained"));
     }
 
     #[test]

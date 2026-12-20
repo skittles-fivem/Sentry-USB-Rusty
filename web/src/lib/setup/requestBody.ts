@@ -28,7 +28,7 @@ export function buildConfigBody(data: SetupFormData): Record<string, string> {
     Object.entries(data)
       .filter(([k, v]) => !k.startsWith("_") && v !== "")
       .map(([k, v]) => {
-        if (SIZE_FIELDS.has(k) && /^\d+$/.test(v)) {
+        if (SIZE_FIELDS.has(k) && /^\d+(\.\d+)?$/.test(v)) {
           // Safety net: if the user clicks Apply before SizeInput's
           // onBlur committed a unit suffix, fall back to G — matches
           // the dehumanize() behavior in disk_images.rs and the

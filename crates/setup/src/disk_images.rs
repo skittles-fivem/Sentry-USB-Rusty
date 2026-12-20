@@ -39,9 +39,22 @@ fn purge_legacy_wraps_disk() {
     let _ = std::fs::remove_dir("/mnt/wraps");
 }
 
-/// Parse a human-readable size like "30G", "4G", "100M" into KB.
+/// The number of a size: digits with at most one decimal point. Signs,
+/// exponents, spaces, "inf" and "NaN" are refused (`f64::from_str` takes
+/// them all, and a negative or NaN size would cast to 0, "no drive").
+fn size_number(s: &str) -> Result<f64> {
+    if !s.bytes().any(|b| b.is_ascii_digit()) || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        bail!("not a size: {:?}", s);
+    }
+    Ok(s.parse()?)
+}
+
+/// Parse a human-readable size like "1T", "30G", "4G", "100M" into KB.
+/// Units are powers of two (1T = 1024G) and case-insensitive; a number
+/// may have decimals ("1.5T"); a bare number is bytes.
 pub fn dehumanize(s: &str) -> Result<u64> {
     let s = s.trim().to_uppercase()
+        .replace("TB", "T")
         .replace("GB", "G")
         .replace("MB", "M")
         .replace("KB", "K");
@@ -50,35 +63,122 @@ pub fn dehumanize(s: &str) -> Result<u64> {
         return Ok(0);
     }
 
-    if s.ends_with('G') {
-        let n: f64 = s.trim_end_matches('G').parse()?;
-        Ok((n * 1024.0 * 1024.0) as u64) // KB
-    } else if s.ends_with('M') {
-        let n: f64 = s.trim_end_matches('M').parse()?;
-        Ok((n * 1024.0) as u64)
-    } else if s.ends_with('K') {
-        let n: f64 = s.trim_end_matches('K').parse()?;
-        Ok(n as u64)
-    } else {
+    let kb_per_unit = match s.as_bytes()[s.len() - 1] {
+        b'T' => Some(1024.0 * 1024.0 * 1024.0),
+        b'G' => Some(1024.0 * 1024.0),
+        b'M' => Some(1024.0),
+        b'K' => Some(1.0),
+        _ => None,
+    };
+    match kb_per_unit {
+        Some(kb) => Ok((size_number(&s[..s.len() - 1])? * kb) as u64),
         // Assume bytes
-        let n: u64 = s.parse()?;
-        Ok(n / 1024)
+        None => {
+            let n: u64 = s.parse()?;
+            Ok(n / 1024)
+        }
     }
 }
 
-/// Get available space in KB on /backingfiles, minus a safety margin.
-async fn available_space_kb() -> Result<u64> {
+/// Capacity of /backingfiles in KB.
+async fn backingfiles_total_kb() -> Result<u64> {
     let output = sentryusb_shell::run(
         "df", &["--output=size", "--block-size=1K", &format!("{}/", BACKINGFILES)],
     ).await?;
-    let total: u64 = output.lines().last().unwrap_or("0").trim().parse().unwrap_or(0);
+    Ok(output.lines().last().unwrap_or("0").trim().parse().unwrap_or(0))
+}
 
-    // Reserve 10% capped between 2GB and 10GB
-    let ten_pct = total / 10;
-    let min_pad = 2 * 1024 * 1024; // 2GB in KB
-    let max_pad = 10 * 1024 * 1024; // 10GB in KB
-    let padding = ten_pct.max(min_pad).min(max_pad);
-    Ok(total.saturating_sub(padding))
+const GIB_KB: u64 = 1024 * 1024;
+
+/// The largest drive image: an exFAT/FAT image has an MBR partition table,
+/// which can't address 2 TiB or more (2 TiB less 1 MiB, i.e. 2047G and a bit).
+pub const MAX_IMAGE_KB: u64 = 2 * 1024 * GIB_KB - 1024;
+
+/// From this dashcam size on, setup keeps [`snapshot_floor_kb`] free for
+/// snapshots. Smaller drives are checked exactly as before.
+pub const LARGE_CAM_KB: u64 = 512 * GIB_KB;
+
+/// What the car rewrites in an hour with 24-hour recording: about 1 TB a
+/// day is ~12 MB/s, ~42 GiB an hour.
+pub const CAR_WRITE_GIB_PER_HOUR: u64 = 42;
+
+/// Hourly snapshots the partition must have room for on top of the
+/// runtime cleanup reserve: the newest is never released, one may be in
+/// use (archive or viewer), and cleanup needs at least two it can release.
+pub const SNAPSHOT_HOURS: u64 = 4;
+
+/// Safety padding setup leaves unused: 10% of the partition, 2-10 GiB.
+pub fn safety_padding_kb(total_kb: u64) -> u64 {
+    (total_kb / 10).clamp(2 * GIB_KB, 10 * GIB_KB)
+}
+
+/// Space a dashcam drive of `cam_kb` needs kept free for snapshots on a
+/// partition of `total_kb`: 0 below [`LARGE_CAM_KB`]; otherwise the
+/// runtime cleanup reserve (10 GiB + 3%, as archiveloop's
+/// freespacemanager) plus [`SNAPSHOT_HOURS`] hours of car writes.
+pub fn snapshot_floor_kb(total_kb: u64, cam_kb: u64) -> u64 {
+    if cam_kb < LARGE_CAM_KB {
+        return 0;
+    }
+    sentryusb_gadget::space::default_reserve_bytes(total_kb.saturating_mul(1024)) / 1024
+        + SNAPSHOT_HOURS * CAR_WRITE_GIB_PER_HOUR * GIB_KB
+}
+
+/// An image over [`MAX_IMAGE_KB`], explained, if there is one.
+pub fn oversized_image(images: &[(&str, u64)]) -> Option<String> {
+    images.iter().find(|(_, kb)| *kb > MAX_IMAGE_KB).map(|(name, kb)| format!(
+        "The {} drive is {} GB, but an exFAT/FAT drive image uses an MBR partition \
+         table and can't exceed 2 TB (2047G). Choose a smaller size.",
+        name, kb / GIB_KB,
+    ))
+}
+
+/// Whether setup keeps [`snapshot_floor_kb`] free for this dashcam drive:
+/// only when it is made or grown. A large dashcam drive that stays as it is
+/// (only another drive or the filesystem changes) is not judged again, so a
+/// Pi that works today isn't refused an unrelated change.
+fn cam_floor_applies(cam_kb: u64, existing_cam_kb: Option<u64>) -> bool {
+    existing_cam_kb.is_none_or(|existing| cam_kb >= existing + 10240)
+}
+
+/// Size in KB of an existing drive image, `None` when there is none.
+pub fn existing_image_kb(file: &Path) -> Option<u64> {
+    std::fs::metadata(file).ok().filter(|m| m.is_file()).map(|m| m.len() / 1024)
+}
+
+/// Why images of these sizes (name, KB) can't be made on a partition of
+/// `total_kb`, or `None` when they fit. Images are sparse, so this is
+/// checked against capacity, not current free space. `existing_cam_kb` is
+/// the dashcam image there now (see [`cam_floor_applies`]). Shared by setup
+/// and the wizard's pre-flight so both give the same answer.
+pub fn space_shortfall(total_kb: u64, images: &[(&str, u64)], existing_cam_kb: Option<u64>) -> Option<String> {
+    if let Some(problem) = oversized_image(images) {
+        return Some(problem);
+    }
+    let requested: u64 = images.iter().map(|(_, kb)| kb).sum();
+    let cam_kb = images.iter().find(|(name, _)| *name == "cam").map_or(0, |(_, kb)| *kb);
+    let floor = if cam_floor_applies(cam_kb, existing_cam_kb) { snapshot_floor_kb(total_kb, cam_kb) } else { 0 };
+    let available = total_kb.saturating_sub(safety_padding_kb(total_kb));
+    if requested.saturating_add(floor) <= available {
+        return None;
+    }
+    let gb = |kb: u64| kb.div_ceil(GIB_KB);
+    if floor == 0 {
+        return Some(format!(
+            "Disk images need {} GB but backingfiles has only {} GB \
+             (after safety reserve). Choose smaller drive sizes or a larger data drive.",
+            gb(requested), available / GIB_KB,
+        ));
+    }
+    Some(format!(
+        "Disk images need {} GB, and a dashcam drive this large also needs {} GB kept \
+         free for snapshots: with 24-hour recording the car rewrites about 1 TB a day \
+         (~{} GB an hour), and the Pi needs room for about {} hourly snapshots on top of \
+         its automatic cleanup reserve (10 GB + 3%), so the car's writes never run out \
+         of space. This partition has {} GB (after safety reserve). Choose a smaller \
+         dashcam size or a larger data drive.",
+        gb(requested), gb(floor), CAR_WRITE_GIB_PER_HOUR, SNAPSHOT_HOURS, available / GIB_KB,
+    ))
 }
 
 /// The filesystem inside a drive image.
@@ -309,7 +409,10 @@ fn requested_images(dir: &Path, requested: impl Fn(&str) -> String) -> Result<Ve
             let size_kb = if raw.contains('%') {
                 dehumanize(spec.default_fallback)?
             } else {
-                dehumanize(&raw)?
+                dehumanize(&raw).with_context(|| format!(
+                    "{} \"{}\" is not a size: use a number with T, G or M (for example 1100G or 1.2T)",
+                    spec.config_key, raw.trim(),
+                ))?
             };
             Ok((spec.name, spec.label, size_kb, dir.join(format!("{}_disk.bin", spec.name))))
         })
@@ -344,6 +447,44 @@ pub async fn images_already_match(requested: impl Fn(&str) -> String) -> bool {
         None
     };
     images_already_match_in(Path::new(BACKINGFILES), requested, wanted)
+}
+
+/// The wizard pre-flight's view of the requested images.
+pub struct PreflightImages {
+    /// Each image's name and size in KB.
+    pub images: Vec<(&'static str, u64)>,
+    /// KB of the images setup would (re)create, i.e. those that don't
+    /// already exist at that size and filesystem.
+    pub new_kb: u64,
+    /// The dashcam image there now, in KB.
+    pub existing_cam_kb: Option<u64>,
+}
+
+/// The wizard pre-flight's view of the requested images. Errors when a
+/// size can't be read, naming the setting.
+pub async fn preflight_images(requested: impl Fn(&str) -> String) -> Result<PreflightImages> {
+    let requested_exfat = requested("USE_EXFAT");
+    let use_exfat_cfg = exfat_setting(Some(requested_exfat.as_str()));
+    let marker = Path::new(FILESYSTEM_CHANGE_MARKER);
+    let wanted = if filesystem_change_after_save_at(marker, saved_exfat_setting(), &requested_exfat) {
+        Some(FsType::from_use_exfat(use_exfat_cfg && exfat_kernel_support().await))
+    } else {
+        None
+    };
+    let images = requested_images(Path::new(BACKINGFILES), requested)?;
+    let (named, new_kb) = split_new_images(&images, wanted);
+    let existing_cam_kb = existing_image_kb(&Path::new(BACKINGFILES).join("cam_disk.bin"));
+    Ok(PreflightImages { images: named, new_kb, existing_cam_kb })
+}
+
+fn split_new_images(images: &[RequestedImage], wanted: Option<FsType>) -> (Vec<(&'static str, u64)>, u64) {
+    let named = images.iter().map(|(name, _, kb, _)| (*name, *kb)).collect();
+    let new_kb = images
+        .iter()
+        .filter(|(_, _, kb, file)| !image_matches(file, *kb, wanted))
+        .map(|(_, _, kb, _)| kb)
+        .sum();
+    (named, new_kb)
 }
 
 fn images_already_match_in(dir: &Path, requested: impl Fn(&str) -> String, wanted: Option<FsType>) -> bool {
@@ -481,6 +622,17 @@ async fn ensure_exfat_tools(use_exfat: bool, emitter: &SetupEmitter) -> Result<b
     Ok(true)
 }
 
+/// A warning for a 24-hour-size dashcam drive (1000 GB or more) that will
+/// be FAT32: Tesla asks for exFAT on drives this large.
+fn large_fat32_warning(cam_kb: u64, fs: FsType) -> Option<String> {
+    (fs == FsType::Fat32 && cam_kb >= 1000 * GIB_KB).then(|| format!(
+        "WARNING: the {} GB dashcam drive will be FAT32, not exFAT. For 24-hour recording on a drive \
+         of 1 TB or more the car needs exFAT: turn on \"Use ExFAT filesystem\" (USE_EXFAT=true). If it \
+         is on, this Pi could not make exFAT (see the warning above).",
+        cam_kb / GIB_KB,
+    ))
+}
+
 /// Ensure dosfstools is available.
 async fn ensure_vfat_tools(emitter: &SetupEmitter) -> Result<()> {
     if sentryusb_shell::run("which", &["mkfs.vfat"]).await.is_err() {
@@ -538,6 +690,10 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
     // could not be installed either, FAT32 images are already what this run
     // would make.
     let wanted = FsType::from_use_exfat(use_exfat);
+    let cam_kb = sizes.iter().find(|(name, _, _, _)| *name == "cam").map_or(0, |(_, _, kb, _)| *kb);
+    if let Some(warning) = large_fat32_warning(cam_kb, wanted) {
+        emitter.progress(&warning);
+    }
     if reformat && wanted != wanted_cfg && all_images_match(&sizes, Some(wanted)) && !legacy_wraps {
         emitter.progress("Drive images kept as FAT32.");
         finish_filesystem_change_locked(recorded, true).await;
@@ -563,21 +719,15 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
 
     // Space check. teslausb auto-shrinks because it has no UI to ask
     // the user; we have a UI, so we reject explicitly with a clear
-    // breakdown. The wizard pre-flight surfaces the same calculation
-    // before submit (see verify::verify_disk_space). Never auto-delete
+    // breakdown, before anything is released or deleted. The wizard
+    // pre-flight runs the same check before submit, and the shell setup
+    // (create-backingfiles.sh) refuses the same way. Never auto-delete
     // snapshots as a side effect of a settings change.
-    let total_requested: u64 = sizes.iter().map(|(_, _, sz, _)| sz).sum();
-    let available = available_space_kb().await.unwrap_or(0);
-    if total_requested > available {
-        let need_gb = (total_requested - available) / 1024 / 1024;
-        let req_gb = total_requested / 1024 / 1024;
-        let avail_gb = available / 1024 / 1024;
-        bail!(
-            "Disk images need {} GB but backingfiles has only {} GB free \
-             (after safety reserve). Free at least {} GB by deleting \
-             snapshots from the snapshot management page, then re-run setup.",
-            req_gb, avail_gb, need_gb,
-        );
+    let total_kb = backingfiles_total_kb().await.unwrap_or(0);
+    let named: Vec<(&str, u64)> = sizes.iter().map(|(name, _, kb, _)| (*name, *kb)).collect();
+    let existing_cam_kb = existing_image_kb(&Path::new(BACKINGFILES).join("cam_disk.bin"));
+    if let Some(problem) = space_shortfall(total_kb, &named, existing_cam_kb) {
+        bail!("{}", problem);
     }
 
     // Release everything that might be using the images
@@ -940,5 +1090,130 @@ mod tests {
         );
         let kept = filesystem_note("cam", FsType::Exfat, FsType::Fat32, false);
         assert!(kept.starts_with("The cam drive stays exFAT"), "{kept}");
+    }
+
+    #[test]
+    fn sizes_parse_in_every_unit() {
+        for (raw, kb) in [
+            // Every format accepted before, unchanged.
+            ("30G", 31_457_280), ("4GB", 4_194_304), ("100M", 102_400), ("50M", 51_200),
+            ("1K", 1), ("1KB", 1), ("1048576", 1024), ("0", 0), ("", 0), (" 40G ", 41_943_040),
+            ("0.5G", 524_288), ("30g", 31_457_280), ("4gb", 4_194_304),
+            // Terabytes, as powers of two like the other units.
+            ("1T", 1_073_741_824), ("1TB", 1_073_741_824), ("1t", 1_073_741_824), ("1tb", 1_073_741_824),
+            ("1.5T", 1_610_612_736), ("1.2T", 1_288_490_188), ("0T", 0), ("1100G", 1_153_433_600),
+        ] {
+            assert_eq!(dehumanize(raw).unwrap(), kb, "{raw:?}");
+        }
+        for bad in ["T", "1.2.3T", "abc", "1X", "1.5", "-1T", "-1G", "NaNT", "infG", "1E3G", "+5G", "1 T", "1TT", ".T"] {
+            assert!(dehumanize(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn requested_images_accept_terabytes_and_name_a_bad_size() {
+        let dir = scratch("tera");
+        let images = requested_images(&dir, |key| if key == "CAM_SIZE" { "1T".into() } else { String::new() }).unwrap();
+        assert_eq!(images[0].0, "cam");
+        assert_eq!(images[0].2, 1_073_741_824);
+        let err = requested_images(&dir, |key| if key == "CAM_SIZE" { "1Q".into() } else { String::new() }).unwrap_err();
+        assert!(err.to_string().contains("CAM_SIZE \"1Q\" is not a size"), "{err}");
+        // A percentage still means the default size.
+        let images = requested_images(&dir, |key| if key == "CAM_SIZE" { "50%".into() } else { String::new() }).unwrap();
+        assert_eq!(images[0].2, 31_457_280);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const GIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn snapshot_floor_only_for_large_dashcam_drives() {
+        let two_tb = 1861 * GIB;
+        assert_eq!(snapshot_floor_kb(two_tb, 40 * GIB), 0);
+        assert_eq!(snapshot_floor_kb(two_tb, 511 * GIB), 0);
+        // 10 GiB + 3% of 1861 GiB (56 GiB) + 4 h x 42 GiB.
+        let floor = snapshot_floor_kb(two_tb, 1100 * GIB);
+        assert_eq!(floor, 10 * GIB + two_tb / 33 + 168 * GIB);
+        assert_eq!(floor.div_ceil(GIB), 235);
+        assert_eq!(snapshot_floor_kb(two_tb, LARGE_CAM_KB), floor);
+    }
+
+    #[test]
+    fn small_drives_are_checked_as_before() {
+        // 10% padding clamped to 2-10 GiB, nothing else.
+        let sd = 64 * GIB;
+        assert_eq!(safety_padding_kb(sd), sd / 10);
+        assert!(space_shortfall(sd, &[("cam", 40 * GIB), ("music", 4 * GIB)], None).is_none());
+        let avail = sd - safety_padding_kb(sd);
+        assert!(space_shortfall(sd, &[("cam", avail)], None).is_none());
+        let err = space_shortfall(sd, &[("cam", avail + 1)], None).unwrap();
+        assert!(err.starts_with("Disk images need"), "{err}");
+        assert!(!err.contains("snapshots"), "{err}");
+        assert_eq!(safety_padding_kb(8 * GIB), 2 * GIB);
+        assert_eq!(safety_padding_kb(2000 * GIB), 10 * GIB);
+    }
+
+    #[test]
+    fn a_24_hour_drive_needs_room_for_snapshots() {
+        // 2 TB SSD: backingfiles is about 1861 GiB.
+        assert!(space_shortfall(1861 * GIB, &[("cam", 1100 * GIB), ("music", 4 * GIB)], None).is_none());
+        // 1.5 TB: about 1397 GiB, still fits.
+        assert!(space_shortfall(1397 * GIB, &[("cam", 1100 * GIB)], None).is_none());
+        // 1 TB: refused, explaining the snapshot reserve.
+        let err = space_shortfall(929 * GIB, &[("cam", 1100 * GIB)], None).unwrap();
+        assert!(err.contains("kept free for snapshots"), "{err}");
+        assert!(err.contains("about 1 TB a day"), "{err}");
+        // Fits by size alone but not with the floor.
+        let err = space_shortfall(1200 * GIB, &[("cam", 1100 * GIB)], None).unwrap();
+        assert!(err.contains("10 GB + 3%"), "{err}");
+    }
+
+    /// The snapshot floor is kept only when the dashcam drive is made or
+    /// grown: a working 1 TB SSD with a 750G dashcam drive can still change
+    /// its music drive or filesystem.
+    #[test]
+    fn an_unchanged_large_dashcam_drive_is_not_judged_again() {
+        let one_tb = 919 * GIB;
+        let images = [("cam", 750 * GIB), ("music", 8 * GIB)];
+        assert!(space_shortfall(one_tb, &images, Some(750 * GIB)).is_none());
+        assert!(space_shortfall(one_tb, &images, Some(750 * GIB + 5000)).is_none(), "within setup's 10 MB tolerance");
+        // Made fresh, or grown: the floor applies.
+        assert!(space_shortfall(one_tb, &images, None).unwrap().contains("kept free for snapshots"));
+        assert!(space_shortfall(one_tb, &images, Some(700 * GIB)).unwrap().contains("kept free for snapshots"));
+        // Plain capacity is still checked.
+        assert!(space_shortfall(one_tb, &[("cam", 950 * GIB)], Some(950 * GIB)).is_some());
+    }
+
+    #[test]
+    fn a_24_hour_fat32_drive_is_warned_about() {
+        assert!(large_fat32_warning(1100 * GIB, FsType::Fat32).unwrap().contains("1100 GB dashcam drive will be FAT32"));
+        assert!(large_fat32_warning(1100 * GIB, FsType::Exfat).is_none());
+        assert!(large_fat32_warning(40 * GIB, FsType::Fat32).is_none());
+    }
+
+    #[test]
+    fn images_over_2_tib_are_refused() {
+        assert!(dehumanize("2047G").unwrap() <= MAX_IMAGE_KB);
+        assert!(oversized_image(&[("cam", dehumanize("2047G").unwrap())]).is_none());
+        let err = oversized_image(&[("cam", dehumanize("2T").unwrap())]).unwrap();
+        assert!(err.contains("can't exceed 2 TB"), "{err}");
+        let err = space_shortfall(8000 * GIB, &[("cam", dehumanize("3T").unwrap())], Some(0)).unwrap();
+        assert!(err.contains("MBR"), "{err}");
+    }
+
+    #[test]
+    fn preflight_counts_only_images_setup_would_make() {
+        let dir = scratch("newkb");
+        image(&dir, "cam_disk.bin", 64);
+        let sizes = |key: &str| match key {
+            "CAM_SIZE" => "64M".to_string(),
+            "MUSIC_SIZE" => "32M".to_string(),
+            _ => String::new(),
+        };
+        let images = requested_images(&dir, sizes).unwrap();
+        let (named, new_kb) = split_new_images(&images, None);
+        assert_eq!(named[0], ("cam", 65_536));
+        assert_eq!(new_kb, 32_768, "only the music image is new");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

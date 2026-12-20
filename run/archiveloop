@@ -5416,7 +5416,7 @@ function has_cam_disk () {
 # Keep optional music-only layouts working, but never publish zero media.
 function usb_storage_ready () {
   findmnt -n --mountpoint /backingfiles -O rw >/dev/null 2>&1 || return 1
-  if [[ ! "${CAM_SIZE:-0}" =~ ^0+([.]0+)?([kKmMgG][bB]?)?$ ]]; then
+  if [[ ! "${CAM_SIZE:-0}" =~ ^0+([.]0+)?([kKmMgGtT][bB]?)?$ ]]; then
     [ -s /backingfiles/cam_disk.bin ] || return 1
   fi
   local image
@@ -6090,6 +6090,7 @@ function snapshotloop {
     # A failed snapshot is already logged and keeps its image for recovery;
     # under errexit it must not take down this worker and its siblings.
     local snap_rc=0
+    snapshot_space_guard || true
     /root/bin/make_snapshot.sh || { snap_rc=$?; log "ERROR: make_snapshot.sh failed (exit $snap_rc)"; }
     # Say so (once per gap) when the newest snapshot is now over an hour old.
     snapshot_gap_check "$snap_rc" || true
@@ -6409,129 +6410,265 @@ function write_storage_cleanup_status () {
     mv /run/sentryusb_storage_cleanup.json.tmp /run/sentryusb_storage_cleanup.json || true
 }
 
-function freespacemanager {
-  echo -n freespacemanager > /proc/self/comm
-  # 10G
-  local reserve=10737418240
-  local threepctoftotalspace
-  threepctoftotalspace=$(eval "$(stat --file-system --format="echo \$((%b*%S/33))" /backingfiles/cam_disk.bin)")
-  reserve=$((reserve+threepctoftotalspace))
+# /backingfiles capacity and free space in bytes, "TOTAL FREE". Fails when
+# the filesystem can't be read (not mounted yet).
+function backingfiles_space {
+  local b s f
+  read -r b s f < <(stat --file-system --format="%b %S %f" /backingfiles/cam_disk.bin 2>/dev/null) || return 1
+  [[ "$b" =~ ^[0-9]+$ && "$s" =~ ^[0-9]+$ && "$f" =~ ^[0-9]+$ ]] || return 1
+  echo "$((b * s)) $((f * s))"
+}
 
+# Free-space target on /backingfiles: 10 GiB of write headroom plus 1/33
+# (about 3%) of the capacity. Same integer arithmetic as space.rs
+# default_reserve_bytes and status.rs. About 66 GiB on a 2 TB SSD: at a
+# 24-hour drive's ~42 GiB an hour of car writes, well over an hour of
+# recording before the car could run out of space.
+function snapshot_reserve_bytes {
+  echo $(( 10737418240 + ${1:-0} / 33 ))
+}
+
+# Below this much free space the cleanup may also release a snapshot that is
+# being read (archive copy, web viewer): 2 GiB + total/200, about 11 GiB on
+# a 2 TB SSD, some 15 minutes of 24-hour recording. The car's writes win.
+function snapshot_emergency_bytes {
+  echo $(( 2147483648 + ${1:-0} / 200 ))
+}
+
+# Bytes as "12.3 GB" (GiB, like the rest of the log and the web UI).
+function space_gb {
+  local b=${1:-0}
+  echo "$((b / 1073741824)).$(( (b % 1073741824) * 10 / 1073741824 )) GB"
+}
+
+# Run the snapshot cleanup (oldest snapshots first, never the newest, never
+# the live drive) toward RESERVE and write what it did to archiveloop.log.
+# Args: RESERVE TOTAL FREE WHY. RESERVE empty: let the cleanup work out its
+# own default (the capacity could not be read). FREE empty: unknown. Returns
+# the cleanup's status: 0 done, 75 (or the legacy script's 99) for "retry in
+# 30 s" (a snapshot in progress held the lock, the oldest snapshot is being
+# read, or released space is still coming back), anything else a failure. A
+# result that repeats with the same output is written at most every 10
+# minutes.
+SPACE_MANAGER_LAST_OUT=""
+SPACE_MANAGER_LAST_AT=0
+function run_space_manager {
+  local reserve=$1 total=$2 free=$3 why=$4 out rc=0 allow_busy=0 now space line
+  local -a args=()
+  [ -n "$reserve" ] && args=("$reserve")
+  # Emergency mode only for a measured shortage of space, never for inode
+  # (clip index) pressure or an unreadable filesystem.
+  if [ -n "$free" ] && [ "${total:-0}" -gt 0 ] &&
+     [ "$free" -lt "$(snapshot_emergency_bytes "$total")" ]
+  then
+    allow_busy=1
+  fi
+  # RUST_LOG=off: on a Rust install manage_free_space.sh runs `sentryusb space
+  # manage`, whose tracing lines (timestamps, colours) would otherwise land
+  # here and defeat the repeat check below. Its steps come on stdout and its
+  # error on stderr either way.
+  out=$(RUST_LOG=off NO_COLOR=1 SENTRYUSB_SPACE_ALLOW_BUSY=$allow_busy \
+        /root/bin/manage_free_space.sh "${args[@]}" 2>&1) || rc=$?
+  now=$(date +%s)
+  if [ "$rc" != 0 ] && [ "$rc:$out" = "$SPACE_MANAGER_LAST_OUT" ] &&
+     [ $(( now - SPACE_MANAGER_LAST_AT )) -lt 600 ]
+  then
+    return "$rc"
+  fi
+  SPACE_MANAGER_LAST_OUT="$rc:$out"
+  SPACE_MANAGER_LAST_AT=$now
+  if [ -n "$free" ] && [ -n "$reserve" ] && [ "$free" -lt "$reserve" ]
+  then
+    log "Snapshot space: $(space_gb "$free") free, below the $(space_gb "$reserve") reserve ($why); running the cleanup (oldest snapshots first)"
+  else
+    log "Snapshot space: running the cleanup ($why)"
+  fi
+  if [ "$allow_busy" = 1 ]
+  then
+    log "Snapshot space: critically low (under $(space_gb "$(snapshot_emergency_bytes "$total")")); a snapshot being read may be released too, so the car can keep recording"
+  fi
+  while IFS= read -r line
+  do
+    [ -n "$line" ] && log "space manager: $line"
+  done <<< "$out"
+  case "$rc" in
+    0) ;;
+    75|99) log "Snapshot space: cleanup will retry in 30 s" ;;
+    *) log "Snapshot space: ERROR: cleanup did not restore the reserve (exit $rc)" ;;
+  esac
+  if space=$(backingfiles_space)
+  then
+    log "Snapshot space: now $(space_gb "${space#* }") free${reserve:+ (reserve $(space_gb "$reserve"))}"
+  fi
+  return "$rc"
+}
+
+# Before every snapshot: if /backingfiles is already below the cleanup
+# reserve, release the oldest snapshots first, so a new snapshot never
+# starts from a disk the car is about to fill (with 24-hour recording the car
+# rewrites about 1 TB a day). Runs outside make_snapshot's lock: the legacy
+# make_snapshot.sh holds it for its whole run, and a cleanup nested in it
+# would deadlock. A no-op when free space is above the reserve. Never fails.
+function snapshot_space_guard {
+  local space total free reserve
+  space=$(backingfiles_space) || return 0
+  read -r total free <<< "$space"
+  reserve=$(snapshot_reserve_bytes "$total")
+  [ "$free" -lt "$reserve" ] || return 0
+  run_space_manager "$reserve" "$total" "$free" "before a snapshot" || true
+}
+
+# One pass of freespacemanager. Sets FREESPACE_BACKOFF=true when cleanup
+# failed, so the loop waits an extra 30 s.
+function freespace_pass {
   # Throttle marker for the storage-pressure push alert (once per 24h).
   local alert_marker=/run/sentryusb_storage_pressure_alerted
-  local imutable ireserve ifree
+  local imutable ireserve ifree reserve total space rc
+  FREESPACE_BACKOFF=false
 
+  # /mutable inode headroom threshold, mirroring manage_free_space.sh:
+  # each retained clip costs a symlink inode in /mutable/TeslaCam, and
+  # the inode table fills long before a multi-TB /backingfiles feels
+  # block pressure (2026-08-19 field failure: 100% inode-full while
+  # 71% of the bytes were free, ENOSPC on every ln/state write for a
+  # day). max(20000, table/20) ≈ a week of links of recovery headroom.
+  # Recomputed every cycle, not once at startup: /mutable can mount
+  # after the service starts, and the rw requirement can change — on a
+  # ro remount, releasing snapshots cannot delete their symlinks and
+  # is pure footage loss, so the inode policy disarms.
+  ireserve=0
+  if findmnt -no OPTIONS --mountpoint /mutable 2>/dev/null | grep -qE '(^|,)rw(,|$)'
+  then
+    imutable=$(stat --file-system --format=%c /mutable 2>/dev/null || echo 0)
+    if [ "$imutable" -gt 0 ]
+    then
+      ireserve=$((imutable / 20))
+      if [ "$ireserve" -lt 20000 ]
+      then
+        ireserve=20000
+      fi
+      # INODE_RESERVE_CAP_APPLIED. Cap at a quarter of the table so the target is REACHABLE:
+      # single-disk installs have ~11.8k inodes total on /mutable,
+      # below the 20k floor, and shipped v3.20.0-v3.20.8 therefore
+      # evicted every releasable snapshot toward a target no amount of
+      # deletion could reach. Mirrors manage_free_space.sh/space.rs.
+      if [ "$ireserve" -gt $((imutable / 4)) ]
+      then
+        ireserve=$((imutable / 4))
+      fi
+      if [ "$ireserve" -ge "$imutable" ]
+      then
+        ireserve=0
+      fi
+    fi
+  fi
+
+  # The reserve follows the filesystem's capacity, read every pass (the
+  # partition can mount after the service starts).
+  local freespace="" pressure=""
+  total=0
+  if space=$(backingfiles_space)
+  then
+    read -r total freespace <<< "$space"
+  fi
+  reserve=$(snapshot_reserve_bytes "$total")
+  if [ -n "$freespace" ] && [ "$freespace" -lt "$reserve" ]
+  then
+    pressure="free space low"
+  fi
+  local inode_stalled=false
+  if [ "$ireserve" -gt 0 ]
+  then
+    ifree=$(stat --file-system --format=%d /mutable 2>/dev/null || true)
+    if [ -n "$ifree" ] && [ "$ifree" -le "$ireserve" ]
+    then
+      if [ -e /run/sentryusb_inode_stall ] &&            [ "$ifree" -le "$(cat /run/sentryusb_inode_stall 2>/dev/null || echo 0)" ]
+      then
+        # Cleanup already concluded it cannot relieve this, and free
+        # inodes have not risen since. Re-invoking it every 30s would
+        # only re-log the same suspension line forever (the shipped
+        # build's 60-second treadmill in a different form), so stop
+        # calling and let the throttled alert below carry the news.
+        #
+        # The freed-inode comparison is what lets recovery happen: once
+        # counts rise above the latched value we DO invoke the manager
+        # again, and it clears the latch. Skipping unconditionally
+        # would strand the latch (and the red health row) until reboot,
+        # because only the manager ever clears it.
+        inode_stalled=true
+      else
+        pressure="${pressure:+$pressure, }clip index nearly full"
+      fi
+    fi
+  fi
+  if [ -n "$pressure" ] || [ "$inode_stalled" = "true" ]
+  then
+    local relieved=true lock_busy=false
+    write_storage_cleanup_status recovering
+    if [ -n "$pressure" ]
+    then
+      rc=0
+      # Unknown capacity: no reserve argument, the cleanup uses its default.
+      local reserve_arg=""
+      [ "$total" -gt 0 ] && reserve_arg=$reserve
+      run_space_manager "$reserve_arg" "$total" "$freespace" "$pressure" || rc=$?
+      case "$rc" in
+        0) ;;
+        # Retry in 30 s, no alert, not a failure: a snapshot in progress
+        # held the lock (make_snapshot keeps it through its fsck and TOC
+        # scan, minutes on a 1 TB drive), the oldest snapshot is being read,
+        # or released space is still coming back.
+        75|99) lock_busy=true ;;
+        *) relieved=false ;;
+      esac
+    fi
+    # Alert when eviction failed outright, or when a standing inode
+    # stall latch means the manager is deliberately no longer trying
+    # (it exits 0 in that state, but the pressure is still real).
+    # Recording or archiving may stop soon and most users never open
+    # the dashboard — tell them directly, at most once a day. The
+    # 2026-08-19 inode exhaustion ran silently for a day precisely
+    # because nothing pushed.
+    if [ "$relieved" = "false" ] || [ -e /run/sentryusb_inode_stall ]
+    then
+      if [ ! -e "$alert_marker" ] || \
+         [ "$(( $(date +%s) - $(stat --format=%Y "$alert_marker" 2>/dev/null || echo 0) ))" -ge 86400 ]
+      then
+        touch "$alert_marker" 2>/dev/null || true
+        # `pressure` is empty when the only issue is an already-latched
+        # clip index, so name that explicitly rather than sending
+        # "Storage pressure ()".
+        local what="${pressure:-clip index nearly full}"
+        /root/bin/send-push-message "${NOTIFICATION_TITLE:-SentryUSB}:" \
+          "Storage pressure ($what) could not be relieved automatically. Recording or archiving may stop — check the dashboard." \
+          warning storage_pressure "Storage is nearly full. Recording or archiving may stop — check the dashboard." 2>/dev/null || true
+      fi
+    fi
+    if [ "$relieved" = "false" ] || [ -e /run/sentryusb_inode_stall ]; then
+      write_storage_cleanup_status failed
+    elif [ "$lock_busy" = "true" ]; then
+      # Still recovering; the next pass retries.
+      :
+    else
+      write_storage_cleanup_status recovered
+    fi
+    if [ "$relieved" = "false" ]
+    then
+      FREESPACE_BACKOFF=true
+    fi
+  else
+    write_storage_cleanup_status healthy
+  fi
+}
+
+function freespacemanager {
+  echo -n freespacemanager > /proc/self/comm
   while true
   do
-    # /mutable inode headroom threshold, mirroring manage_free_space.sh:
-    # each retained clip costs a symlink inode in /mutable/TeslaCam, and
-    # the inode table fills long before a multi-TB /backingfiles feels
-    # block pressure (2026-08-19 field failure: 100% inode-full while
-    # 71% of the bytes were free, ENOSPC on every ln/state write for a
-    # day). max(20000, table/20) ≈ a week of links of recovery headroom.
-    # Recomputed every cycle, not once at startup: /mutable can mount
-    # after the service starts, and the rw requirement can change — on a
-    # ro remount, releasing snapshots cannot delete their symlinks and
-    # is pure footage loss, so the inode policy disarms.
-    ireserve=0
-    if findmnt -no OPTIONS --mountpoint /mutable 2>/dev/null | grep -qE '(^|,)rw(,|$)'
+    freespace_pass
+    if [ "$FREESPACE_BACKOFF" = "true" ]
     then
-      imutable=$(stat --file-system --format=%c /mutable 2>/dev/null || echo 0)
-      if [ "$imutable" -gt 0 ]
-      then
-        ireserve=$((imutable / 20))
-        if [ "$ireserve" -lt 20000 ]
-        then
-          ireserve=20000
-        fi
-        # INODE_RESERVE_CAP_APPLIED. Cap at a quarter of the table so the target is REACHABLE:
-        # single-disk installs have ~11.8k inodes total on /mutable,
-        # below the 20k floor, and shipped v3.20.0-v3.20.8 therefore
-        # evicted every releasable snapshot toward a target no amount of
-        # deletion could reach. Mirrors manage_free_space.sh/space.rs.
-        if [ "$ireserve" -gt $((imutable / 4)) ]
-        then
-          ireserve=$((imutable / 4))
-        fi
-        if [ "$ireserve" -ge "$imutable" ]
-        then
-          ireserve=0
-        fi
-      fi
-    fi
-
-    local freespace pressure=""
-    freespace=$(eval "$(stat --file-system --format="echo \$((%f*%S))" /backingfiles/cam_disk.bin)")
-    if [ "$freespace" -lt "$reserve" ]
-    then
-      pressure="free space low"
-    fi
-    local inode_stalled=false
-    if [ "$ireserve" -gt 0 ]
-    then
-      ifree=$(stat --file-system --format=%d /mutable 2>/dev/null || true)
-      if [ -n "$ifree" ] && [ "$ifree" -le "$ireserve" ]
-      then
-        if [ -e /run/sentryusb_inode_stall ] &&            [ "$ifree" -le "$(cat /run/sentryusb_inode_stall 2>/dev/null || echo 0)" ]
-        then
-          # Cleanup already concluded it cannot relieve this, and free
-          # inodes have not risen since. Re-invoking it every 30s would
-          # only re-log the same suspension line forever (the shipped
-          # build's 60-second treadmill in a different form), so stop
-          # calling and let the throttled alert below carry the news.
-          #
-          # The freed-inode comparison is what lets recovery happen: once
-          # counts rise above the latched value we DO invoke the manager
-          # again, and it clears the latch. Skipping unconditionally
-          # would strand the latch (and the red health row) until reboot,
-          # because only the manager ever clears it.
-          inode_stalled=true
-        else
-          pressure="${pressure:+$pressure, }clip index nearly full"
-        fi
-      fi
-    fi
-    if [ -n "$pressure" ] || [ "$inode_stalled" = "true" ]
-    then
-      local relieved=true
-      write_storage_cleanup_status recovering
-      if [ -n "$pressure" ]
-      then
-        /root/bin/manage_free_space.sh "$reserve" || relieved=false
-      fi
-      # Alert when eviction failed outright, or when a standing inode
-      # stall latch means the manager is deliberately no longer trying
-      # (it exits 0 in that state, but the pressure is still real).
-      # Recording or archiving may stop soon and most users never open
-      # the dashboard — tell them directly, at most once a day. The
-      # 2026-08-19 inode exhaustion ran silently for a day precisely
-      # because nothing pushed.
-      if [ "$relieved" = "false" ] || [ -e /run/sentryusb_inode_stall ]
-      then
-        if [ ! -e "$alert_marker" ] || \
-           [ "$(( $(date +%s) - $(stat --format=%Y "$alert_marker" 2>/dev/null || echo 0) ))" -ge 86400 ]
-        then
-          touch "$alert_marker" 2>/dev/null || true
-          # `pressure` is empty when the only issue is an already-latched
-          # clip index, so name that explicitly rather than sending
-          # "Storage pressure ()".
-          local what="${pressure:-clip index nearly full}"
-          /root/bin/send-push-message "${NOTIFICATION_TITLE:-SentryUSB}:" \
-            "Storage pressure ($what) could not be relieved automatically. Recording or archiving may stop — check the dashboard." \
-            warning storage_pressure "Storage is nearly full. Recording or archiving may stop — check the dashboard." 2>/dev/null || true
-        fi
-      fi
-      if [ "$relieved" = "false" ] || [ -e /run/sentryusb_inode_stall ]; then
-        write_storage_cleanup_status failed
-      else
-        write_storage_cleanup_status recovered
-      fi
-      if [ "$relieved" = "false" ]
-      then
-        sleep 30
-      fi
-    else
-      write_storage_cleanup_status healthy
+      sleep 30
     fi
     sleep 30
   done
@@ -8932,6 +9069,7 @@ then
   then
     # default (fsck) mode is safe here: it runs on the reflink copy, never
     # the live image — same as every mid-loop snapshot while the car records
+    snapshot_space_guard || true
     /root/bin/make_snapshot.sh || log "ERROR: make_snapshot.sh failed (exit $?)"
   fi
 else
@@ -8958,6 +9096,7 @@ else
     # them. A mid-write copy is fine: make_snapshot fscks the copy (default
     # mode), and a partial in-flight clip was always possible across the
     # power-loss boundary anyway.
+    snapshot_space_guard || true
     /root/bin/make_snapshot.sh || log "ERROR: boot make_snapshot.sh failed (exit $?)"
     save_clock_checkpoint || true
     # Once per boot (its marker lives in /tmp); after the boot snapshot.
@@ -9048,6 +9187,7 @@ do
   # take a snapshot before archive_clips starts deleting files
   if has_cam_disk && ! archive_cancel_requested
   then
+    snapshot_space_guard || true
     if ! /root/bin/make_snapshot.sh; then
       log "ERROR: make_snapshot.sh failed (exit $?)"
     fi

@@ -26,8 +26,10 @@ test('storage discovery ignores StrictMode stale reads and keeps the configured 
   const { StorageStep } = await import('./steps/StorageStep.tsx')
   const reads: { signal: AbortSignal; resolve: (response: Response) => void }[] = []
   const writes: unknown[] = []
-  globalThis.fetch = (_input, init) => new Promise(resolve => {
+  globalThis.fetch = (input, init) => new Promise(resolve => {
     assert.equal(init?.method, undefined)
+    // The data partition's size (for the 24-hour option) isn't what this test is about.
+    if (String(input) === '/api/backingfiles/free-space') return resolve(Response.json({ mounted: false, total_bytes: 0 }))
     reads.push({ signal: init?.signal as AbortSignal, resolve })
   })
   try {
@@ -111,5 +113,45 @@ test('size inputs derive changed props without saving and preserve the focused d
     await act(async () => render('64M'))
     await act(async () => render(''))
     assert.match(dom.container.querySelector('[aria-label="Music units"]')!.textContent, /MB/, 'clearing an optional size retains the chosen units')
+  } finally { await dom.cleanup() }
+})
+
+test('the 24-hour recording option is offered on a large data drive and sets the size and exFAT', async () => {
+  const dom = await setup()
+  const { StorageStep } = await import('./steps/StorageStep.tsx')
+  const devices = [
+    { path: '/dev/sda', name: '2 TB SSD', size_gb: '1863', model: 'Test' },
+    { path: '/dev/sdb', name: '1 TB SSD', size_gb: '931', model: 'Test' },
+  ]
+  globalThis.fetch = async (input) => String(input) === '/api/system/block-devices'
+    ? Response.json(devices)
+    : Response.json({ mounted: false, total_bytes: 0 })
+  const writes: [string, string][] = []
+  const render = (data: Record<string, string>) => act(async () => dom.root.render(createElement(StorageStep, {
+    data, onChange: (key: string, value: string) => writes.push([key, value]), onBatchChange: () => {},
+  })))
+  const option = () => [...dom.container.querySelectorAll('label')].find(label => label.textContent?.includes('24-hour recording'))
+  try {
+    await render({ DATA_DRIVE: '/dev/sdb', CAM_SIZE: '40G', USE_EXFAT: 'false' })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(option(), undefined, 'not offered on a 1 TB drive')
+
+    await render({ DATA_DRIVE: '/dev/sda', CAM_SIZE: '40G', USE_EXFAT: 'false' })
+    assert.ok(option(), 'offered on a 2 TB drive')
+    const box = option()!.querySelector('input')!
+    assert.equal(box.checked, false)
+    await act(async () => box.click())
+    assert.deepEqual(writes, [['CAM_SIZE', '1100G'], ['USE_EXFAT', 'true']])
+
+    await render({ DATA_DRIVE: '/dev/sda', CAM_SIZE: '1100G', USE_EXFAT: 'true' })
+    assert.equal(option()!.querySelector('input')!.checked, true)
+    const text = dom.container.textContent ?? ''
+    assert.doesNotMatch(text, /We recommend 40-60 GB/, 'no amber warning for a 24-hour size')
+    assert.match(text, /24-hour recording: on a drive this size the car keeps up to 24 hours/)
+    assert.match(text, /1100 GB/)
+
+    writes.length = 0
+    await act(async () => option()!.querySelector('input')!.click())
+    assert.deepEqual(writes, [['CAM_SIZE', '40G']], 'unchecking restores the size from before')
   } finally { await dom.cleanup() }
 })

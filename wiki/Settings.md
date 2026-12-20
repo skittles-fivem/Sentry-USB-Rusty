@@ -73,8 +73,16 @@ When no change erases anything, Review & apply says **Your data is safe**: the d
 
 Two more checks:
 
-- **Dashcam size.** 40–60 GB is recommended. A larger dashcam drive leaves less room for snapshots, and Settings warns you from 80 GB up.
+- **Dashcam size.** 40–60 GB is recommended. A larger dashcam drive leaves less room for snapshots, and Settings warns you from 80 GB up (to 1 TB: from there it's 24-hour recording).
 - **Not enough free space.** If larger drives don't fit, Review & apply stops with **Not enough free space**, says how much to free, and links to the Snapshots page.
+
+### 24-hour recording
+
+With Tesla software 2026.14 or later, the car keeps up to 24 hours of recent clips on a drive of 1 TB or more (about 1 hour on small drives). The **24-hour recording** switch, shown when the data drive has room (about 1.5 TB or more), sets the dashcam drive to 1100 GB, just over 1 TB, and turns on exFAT. Both erase the dashcam drive. The rest of the data drive holds hourly snapshots; the Pi releases the oldest when space runs low.
+
+When a dashcam drive of 512 GB or more is made or enlarged, setup also keeps room free for snapshots: the cleanup reserve (10 GB + 3% of the drive) plus about 4 hours of the car's writes (~42 GB an hour). If that doesn't fit, setup stops before changing anything. A dashcam drive that stays the same size isn't checked again, so you can still change the other drives. A drive can be at most 2047 GB. Sizes can be typed in TB, GB or MB, with decimals.
+
+How snapshots are released: a snapshot is kept until its space is needed (or you delete it, or the opt-in `ARCHIVE_AUTO_DELETE_VERIFIED=true` setting removes it once its clips are verified archived). Before every snapshot, and every 30 seconds, the Pi checks free space on the data drive; below the cleanup reserve it releases the oldest snapshots, never the newest and never the car's own drive, waiting for the space of each to come back before releasing another. Snapshots go strictly oldest first: if the oldest one is being read (an archive copy, the viewer), the Pi waits and tries again 30 seconds later rather than releasing newer footage, unless free space is critically low (2 GB + 0.5% of the drive): then the others go first and, if that's not enough, the one being read too, because the car's recording comes first. Each release is written to `archiveloop.log`, and the Dashboard's storage details show how much the snapshots hold.
 
 ## Keeping the car awake
 

@@ -145,17 +145,32 @@ export DRIVE_MAP_ENABLED=true
 # Notes on sd card and image sizes:
 #   * A 128 GB or larger sd card (or USB drive, when using Pi4) is recommended.
 #     The minimum supported size is 64 GB.
-#   * The setup script will keep a fixed 6 GB of space in reserve regardless of
-#     sd card size.
+#   * Sizes take T, G or M (TB/GB/MB, any case), in powers of two (1T = 1024G),
+#     and may have decimals: 40G, 1100G, 1.2T, 512M.
+#   * Setup leaves 10% of the data partition unused, at least 2 GB and at most
+#     10 GB. If the drives don't fit, setup stops before changing anything; it
+#     no longer shrinks them (drives an older setup shrank are kept as they are).
+#   * A drive can be at most 2047G: its image has an MBR partition table.
 #   * CAM_SIZE should generally be somewhat small, 40G is recommended, unless you
 #     plan on accumulating a lot of footage between archive operations, in which
 #     case you should increase the value (an hour of recordings, or 6 Sentry
 #     events, is about 7-10 GB of data, depending on the model year of the car).
+#   * 24-hour recording: Tesla software 2026.14 or later keeps up to 24 hours
+#     of recent clips on a drive of 1 TB or more. Use CAM_SIZE=1100G (just over
+#     1 TB) with USE_EXFAT=true on a data drive of about 1.5 TB or more. When a
+#     dashcam drive of 512G or more is made or grown, setup also keeps room for
+#     snapshots free:
+#     archiveloop's cleanup reserve (10 GB + 3%) plus 4 hours of car writes
+#     (~42 GB an hour, as the car rewrites about 1 TB a day). The Pi releases
+#     the oldest snapshots when space runs low.
 #   * MUSIC_SIZE should be large enough to hold your music library, obviously.
 #   * If no music size is specified, no music drive will be created.
 #   * If no lightshow size is specified, no lightshow drive will be created.
 #   * If no boombox size is specified, no boombox drive will be created.
 export CAM_SIZE=40G
+# 24-hour recording (needs a ~1.5 TB or larger DATA_DRIVE):
+#export CAM_SIZE=1100G
+#export USE_EXFAT=true
 #export MUSIC_SIZE=4G
 #export LIGHTSHOW_SIZE=1G
 #export BOOMBOX_SIZE=100M

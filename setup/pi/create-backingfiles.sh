@@ -37,35 +37,152 @@ function first_partition_offset () {
   echo $(( partition_start_sector * sector_size ))
 }
 
-# Note that this uses powers-of-two rather than the powers-of-ten that are
-# generally used to market storage.
+# Size in bytes. Note that this uses powers-of-two rather than the
+# powers-of-ten that are generally used to market storage. Units are
+# T/G/M/K with an optional B, in any case; a bare number is bytes. A
+# decimal ("1.2T") is cut to whole KB, as the Rust setup does.
+# Keep in step with dehumanize in setup-sentryusb and disk_images.rs.
 function dehumanize () {
-  echo $(($(echo "$1" | sed 's/GB/G/;s/MB/M/;s/KB/K/;s/G/*1024M/;s/M/*1024K/;s/K/*1024/')))
+  local size
+  size=$(echo "$1" | tr '[:lower:]' '[:upper:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/TB/T/;s/GB/G/;s/MB/M/;s/KB/K/')
+  # Digits only (no sign, exponent or space), and few enough that the
+  # arithmetic below can't overflow.
+  if [[ ! "$size" =~ ^([0-9]{1,6}T|[0-9]{1,9}G|[0-9]{1,12}M|[0-9]{1,15}K|[0-9]{0,18}|[0-9]*[.][0-9]*[TGMK])$ ]]
+  then
+    echo "invalid size: $1" >&2
+    return 1
+  fi
+  if [[ "$size" == *.* ]]
+  then
+    echo "$size" | awk '
+      /^[0-9]*\.[0-9]+[TGMK]$|^[0-9]+\.[0-9]*[TGMK]$/ {
+        unit = substr($0, length($0), 1)
+        kb = unit == "T" ? 1073741824 : unit == "G" ? 1048576 : unit == "M" ? 1024 : 1
+        printf "%.0f\n", int(substr($0, 1, length($0) - 1) * kb) * 1024
+        ok = 1
+      }
+      END { if (!ok) { print "invalid size: " $0 > "/dev/stderr"; exit 1 } }'
+    return
+  fi
+  echo $(($(echo "$size" | sed 's/T/*1024G/;s/G/*1024M/;s/M/*1024K/;s/K/*1024/')))
 }
 
 function is_percent() {
   echo "$1" | grep '%' > /dev/null
 }
 
-function available_space () {
-  local total padding ten_percent min_padding max_padding
-  total=$(df --output=size --block-size=1K "$BACKINGFILES_MOUNTPOINT/" | tail -n 1)
-  # Reserve space for XFS metadata, snapshot COW overhead, and other
-  # filesystem bookkeeping.  Use 10% of total capped between 2 GB and 10 GB
-  # so we don't reject valid sizes on smaller SD cards (a fixed 10 GB
-  # reservation on a 32 GB card left almost no room for drive images).
-  # All values are in KB (dehumanize "XM" = X million KB ≈ X GB).
-  ten_percent=$((total / 10))
-  min_padding=$(dehumanize "2M")
-  max_padding=$(dehumanize "10M")
-  padding=$ten_percent
-  if [ "$padding" -lt "$min_padding" ]; then
-    padding=$min_padding
+function backingfiles_total_kb () {
+  df --output=size --block-size=1K "$BACKINGFILES_MOUNTPOINT/" | tail -n 1
+}
+
+# Reserve space for XFS metadata, snapshot COW overhead, and other
+# filesystem bookkeeping.  Use 10% of total capped between 2 GB and 10 GB
+# so we don't reject valid sizes on smaller SD cards (a fixed 10 GB
+# reservation on a 32 GB card left almost no room for drive images).
+# All values are in KB.
+function safety_padding_kb () {
+  local total="$1" padding
+  padding=$((total / 10))
+  if [ "$padding" -lt 2097152 ]; then
+    padding=2097152
   fi
-  if [ "$padding" -gt "$max_padding" ]; then
-    padding=$max_padding
+  if [ "$padding" -gt 10485760 ]; then
+    padding=10485760
   fi
-  echo $((total - padding))
+  echo "$padding"
+}
+
+# KB a dashcam drive of $2 KB needs kept free for snapshots on a partition
+# of $1 KB: nothing below 512 GB; otherwise archiveloop's cleanup reserve
+# (10 GB + 3%) plus 4 hours of car writes at 24-hour recording's ~42 GB an
+# hour. Same numbers as snapshot_floor_kb in crates/setup/src/disk_images.rs.
+function snapshot_floor_kb () {
+  local total="$1" cam="$2"
+  if [ "$cam" -lt $((512 * 1048576)) ]
+  then
+    echo 0
+    return
+  fi
+  echo $((10 * 1048576 + total / 33 + 4 * 42 * 1048576))
+}
+
+# Prints why images of the given sizes (KB) don't fit on a partition of $1
+# KB, and fails; prints nothing when they fit. $2 is the dashcam size the
+# snapshot floor is judged by: 0 when the dashcam drive stays as it is (see
+# cam_floor_size). Images are sparse, so this is checked against capacity,
+# as the Rust setup does (space_shortfall in disk_images.rs).
+function space_problem () {
+  local total="$1" cam="$2" size requested=0 floor available
+  shift 2
+  for size in "$@"
+  do
+    if [ "$size" -gt $((2 * 1024 * 1048576 - 1024)) ]
+    then
+      echo "A drive of $((size / 1048576)) GB is too large: an exFAT/FAT drive image uses an MBR partition table and can't exceed 2 TB (2047G). Choose a smaller size."
+      return 1
+    fi
+    requested=$((requested + size))
+  done
+  floor=$(snapshot_floor_kb "$total" "$cam")
+  available=$((total - $(safety_padding_kb "$total")))
+  if [ $((requested + floor)) -le "$available" ]
+  then
+    return 0
+  fi
+  if [ "$floor" -eq 0 ]
+  then
+    echo "Disk images need $(( (requested + 1048575) / 1048576 )) GB but backingfiles has only $((available / 1048576)) GB (after safety reserve). Choose smaller drive sizes or a larger data drive."
+  else
+    echo "Disk images need $(( (requested + 1048575) / 1048576 )) GB, and a dashcam drive this large also needs $(( (floor + 1048575) / 1048576 )) GB kept free for snapshots: with 24-hour recording the car rewrites about 1 TB a day (~42 GB an hour), and the Pi needs room for about 4 hourly snapshots on top of its automatic cleanup reserve (10 GB + 3%), so the car's writes never run out of space. This partition has $((available / 1048576)) GB (after safety reserve). Choose a smaller dashcam size or a larger data drive."
+  fi
+  return 1
+}
+
+# The dashcam size the snapshot floor is judged by: the requested size when
+# the dashcam drive is made or grown, else 0. A large dashcam drive that stays
+# as it is isn't judged again, so a Pi that works today can still change
+# another drive. Same rule as cam_floor_applies in disk_images.rs.
+function cam_floor_size () {
+  local requested="$1" file="$2" current
+  if [ -e "$file" ]
+  then
+    current=$(($(stat --printf="%s" "$file") / 1024))
+    if [ "$requested" -lt $((current + 10240)) ]
+    then
+      echo 0
+      return
+    fi
+  fi
+  echo "$requested"
+}
+
+# One step of the old shrink: VALUE less 5%, not below MIN (KB).
+function old_shrink_step () {
+  if [ "$1" -le "$2" ]; then echo "$1"; return; fi
+  local next=$(($1 * 95 / 100))
+  if [ "$next" -ge "$2" ]; then echo "$next"; else echo "$2"; fi
+}
+
+# The sizes the old setup's 5% shrink loop would have settled on (KB), for
+# images an earlier run shrank to fit: "CAM MUSIC LIGHTSHOW BOOMBOX WRAPS".
+# Fails when no shrink fits.
+function old_shrunk_sizes () {
+  local total="$1" cam="$2" music="$3" lightshow="$4" boombox="$5" wraps="$6" available adjusted
+  available=$((total - $(safety_padding_kb "$total")))
+  while [ $((cam + music + lightshow + boombox + wraps)) -gt "$available" ]
+  do
+    adjusted=false
+    [ "$cam" -le $((30 * 1048576)) ] || adjusted=true
+    [ "$music" -le $((4 * 1048576)) ] || adjusted=true
+    [ "$lightshow" -le 1048576 ] || adjusted=true
+    [ "$boombox" -le 512000 ] || adjusted=true
+    [ "$adjusted" = true ] || return 1
+    cam=$(old_shrink_step "$cam" $((30 * 1048576)))
+    music=$(old_shrink_step "$music" $((4 * 1048576)))
+    lightshow=$(old_shrink_step "$lightshow" 1048576)
+    boombox=$(old_shrink_step "$boombox" 512000)
+  done
+  echo "$cam $music $lightshow $boombox $wraps"
 }
 
 function calc_size () {
@@ -92,8 +209,13 @@ function calc_size () {
     esac
     log_progress "Percentage-based size no longer supported, using default size of $requestedsize for $1" > /dev/stderr
   fi
-  requestedsize="$(( $(dehumanize $requestedsize) / 1024 ))"
-  echo "$requestedsize"
+  local bytes
+  if ! bytes=$(dehumanize "$requestedsize")
+  then
+    log_progress "$1 \"$requestedsize\" is not a size: use a number with T, G or M (for example 1100G or 1.2T)" > /dev/stderr
+    exit 1
+  fi
+  echo "$(( bytes / 1024 ))"
 }
 
 function create_drive () {
@@ -262,6 +384,12 @@ LIGHTSHOW_DISK_SIZE="$(calc_size LIGHTSHOW_SIZE)"
 BOOMBOX_DISK_SIZE="$(calc_size BOOMBOX_SIZE)"
 WRAPS_DISK_SIZE="$(calc_size WRAPS_SIZE)"
 
+# Tesla asks for exFAT on a drive of 1 TB or more (24-hour recording).
+if [ "$CAM_DISK_SIZE" -ge $((1000 * 1048576)) ] && [ "${USE_EXFAT:-false}" != true ]
+then
+  log_progress "WARNING: the $((CAM_DISK_SIZE / 1048576)) GB dashcam drive will be FAT32, not exFAT. For 24-hour recording on a drive of 1 TB or more the car needs exFAT: set USE_EXFAT=true. If it is set, this Pi could not make exFAT (see above)."
+fi
+
 # ── Early exit: nothing to do if all images already match ──
 if image_matches_params "$CAM_DISK_FILE_NAME" "$CAM_DISK_SIZE" && \
    image_matches_params "$MUSIC_DISK_FILE_NAME" "$MUSIC_DISK_SIZE" && \
@@ -274,42 +402,30 @@ then
 fi
 
 # ── Space check ──
-# reduce the value of the given variable by 5%, but only until the specified minimum is reached
-function reduce_size () {
-  local curval="${!1}"
-  local minval=$(( $(dehumanize "$2") / 1024))
-  if [ "$curval" -le "$minval" ]
-  then
-    return
-  fi
-  local newval=$((curval*95/100))
-  if [ "$newval" -ge "$minval" ]
-  then
-    export $1=$newval
-  else
-    export $1=$minval
-  fi
-  adjusted=true
-}
-
-if [ "$((CAM_DISK_SIZE+MUSIC_DISK_SIZE+LIGHTSHOW_DISK_SIZE+BOOMBOX_DISK_SIZE+WRAPS_DISK_SIZE))" -gt "$(available_space)" ]
+# Refuse, before anything is released or deleted, when the sizes don't fit,
+# the same way the Rust setup and the wizard's pre-flight do. (This used to
+# shrink the drives in 5% steps, which could silently take a 24-hour dashcam
+# drive under 1 TB and shrink the music and lightshow drives too.)
+BACKINGFILES_TOTAL_KB=$(backingfiles_total_kb)
+if ! problem=$(space_problem "$BACKINGFILES_TOTAL_KB" "$(cam_floor_size "$CAM_DISK_SIZE" "$CAM_DISK_FILE_NAME")" \
+  "$CAM_DISK_SIZE" "$MUSIC_DISK_SIZE" "$LIGHTSHOW_DISK_SIZE" "$BOOMBOX_DISK_SIZE" "$WRAPS_DISK_SIZE")
 then
-  log_progress "Total requested size exceeds available space"
-
-  while [ "$((CAM_DISK_SIZE+MUSIC_DISK_SIZE+LIGHTSHOW_DISK_SIZE+BOOMBOX_DISK_SIZE+WRAPS_DISK_SIZE))" -gt "$(available_space)" ]
-  do
-    adjusted=false
-    reduce_size CAM_DISK_SIZE "30G"
-    reduce_size MUSIC_DISK_SIZE "4G"
-    reduce_size LIGHTSHOW_DISK_SIZE "1G"
-    reduce_size BOOMBOX_DISK_SIZE "500M"
-    if [ "$adjusted" = "false" ]
-    then
-      log_progress "Failed to adjust sizes to fit available space"
-      exit 1
-    fi
-  done
-  log_progress "Adjusted sizes to ${CAM_DISK_SIZE}K / ${MUSIC_DISK_SIZE}K / ${LIGHTSHOW_DISK_SIZE}K / ${BOOMBOX_DISK_SIZE}K / ${WRAPS_DISK_SIZE}K"
+  # An earlier run of this script shrank the images to fit (it used to,
+  # instead of refusing). If they are exactly what that shrink gives, keep
+  # them: nothing to do, as before.
+  if shrunk=$(old_shrunk_sizes "$BACKINGFILES_TOTAL_KB" "$CAM_DISK_SIZE" "$MUSIC_DISK_SIZE" "$LIGHTSHOW_DISK_SIZE" "$BOOMBOX_DISK_SIZE" "$WRAPS_DISK_SIZE") &&
+     read -r _cam _music _lightshow _boombox _wraps <<< "$shrunk" &&
+     image_matches_params "$CAM_DISK_FILE_NAME" "$_cam" &> /dev/null &&
+     image_matches_params "$MUSIC_DISK_FILE_NAME" "$_music" &> /dev/null &&
+     image_matches_params "$LIGHTSHOW_DISK_FILE_NAME" "$_lightshow" &> /dev/null &&
+     image_matches_params "$BOOMBOX_DISK_FILE_NAME" "$_boombox" &> /dev/null &&
+     image_matches_params "$WRAPS_DISK_FILE_NAME" "$_wraps" &> /dev/null
+  then
+    log_progress "The drive images were shrunk to fit this partition by an earlier setup (${_cam}K / ${_music}K / ${_lightshow}K / ${_boombox}K / ${_wraps}K); keeping them"
+    exit 0
+  fi
+  log_progress "$problem"
+  exit 1
 fi
 
 # ── Apply changes ──

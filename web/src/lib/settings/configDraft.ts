@@ -105,7 +105,7 @@ function comparable(key: string, value: string | undefined): string {
     if (milli !== null) return String(milli)
   }
   // A bare size is saved with a G; "128" and "128G" are one size.
-  return SIZE_FIELDS.has(key) && /^\d+$/.test(text) ? text + "G" : text
+  return SIZE_FIELDS.has(key) && /^\d+(\.\d+)?$/.test(text) ? text + "G" : text
 }
 
 function differs(key: string, a: string | undefined, b: string | undefined): boolean {

@@ -1314,6 +1314,14 @@ pub async fn find_shares(
     })))
 }
 
+/// The backingfiles partition's size in KB on a data drive of `drive_bytes`
+/// once setup has partitioned it: everything after the 2 GB /mutable
+/// partition, less 1% for alignment and XFS (on the low side, so a size that
+/// passes here passes setup).
+fn fresh_backingfiles_kb(drive_bytes: u64) -> u64 {
+    drive_bytes.saturating_sub(2_000_000_000) / 1024 / 100 * 99
+}
+
 /// POST /api/setup/preflight
 ///
 /// Body: the proposed config. The `*_SIZE` keys (CAM_SIZE, MUSIC_SIZE, etc.)
@@ -1352,8 +1360,56 @@ pub async fn preflight(
         }));
     }
 
+    // A size setup can't read would fail setup; say so now rather than
+    // counting it as 0 and letting it through.
+    let sentryusb_setup::disk_images::PreflightImages { images, new_kb, existing_cam_kb } =
+        match sentryusb_setup::disk_images::preflight_images(
+        |key| body.get(key).cloned().unwrap_or_default(),
+    ).await {
+        Ok(found) => found,
+        Err(e) => {
+            return (StatusCode::OK, Json(serde_json::json!({
+                "ok": false,
+                "checked": true,
+                "requested_kb": requested_kb,
+                "breakdown": breakdown,
+                "error": format!("{}", e),
+            })));
+        }
+    };
+    if let Some(problem) = sentryusb_setup::disk_images::oversized_image(&images) {
+        return (StatusCode::OK, Json(serde_json::json!({
+            "ok": false,
+            "checked": true,
+            "requested_kb": requested_kb,
+            "breakdown": breakdown,
+            "error": problem,
+        })));
+    }
+
     // Before partitioning, `/backingfiles` reports root-filesystem capacity.
     if !sentryusb_setup::partition::partitions_exist().await {
+        // A large dashcam drive on a fresh data drive: check it against the
+        // drive's size now, before setup wipes the drive, rather than
+        // failing afterwards on the space kept for snapshots.
+        let data_drive = body.get("DATA_DRIVE").map(|d| d.trim()).unwrap_or_default();
+        let cam_kb = images.iter().find(|(name, _)| *name == "cam").map_or(0, |(_, kb)| *kb);
+        if data_drive.starts_with("/dev/") && cam_kb >= sentryusb_setup::disk_images::LARGE_CAM_KB {
+            if let Some(drive_bytes) = sentryusb_shell::run("blockdev", &["--getsize64", data_drive]).await
+                .ok().and_then(|o| o.trim().parse::<u64>().ok())
+            {
+                let total_kb = fresh_backingfiles_kb(drive_bytes);
+                if let Some(problem) = sentryusb_setup::disk_images::space_shortfall(total_kb, &images, None) {
+                    return (StatusCode::OK, Json(serde_json::json!({
+                        "ok": false,
+                        "checked": true,
+                        "requested_kb": requested_kb,
+                        "breakdown": breakdown,
+                        "error": problem,
+                    })));
+                }
+            }
+        }
         return (StatusCode::OK, Json(serde_json::json!({
             "ok": true,
             "checked": false,
@@ -1410,33 +1466,46 @@ pub async fn preflight(
         })));
     }
 
-    // Mirror disk_images::available_space_kb: 10% of total, capped 2-10 GB.
-    let ten_pct = total_kb / 10;
-    let min_pad = 2 * 1024 * 1024; // 2 GB in KB
-    let max_pad = 10 * 1024 * 1024; // 10 GB in KB
-    let padding = ten_pct.max(min_pad).min(max_pad);
-    let usable_kb = avail_kb.saturating_sub(padding);
+    // The check setup itself makes (capacity, the 2 TB cap, and for a
+    // large dashcam drive the space kept free for snapshots).
+    if let Some(problem) = sentryusb_setup::disk_images::space_shortfall(total_kb, &images, existing_cam_kb) {
+        return (StatusCode::OK, Json(serde_json::json!({
+            "ok": false,
+            "checked": true,
+            "requested_kb": requested_kb,
+            "breakdown": breakdown,
+            "error": problem,
+        })));
+    }
 
-    if requested_kb <= usable_kb {
+    // Current free space, as setup's padding: 10% of total, capped 2-10 GB.
+    // Only images setup will (re)create need new space; one that already
+    // exists at its size and filesystem is kept and is already counted in
+    // what's used.
+    let padding = sentryusb_setup::disk_images::safety_padding_kb(total_kb);
+    let usable_kb = avail_kb.saturating_sub(padding);
+    if new_kb <= usable_kb {
         return (StatusCode::OK, Json(serde_json::json!({
             "ok": true,
             "checked": true,
             "requested_kb": requested_kb,
+            "new_kb": new_kb,
             "available_kb": usable_kb,
             "padding_kb": padding,
             "breakdown": breakdown,
         })));
     }
 
-    let need_kb = requested_kb - usable_kb;
+    let need_kb = new_kb - usable_kb;
     let need_gb = (need_kb + 1024 * 1024 - 1) / (1024 * 1024);
-    let req_gb = requested_kb / 1024 / 1024;
+    let req_gb = new_kb / 1024 / 1024;
     let avail_gb = usable_kb / 1024 / 1024;
 
     (StatusCode::OK, Json(serde_json::json!({
         "ok": false,
         "checked": true,
         "requested_kb": requested_kb,
+        "new_kb": new_kb,
         "available_kb": usable_kb,
         "padding_kb": padding,
         "need_kb": need_kb,
@@ -1493,6 +1562,24 @@ mod wifi_preference_tests {
         assert!(wifi_preference_followups(false, Preference::Usb, Some("wlan0".into())).is_empty());
         assert!(wifi_preference_followups(false, Preference::Builtin, Some("wlan1".into())).is_empty());
         assert_eq!(wifi_preference_followups(false, Preference::Auto, Some("wlan1".into())).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod fresh_drive_tests {
+    use super::fresh_backingfiles_kb;
+    use sentryusb_setup::disk_images::{dehumanize, space_shortfall};
+
+    /// A fresh 2 TB or 1.5 TB SSD takes a 24-hour dashcam drive; a 1.2 TB
+    /// one is refused before setup wipes it.
+    #[test]
+    fn a_fresh_data_drive_is_checked_for_a_24_hour_dashcam_drive() {
+        let cam = [("cam", dehumanize("1100G").unwrap()), ("music", dehumanize("4G").unwrap())];
+        assert!(space_shortfall(fresh_backingfiles_kb(2_000_398_934_016), &cam, None).is_none());
+        assert!(space_shortfall(fresh_backingfiles_kb(1_500_301_910_016), &cam, None).is_none());
+        let err = space_shortfall(fresh_backingfiles_kb(1_200_000_000_000), &cam, None).unwrap();
+        assert!(err.contains("kept free for snapshots"), "{err}");
+        assert_eq!(fresh_backingfiles_kb(1_000_000_000), 0);
     }
 }
 

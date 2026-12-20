@@ -60,6 +60,18 @@ function getTempColor(milliC: number): string {
   return "#f87171"
 }
 
+/**
+ * "Snapshots hold 261 GB (12); 434 GB free above the cleanup reserve." With
+ * no snapshots only the free space: what is used then is filesystem
+ * bookkeeping, not snapshots.
+ */
+function snapshotSpaceLine(health: PiStatus["storage_health"]): string | null {
+  if (!health || !health.total_bytes || health.snapshot_bytes == null) return null
+  const headroom = `${formatBytes(Math.max(0, health.free_bytes - health.reserve_bytes))} free above the cleanup reserve.`
+  if (!health.snapshot_count) return headroom
+  return `Snapshots hold ${formatBytes(health.snapshot_bytes)} (${health.snapshot_count}); ${headroom}`
+}
+
 function getStorageHalo(health: PiStatus["storage_health"]): Halo {
   if (health?.state === "fail") return "red"
   if (health?.state === "warn") return "amber"
@@ -884,6 +896,9 @@ function StorageTile({
           {status.storage_health?.message || "Storage managed automatically"}
         </summary>
         <p className="mt-1">Older snapshots are released when recording needs space. High usage is expected.</p>
+        {snapshotSpaceLine(status.storage_health) && (
+          <p className="mt-1">{snapshotSpaceLine(status.storage_health)}</p>
+        )}
       </details>
       {drive && <DriveHealthLine drive={drive} tool={tool} compact />}
       {breakdown && segments.length > 0 ? (

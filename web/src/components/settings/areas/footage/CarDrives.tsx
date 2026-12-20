@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { CachedIcon } from "@/components/icons"
-import { Callout, RowButton, RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
+import { Callout, RowButton, RowError, RowSwitch, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { useConfigDraft, useSetting } from "@/lib/settings/configDraft"
+import {
+  camWarning, estimateBackingGiB, is24h, largeFat32Warning, otherDrivesGiB, recording24hChange, recording24hFits, recording24hNote,
+} from "@/lib/setup/camSize"
 import { storageError } from "@/lib/setup/validation"
+import { useSettingsShell } from "@/pages/settings/shellContext"
 import { InputRow, SizeRow, SwitchRow } from "./controls"
 
 interface BlockDevice {
@@ -13,36 +17,65 @@ interface BlockDevice {
   model: string
 }
 
-/** The wizard's dashcam size warnings, for a size in GB. */
-function camWarning(raw: string): string | undefined {
-  if (/[mM]$/.test(raw)) return undefined
-  const size = parseInt(raw.replace(/[^0-9]/g, "") || "0")
-  if (size >= 100) return "Large dashcam sizes leave very little room for snapshots. The car saves ~1 hour of recent footage and rotates it. If there's not enough free space for snapshots, you won't see clips beyond the last hour. We recommend 40-60 GB for dashcam and leaving the rest for snapshots."
-  if (size >= 80) return "Consider leaving more space for snapshots. If the dashcam partition is too large, the car's recent clips may not save properly."
-  return undefined
-}
-
 /** "Drives the car sees": the drive sizes, the data drive and the filesystem. */
 export function CarDrives() {
   const { draft } = useConfigDraft()
+  const { status } = useSettingsShell()
   const music = (draft.MUSIC_SIZE ?? "").replace(/[^0-9]/g, "")
   const rsync = draft.ARCHIVE_SYSTEM === "rsync"
+  const devices = useBlockDevices()
+  const chosen = devices.list.find((device) => device.path === draft.DATA_DRIVE)
+  const backingGiB = estimateBackingGiB(chosen?.size_gb, Number(status?.total_space) || undefined)
+  const otherGiB = otherDrivesGiB(draft)
+  const cam = draft.CAM_SIZE ?? ""
   return (
     <>
-      <SizeRow settingKey="CAM_SIZE" label="Dashcam" defaultVal="40" warning={camWarning(draft.CAM_SIZE ?? "")} error={storageError(draft)} />
+      <Recording24hRow backingGiB={backingGiB} otherGiB={otherGiB} />
+      <SizeRow settingKey="CAM_SIZE" label="Dashcam" defaultVal="40" warning={camWarning(cam) ?? largeFat32Warning(cam, draft.USE_EXFAT)}
+        note={recording24hNote(cam, backingGiB, otherGiB)} error={storageError(draft)} />
       <SizeRow settingKey="MUSIC_SIZE" label="Music" defaultVal="" placeholder="Off" />
       {music && <InputRow settingKey="MUSIC_SHARE_NAME" label="Music share" placeholder={rsync ? "/mnt/user/music" : "Music"} />}
       <SizeRow settingKey="LIGHTSHOW_SIZE" label="LightShow" defaultVal="" placeholder="Off" />
       <SizeRow settingKey="BOOMBOX_SIZE" label="Boombox" defaultVal="" placeholder="Off" />
-      <DataDriveRow />
+      <DataDriveRow devices={devices} />
       <SwitchRow settingKey="USE_EXFAT" label="Use ExFAT filesystem" fallback="false" />
     </>
   )
 }
 
-function DataDriveRow() {
-  const drive = useSetting("DATA_DRIVE")
-  const [devices, setDevices] = useState<BlockDevice[]>([])
+/**
+ * The 24-hour recording switch: offered when a 1100 GB dashcam drive and
+ * its snapshot room fit on the data drive, or when it is already on.
+ */
+function Recording24hRow({ backingGiB, otherGiB }: { backingGiB: number | undefined; otherGiB: number }) {
+  const cam = useSetting("CAM_SIZE")
+  const exfat = useSetting("USE_EXFAT")
+  const [before, setBefore] = useState<string | undefined>(undefined)
+  const on = is24h(cam.value)
+  if (!on && !recording24hFits(backingGiB, otherGiB)) return null
+  const toggle = (next: boolean) => {
+    if (next) setBefore(cam.value)
+    const change = recording24hChange(next, before ?? (is24h(cam.saved) ? undefined : cam.saved))
+    cam.set(change.CAM_SIZE)
+    if (change.USE_EXFAT) exfat.set(change.USE_EXFAT)
+  }
+  return (
+    <SettingRow id="recording-24h" label="24-hour recording" changed={on !== is24h(cam.saved)}
+      hint="Tesla software 2026.14 or later keeps up to 24 hours of recent clips on a drive of 1 TB or more. Sets the dashcam drive to 1100 GB with exFAT; the rest of the data drive holds snapshots.">
+      <RowSwitch label="24-hour recording" checked={on} disabled={!cam.ready} onChange={toggle} />
+    </SettingRow>
+  )
+}
+
+interface Devices {
+  list: BlockDevice[]
+  loading: boolean
+  error: string | null
+  refresh: () => void
+}
+
+function useBlockDevices(): Devices {
+  const [list, setList] = useState<BlockDevice[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const request = useRef<AbortController | null>(null)
@@ -58,7 +91,7 @@ function DataDriveRow() {
         if (!Array.isArray(data) || !data.every((device) => typeof device.path === "string" && typeof device.name === "string")) {
           throw new Error("Could not read storage devices. Try Refresh.")
         }
-        if (!controller.signal.aborted) { setDevices(data); setError(null) }
+        if (!controller.signal.aborted) { setList(data); setError(null) }
       })
       .catch((failure) => { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Could not read storage devices.") })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
@@ -66,6 +99,11 @@ function DataDriveRow() {
 
   useEffect(() => { void fetchDevices(); return () => request.current?.abort() }, [fetchDevices])
 
+  return { list, loading, error, refresh: () => { setLoading(true); setError(null); void fetchDevices() } }
+}
+
+function DataDriveRow({ devices: { list: devices, loading, error, refresh } }: { devices: Devices }) {
+  const drive = useSetting("DATA_DRIVE")
   const value = drive.value
   // Setup wipes a drive when one is newly chosen.
   const wipes = !!value && value !== drive.saved
@@ -81,7 +119,7 @@ function DataDriveRow() {
           ...(value && !devices.some((device) => device.path === value) ? [{ value, label: `${value} (configured)` }] : []),
           ...devices.map((device) => ({ value: device.path, label: device.name })),
         ]} />
-      <RowButton disabled={loading} onClick={() => { setLoading(true); setError(null); void fetchDevices() }}>
+      <RowButton disabled={loading} onClick={refresh}>
         <CachedIcon className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
         Refresh
       </RowButton>

@@ -40,6 +40,7 @@ export const rows: SearchRow[] = [
   { id: "archive-verify-parallel", label: "Clips checked at once", group: VERIFY, keywords: "parallel verify ARCHIVE_VERIFY_PARALLEL" },
   { id: "archive-verify-trust", label: "Trust Sentry Manager's earlier conversions", group: VERIFY, keywords: "unconfirmed re-encoded conversions sentry manager verify" },
 
+  { id: "recording-24h", label: "24-hour recording", hint: "A 1100 GB dashcam drive with exFAT: the car keeps up to 24 hours of recent clips", group: DRIVES, keywords: "24 hour recent clips 1 tb terabyte recording dashcam size" },
   { id: "CAM_SIZE", label: "Dashcam", group: DRIVES, keywords: "size teslacam drive" },
   { id: "MUSIC_SIZE", label: "Music", group: DRIVES, keywords: "size drive" },
   { id: "MUSIC_SHARE_NAME", label: "Music share", group: DRIVES },

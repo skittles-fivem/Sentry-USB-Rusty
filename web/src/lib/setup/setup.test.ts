@@ -228,3 +228,85 @@ test("applying checks free space, saves the config and preferences, then starts 
   assert.deepEqual(calls.map(call => call.url), ["/api/setup/preflight", "/api/setup/config", "/api/setup/run"],
     "an unreachable preflight does not block the apply; no preference is written when none was chosen")
 })
+
+test("drive sizes read T, decimals and lowercase as setup does", async () => {
+  const { parseSizeGiB, formatSize, sameSize, cleanSizeInput, committedNumber, sizeNumber, sizeUnitOf } = await import("./sizes.ts")
+  for (const [raw, gib] of [["40G", 40], ["40", 40], ["4GB", 4], ["512M", 0.5], ["1T", 1024], ["1TB", 1024], ["1t", 1024], ["1.5T", 1536], ["1100g", 1100], ["", 0]] as const) {
+    assert.equal(parseSizeGiB(raw), gib, raw)
+  }
+  assert.ok(Number.isNaN(parseSizeGiB("abc")))
+  assert.ok(Number.isNaN(parseSizeGiB("1.2.3T")))
+  assert.equal(formatSize("40"), "40G")
+  assert.equal(formatSize(""), "0G")
+  assert.equal(formatSize("1.5T"), "1.5T")
+  assert.equal(formatSize("100M"), "100M")
+  assert.ok(sameSize("1T", "1024G"))
+  assert.ok(sameSize("40", "40G"))
+  assert.ok(!sameSize("1T", "1100G"))
+  assert.equal(cleanSizeInput("1.2.5 TB"), "1.25")
+  assert.equal(committedNumber("12."), "12")
+  assert.equal(committedNumber("."), "")
+  assert.equal(sizeNumber("1.5TB"), "1.5")
+  assert.equal(sizeNumber("4GB"), "4")
+  assert.equal(sizeUnitOf("1.5tb"), "T")
+  assert.equal(sizeUnitOf("40"), undefined)
+  // A hand-edited KB size keeps its unit instead of turning into GB.
+  assert.equal(sizeUnitOf("1024K"), "K")
+  assert.equal(formatSize("1024K"), "1024K")
+  // Setup refuses a space before the unit and a bare B; so does this.
+  assert.ok(Number.isNaN(parseSizeGiB("1 T")))
+  assert.ok(Number.isNaN(parseSizeGiB("100B")))
+  assert.equal(parseSizeGiB("100"), 100)
+})
+
+test("sizes in T reach the config, the validation and the destructive dialog", () => {
+  assert.equal(buildConfigBody({ CAM_SIZE: "1.5" }).CAM_SIZE, "1.5G", "a bare decimal gets a G")
+  assert.equal(buildConfigBody({ CAM_SIZE: "1.5T" }).CAM_SIZE, "1.5T")
+  assert.equal(storageError({ CAM_SIZE: "1.2T" }), null)
+  assert.equal(storageError({ CAM_SIZE: "2047G" }), null)
+  assert.equal(storageError({ CAM_SIZE: "2T" }), "Dashcam drive must be under 2 TB (at most 2047 GB).")
+  assert.equal(storageError({ CAM_SIZE: "40G", MUSIC_SIZE: "3T" }), "Music drive must be under 2 TB (at most 2047 GB).")
+  const original = { CAM_SIZE: "1T", USE_EXFAT: "true" }
+  assert.deepEqual(detectDestructiveChanges({ ...original, CAM_SIZE: "1024G" }, original), [], "1T and 1024G are one size")
+  assert.deepEqual(detectDestructiveChanges({ ...original, CAM_SIZE: "1100G" }, original).map(change => change.reason), [
+    "CAM_SIZE changed from 1T to 1100G. Live clips currently inside the dashcam drive will be lost. Snapshots (in /backingfiles/snapshots) and other drives are not affected.",
+  ])
+})
+
+test("the 24-hour option: offered on about 1.5 TB or more, no small-size warning", async () => {
+  const { camWarning, estimateBackingGiB, is24h, recording24hChange, recording24hFits, recording24hNote, snapshotFloorGiB } = await import("./camSize.ts")
+  // The wizard's warnings below 24-hour sizes are unchanged.
+  assert.equal(camWarning("40G"), undefined)
+  assert.match(camWarning("80G")!, /^Consider leaving more space/)
+  assert.match(camWarning("128G")!, /We recommend 40-60 GB/)
+  assert.match(camWarning("512G")!, /We recommend 40-60 GB/)
+  assert.equal(camWarning("102400M"), undefined, "MB sizes never warned")
+  assert.equal(camWarning("1100G"), undefined)
+  assert.equal(camWarning("1T"), undefined)
+  assert.ok(is24h("1100G") && is24h("1T") && !is24h("999G"))
+
+  // Partition sizes as setup lays out a data drive: size less 2 GB, less ~1%.
+  const twoTb = estimateBackingGiB("1863", undefined)!
+  const oneAndHalf = estimateBackingGiB("1397", undefined)!
+  const oneTb = estimateBackingGiB("931", undefined)!
+  assert.ok(recording24hFits(twoTb, 4))
+  assert.ok(recording24hFits(oneAndHalf, 0))
+  assert.ok(!recording24hFits(oneTb, 0))
+  assert.ok(!recording24hFits(undefined, 0), "unknown size: not offered")
+  assert.equal(estimateBackingGiB(undefined, 1861 * 2 ** 30), 1861, "the mounted partition when no drive is chosen")
+  // Same floor as the Rust setup: 10 GB + 3% + 4 x 42 GB from 512 GB on.
+  assert.equal(snapshotFloorGiB(1861, 40), 0)
+  assert.equal(snapshotFloorGiB(1861, 1100), 10 + 1861 / 33 + 168)
+
+  assert.deepEqual(recording24hChange(true, "40G"), { CAM_SIZE: "1100G", USE_EXFAT: "true" })
+  assert.deepEqual(recording24hChange(false, "60G"), { CAM_SIZE: "60G" })
+  assert.deepEqual(recording24hChange(false, undefined), { CAM_SIZE: "40G" })
+  assert.deepEqual(recording24hChange(false, "1100G"), { CAM_SIZE: "40G" })
+  assert.match(recording24hNote("1100G", 1861, 0)!, /the remaining ~751 GB/)
+  const { largeFat32Warning } = await import("./camSize.ts")
+  assert.match(largeFat32Warning("1100G", "false")!, /needs exFAT/)
+  assert.match(largeFat32Warning("1.2T", undefined)!, /needs exFAT/)
+  assert.equal(largeFat32Warning("1100G", "true"), undefined)
+  assert.equal(largeFat32Warning("100G", "false"), undefined)
+  assert.equal(recording24hNote("40G", 1861, 0), undefined)
+})

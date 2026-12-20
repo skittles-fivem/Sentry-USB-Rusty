@@ -234,9 +234,9 @@ export function displayValue(key: string, value: string | undefined): string {
     if (milli !== null) return `${(milli / 1000).toFixed(1)} °C`
   }
   if (SIZE_FIELDS.has(key)) {
-    // "128" and "128G" are one size; the file holds megabytes as "512M".
-    const size = /^(\d+)\s*([gm]?)$/i.exec(value.trim())
-    if (size) return `${size[1]} ${size[2].toLowerCase() === "m" ? "MB" : "GB"}`
+    // "128" and "128G" are one size; the file holds megabytes as "512M" and terabytes as "1.5T".
+    const size = /^(\d+(?:\.\d+)?)\s*([tgm]?)b?$/i.exec(value.trim())
+    if (size) return `${size[1]} ${({ t: "TB", m: "MB" } as Record<string, string>)[size[2].toLowerCase()] ?? "GB"}`
   }
   return meta.values?.[value] ?? value
 }

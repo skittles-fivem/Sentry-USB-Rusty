@@ -1,4 +1,5 @@
 import { rsyncSshPortError } from "./rsyncPort"
+import { MAX_IMAGE_GIB, parseSizeGiB } from "./sizes"
 import type { SetupFormData } from "./types"
 
 export function networkError(data: SetupFormData): string | null {
@@ -16,6 +17,10 @@ export function storageError(data: SetupFormData): string | null {
   const cam = parseFloat(data.CAM_SIZE ?? "0")
   if (!Number.isFinite(cam) || cam <= 0) {
     return "Dashcam drive size must be greater than 0 GB."
+  }
+  // A drive image has an MBR partition table, which can't reach 2 TB.
+  for (const [key, label] of [["CAM_SIZE", "Dashcam"], ["MUSIC_SIZE", "Music"], ["LIGHTSHOW_SIZE", "LightShow"], ["BOOMBOX_SIZE", "Boombox"]]) {
+    if (parseSizeGiB(data[key]) > MAX_IMAGE_GIB) return `${label} drive must be under 2 TB (at most 2047 GB).`
   }
   return null
 }

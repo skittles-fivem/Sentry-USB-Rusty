@@ -158,8 +158,34 @@ fi
 # shellcheck disable=SC1090
 source "$THISDIR/envsetup.sh"
 
+# Size in bytes. Note that this uses powers-of-two rather than the
+# powers-of-ten that are generally used to market storage. Units are
+# T/G/M/K with an optional B, in any case; a bare number is bytes. A
+# decimal ("1.2T") is cut to whole KB, as the Rust setup does.
+# Keep in step with dehumanize in create-backingfiles.sh and disk_images.rs.
 function dehumanize () {
-  echo $(($(echo "$1" | sed 's/GB/G/;s/MB/M/;s/KB/K/;s/G/*1024M/;s/M/*1024K/;s/K/*1024/')))
+  local size
+  size=$(echo "$1" | tr '[:lower:]' '[:upper:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/TB/T/;s/GB/G/;s/MB/M/;s/KB/K/')
+  # Digits only (no sign, exponent or space), and few enough that the
+  # arithmetic below can't overflow.
+  if [[ ! "$size" =~ ^([0-9]{1,6}T|[0-9]{1,9}G|[0-9]{1,12}M|[0-9]{1,15}K|[0-9]{0,18}|[0-9]*[.][0-9]*[TGMK])$ ]]
+  then
+    echo "invalid size: $1" >&2
+    return 1
+  fi
+  if [[ "$size" == *.* ]]
+  then
+    echo "$size" | awk '
+      /^[0-9]*\.[0-9]+[TGMK]$|^[0-9]+\.[0-9]*[TGMK]$/ {
+        unit = substr($0, length($0), 1)
+        kb = unit == "T" ? 1073741824 : unit == "G" ? 1048576 : unit == "M" ? 1024 : 1
+        printf "%.0f\n", int(substr($0, 1, length($0) - 1) * kb) * 1024
+        ok = 1
+      }
+      END { if (!ok) { print "invalid size: " $0 > "/dev/stderr"; exit 1 } }'
+    return
+  fi
+  echo $(($(echo "$size" | sed 's/T/*1024G/;s/G/*1024M/;s/M/*1024K/;s/K/*1024/')))
 }
 
 REBOOT=false

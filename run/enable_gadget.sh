@@ -7,7 +7,7 @@ findmnt -n --mountpoint /backingfiles -O rw >/dev/null || {
   echo "error: recording storage is not mounted read/write"
   exit 1
 }
-if [[ ! "${CAM_SIZE:-0}" =~ ^0+([.]0+)?([kKmMgG][bB]?)?$ ]] && [ ! -s /backingfiles/cam_disk.bin ]; then
+if [[ ! "${CAM_SIZE:-0}" =~ ^0+([.]0+)?([kKmMgGtT][bB]?)?$ ]] && [ ! -s /backingfiles/cam_disk.bin ]; then
   echo "error: configured camera disk is unavailable"
   exit 1
 fi

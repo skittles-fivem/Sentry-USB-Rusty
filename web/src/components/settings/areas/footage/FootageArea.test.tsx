@@ -150,3 +150,25 @@ test("Recent clips reads as off when the config has no value, as the Pi treats i
     assert.ok(!area.text().includes("Only Recent Clips from driving"), "its option waits until Recent clips is on")
   })
 })
+
+test("24-hour recording: a 1100 GB dashcam drive shows the switch and a note, not the size warning", async () => withArea({ ...NFS, CAM_SIZE: "1100G" }, async (area) => {
+  assert.ok(area.text().includes("24-hour recording"), "the switch row")
+  assert.ok(!area.text().includes("Large dashcam sizes leave very little room for snapshots."), "no 100 GB warning")
+  assert.ok(area.text().includes("the car keeps up to 24 hours of recent clips"), "the 24-hour note")
+  const toggle = area.container.querySelector<HTMLInputElement>('input[role="switch"][aria-label="24-hour recording"]')
+  assert.ok(toggle?.checked, "on for 1100G")
+  await act(async () => toggle!.click())
+  await area.settle()
+  assert.equal(configDraft.getState().draft.CAM_SIZE, "40G", "off goes back to the default size")
+}))
+
+test("24-hour recording isn't offered when it doesn't fit", async () => withArea({ ...NFS, CAM_SIZE: "40G" }, async (area) => {
+  // The fixture's partition is 100 GB.
+  assert.ok(!area.container.querySelector('input[aria-label="24-hour recording"]'), "no switch")
+}))
+
+test("a dashcam size in TB keeps its unit and decimals", async () => withArea({ ...NFS, CAM_SIZE: "1.2T" }, async (area) => {
+  const input = area.container.querySelector<HTMLInputElement>('input[aria-label="Dashcam"]')
+  assert.equal(input?.value, "1.2")
+  assert.ok(area.text().includes("TB"), "the TB unit")
+}))

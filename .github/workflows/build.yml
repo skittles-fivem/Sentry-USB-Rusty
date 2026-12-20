@@ -381,6 +381,9 @@ jobs:
           bash -n run/archiveloop setup/pi/apply-runtime-patches.sh
           bash test/archive-runtime-update.test.sh
           bash test/manage-free-space-age.test.sh
+          bash test/archiveloop-snapshot-space.test.sh
+          bash -n setup/pi/create-backingfiles.sh setup/pi/setup-sentryusb
+          bash test/create-backingfiles-sizes.test.sh
           bash test/archive-eta.test.sh
           bash test/saved-settings.test.sh
           bash test/notification-messages.test.sh

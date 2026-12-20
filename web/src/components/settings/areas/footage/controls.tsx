@@ -4,6 +4,7 @@ import { SecretInput } from "@/components/setup/SecretInput"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { rowInputClass } from "@/components/settings/rows/rowInputClass"
 import { useSetting, useTypedSetting } from "@/lib/settings/configDraft"
+import { cleanSizeInput, committedNumber, sizeNumber, sizeUnitOf, sizeUnitOptions, type SizeUnit } from "@/lib/setup/sizes"
 import { cn } from "@/lib/utils"
 
 // The row controls Footage & Archive uses: a text field, an on/off switch,
@@ -70,7 +71,7 @@ export function SwitchRow({ id, settingKey, label, hint, fallback = "false", isO
   )
 }
 
-type Unit = "G" | "M"
+type Unit = SizeUnit
 
 interface SizeRowProps {
   settingKey: string
@@ -78,58 +79,61 @@ interface SizeRowProps {
   /** What an emptied field falls back to, as in the wizard. */
   defaultVal: string
   placeholder?: string
-  /** Shown only for a size in GB, as in the wizard. */
+  /** The wizard's warning for this size (amber). */
   warning?: string
+  /** Information about this size (blue), e.g. 24-hour recording. */
+  note?: string
   error?: string | null
 }
 
 /**
- * A drive size, in GB or MB. It behaves as the wizard's SizeInput: the
+ * A drive size, in TB, GB or MB. It behaves as the wizard's SizeInput: the
  * number is committed with its unit when the field loses focus, and an
  * emptied field falls back to `defaultVal`.
  */
-export function SizeRow({ settingKey, label, defaultVal, placeholder, warning, error }: SizeRowProps) {
+export function SizeRow({ settingKey, label, defaultVal, placeholder, warning, note, error }: SizeRowProps) {
   const setting = useSetting(settingKey)
   const raw = setting.value
-  const numericVal = raw.replace(/[gGmM]/g, "")
-  const [unit, setUnit] = useState<Unit>(() => (/[mM]$/.test(raw) ? "M" : "G"))
+  const numericVal = sizeNumber(raw)
+  const [unit, setUnit] = useState<Unit>(() => sizeUnitOf(raw) ?? "G")
   const [localVal, setLocalVal] = useState(numericVal)
   const [focused, setFocused] = useState(false)
   const [observedRaw, setObservedRaw] = useState(raw)
   if (raw !== observedRaw) {
     setObservedRaw(raw)
-    if (/[mM]$/.test(raw)) setUnit("M")
-    else if (/[gG]$/.test(raw)) setUnit("G")
+    const seen = sizeUnitOf(raw)
+    if (seen) setUnit(seen)
   }
 
   function commit() {
     setFocused(false)
-    const cleaned = localVal.replace(/[^0-9]/g, "")
+    const cleaned = committedNumber(localVal)
     const next = cleaned ? cleaned + unit : defaultVal
     if (next !== raw) setting.set(next)
   }
 
   function changeUnit(next: Unit) {
     setUnit(next)
-    const current = focused ? localVal : numericVal
+    const current = committedNumber(focused ? localVal : numericVal)
     if (current) setting.set(current + next)
   }
 
-  const showWarning = !!warning && !!numericVal && unit === "G"
+  const showWarning = !!warning && !!numericVal
   return (
     <SettingRow settingKey={settingKey} label={label}
-      below={(error || showWarning) && <div className="space-y-2">
+      below={(error || showWarning || note) && <div className="space-y-2">
         {error && <RowError>{error}</RowError>}
         {showWarning && <Callout tone="amber">{warning}</Callout>}
+        {note && <Callout tone="blue">{note}</Callout>}
       </div>}>
-      <input type="text" inputMode="numeric" aria-label={label} disabled={!setting.ready}
+      <input type="text" inputMode="decimal" aria-label={label} disabled={!setting.ready}
         value={focused ? localVal : numericVal} placeholder={placeholder ?? defaultVal}
         onFocus={() => { setFocused(true); setLocalVal(numericVal) }}
         onBlur={commit}
-        onChange={(event) => setLocalVal(event.target.value.replace(/[^0-9]/g, ""))}
+        onChange={(event) => setLocalVal(cleanSizeInput(event.target.value))}
         className={rowInputClass({ bad: !!error, width: "small" })} />
       <SelectMenu size="row" label={`${label} units`} value={unit} disabled={!setting.ready} onChange={(value) => changeUnit(value as Unit)}
-        options={[{ value: "G", label: "GB" }, { value: "M", label: "MB" }]} />
+        options={sizeUnitOptions(unit)} />
     </SettingRow>
   )
 }

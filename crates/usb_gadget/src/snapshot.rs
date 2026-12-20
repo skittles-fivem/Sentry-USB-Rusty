@@ -111,17 +111,21 @@ pub async fn make_snapshot_with(skip_fsck: bool, caller_holds_lock: bool) -> Res
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    // reflink=auto retains a full-copy fallback. Low best-effort priority keeps
-    // car writes responsive while still progressing under continuous recording.
+    // Low best-effort priority keeps car writes responsive while still
+    // progressing under continuous recording.
     let cp_result = sentryusb_shell::run_with_timeout(
         Duration::from_secs(600),
         "ionice",
-        &["-c2", "-n7", "nice", "-n19", "cp", "--reflink=auto", CAM_DISK, &snap_file],
+        &snapshot_copy_args(CAM_DISK, &snap_file),
     )
     .await;
     if let Err(e) = cp_result {
         let _ = std::fs::remove_dir_all(&snap_dir);
-        bail!("cp --reflink failed: {}", e);
+        bail!(
+            "cp --reflink=always failed: {} (snapshots need an XFS /backingfiles made with \
+             reflink=1; one without it can't take snapshots: check `xfs_info /backingfiles`)",
+            e
+        );
     }
 
     if !skip_fsck {
@@ -430,6 +434,14 @@ fn normalize_snap_name(input: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// `ionice` arguments for the snapshot copy. `--reflink=always`, as the bash
+/// make_snapshot.sh does: a failed reflink must fail the snapshot rather than
+/// fall back to a byte copy. A byte copy of a 1.1 TB 24-hour drive would eat
+/// the free space the car's own writes need.
+fn snapshot_copy_args<'a>(src: &'a str, dst: &'a str) -> [&'a str; 8] {
+    ["-c2", "-n7", "nice", "-n19", "cp", "--reflink=always", src, dst]
 }
 
 /// Release (delete) a snapshot. Accepts a bare `snap-NNNNNN` name or a full
@@ -966,6 +978,35 @@ fn is_mounted(path: &Path) -> bool {
     false
 }
 
+/// The snapshots-dir lock stayed busy for its whole 30 s wait: another
+/// producer, release or sweep holds it (a snapshot of a large drive holds it
+/// through its fsck and TOC scan, which can take minutes). A retry later is
+/// the right answer, not a failure; `sentryusb space manage` exits 75
+/// (EX_TEMPFAIL) for it.
+#[derive(Debug)]
+pub struct SnapshotLockBusy;
+
+impl std::fmt::Display for SnapshotLockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshots dir lock busy — skipped")
+    }
+}
+
+impl std::error::Error for SnapshotLockBusy {}
+
+/// A snapshot the free-space manager meant to release was still mounted
+/// after a plain `umount` (something is reading it), so it was kept.
+#[derive(Debug)]
+pub struct SnapshotInUse;
+
+impl std::fmt::Display for SnapshotInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshot is being read")
+    }
+}
+
+impl std::error::Error for SnapshotInUse {}
+
 /// Bounded advisory flock shared by bash/Rust producers and the sweep.
 pub(crate) fn lock_snapshots_dir() -> Result<std::fs::File> {
     let _ = std::fs::create_dir_all(SNAPSHOTS_DIR);
@@ -976,7 +1017,7 @@ pub(crate) fn lock_snapshots_dir() -> Result<std::fs::File> {
             return Ok(file);
         }
         if std::time::Instant::now() >= deadline {
-            bail!("snapshots dir lock busy — skipped");
+            return Err(SnapshotLockBusy.into());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -1137,18 +1178,60 @@ fn pick_next_snapshot_slot() -> Result<(u32, Option<String>)> {
 
 /// Check nested and autofs mounts for a snapshot using prefix matching.
 fn snapshot_slot_has_mounts(base: &Path, name: &str) -> bool {
-    let under = format!("{}/{}/", base.to_string_lossy(), name);
-    let autofs = format!("/tmp/snapshots/{}", name);
     let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
         // Unknown mount state fails closed against destructive reuse.
         return true;
     };
-    mounts.lines().any(|l| {
-        let Some(mp) = l.split_whitespace().nth(1) else {
-            return false;
-        };
-        mp.starts_with(&under) || mp == autofs || mp.starts_with(&format!("{}/", autofs))
-    })
+    !slot_mount_points(&mounts, base, name).is_empty()
+}
+
+/// Mount points in `mounts` (a /proc/mounts text) that belong to snapshot
+/// `name`: anything under its directory, and its autofs mount and below.
+/// Deepest first, the order to unmount them in.
+fn slot_mount_points(mounts: &str, base: &Path, name: &str) -> Vec<String> {
+    let under = format!("{}/{}/", base.to_string_lossy(), name);
+    let autofs = format!("{}/{}", AUTOFS_SNAPSHOTS, name);
+    let autofs_under = format!("{}/", autofs);
+    let mut found: Vec<String> = mounts
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .filter(|mp| mp.starts_with(&under) || *mp == autofs || mp.starts_with(&autofs_under))
+        .map(str::to_string)
+        .collect();
+    found.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    found.dedup();
+    found
+}
+
+/// Whether snapshot `name` is being read right now, for the free-space
+/// manager. An idle autofs mount is not "in use": it is unmounted here with a
+/// plain `umount`, which the kernel refuses (EBUSY) while a file on it is
+/// open (an archive copy, the web viewer, a Samba client). Only a mount
+/// still present afterwards counts. Unreadable /proc/mounts counts as not in
+/// use, as releases always treated it.
+pub(crate) async fn snapshot_in_use(name: &str) -> bool {
+    let base = Path::new(SNAPSHOTS_DIR);
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else { return false };
+    let points = slot_mount_points(&mounts, base, name);
+    if points.is_empty() {
+        return false;
+    }
+    for mp in &points {
+        let _ = sentryusb_shell::run("umount", &[mp]).await;
+    }
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else { return false };
+    !slot_mount_points(&mounts, base, name).is_empty()
+}
+
+/// Lazily detach every mount of snapshot `name` (`umount -l`), for the
+/// free-space manager's emergency mode: a reader loses its source, but the
+/// car's own writes must never fail for want of space. The space comes back
+/// once the last open file on it closes.
+pub(crate) async fn detach_snapshot_mounts(name: &str) {
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else { return };
+    for mp in slot_mount_points(&mounts, Path::new(SNAPSHOTS_DIR), name) {
+        let _ = sentryusb_shell::run("umount", &["-l", &mp]).await;
+    }
 }
 
 fn pick_next_snapshot_slot_in(base: &Path) -> Result<(u32, Option<String>)> {
@@ -1970,6 +2053,48 @@ async fn apply_bookworm_32bit_timestamp_fix(snap_file: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed reflink must fail the snapshot, never fall back to a byte
+    /// copy (a 1.1 TB copy would eat the space the car's writes need).
+    #[test]
+    fn snapshot_copy_never_falls_back_to_a_byte_copy() {
+        let args = snapshot_copy_args("/backingfiles/cam_disk.bin", "/x/snap.bin");
+        assert!(args.contains(&"--reflink=always"), "{:?}", args);
+        assert!(!args.iter().any(|a| *a == "--reflink=auto" || *a == "--reflink"), "{:?}", args);
+        assert_eq!(&args[4..], &["cp", "--reflink=always", "/backingfiles/cam_disk.bin", "/x/snap.bin"]);
+    }
+
+    #[test]
+    fn slot_mount_points_finds_autofs_and_nested_mounts_deepest_first() {
+        let mounts = "\
+/dev/sda2 /backingfiles xfs rw 0 0
+auto.snapshots /tmp/snapshots autofs rw 0 0
+/dev/loop3 /tmp/snapshots/snap-000012 vfat ro 0 0
+/dev/loop4 /tmp/snapshots/snap-0000120 vfat ro 0 0
+/dev/loop5 /backingfiles/snapshots/snap-000012/mnt vfat ro 0 0
+/dev/loop6 /tmp/snapshots/snap-000012/sub vfat ro 0 0
+/dev/loop7 /tmp/snapshots/snap-000013 vfat ro 0 0
+";
+        let base = Path::new("/backingfiles/snapshots");
+        assert_eq!(
+            slot_mount_points(mounts, base, "snap-000012"),
+            vec![
+                "/backingfiles/snapshots/snap-000012/mnt".to_string(),
+                "/tmp/snapshots/snap-000012/sub".to_string(),
+                "/tmp/snapshots/snap-000012".to_string(),
+            ]
+        );
+        assert!(slot_mount_points(mounts, base, "snap-000014").is_empty());
+        // The autofs trigger itself and the live drive are never a slot's mounts.
+        assert!(!slot_mount_points(mounts, base, "snap-000013").contains(&"/tmp/snapshots".to_string()));
+    }
+
+    #[test]
+    fn lock_busy_is_a_typed_error_with_the_old_message() {
+        let e: anyhow::Error = SnapshotLockBusy.into();
+        assert!(e.downcast_ref::<SnapshotLockBusy>().is_some());
+        assert_eq!(e.to_string(), "snapshots dir lock busy — skipped");
+    }
 
     #[test]
     fn duplicate_snapshot_still_runs_link_maintenance() {

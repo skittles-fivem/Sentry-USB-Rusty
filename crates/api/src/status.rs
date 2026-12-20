@@ -219,13 +219,38 @@ pub struct ManagedStorageHealth {
     pub total_bytes: u64,
     pub cleanup_state: String,
     pub cleanup_sampled_at: Option<u64>,
+    /// Space the snapshots hold on their own: used space minus what the drive
+    /// images (`/backingfiles/*_disk.bin`) have allocated. Blocks a snapshot
+    /// shares with the live dashcam image count once, under the image, so
+    /// this is roughly what releasing every snapshot would free.
+    pub snapshot_bytes: u64,
+    pub snapshot_count: u64,
 }
 
 impl ManagedStorageHealth {
     fn unknown() -> Self {
         Self { state: "unknown", message: "Storage status unavailable".into(), reserve_bytes: 0,
-            free_bytes: 0, total_bytes: 0, cleanup_state: "unknown".into(), cleanup_sampled_at: None }
+            free_bytes: 0, total_bytes: 0, cleanup_state: "unknown".into(), cleanup_sampled_at: None,
+            snapshot_bytes: 0, snapshot_count: 0 }
     }
+}
+
+/// Used space not held by the drive images; see `snapshot_bytes`.
+fn snapshot_bytes(total: u64, free: u64, images_allocated: u64) -> u64 {
+    total.saturating_sub(free).saturating_sub(images_allocated)
+}
+
+/// Bytes allocated to the drive images directly under `dir` (`*_disk.bin`).
+fn images_allocated(dir: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with("_disk.bin"))
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.blocks().saturating_mul(512))
+        .sum()
 }
 
 fn unix_seconds() -> u64 {
@@ -288,6 +313,11 @@ fn read_managed_storage_health() -> ManagedStorageHealth {
     health.total_bytes = total;
     health.free_bytes = free;
     health.reserve_bytes = (10 * 1024 * 1024 * 1024u64).saturating_add(total / 33);
+    if total > 0 {
+        let base = std::path::Path::new("/backingfiles");
+        health.snapshot_bytes = snapshot_bytes(total, free, images_allocated(base));
+        health.snapshot_count = snapshot_count() as u64;
+    }
     health
 }
 
@@ -885,6 +915,30 @@ fn scan_snapshots(base: &std::path::Path) -> SnapshotScan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Used space beyond the drive images is the snapshots' own share. With
+    /// an 1100G dashcam image on a 2 TB SSD (1861 GiB) and 500 GiB free, the
+    /// snapshots hold 261 GiB.
+    #[test]
+    fn snapshot_bytes_is_used_space_minus_the_images() {
+        const G: u64 = 1024 * 1024 * 1024;
+        assert_eq!(snapshot_bytes(1861 * G, 500 * G, 1100 * G), 261 * G);
+        // Sparse images allocate less than their size; never below zero.
+        assert_eq!(snapshot_bytes(100 * G, 90 * G, 20 * G), 0);
+        assert_eq!(snapshot_bytes(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn images_allocated_counts_only_drive_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::write(base.join("cam_disk.bin"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::write(base.join("notes.txt"), vec![1u8; 64 * 1024]).unwrap();
+        let alloc = images_allocated(base);
+        assert!(alloc >= 64 * 1024, "{}", alloc);
+        assert!(alloc < 128 * 1024, "only *_disk.bin counts: {}", alloc);
+        assert_eq!(images_allocated(&base.join("missing")), 0);
+    }
 
     #[test]
     fn wifi_adapters_are_classed_usb_or_built_in() {

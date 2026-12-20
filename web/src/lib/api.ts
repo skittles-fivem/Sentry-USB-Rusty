@@ -22,6 +22,9 @@ export interface ManagedStorageHealth {
   total_bytes: number
   cleanup_state: string
   cleanup_sampled_at?: number | null
+  /** Space the snapshots hold beyond the drive images (bytes). */
+  snapshot_bytes?: number
+  snapshot_count?: number
 }
 
 export interface DiskIo {

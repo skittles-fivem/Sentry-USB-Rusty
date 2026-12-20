@@ -179,8 +179,21 @@ enum SpaceAction {
         /// bash and Rust paths diverge in the first place).
         #[arg(value_parser = clap::value_parser!(u64).range(1..))]
         reserve_bytes: Option<u64>,
+        /// Emergency mode: when free space stays below the target after
+        /// every snapshot not in use was released, also release (lazily
+        /// unmount) the ones being read. Also set by the environment
+        /// variable SENTRYUSB_SPACE_ALLOW_BUSY=1, which is how archiveloop
+        /// asks (a legacy bash manage_free_space.sh ignores it).
+        #[arg(long)]
+        allow_busy: bool,
     },
 }
+
+/// `sentryusb space manage` exit status when the pass should simply run
+/// again shortly: the snapshots lock stayed busy (a snapshot in progress),
+/// the oldest snapshot is being read, or released space is still coming
+/// back. EX_TEMPFAIL, "try again", not a failure.
+const SPACE_EXIT_LOCK_BUSY: i32 = 75;
 
 #[tokio::main]
 async fn main() {
@@ -894,17 +907,44 @@ async fn run_snapshot(action: SnapshotAction) -> i32 {
 
 async fn run_space(action: SpaceAction) -> i32 {
     match action {
-        SpaceAction::Manage { reserve_bytes } => match sentryusb_gadget::space::manage_free_space(
-            reserve_bytes,
-        )
-        .await
-        {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("space manage: {}", e);
-                1
-            }
-        },
+        SpaceAction::Manage { reserve_bytes, allow_busy } => {
+            let allow_busy =
+                allow_busy || std::env::var("SENTRYUSB_SPACE_ALLOW_BUSY").is_ok_and(|v| v == "1");
+            let opts = sentryusb_gadget::space::ManageOptions { reserve_bytes, allow_busy };
+            // Each step on stdout: archiveloop writes these to archiveloop.log.
+            let result =
+                sentryusb_gadget::space::manage_free_space_with(opts, &mut |line| println!("{}", line)).await;
+            space_exit_code(result)
+        }
+    }
+}
+
+fn space_exit_code(result: anyhow::Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) if e.downcast_ref::<sentryusb_gadget::snapshot::SnapshotLockBusy>().is_some() => {
+            eprintln!("space manage: a snapshot is in progress (snapshots lock busy); try again shortly");
+            SPACE_EXIT_LOCK_BUSY
+        }
+        // The reason was already printed as a step on stdout.
+        Err(e) if e.downcast_ref::<sentryusb_gadget::space::SpaceRetry>().is_some() => SPACE_EXIT_LOCK_BUSY,
+        Err(e) => {
+            eprintln!("space manage: {}", e);
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod space_exit_tests {
+    use super::*;
+
+    #[test]
+    fn lock_busy_exits_75_and_other_errors_1() {
+        assert_eq!(space_exit_code(Ok(())), 0);
+        assert_eq!(space_exit_code(Err(sentryusb_gadget::snapshot::SnapshotLockBusy.into())), 75);
+        assert_eq!(space_exit_code(Err(sentryusb_gadget::space::SpaceRetry("busy".into()).into())), 75);
+        assert_eq!(space_exit_code(Err(anyhow::anyhow!("no snapshots exist"))), 1);
     }
 }
 

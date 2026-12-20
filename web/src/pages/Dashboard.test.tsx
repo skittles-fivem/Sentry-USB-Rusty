@@ -175,7 +175,7 @@ test('the archive card shows long tasks (verifying, pre-hashing, waiting for Man
   }
   win.localStorage.setItem('cloud-bar-dismissed', '1')
   const fixtures: Record<string, unknown> = {
-    '/api/status': { cpu_temp: '50000', num_snapshots: '2', snapshot_oldest: '', snapshot_newest: '', total_space: '1000000', free_space: '45000', uptime: '60', drives_active: 'yes', udc_state: 'configured', wifi_ssid: 'Test', wifi_strength: '60/70', wifi_ip: '192.0.2.1', ether_ip: '', ether_speed: '', fan_speed: '', storage_health: { state: 'healthy', message: 'Storage managed automatically' } },
+    '/api/status': { cpu_temp: '50000', num_snapshots: '2', snapshot_oldest: '', snapshot_newest: '', total_space: '1000000', free_space: '45000', uptime: '60', drives_active: 'yes', udc_state: 'configured', wifi_ssid: 'Test', wifi_strength: '60/70', wifi_ip: '192.0.2.1', ether_ip: '', ether_speed: '', fan_speed: '', storage_health: { state: 'healthy', message: 'Storage managed automatically', reserve_bytes: 66 * 1024 ** 3, free_bytes: 500 * 1024 ** 3, total_bytes: 1861 * 1024 ** 3, cleanup_state: 'healthy', snapshot_bytes: 261 * 1024 ** 3, snapshot_count: 17 } },
     '/api/drives/stats': { processed_count: 10, drives_count: 2, total_distance_km: 20, total_distance_mi: 12, fsd_percent: 50, latest_drive_end: null },
     '/api/telemetry/tire-history?days=30': { points: [] },
     '/api/status/storage': { cam_size: 100000, music_size: 0, lightshow_size: 0, boombox_size: 0, snapshots_size: 855000, total_space: 1000000, free_space: 45000 },
@@ -199,6 +199,8 @@ test('the archive card shows long tasks (verifying, pre-hashing, waiting for Man
     assert.match(card(), /1,200 via Sentry Manager's record · 50 by quick check/)
     assert.doesNotMatch(card(), /Preparing the next phase/)
     assert.match(card(), /Verifying/)
+    // Snapshot space from the storage health, under the storage message.
+    assert.match(container.textContent ?? '', /Snapshots hold 261 GB \(17\); 434 GB free above the cleanup reserve\./)
     // Waiting for Manager: count and when it checks again; no bar.
     drive = { running: false, archive_cycle: { id: 'cycle', cancelling: false },
       work: { phase: 'waiting_manager', label: "Waiting for Sentry Manager's checksums", done: 0, total: 340, detail: null, next_check_unix: now + 720, started_unix: now, updated_unix: now, eta_seconds: null } }

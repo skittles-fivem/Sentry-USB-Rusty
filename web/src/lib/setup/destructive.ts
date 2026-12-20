@@ -1,3 +1,4 @@
+import { formatSize, sameSize } from "./sizes"
 import type { SetupFormData } from "./types"
 
 // ── Destructive change detection ──
@@ -21,9 +22,9 @@ export interface DestructiveChange {
   reason: string
 }
 
-export function normalizeSizeValue(val: string | undefined): string {
-  if (!val) return "0"
-  return val.replace(/G$/i, "").trim() || "0"
+/** Whether a drive size changed: "1T" and "1024G" are the same, as are "40" and "40G". */
+export function sizeChanged(current: string | undefined, original: string | undefined): boolean {
+  return !sameSize(current || "0", original || "0")
 }
 
 export function detectDestructiveChanges(
@@ -78,17 +79,17 @@ export function detectDestructiveChanges(
 
   // Check individual size changes
   for (const [key, label] of Object.entries(DESTRUCTIVE_SIZE_KEYS)) {
-    const newVal = normalizeSizeValue(current[key])
-    const oldVal = normalizeSizeValue(original[key])
-    if (newVal !== oldVal) {
+    if (sizeChanged(current[key], original[key])) {
+      const newVal = formatSize(current[key])
+      const oldVal = formatSize(original[key])
       // Size-change recreates that drive's image only. Sibling drives
       // and the snapshots directory are preserved (FAT32/exFAT have no
       // reliable Linux-side resize tool, so the affected image itself
       // gets a fresh mkfs — same as teslausb has always done).
       const reason =
         key === "CAM_SIZE"
-          ? `CAM_SIZE changed from ${oldVal || "0"}G to ${newVal}G. Live clips currently inside the dashcam drive will be lost. Snapshots (in /backingfiles/snapshots) and other drives are not affected.`
-          : `Size changed from ${oldVal || "0"}G to ${newVal}G — only this drive's image will be recreated. Other drives and snapshots are not affected.`
+          ? `CAM_SIZE changed from ${oldVal} to ${newVal}. Live clips currently inside the dashcam drive will be lost. Snapshots (in /backingfiles/snapshots) and other drives are not affected.`
+          : `Size changed from ${oldVal} to ${newVal} — only this drive's image will be recreated. Other drives and snapshots are not affected.`
       changes.push({ key, label, reason })
     }
   }

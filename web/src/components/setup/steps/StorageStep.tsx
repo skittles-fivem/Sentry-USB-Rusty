@@ -3,6 +3,9 @@ import { CachedIcon, HardDriveIcon } from "@/components/icons"
 import type { StepProps } from "../SetupWizard"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { SizeInput } from "../SizeInput"
+import {
+  camWarning, estimateBackingGiB, is24h, largeFat32Warning, otherDrivesGiB, recording24hChange, recording24hFits, recording24hNote,
+} from "@/lib/setup/camSize"
 
 interface BlockDevice {
   path: string
@@ -34,15 +37,28 @@ export function StorageStep({ data, onChange }: StepProps) {
 
   useEffect(() => { void fetchDevices(); return () => devicesRequest.current?.abort() }, [fetchDevices])
 
-  // Calculate dashcam warning — only meaningful for GB values
+  // The data partition's size, once mounted (re-running setup).
+  const [mountedTotal, setMountedTotal] = useState<number | undefined>(undefined)
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch("/api/backingfiles/free-space", { signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(body => { if (!controller.signal.aborted && body?.mounted && typeof body.total_bytes === "number") setMountedTotal(body.total_bytes) })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [])
+
   const camRaw = data.CAM_SIZE ?? ""
-  const camIsGB = !/[mM]$/.test(camRaw)
-  const camSize = parseInt(camRaw.replace(/[^0-9]/g, "") || "0")
-  const camWarning = camIsGB && camSize >= 100
-    ? "Large dashcam sizes leave very little room for snapshots. The car saves ~1 hour of recent footage and rotates it. If there's not enough free space for snapshots, you won't see clips beyond the last hour. We recommend 40-60 GB for dashcam and leaving the rest for snapshots."
-    : camIsGB && camSize >= 80
-      ? "Consider leaving more space for snapshots. If the dashcam partition is too large, the car's recent clips may not save properly."
-      : undefined
+  const chosenDevice = devices.find(device => device.path === data.DATA_DRIVE)
+  const backingGiB = estimateBackingGiB(chosenDevice?.size_gb, mountedTotal)
+  const otherGiB = otherDrivesGiB(data)
+  const recording24h = is24h(camRaw)
+  const offer24h = recording24h || recording24hFits(backingGiB, otherGiB)
+  const [camBefore24h, setCamBefore24h] = useState<string | undefined>(undefined)
+  const set24h = (on: boolean) => {
+    if (on) setCamBefore24h(camRaw)
+    for (const [key, value] of Object.entries(recording24hChange(on, camBefore24h))) onChange(key, value)
+  }
 
   return (
     <div className="space-y-6">
@@ -54,9 +70,28 @@ export function StorageStep({ data, onChange }: StepProps) {
       </div>
 
       <p className="text-xs text-slate-500">
-        Configure the size of each USB drive partition. Choose GB or MB per drive.
+        Configure the size of each USB drive partition. Choose TB, GB or MB per drive.
         Use a high-quality SD card with enough capacity for the drive sizes you choose. The remaining space is used for snapshots.
       </p>
+
+      {offer24h && (
+        <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-blue-500/20 bg-blue-500/5 p-4">
+          <input
+            type="checkbox"
+            checked={recording24h}
+            onChange={(e) => set24h(e.target.checked)}
+            className="mt-0.5 h-4 w-4 rounded border-white/20 bg-white/5 accent-blue-500"
+          />
+          <span>
+            <span className="block text-sm font-medium text-slate-200">24-hour recording</span>
+            <span className="mt-1 block text-xs text-slate-400">
+              Tesla software 2026.14 or later keeps up to 24 hours of recent clips on a USB drive of 1 TB or more
+              (about 1 hour on small drives). This sets the dashcam drive to 1100 GB (just over 1 TB) with exFAT and
+              leaves the rest of the data drive for snapshots. Needs a data drive of about 1.5 TB or more.
+            </span>
+          </span>
+        </label>
+      )}
 
       <div className="grid gap-3">
         <SizeInput
@@ -66,7 +101,8 @@ export function StorageStep({ data, onChange }: StepProps) {
           onChange={onChange}
           defaultVal="40"
           hint="Storage for TeslaCam recordings (~7-10 GB per hour). Do NOT use your entire drive — leave room for snapshots so recent clips save properly."
-          warning={camWarning}
+          warning={camWarning(camRaw) ?? largeFat32Warning(camRaw, data.USE_EXFAT ?? "true")}
+          note={recording24hNote(camRaw, backingGiB, otherGiB)}
         />
         <SizeInput
           label="Music"

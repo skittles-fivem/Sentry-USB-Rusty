@@ -76,14 +76,23 @@ fn dashcam_size_gb(
     commented: &sentryusb_config::SetupConfig,
 ) -> Option<f64> {
     let raw = sentryusb_config::get_config_value(active, commented, "CAM_SIZE")?;
+    size_gb(&raw)
+}
+
+/// A drive size in GB (GiB): "1100G", "1.5T", "512M"; a bare number is GB.
+fn size_gb(raw: &str) -> Option<f64> {
     let normalized = raw.trim().to_ascii_uppercase();
-    let number = normalized
-        .strip_suffix("GB")
-        .or_else(|| normalized.strip_suffix('G'))
-        .unwrap_or(&normalized)
-        .trim()
-        .parse::<f64>()
-        .ok()?;
+    let unit = normalized.strip_suffix('B').unwrap_or(&normalized);
+    let (digits, scale) = if let Some(n) = unit.strip_suffix('T') {
+        (n, 1024.0)
+    } else if let Some(n) = unit.strip_suffix('G') {
+        (n, 1.0)
+    } else if let Some(n) = unit.strip_suffix('M') {
+        (n, 1.0 / 1024.0)
+    } else {
+        (normalized.as_str(), 1.0)
+    };
+    let number = digits.trim().parse::<f64>().ok()? * scale;
     (number.is_finite() && (0.0..=4096.0).contains(&number)).then_some(number)
 }
 
@@ -836,6 +845,18 @@ mod tests {
         safe_device_context_from, validate_ai_browser_request,
     };
     use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn dashcam_size_reads_every_unit() {
+        use super::size_gb;
+        for (raw, gb) in [
+            ("40G", Some(40.0)), ("40GB", Some(40.0)), ("40", Some(40.0)), ("40g", Some(40.0)),
+            ("1T", Some(1024.0)), ("1TB", Some(1024.0)), ("1.5t", Some(1536.0)), ("1100G", Some(1100.0)),
+            ("512M", Some(0.5)), ("5T", None), ("-1G", None), ("big", None),
+        ] {
+            assert_eq!(size_gb(raw), gb, "{raw}");
+        }
+    }
 
     #[test]
     fn accepts_only_canonical_uuid_path_segments() {

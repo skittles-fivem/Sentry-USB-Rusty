@@ -123,7 +123,7 @@ fn camera_required(config: &sentryusb_config::SetupConfig) -> bool {
     let Some(raw) = config.get("CAM_SIZE").or_else(|| config.get("camsize")) else { return true; };
     let raw = raw.trim();
     // Percentage sizes use the setup fallback image, including "0%".
-    !raw.is_empty() && raw.trim_end_matches(|c: char| "kKmMgGbB".contains(c)).parse::<f64>().ok() != Some(0.0)
+    !raw.is_empty() && raw.trim_end_matches(|c: char| "kKmMgGtTbB".contains(c)).parse::<f64>().ok() != Some(0.0)
 }
 
 fn validate_storage_at(mounts: &str, root: &Path, require_cam: bool) -> Result<()> {
@@ -561,7 +561,10 @@ mod tests {
     #[test]
     fn only_explicitly_disabled_camera_allows_optional_media_alone() {
         assert!(camera_required(&sentryusb_config::SetupConfig::new()));
-        for (size, expected) in [("", false), ("0", false), ("0G", false), ("0%", true), ("32G", true), ("100%", true)] {
+        for (size, expected) in [
+            ("", false), ("0", false), ("0G", false), ("0T", false), ("0tb", false),
+            ("0%", true), ("32G", true), ("1T", true), ("1.5TB", true), ("100%", true),
+        ] {
             let config = sentryusb_config::SetupConfig::from([("CAM_SIZE".into(), size.into())]);
             assert_eq!(camera_required(&config), expected, "{size}");
         }
