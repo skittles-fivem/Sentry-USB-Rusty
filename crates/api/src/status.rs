@@ -45,8 +45,9 @@ fn wifi_adapter_kind(class_net: &std::path::Path, device: &str) -> &'static str 
     }
 }
 
-/// archiveloop's preferred-adapter status (Settings > Network), passed
-/// through as written; None when the file is missing or not an object.
+/// archiveloop's preferred-adapter status (Settings > Network), and the last
+/// archive run's links, passed through as written; None when the file is
+/// missing or not an object.
 fn read_wifi_preference(path: &std::path::Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
@@ -402,6 +403,10 @@ struct PiStatus {
     /// Preferred Wi-Fi adapter status from archiveloop, when it has written one.
     #[serde(skip_serializing_if = "Option::is_none")]
     wifi_preference: Option<serde_json::Value>,
+    /// The last archive run's links ("Both" Wi-Fi preference): one or two,
+    /// with the measured speed; from archive-dual-link.sh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_links: Option<serde_json::Value>,
 }
 
 pub async fn get_status(
@@ -471,6 +476,7 @@ pub async fn get_status(
     // Live, not cached: a few small tmpfs reads, no archive I/O.
     s.archiving = crate::drives_handler::archive_work_running();
     s.wifi_preference = read_wifi_preference(std::path::Path::new(sentryusb_setup::wifi_preference::STATUS_FILE));
+    s.archive_links = read_wifi_preference(std::path::Path::new(sentryusb_setup::wifi_preference::ARCHIVE_LINKS_FILE));
 
     (StatusCode::OK, Json(serde_json::to_value(s).unwrap_or_default()))
 }
@@ -514,6 +520,7 @@ fn status_fs_snapshot() -> PiStatus {
         device_suffix: read_device_suffix(),
         archiving: false,
         wifi_preference: None,
+        archive_links: None,
     };
 
     s.storage_health = managed_storage_health();
@@ -969,6 +976,12 @@ mod tests {
         assert!(read_wifi_preference(&path).is_none());
         std::fs::write(&path, "[1]").unwrap();
         assert!(read_wifi_preference(&path).is_none());
+        // The live backup's fields and the archive links file pass through too.
+        std::fs::write(&path, r#"{"setting":"usb-live","backup_mode":"live","backup_connected":true,"failed_over":false}"#).unwrap();
+        assert_eq!(read_wifi_preference(&path).unwrap()["backup_connected"], true);
+        let links = dir.path().join("links.json");
+        std::fs::write(&links, r#"{"links":2,"bps":41000000,"single_bps":28000000,"reason":"","at":1765000000}"#).unwrap();
+        assert_eq!(read_wifi_preference(&links).unwrap()["links"], 2);
     }
 
     #[test]
