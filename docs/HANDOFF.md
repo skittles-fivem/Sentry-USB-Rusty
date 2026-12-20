@@ -261,6 +261,43 @@ To check on the Pi: `systemctl status sentryusb-wifi-keeper`;
 `grep -a 'Wi-Fi: ' /mutable/archiveloop.log | tail`; whether a restart cuts power to the
 USB adapter (if not, it may not cure a hung one).
 
+## USB data drive: UAS turned off when it needs it (not run on a Pi yet)
+
+The kernel's `usb-storage.quirks=vvvv:pppp:u` (cmdline.txt) makes a USB drive use plain
+usb-storage instead of UAS. Some USB SSDs reset, stall or give I/O errors under UAS on a Pi.
+
+- One list for setup and the server: `KNOWN_UAS_QUIRKS` in `crates/setup/src/uas_quirks.rs`,
+  twin `KNOWN_UAS_QUIRK_DEVICES` in `setup/pi/setup-sentryusb` (a Rust test checks they match;
+  `test/uas-quirks.test.sh` runs the shell function). Added `0781:55b0` (SanDisk Portable SSD
+  E30, SDSSDE30-2T00, the owner's 2 TB drive; ID from smartmontools' drivedb, no public report of
+  it failing under UAS, so a precaution). Left off on purpose: `0781:55e8` (the kernel ignores
+  UAS for it since 6.12), 55af/55ae/558c (no merged fix or no UAS evidence). The kernel buffer
+  holds 127 characters, 10 entries at most; 8 take 95.
+- Setup still adds the whole list. New: `crates/api/src/uas_quirk.rs`, started at every server
+  start (every boot and after every update, with the new binary's list). It looks only at the
+  data drive (`DATA_DRIVE`, and only if it is the disk holding `/backingfiles`), only when it is
+  on USB (NVMe, SD: nothing) and still bound to `uas`, and adds only that drive's entry when
+  - the drive is on the known list (at once), or
+  - this boot's kernel log shows it failing under UAS: 2 UAS reset-handler runs
+    (`uas_eh_*_reset_handler start`), or 2 USB resets of its port plus an I/O error. One reset
+    or one I/O error is not enough (a weak port or power gives the same lines). The lines come
+    from storage-health's `/dev/kmsg` reader and must name the drive (`[sda]`, `dev sda,`,
+    `scsi hostN:`, `usb 2-1:`).
+  It writes cmdline.txt atomically inside `WritableRoot` (unlocks / and the boot partition,
+  relocks them), keeps every other entry and flag, skips (with the line to add by hand in
+  `/mutable/archiveloop.log`, tag `[uas-quirk]`) over 127 characters or with two quirks
+  parameters. It never reboots, rebinds drivers or writes `/sys/module/usb_storage/parameters`:
+  the change takes effect at the next restart.
+- To check after a restart: `lsusb -t` shows `Driver=usb-storage` for the drive;
+  `dmesg | grep -i -e 'Quirks match' -e 'UAS is ignored'` shows
+  `Quirks match for vid 0781 pid 55b0: 800000` and `UAS is ignored for this device`.
+  `grep -a uas-quirk /mutable/archiveloop.log` shows what the server did.
+- To undo by hand: `/root/bin/remountfs_rw`, remove the entry from
+  `usb-storage.quirks=` in `/boot/firmware/cmdline.txt` (keep it one line), restart. Setup or
+  the server adds a known drive's entry again; to keep one, leave it with other flags (any
+  existing entry for the id counts as set by hand and is never changed).
+- If errors go on under usb-storage, suspect power (a Pi 4's USB ports share 1.2 A).
+
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network
   with Wi-Fi 7 multi-link; drops at weak signal. Suggested moving the Pi to the

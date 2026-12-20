@@ -26,4 +26,5 @@ shellcheck --exclude=SC1091 \
            ./test/install-pi-safety.test.sh \
            ./test/sentryusb-pick-binary.test.sh \
            ./test/ble-setup-recovery.test.sh \
+           ./test/uas-quirks.test.sh \
            ./test/live-activity-processing.test.sh

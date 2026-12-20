@@ -64,6 +64,7 @@ pub mod winter_precondition;
 pub mod battery_heat;
 pub mod storage_repair;
 pub mod storage_health;
+pub mod uas_quirk;
 pub mod profile;
 pub mod wifi_firmware;
 pub mod device_status;

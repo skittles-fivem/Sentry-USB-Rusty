@@ -24,6 +24,7 @@ pub mod automount;
 pub mod teslacam_mount;
 pub mod verify;
 pub mod runner;
+pub mod uas_quirks;
 
 pub use emitter::SetupEmitter;
 pub use error::ConfigError;

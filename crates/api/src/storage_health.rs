@@ -457,6 +457,9 @@ fn watch_kmsg(part: &str, disk: &str) {
             let Some((seq, msg)) = parse_kmsg(&record) else {
                 continue;
             };
+            // Before the seq skip: a server restart replays the whole boot
+            // into the UAS check's per-boot counters.
+            crate::uas_quirk::observe(seq, msg);
             let seen = state().lock().map(|h| h.kmsg_seq).unwrap_or(0);
             if seq <= seen && seen != 0 {
                 continue;

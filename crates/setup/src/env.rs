@@ -127,19 +127,9 @@ impl SetupEnv {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "/boot".to_string());
 
-        // Look through /sentryusb first (preserves the user's chosen
-        // boot dir), then fall through to the canonical locations so a
-        // broken symlink left over from a prior install doesn't make
-        // every cmdline/config edit silently no-op. Bookworm puts the
-        // boot files under /boot/firmware; older images use /boot.
-        let cmdline_path = [
-            "/sentryusb/cmdline.txt",
-            "/boot/firmware/cmdline.txt",
-            "/boot/cmdline.txt",
-        ]
-        .iter()
-        .find(|p| Path::new(p).exists())
-        .map(|s| s.to_string());
+        // Look through /sentryusb first, then the canonical locations (the
+        // same order serves config.txt below).
+        let cmdline_path = find_cmdline_path();
 
         let piconfig_path = [
             "/sentryusb/config.txt",
@@ -211,6 +201,21 @@ impl SetupEnv {
     }
 }
 
+
+/// The kernel command line file: through `/sentryusb` first (the user's
+/// chosen boot dir), then the canonical locations, so a broken symlink left
+/// over from a prior install doesn't make every cmdline edit silently no-op.
+/// Bookworm puts the boot files under /boot/firmware; older images use /boot.
+pub fn find_cmdline_path() -> Option<String> {
+    [
+        "/sentryusb/cmdline.txt",
+        "/boot/firmware/cmdline.txt",
+        "/boot/cmdline.txt",
+    ]
+    .iter()
+    .find(|p| Path::new(p).exists())
+    .map(|s| s.to_string())
+}
 
 /// Copy legacy config keys to their current names, matching the table in
 /// bash `envsetup.sh:62-94`. New-name wins: if the user has already set
