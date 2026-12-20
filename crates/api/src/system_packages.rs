@@ -221,6 +221,8 @@ pub(crate) async fn run_to_log(
 ) -> anyhow::Result<()> {
     use std::io::Write;
     let mut log = log_file.and_then(|f| std::fs::OpenOptions::new().create(true).append(true).open(f).ok());
+    // Error lines go to the log as they come, so the live view shows them.
+    let mut err_log = log_file.and_then(|f| std::fs::OpenOptions::new().append(true).open(f).ok());
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
@@ -228,6 +230,9 @@ pub(crate) async fn run_to_log(
         let mut lines = BufReader::new(stderr).lines();
         let mut kept = Vec::new();
         while let Ok(Some(l)) = lines.next_line().await {
+            if let Some(f) = err_log.as_mut() {
+                let _ = writeln!(f, "{l}");
+            }
             kept.push(l);
         }
         kept
@@ -244,11 +249,6 @@ pub(crate) async fn run_to_log(
     };
     let status = tokio::time::timeout(timeout, work).await.map_err(|_| anyhow::anyhow!("It took too long and was stopped."))??;
     let errors = errors.await.unwrap_or_default();
-    if let Some(f) = log.as_mut() {
-        for l in &errors {
-            let _ = writeln!(f, "{l}");
-        }
-    }
     if status.success() {
         return Ok(());
     }
@@ -301,6 +301,28 @@ pub async fn get_status(State(_s): State<AppState>) -> (StatusCode, Json<serde_j
     let mut v = serde_json::to_value(&s).unwrap_or_default();
     v["supported"] = apt_available().into();
     (StatusCode::OK, Json(v))
+}
+
+/// The most lines `GET /api/system/packages/log` returns.
+const LOG_TAIL_LINES: usize = 400;
+
+/// The last `max` lines of `text`, and whether lines before them were left out.
+pub fn log_tail(text: &str, max: usize) -> (Vec<String>, bool) {
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(max);
+    (all[start..].iter().map(|l| l.to_string()).collect(), start > 0)
+}
+
+/// GET /api/system/packages/log: the end of the check and install output,
+/// as it is written, for the live view on the Updates page.
+pub async fn get_log(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let bytes = tokio::fs::read(LOG_FILE).await.unwrap_or_default();
+    // Only the end is shown, so a very long log is cut before it is split.
+    let from = bytes.len().saturating_sub(256 * 1024);
+    let text = String::from_utf8_lossy(&bytes[from..]);
+    let (lines, mut cut) = log_tail(&text, LOG_TAIL_LINES);
+    cut |= from > 0;
+    (StatusCode::OK, Json(serde_json::json!({"lines": lines, "truncated": cut, "running": RUNNING.load(Ordering::SeqCst)})))
 }
 
 /// POST /api/system/packages/check
@@ -367,6 +389,12 @@ pub async fn install(State(s): State<AppState>, body: String) -> (StatusCode, Js
     let keep_awake = s.keep_awake.clone();
     tokio::spawn(async move {
         let base = current_state();
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(LOG_FILE) {
+                let _ = writeln!(f, "===== Install started {} =====", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+            }
+        }
         keep_awake.start("system-update".into(), KEEP_AWAKE).await;
         let result = run_install(&hub, &base, req.include_boot).await;
         keep_awake.stop().await;
@@ -545,6 +573,17 @@ async fn upgrade(hub: &sentryusb_ws::Hub, base: &PackagesState, expected: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_tail_keeps_the_last_lines() {
+        let (lines, cut) = log_tail("a\nb\nc\n", 2);
+        assert_eq!(lines, vec!["b", "c"]);
+        assert!(cut);
+        let (lines, cut) = log_tail("a\nb", 5);
+        assert_eq!(lines, vec!["a", "b"]);
+        assert!(!cut);
+        assert_eq!(log_tail("", 5), (Vec::<String>::new(), false));
+    }
 
     const SIMULATION: &str = "\
 Reading package lists...

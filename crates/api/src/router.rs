@@ -171,6 +171,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/block-devices", get(crate::devices::list_block_devices))
         // Wi-Fi radio firmware (CYW43455 on the Pi 5)
         .route("/api/system/packages", get(crate::system_packages::get_status))
+        .route("/api/system/packages/log", get(crate::system_packages::get_log))
         .route("/api/system/packages/check", post(crate::system_packages::check))
         .route("/api/system/packages/install", post(crate::system_packages::install))
         .route("/api/system/wifi-firmware", get(crate::wifi_firmware::get_status))

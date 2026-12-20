@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { act, createElement } from 'react'
+import { Window } from 'happy-dom'
+
+test('the live output shows apt lines while an install runs', async () => {
+  const win = new Window({ url: 'http://localhost/settings?area=updates' })
+  class TestSocket { static OPEN = 1; readyState = 1; close() {}; send() {}; addEventListener() {}; removeEventListener() {} }
+  const values = { window: win, document: win.document, navigator: win.navigator, localStorage: win.localStorage, WebSocket: TestSocket, IS_REACT_ACT_ENVIRONMENT: true }
+  const descriptors = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
+  const oldFetch = globalThis.fetch
+  const logReads: string[] = []
+  globalThis.fetch = (input) => {
+    const url = String(input)
+    if (url === '/api/system/packages') return Promise.resolve(Response.json({ supported: true, state: 'installing', message: 'Setting up', progress: 40, checked_at: 1, pending: [] }))
+    if (url === '/api/system/packages/log') {
+      logReads.push(url)
+      return Promise.resolve(Response.json({ lines: ['Unpacking openssl (3.5.4) ...', 'Setting up openssl (3.5.4) ...'], truncated: true, running: true }))
+    }
+    return Promise.resolve(Response.json({}))
+  }
+  const { createRoot } = await import('react-dom/client')
+  const { SystemPackages } = await import('./SystemPackages.tsx')
+  const container = win.document.createElement('div')
+  win.document.body.append(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(createElement(SystemPackages)))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+    const out = container.querySelector('[data-testid="packages-live-output"]')
+    assert.ok(out, 'the live output is shown while installing')
+    assert.match(out.textContent!, /Setting up openssl/)
+    assert.match(out.textContent!, /earlier lines left out/)
+    assert.ok(logReads.length >= 1)
+  } finally {
+    const { wsClient } = await import('../../../../lib/ws.ts')
+    wsClient.disconnect()
+    await act(async () => root.unmount())
+    globalThis.fetch = oldFetch
+    for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
+    win.close()
+  }
+})
