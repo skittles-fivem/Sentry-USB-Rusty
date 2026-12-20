@@ -343,4 +343,199 @@ reset_world usb; echo '37ad:0104 1-1.2 480' > "$work/run/sentryusb_wifi_link.mis
 status | grep -q '"usb_missing":false' || fail "usb_missing with the adapter present: $(status)"
 unplug_wlan1; tick 1; status | grep -q '"usb_missing":true' || fail 'usb_missing not reported'
 
-echo 'Preferred Wi-Fi adapter: automatic, boot preference, no proof no demote, missing, watchdog give-up, back-off, built-in, single adapter, blocks, fresh setting, shared profile, watchdog target, out-of-range, proof, uptime, watchdog-off, exit release and status checks passed'
+# ── Both (usb-live): the built-in Wi-Fi stays connected as a live backup ──
+# 17. The standby loop never puts the backup on standby, and releases one
+#     left from "USB adapter"; a backup with autoconnect off may connect again.
+reset_world usb; tick 4; [[ $ac_wlan0 == no ]] || fail 'usb: not on standby'
+setting usb-live; : > "$work/calls"; tick 1
+[[ $(calls | tr '\n' '|') == 'nmcli device set wlan0 autoconnect yes|nmcli --wait 30 device connect wlan0|' ]] || fail "live release: $(calls)"
+grep -q 'wlan0 is no longer on standby (the backup Wi-Fi adapter stays connected (Both))' "$work/log" || fail 'live release log'
+: > "$work/calls"; tick 40; [[ -z $(calls) ]] || fail "live mode put the backup on standby: $(calls)"
+[[ $WIFI_PREF_TARGET == wlan1 ]] || fail 'live: watchdog target is not the USB adapter'
+ac_wlan0=no; tick 1; calls | grep -q 'device set wlan0 autoconnect yes' || fail 'live: autoconnect off left alone'
+for value in usb-live USB-LIVE both usb-hot; do setting "$value"; [[ $(wifi_pref_mode) == usb-live ]] || fail "mode $value"; done
+
+# The live checker: routing rules, tables and sysctl are faked.
+# wlan0 (ifindex 3) 192.168.1.7, wlan1 (ifindex 4) 192.168.1.5; gw_<if>=no
+# makes its gateway stop answering.
+declare -A sysctls=()
+live_world() {
+  reset_world usb-live
+  echo 3 > "$S/class/net/wlan0/ifindex"; echo 4 > "$S/class/net/wlan1/ifindex"
+  addr_wlan0=192.168.1.7 addr_wlan1=192.168.1.5 gw_wlan0=yes gw_wlan1=yes
+  : > "$work/rules"; : > "$work/routes"
+  sysctls=([net.ipv4.conf.all.arp_ignore]=0 [net.ipv4.conf.default.arp_ignore]=0 [net.ipv4.conf.all.arp_announce]=0
+           [net.ipv4.conf.default.arp_announce]=0 [net.ipv4.conf.all.rp_filter]=0 [net.ipv4.conf.default.rp_filter]=0)
+  ARCHIVE_SERVER=192.168.1.57
+  WIFI_LIVE_SYSCTL_CONF=$work/no-such-sysctl.conf
+  wifi_live_init
+}
+ip() {
+  local v
+  case "$*" in
+    "-4 -o addr show dev "*) v="addr_$6"; if up "$6"; then echo "3: $6    inet ${!v:-192.168.1.50}/24 brd 192.168.1.255 scope global"; fi ;;
+    "-4 route show default dev "*) if up "$6"; then echo "default via 192.168.1.1 dev $6 proto dhcp metric 600"; fi ;;
+    "-4 route show default")
+      if up wlan1; then echo 'default via 192.168.1.1 dev wlan1 proto dhcp metric 600'; fi
+      if up wlan0; then echo 'default via 192.168.1.1 dev wlan0 proto dhcp metric 700'; fi ;;
+    "-4 neigh show "*) v="gw_$6"; if [[ ${!v:-yes} == no ]]; then echo "$4 dev $6 FAILED"; fi ;;
+    "-4 rule show") sort -n "$work/rules" ;;
+    "-4 rule add pref "*)
+      call "ip $*"
+      v=$5; shift 5
+      if [[ $1 == lookup && ${3:-} == suppress_prefixlength ]]; then printf '%s:\tfrom all lookup %s suppress_prefixlength %s\n' "$v" "$2" "$4" >> "$work/rules"
+      elif [[ $1 == lookup ]]; then printf '%s:\tfrom all lookup %s\n' "$v" "$2" >> "$work/rules"
+      else printf '%s:\tfrom all %s %s lookup %s\n' "$v" "$1" "$2" "$4" | sed 's/from all from/from/' >> "$work/rules"; fi ;;
+    "-4 rule del pref "*)
+      call "ip $*"
+      grep -q "^$5:" "$work/rules" || return 2
+      grep -v "^$5:" "$work/rules" > "$work/rules.new" || true; mv "$work/rules.new" "$work/rules" ;;
+    "-4 route replace "*|"-4 route flush "*) call "ip $*"; printf '%s\n' "$*" >> "$work/routes" ;;
+    "-4 route get "*)
+      if grep -q '^1100:' "$work/rules" && up wlan0; then echo "$4 dev wlan0 src 192.168.1.7"
+      elif up wlan1; then echo "$4 dev wlan1 src 192.168.1.5"
+      elif up wlan0; then echo "$4 dev wlan0 src 192.168.1.7"; fi ;;
+    *) return 0 ;;
+  esac
+}
+ping() { local v="gw_$4"; up "$4" && [[ ${!v:-yes} == yes ]]; }
+arping() { return 1; }
+sysctl() {
+  case $1 in
+    -n) [[ -n ${sysctls[$2]+x} ]] || return 1; echo "${sysctls[$2]}" ;;
+    -q) shift 2; local kv; for kv in "$@"; do sysctls[${kv%=*}]=${kv#*=}; call "sysctl $kv"; done ;;
+  esac
+}
+timeout() {
+  while [[ $1 == -k ]]; do shift 2; done
+  shift
+  case $1 in
+    iw|ip|ping|nmcli|arping|dmesg|sysctl) "$@" ;;
+    *) fail "unexpected command: $*" ;;
+  esac
+}
+live_tick() {
+  local i
+  for ((i = 0; i < ${1:-1}; i++)); do
+    mock_clock=$((mock_clock + 5)); wifi_live_tick
+  done
+}
+rules() { sort -n "$work/rules" | tr '\t' ' ' | tr '\n' '|'; }
+live_status() { cat "$work/run/sentryusb_wifi_pref.json"; }
+
+# 18. On: same-subnet sysctls (old values kept to put back), one table and
+#     source rule per address, nothing moved.
+live_world; live_tick 1
+[[ ${sysctls[net.ipv4.conf.all.arp_ignore]} == 1 && ${sysctls[net.ipv4.conf.default.arp_announce]} == 2 && ${sysctls[net.ipv4.conf.all.rp_filter]} == 2 ]] || fail 'sysctls not applied'
+grep -q '^net.ipv4.conf.all.arp_ignore=0$' "$work/run/sentryusb_wifi_live.sysctl" || fail 'old sysctl not kept'
+[[ $(rules) == '1003: from 192.168.1.7 lookup 1003|1004: from 192.168.1.5 lookup 1004|' ]] || fail "source rules: $(rules)"
+grep -q -- '-4 route replace 192.168.1.0/24 dev wlan0 src 192.168.1.7 table 1003' "$work/routes" || fail 'wlan0 table'
+grep -q -- '-4 route replace default via 192.168.1.1 dev wlan1 table 1004' "$work/routes" || fail 'wlan1 default'
+grep -q 'Live Wi-Fi backup: on' "$work/log" || fail 'live on log'
+live_status | grep -q '"setting":"usb-live","preferred":"wlan1","backup":"wlan0","in_use":"wlan1","backup_active":false' || fail "live status: $(live_status)"
+live_status | grep -q '"backup_mode":"live","backup_connected":true,"backup_healthy":true,"backup_addr":"192.168.1.7","failed_over":false' || fail "live status fields: $(live_status)"
+#     Steady: no rule churn, no repeated sysctl writes (the table routes are
+#     re-put each check: the kernel drops them when a link goes down).
+: > "$work/calls"; live_tick 6; [[ -z $(calls | grep -v 'ip -4 route replace') ]] || fail "steady state changed things: $(calls)"
+#     An address change replaces the rule (and empties the old table).
+addr_wlan1=192.168.1.9; live_tick 1
+[[ $(rules) == '1003: from 192.168.1.7 lookup 1003|1004: from 192.168.1.9 lookup 1004|' ]] || fail "address change: $(rules)"
+calls | grep -q 'ip -4 route flush table 1004' || fail 'stale table kept'
+addr_wlan1=192.168.1.5; live_tick 1
+#     An interface that went away: its rule goes.
+up_wlan0=no; live_tick 1
+[[ $(rules) == '1004: from 192.168.1.5 lookup 1004|' ]] || fail "gone interface rule: $(rules)"
+up_wlan0=yes; live_tick 1
+
+# 19. The USB adapter's gateway stops answering: moved after 3 bad checks over
+#     10 s, only then; logged, noted for the archive copy, in the status.
+live_world; live_tick 2; : > "$work/calls"
+gw_wlan1=no; live_tick 2
+[[ -z $(calls | grep 'rule add pref 11') ]] || fail 'moved before 3 bad checks'
+live_tick 1
+[[ $(rules) == '1003: from 192.168.1.7 lookup 1003|1004: from 192.168.1.5 lookup 1004|1100: from all to 192.168.1.0/24 lookup 1199|1101: from all lookup main suppress_prefixlength 0|1102: from all lookup 1199|' ]] || fail "override rules: $(rules)"
+grep -q -- '-4 route replace default via 192.168.1.1 dev wlan0 table 1199' "$work/routes" || fail 'override table'
+grep -q 'Live Wi-Fi backup: traffic moved to wlan0: wlan1: gateway not answering for 10 s' "$work/log" || fail "failover log: $(cat "$work/log")"
+read -r _ from to < "$work/run/sentryusb_wifi_live.switched"; [[ $from == wlan1 && $to == wlan0 ]] || fail 'switched marker'
+live_status | grep -q '"in_use":"wlan0","backup_active":true' || fail "failover status: $(live_status)"
+live_status | grep -q '"failed_over":true,"failover_reason":"wlan1: gateway not answering for 10 s"' || fail "failover reason: $(live_status)"
+grep -q '^failed_over=true$' "$work/run/sentryusb_wifi_live.state" || fail 'state'
+#     The radio is never touched for a move.
+calls | grep -q nmcli && fail "a move touched NetworkManager: $(calls)"
+#     Back after the return window (5 min) of working, not before.
+gw_wlan1=yes; : > "$work/calls"; live_tick 1; mock_clock=$((mock_clock + 290)); live_tick 1
+grep -q '^1100:' "$work/rules" || fail 'moved back before 5 min'
+live_tick 1
+grep -q '^11' "$work/rules" && fail "override kept after 5 min: $(rules)"
+grep -q 'Live Wi-Fi backup: traffic back on wlan1: it has worked for 5 min' "$work/log" || fail 'back log'
+live_status | grep -q '"in_use":"wlan1","backup_active":false' || fail "back status: $(live_status)"
+#     Failing again within the hour: the next return waits 10 min.
+gw_wlan1=no; live_tick 3; grep -q '^1100:' "$work/rules" || fail 'second move'
+grep -q '^window=600$' "$work/run/sentryusb_wifi_live.state" || fail "window not doubled: $(cat "$work/run/sentryusb_wifi_live.state")"
+gw_wlan1=yes; live_tick 1; mock_clock=$((mock_clock + 590)); live_tick 1; grep -q '^1100:' "$work/rules" || fail 'moved back before 10 min'
+live_tick 1; grep -q '^1100:' "$work/rules" && fail 'not back after 10 min'
+#     Six stable hours: back to 5 min.
+mock_clock=$((mock_clock + 21600)); live_tick 1; grep -q '^window=300$' "$work/run/sentryusb_wifi_live.state" || fail 'window not reset after 6 h'
+
+# 20. The USB adapter disappears: moved at once.
+live_world; live_tick 2; unplug_wlan1; live_tick 1
+grep -q '^1100:' "$work/rules" || fail 'no move when the USB adapter disappeared'
+grep -q 'traffic moved to wlan0: wlan1 disappeared' "$work/log" || fail 'disappeared reason'
+live_status | grep -q '"usb_missing":false' || true
+
+# 21. Both down (out of range): no move, said once.
+live_world; live_tick 2; gw_wlan1=no gw_wlan0=no; live_tick 6
+grep -q '^1100:' "$work/rules" && fail 'moved to a backup that does not work either'
+[[ $(grep -c 'wlan1 has no working link (gateway not answering), and wlan0 neither (gateway not answering; out of range?)' "$work/log") == 1 ]] || fail "both down not logged once: $(cat "$work/log")"
+#     The backup comes back: the move follows.
+gw_wlan0=yes; live_tick 1; grep -q '^1100:' "$work/rules" || fail 'no move once the backup works'
+
+# 22. While moved, the backup stops working and the USB adapter works: back at once.
+live_world; live_tick 2; gw_wlan1=no; live_tick 3; grep -q '^1100:' "$work/rules" || fail 'move'
+gw_wlan1=yes gw_wlan0=no; live_tick 1
+grep -q '^1100:' "$work/rules" && fail 'stayed on a dead backup'
+grep -q 'traffic back on wlan1: wlan0 stopped working (gateway not answering) and wlan1 works' "$work/log" || fail 'back on dead backup log'
+
+# 23. Setup or an update holds off a move; the hotspot and Travel Mode don't.
+live_world; : > "$work/SENTRYUSB_SETUP_STARTED"; gw_wlan1=no; live_tick 5
+grep -q '^1100:' "$work/rules" && fail 'moved during setup'
+live_status | grep -q '"note":"no switching: setup is running"' || fail 'setup note'
+live_world; mkdir -p "$S/class/net/ap0"; travel=yes; gw_wlan1=no; live_tick 3
+grep -q '^1100:' "$work/rules" || fail 'hotspot or Travel Mode blocked the move'
+travel=no
+
+# 24. A restart while moved: the stop puts the main table back, the restart
+#     the move.
+live_world; live_tick 2; gw_wlan1=no; live_tick 3
+( trap 'wifi_live_exit || true' EXIT; exit 143 ) || true
+grep -q '^11' "$work/rules" && fail 'override kept after the checks stopped'
+wifi_live_init; live_tick 1; grep -q '^1100:' "$work/rules" || fail 'move not restored after a restart'
+
+# 25. Back to "USB adapter": rules, tables and sysctls go back; the standby
+#     loop takes over as before.
+live_world; live_tick 2; gw_wlan1=no; live_tick 3; setting usb; : > "$work/calls"; live_tick 1
+[[ -z $(sort "$work/rules") ]] || fail "rules left: $(rules)"
+calls | grep -q 'ip -4 route flush table 1199' || fail 'override table left'
+[[ ${sysctls[net.ipv4.conf.all.arp_ignore]} == 0 && ${sysctls[net.ipv4.conf.all.rp_filter]} == 0 ]] || fail 'sysctls not put back'
+[[ ! -e $work/run/sentryusb_wifi_live.sysctl ]] || fail 'sysctl record left'
+grep -q 'Live Wi-Fi backup: off (the preferred Wi-Fi adapter is no longer Both)' "$work/log" || fail 'off log'
+: > "$work/calls"; live_tick 3; [[ -z $(calls) ]] || fail "acted while off: $(calls)"
+gw_wlan1=yes; tick 4; calls | grep -q 'device set wlan0 autoconnect no' || fail 'standby not back after leaving Both'
+status | grep -q '"backup_mode":"standby"' || fail "standby status: $(status)"
+#     The kernel settings are not put back while the drop-in still sets them.
+live_world; live_tick 1; : > "$work/sysctl.conf"; WIFI_LIVE_SYSCTL_CONF=$work/sysctl.conf; setting auto; live_tick 1
+[[ ${sysctls[net.ipv4.conf.all.arp_ignore]} == 1 ]] || fail 'reset sysctls the drop-in still sets'
+#     Not in Both: never touches rules or sysctls.
+live_world; setting usb; : > "$work/calls"; live_tick 5; [[ -z $(calls) ]] || fail "usb mode: live checker acted: $(calls)"
+
+# 26. The status writer is the live checker's alone in Both.
+live_world; rm -f "$work/run/sentryusb_wifi_pref.json"; tick 3
+[[ ! -e $work/run/sentryusb_wifi_pref.json ]] || fail 'wifi_pref_tick wrote the status in Both'
+#     The return window arithmetic both loops share.
+[[ $(wifi_pref_next_window 300 5000 4000 1) == 600 ]] || fail 'window doubling'
+[[ $(wifi_pref_next_window 3600 5000 4000 3) == 3600 ]] || fail 'window cap'
+[[ $(wifi_pref_next_window 300 9000 4000 1) == 300 ]] || fail 'window after an hour'
+[[ $(wifi_pref_next_window 300 5000 4000 0) == 300 ]] || fail 'first move'
+[[ $(wifi_live_network 192.168.1.5 24) == 192.168.1.0/24 && $(wifi_live_network 10.1.2.3 16) == 10.1.0.0/16 ]] || fail 'network'
+
+echo 'Preferred Wi-Fi adapter: automatic, boot preference, no proof no demote, missing, watchdog give-up, back-off, built-in, single adapter, blocks, fresh setting, shared profile, watchdog target, out-of-range, proof, uptime, watchdog-off, exit release, status and live backup (Both) checks passed'

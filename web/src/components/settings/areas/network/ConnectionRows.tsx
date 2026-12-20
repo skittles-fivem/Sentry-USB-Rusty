@@ -4,7 +4,7 @@ import { RowSegmented } from "@/components/settings/rows/RowControls"
 import { RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { Pill } from "@/components/ui/Pill"
 import { Row } from "@/components/ui/StatusTile"
-import type { PiStatus } from "@/lib/api"
+import type { ArchiveLinksStatus, PiStatus, WifiPreferenceStatus } from "@/lib/api"
 import { useSetting } from "@/lib/settings/configDraft"
 import { fieldClass } from "./fieldStyles"
 
@@ -69,20 +69,59 @@ export function WifiRow({ status }: { status: PiStatus | null }) {
   )
 }
 
-type WifiPreference = "auto" | "usb" | "builtin"
+type WifiPreference = "auto" | "usb" | "builtin" | "usb-live"
 
 const PREFERENCE_OPTIONS: { value: WifiPreference; label: string }[] = [
   { value: "auto", label: "Automatic" },
   { value: "usb", label: "USB adapter" },
   { value: "builtin", label: "Internal Wi-Fi" },
+  { value: "usb-live", label: "Both" },
 ]
 
 /** The saved value as archiveloop reads it (aliases and unknown values included). */
 function normalizeWifiPreference(value: string | undefined): WifiPreference {
   const v = (value ?? "").trim().replace(/^["']|["']$/g, "").toLowerCase()
   if (v === "usb") return "usb"
+  if (v === "usb-live" || v === "usb-hot" || v === "both") return "usb-live"
   if (v === "builtin" || v === "built-in" || v === "internal") return "builtin"
   return "auto"
+}
+
+function mbps(bytesPerSecond: number): string {
+  return `${(bytesPerSecond / 1_000_000).toFixed(1)} MB/s`
+}
+
+/** "Both": which adapter carries the traffic, the backup, and the last archive's links. */
+function liveNotes(pref: WifiPreferenceStatus | undefined, links: ArchiveLinksStatus | undefined, adapters: Adapter[]): ReactNode[] {
+  const notes: ReactNode[] = []
+  if (!pref || pref.setting !== "usb-live" || pref.backup_mode !== "live") return notes
+  const name = (device: string) => {
+    const adapter = adapters.find((a) => a.device === device)
+    return adapter ? `${adapterLabel(adapter)} (${device})` : device
+  }
+  if (pref.backup) {
+    const traffic = pref.in_use ? name(pref.in_use) : "—"
+    const backup = pref.backup_connected ? `${name(pref.backup)} connected` : `${name(pref.backup)} not connected`
+    notes.push(<span key="live">Traffic: {traffic}. Backup: {backup}{pref.backup_connected && !pref.backup_healthy ? ", no working link" : ""}.</span>)
+  }
+  if (pref.failed_over) {
+    notes.push(
+      <span key="failover" className="text-amber-300">
+        Traffic on the backup{sinceText(pref.failover_since ?? 0)}: {pref.failover_reason || "the USB adapter failed"}.
+        {` It moves back after the USB adapter has worked for ${Math.round(pref.window_seconds / 60)} min.`}
+      </span>,
+    )
+  }
+  if (links) {
+    let text: string
+    if (links.links === 2) {
+      text = `Last archive: both links, ${mbps(links.bps)}${links.single_bps ? ` (USB alone ${mbps(links.single_bps)})` : ""}`
+    } else {
+      text = `Last archive: one link${links.reason ? `: ${links.reason}` : ""}`
+    }
+    notes.push(<span key="links">{text}{sinceText(links.at)}.</span>)
+  }
+  return notes
 }
 
 function sinceText(unixSeconds: number): string {
@@ -112,7 +151,10 @@ export function WifiPreferenceRow({ status }: { status: PiStatus | null }) {
   // What carries the traffic: the default route archiveloop saw, which may
   // be Ethernet; without its report, the connected Wi-Fi adapter.
   const routed = pref?.in_use ? adapters.find((adapter) => adapter.device === pref.in_use) : undefined
-  if (routed) {
+  const live = saved === "usb-live" && pref?.setting === "usb-live" && pref.backup_mode === "live" && both
+  if (live) {
+    notes.push(...liveNotes(pref, status?.archive_links, adapters))
+  } else if (routed) {
     notes.push(<span key="use">In use now: {adapterLabel(routed)} ({routed.device})</span>)
   } else if (pref?.in_use) {
     notes.push(<span key="use">In use now: {pref.in_use.startsWith("wl") ? pref.in_use : `Ethernet (${pref.in_use})`}</span>)
@@ -120,7 +162,7 @@ export function WifiPreferenceRow({ status }: { status: PiStatus | null }) {
     const connected = adapters.find((adapter) => adapter.connected)
     if (connected) notes.push(<span key="use">In use now: {adapterLabel(connected)} ({connected.device})</span>)
   }
-  if (saved !== "auto" && pref?.setting === saved && pref.backup_active && pref.reason && pref.in_use === pref.backup) {
+  if (saved !== "auto" && saved !== "usb-live" && pref?.setting === saved && pref.backup_active && pref.reason && pref.in_use === pref.backup) {
     notes.push(
       <span key="backup" className="text-amber-300">
         Backup in use: {pref.reason}{sinceText(pref.since)}.
@@ -140,10 +182,13 @@ export function WifiPreferenceRow({ status }: { status: PiStatus | null }) {
   if (both && saved === "auto") {
     notes.push(<span key="hint">Choose USB adapter to make it the main connection, with the internal Wi-Fi as backup.</span>)
   }
+  const hint = saved === "auto" ? "Automatic: whichever adapter connects first"
+    : saved === "usb-live" ? "Both stay connected: the internal Wi-Fi takes over within seconds and helps with archiving"
+      : "The other adapter takes over only when this one is missing or cannot be brought back"
 
   return (
     <SettingRow id="wifi-preference" settingKey="PREFERRED_WIFI_ADAPTER" label="Preferred Wi-Fi adapter"
-      hint={saved === "auto" ? "Automatic: whichever adapter connects first" : "The other adapter takes over only when this one is missing or cannot be brought back"}
+      hint={hint}
       below={notes.length > 0 && <div className="t-sm grid gap-0.5 text-slate-400">{notes}</div>}>
       <RowSegmented<WifiPreference> label="Preferred Wi-Fi adapter" options={PREFERENCE_OPTIONS} value={saved}
         disabled={!setting.ready} onChange={(next) => setting.set(next)} />

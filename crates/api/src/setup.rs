@@ -511,12 +511,19 @@ fn kernel_setting_writes(body: &std::collections::HashMap<String, String>) -> Ve
 fn apply_wifi_preference(body: &std::collections::HashMap<String, String>) -> Vec<Vec<String>> {
     use sentryusb_setup::wifi_preference as pref;
     let standby = std::fs::read_to_string(pref::STATE_FILE).ok().and_then(|t| pref::standby_in_state(&t));
-    apply_wifi_preference_at(body, std::path::Path::new(pref::NM_CONF), &pref::adapters(), standby)
+    apply_wifi_preference_at(
+        body,
+        std::path::Path::new(pref::NM_CONF),
+        std::path::Path::new(pref::SYSCTL_CONF),
+        &pref::adapters(),
+        standby,
+    )
 }
 
 pub(crate) fn apply_wifi_preference_at(
     body: &std::collections::HashMap<String, String>,
     nm_conf: &std::path::Path,
+    sysctl_conf: &std::path::Path,
     adapters: &[sentryusb_setup::wifi_preference::Adapter],
     standby: Option<String>,
 ) -> Vec<Vec<String>> {
@@ -534,13 +541,44 @@ pub(crate) fn apply_wifi_preference_at(
             false
         }
     };
-    wifi_preference_followups(changed, wanted, standby)
+    let sysctl_changed = match pref::apply_sysctl_at(sysctl_conf, wanted) {
+        Ok(changed) => changed,
+        Err(e) => {
+            tracing::warn!("Preferred Wi-Fi adapter: could not update {}: {e}", sysctl_conf.display());
+            false
+        }
+    };
+    let mut out = wifi_preference_followups(changed, wanted, standby);
+    out.extend(wifi_sysctl_followups(sysctl_changed, wanted, sysctl_conf));
+    out
+}
+
+/// After the sysctl drop-in changed: load it now ("Both" turned on), or put
+/// the keys back to the kernel defaults and let the system's own sysctl
+/// files apply again (turned off). archiveloop sets the same keys at
+/// runtime too, so this only makes the change take effect at once.
+pub(crate) fn wifi_sysctl_followups(
+    changed: bool,
+    wanted: sentryusb_setup::wifi_preference::Preference,
+    sysctl_conf: &std::path::Path,
+) -> Vec<Vec<String>> {
+    use sentryusb_setup::wifi_preference as pref;
+    if !changed {
+        return Vec::new();
+    }
+    if wanted.is_live() {
+        return vec![vec!["sysctl".into(), "-q".into(), "-p".into(), sysctl_conf.display().to_string()]];
+    }
+    let mut reset = vec!["sysctl".to_string(), "-q".into(), "-w".into()];
+    reset.extend(pref::SYSCTL_KEYS.iter().map(|(key, _, default)| format!("{key}={default}")));
+    vec![reset, ["sysctl", "-q", "--system"].map(String::from).to_vec()]
 }
 
 /// After a save: NetworkManager reloads a changed connection default (it
 /// applies from the next activation; archiveloop does the switching), and
-/// Automatic lets a backup archiveloop held on standby connect by itself
-/// again at once, even while archiveloop is not running to undo it.
+/// Automatic or "Both" (no standby there) lets a backup archiveloop held on
+/// standby connect by itself again at once, even while archiveloop is not
+/// running to undo it.
 pub(crate) fn wifi_preference_followups(
     nm_changed: bool,
     wanted: sentryusb_setup::wifi_preference::Preference,
@@ -550,7 +588,7 @@ pub(crate) fn wifi_preference_followups(
     if nm_changed {
         out.push(["nmcli", "general", "reload", "conf"].map(String::from).to_vec());
     }
-    if wanted == sentryusb_setup::wifi_preference::Preference::Auto {
+    if wanted == sentryusb_setup::wifi_preference::Preference::Auto || wanted.is_live() {
         if let Some(iface) = standby {
             out.push(vec!["nmcli".into(), "device".into(), "set".into(), iface, "autoconnect".into(), "yes".into()]);
         }
@@ -568,10 +606,24 @@ pub async fn reconcile_wifi_preference() {
         let wanted = pref::current();
         let adapters = pref::adapters();
         let path = std::path::Path::new(pref::NM_CONF);
-        if pref::nm_conf_current(path, wanted, &adapters) {
+        let sysctl = std::path::Path::new(pref::SYSCTL_CONF);
+        let nm_ok = pref::nm_conf_current(path, wanted, &adapters);
+        let sysctl_ok = pref::sysctl_current(sysctl, wanted);
+        if nm_ok && sysctl_ok {
             return false;
         }
         let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        if !sysctl_ok {
+            // archiveloop applies the keys at runtime itself; the file
+            // keeps them across reboots.
+            match pref::apply_sysctl_at(sysctl, wanted) {
+                Ok(_) => info!("Preferred Wi-Fi adapter: {} (sysctl drop-in brought in line with sentryusb.conf)", wanted.as_str()),
+                Err(e) => tracing::warn!("Preferred Wi-Fi adapter: could not update {}: {e}", pref::SYSCTL_CONF),
+            }
+        }
+        if nm_ok {
+            return false;
+        }
         match pref::apply_nm_conf_at(path, wanted, &adapters) {
             Ok(changed) => {
                 if changed {
@@ -1470,6 +1522,10 @@ mod wifi_preference_tests {
     fn saving_writes_or_removes_the_connection_default_and_reloads_networkmanager() {
         let dir = tempfile::tempdir().unwrap();
         let conf = dir.path().join("conf.d/sentryusb-wifi-preference.conf");
+        let sysctl = dir.path().join("sysctl.d/90-sentryusb-wifi-live-backup.conf");
+        let apply_wifi_preference_at = |body: &std::collections::HashMap<String, String>, conf: &std::path::Path, adapters: &[Adapter], standby: Option<String>| {
+            super::apply_wifi_preference_at(body, conf, &sysctl, adapters, standby)
+        };
         let reload = vec!["nmcli".to_string(), "general".into(), "reload".into(), "conf".into()];
         // USB preferred: the built-in driver's connections get the backup metric.
         assert_eq!(apply_wifi_preference_at(&body("usb"), &conf, &adapters(), None), vec![reload.clone()]);
@@ -1493,6 +1549,40 @@ mod wifi_preference_tests {
         assert!(wifi_preference_followups(false, Preference::Usb, Some("wlan0".into())).is_empty());
         assert!(wifi_preference_followups(false, Preference::Builtin, Some("wlan1".into())).is_empty());
         assert_eq!(wifi_preference_followups(false, Preference::Auto, Some("wlan1".into())).len(), 1);
+        // "Both" keeps the backup connected: a standby is released too.
+        assert_eq!(wifi_preference_followups(false, Preference::UsbLive, Some("wlan0".into())),
+            vec![["nmcli", "device", "set", "wlan0", "autoconnect", "yes"].map(String::from).to_vec()]);
+    }
+
+    #[test]
+    fn both_writes_the_same_subnet_sysctls_and_turning_it_off_undoes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("conf.d/sentryusb-wifi-preference.conf");
+        let sysctl = dir.path().join("sysctl.d/90-sentryusb-wifi-live-backup.conf");
+        let body = |v: &str| -> std::collections::HashMap<String, String> { [("PREFERRED_WIFI_ADAPTER".to_string(), v.to_string())].into() };
+        let reload = vec!["nmcli".to_string(), "general".into(), "reload".into(), "conf".into()];
+        let load = vec!["sysctl".to_string(), "-q".into(), "-p".into(), sysctl.display().to_string()];
+        assert_eq!(apply_wifi_preference_at(&body("usb-live"), &conf, &sysctl, &adapters(), Some("wlan0".into())),
+            vec![reload.clone(), ["nmcli", "device", "set", "wlan0", "autoconnect", "yes"].map(String::from).to_vec(), load]);
+        let text = std::fs::read_to_string(&sysctl).unwrap();
+        assert!(text.contains("net.ipv4.conf.all.arp_ignore=1\n") && text.contains("net.ipv4.conf.all.rp_filter=2\n"));
+        assert!(std::fs::read_to_string(&conf).unwrap().contains("match-device=driver:brcmfmac"));
+        // Saved again: nothing to do.
+        assert!(apply_wifi_preference_at(&body("usb-live"), &conf, &sysctl, &adapters(), None).is_empty());
+        // Back to USB with standby: the drop-in goes, the keys go back to the defaults.
+        let out = apply_wifi_preference_at(&body("usb"), &conf, &sysctl, &adapters(), None);
+        assert!(!sysctl.exists());
+        assert_eq!(out[0], reload);
+        assert_eq!(out[1][..3], ["sysctl", "-q", "-w"].map(String::from));
+        assert!(out[1].contains(&"net.ipv4.conf.all.arp_ignore=0".to_string()));
+        assert!(out[1].contains(&"net.ipv4.conf.default.arp_announce=0".to_string()));
+        assert_eq!(out[2], ["sysctl", "-q", "--system"].map(String::from).to_vec());
+        assert_eq!(out.len(), 3);
+        // The other preferences never write it.
+        for v in ["auto", "builtin", ""] {
+            apply_wifi_preference_at(&body(v), &conf, &sysctl, &adapters(), None);
+            assert!(!sysctl.exists());
+        }
     }
 }
 

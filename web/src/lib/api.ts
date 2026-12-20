@@ -38,7 +38,8 @@ export interface DiskIo {
 
 /** archiveloop's /run/sentryusb_wifi_pref.json (Settings > Network). */
 export interface WifiPreferenceStatus {
-  setting: "auto" | "usb" | "builtin"
+  /** usb-live: "Both", the internal Wi-Fi connected as a live backup. */
+  setting: "auto" | "usb" | "builtin" | "usb-live"
   /** The adapter the setting prefers, empty when none of that kind is present. */
   preferred: string
   backup: string
@@ -58,6 +59,30 @@ export interface WifiPreferenceStatus {
   usb_missing: boolean
   /** How long the preferred adapter must work before it is used again. */
   window_seconds: number
+  /** "live" with "Both" (the backup stays connected), else "standby". */
+  backup_mode?: "standby" | "live"
+  backup_connected?: boolean
+  /** The backup's own link check passed (gateway answering). */
+  backup_healthy?: boolean
+  backup_addr?: string
+  /** "Both": the traffic was moved to the backup. */
+  failed_over?: boolean
+  failover_reason?: string
+  /** Unix seconds when the traffic moved to the backup. */
+  failover_since?: number
+}
+
+/** The last archive run with "Both": over one link or both, and how fast. */
+export interface ArchiveLinksStatus {
+  links: 1 | 2
+  /** Bytes/s over both links (measured), 0 when not measured. */
+  bps: number
+  /** Bytes/s over the USB adapter alone. */
+  single_bps: number
+  /** Why one link only, else empty. */
+  reason: string
+  /** Unix seconds. */
+  at: number
 }
 
 export interface PiStatus {
@@ -97,6 +122,7 @@ export interface PiStatus {
   }>
   /** The preferred Wi-Fi adapter switch, as archiveloop last reported it. */
   wifi_preference?: WifiPreferenceStatus
+  archive_links?: ArchiveLinksStatus
   wifi_ssid: string
   wifi_strength: string
   wifi_ip: string

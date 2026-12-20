@@ -236,4 +236,30 @@ wait_for_archive_to_be_reachable
 [[ $scans == 0 ]]
 away=0
 
-echo 'PASS: failed transfers retry with capped backoff, brief Wi-Fi drops keep retries quiet, a full archive server pauses retries; success, cancellation, departure, manual sync and Travel Mode retain their behavior'
+# A transfer cut by a Wi-Fi link switch (live Wi-Fi backup): tried again
+# after 10 s without stepping up the back-off, and the next try is a fresh
+# attempt (the cut one sent no failure notice), so a failure that persists
+# is still told once.
+reset
+switch_cut=1
+archive_clips() {
+  attempts=$((attempts + 1))
+  attempt_was_retry=$ARCHIVE_RETRY_ATTEMPT
+  ARCHIVE_LINK_SWITCH_FAILED=$switch_cut
+  return "$transfer_result"
+}
+transfer_result=1
+run_archive_cycle
+[[ $ARCHIVE_CYCLE_FAILED == 1 && $ARCHIVE_LINK_SWITCH_FAILED == 1 ]]
+slept=0; wait_after_archive_cycle
+[[ $slept == 10 && $ARCHIVE_HOME_RETRY_PENDING == 1 ]]
+switch_cut=0
+run_archive_cycle
+[[ $attempt_was_retry == 0 && $ARCHIVE_LINK_SWITCH_FAILED == 0 ]]
+slept=0; wait_after_archive_cycle
+[[ $slept == 60 ]]
+run_archive_cycle
+[[ $attempt_was_retry == 1 ]]
+grep -q 'ARCHIVE_LINK_SWITCH_FAILED:-0}" = "1" ]; }; then' "$root/run/archiveloop"
+
+echo 'PASS: failed transfers retry with capped backoff, brief Wi-Fi drops keep retries quiet, a full archive server pauses retries; success, cancellation, departure, manual sync and Travel Mode retain their behavior; a link switch retries in 10 s quietly'

@@ -27,8 +27,31 @@
 #
 # The kill is scoped to this run's rsync via its unique --log-file path;
 # `killall rsync` would also take out an unrelated music or media sync.
+#
+# MOUNTED_ARCHIVE_LINK_SWITCH: with the live Wi-Fi backup ("Both"), a move
+# of the traffic to the other Wi-Fi adapter is noted in
+# /run/sentryusb_wifi_live.switched (`<epoch> <from> <to>`). The share's
+# connection keeps its old source address and is dead until CIFS notices,
+# so once a move happened during this run and no file has completed for
+# ARCHIVE_SWITCH_STALL_SECONDS (20) since, only rsync is stopped (not the
+# script): archive-clips.sh then reconnects the share and copies again.
 
 MONITOR_RSYNC_LOG=/tmp/archive-rsync-cmd.log
+
+# The epoch of the last Wi-Fi link move; fails when there was none.
+function mounted_link_switch_time {
+  local at=''
+  read -r at _ 2>/dev/null < "${WIFI_LIVE_SWITCHED_FILE:-/run/sentryusb_wifi_live.switched}" || return 1
+  [[ $at =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$at"
+}
+
+# A Wi-Fi link move at or after $1 (epoch seconds).
+function mounted_link_switched_since {
+  local at
+  at=$(mounted_link_switch_time) || return 1
+  [ "$at" -ge "$1" ]
+}
 
 function connectionmonitor {
   local grace
@@ -48,8 +71,13 @@ function connectionmonitor {
   local now probe_down stalled
   local probe_failed_since=0
   local completed prev_completed=0
-  local last_progress
+  local last_progress started switch_at switch_seen='' switch_grace
   last_progress=$(date +%s)
+  started=$last_progress
+  switch_grace="${ARCHIVE_SWITCH_STALL_SECONDS:-20}"
+  case "$switch_grace" in
+    ''|*[!0-9]*) switch_grace=20 ;;
+  esac
 
   while true
   do
@@ -69,6 +97,20 @@ function connectionmonitor {
       # a shrinking count is a fresh run, not a stall.
       prev_completed=$completed
       last_progress=$(date +%s)
+    fi
+
+    if switch_at=$(mounted_link_switch_time) && [ "$switch_at" -ge "$started" ] && [ "$switch_at" != "$switch_seen" ]
+    then
+      now=$(date +%s)
+      if [ $(( now - switch_at )) -ge "$switch_grace" ] && [ $(( now - last_progress )) -ge "$switch_grace" ]
+      then
+        switch_seen=$switch_at
+        log "Wi-Fi link switched and no file completed for $(( now - last_progress ))s; stopping rsync so the share reconnects"
+        pkill -f 'rsync .*--log-file=/tmp/archive-rsync-cmd\.log' || true
+        sleep 2
+        pkill -9 -f 'rsync .*--log-file=/tmp/archive-rsync-cmd\.log' || true
+        last_progress=$(date +%s)
+      fi
     fi
 
     if [ "$probe_failed_since" != 0 ]

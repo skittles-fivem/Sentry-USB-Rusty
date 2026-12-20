@@ -13,6 +13,15 @@
 //! driver loaded first. No profile is edited, so netplan regenerating its
 //! profiles changes nothing. The file is written when the setting is saved
 //! and removed for Automatic.
+//!
+//! "Both" (`usb-live`): the USB adapter is preferred as with `usb`, but the
+//! built-in adapter is never put on standby. Both stay connected to the same
+//! network; archiveloop's live checker moves the traffic to the built-in
+//! adapter within seconds when the USB link fails and may archive over both
+//! links at once. Two interfaces on one subnet need the ARP and reverse-path
+//! settings in [`SYSCTL_CONF`] (each address answered and announced only by
+//! its own interface, replies allowed back on either), written here while
+//! that mode is set and removed otherwise.
 
 use std::path::{Path, PathBuf};
 
@@ -24,12 +33,28 @@ pub const NM_CONF: &str = "/etc/NetworkManager/conf.d/sentryusb-wifi-preference.
 pub const STATUS_FILE: &str = "/run/sentryusb_wifi_pref.json";
 /// archiveloop's runtime state (`standby=<iface>` while it holds a backup off).
 pub const STATE_FILE: &str = "/run/sentryusb_wifi_pref.state";
+/// The kernel settings for two Wi-Fi interfaces on one subnet (`usb-live`).
+pub const SYSCTL_CONF: &str = "/etc/sysctl.d/90-sentryusb-wifi-live-backup.conf";
+/// archiveloop's last archive run over one or both links (`usb-live`).
+pub const ARCHIVE_LINKS_FILE: &str = "/run/sentryusb_archive_links.json";
+/// The keys [`SYSCTL_CONF`] sets, with the value it sets and the kernel
+/// default it goes back to when the mode is turned off.
+pub const SYSCTL_KEYS: &[(&str, &str, &str)] = &[
+    ("net.ipv4.conf.all.arp_ignore", "1", "0"),
+    ("net.ipv4.conf.default.arp_ignore", "1", "0"),
+    ("net.ipv4.conf.all.arp_announce", "2", "0"),
+    ("net.ipv4.conf.default.arp_announce", "2", "0"),
+    ("net.ipv4.conf.all.rp_filter", "2", "0"),
+    ("net.ipv4.conf.default.rp_filter", "2", "0"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preference {
     Auto,
     Usb,
     Builtin,
+    /// USB preferred, built-in connected as a live backup ("Both").
+    UsbLive,
 }
 
 impl Preference {
@@ -37,6 +62,7 @@ impl Preference {
     pub fn parse(value: Option<&str>) -> Self {
         match value.map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase()).as_deref() {
             Some("usb") => Preference::Usb,
+            Some("usb-live" | "usb-hot" | "both") => Preference::UsbLive,
             Some("builtin" | "built-in" | "internal") => Preference::Builtin,
             _ => Preference::Auto,
         }
@@ -47,7 +73,21 @@ impl Preference {
             Preference::Auto => "auto",
             Preference::Usb => "usb",
             Preference::Builtin => "builtin",
+            Preference::UsbLive => "usb-live",
         }
+    }
+
+    /// Which adapter carries the traffic: `usb-live` prefers the USB one.
+    pub fn base(self) -> Self {
+        match self {
+            Preference::UsbLive => Preference::Usb,
+            other => other,
+        }
+    }
+
+    /// Both adapters stay connected (no standby).
+    pub fn is_live(self) -> bool {
+        self == Preference::UsbLive
     }
 }
 
@@ -128,10 +168,10 @@ pub fn nm_conf_text(pref: Preference, adapters: &[Adapter]) -> Option<String> {
     if builtin.is_empty() {
         builtin.push("brcmfmac".into());
     }
-    let matcher = match pref {
+    let matcher = match pref.base() {
         Preference::Auto => return None,
         // The built-in Wi-Fi is the backup.
-        Preference::Usb => builtin.iter().map(|d| format!("driver:{d}")).collect::<Vec<_>>().join(","),
+        Preference::Usb | Preference::UsbLive => builtin.iter().map(|d| format!("driver:{d}")).collect::<Vec<_>>().join(","),
         // Every other Wi-Fi device (USB adapters) is the backup.
         Preference::Builtin => {
             let mut m = vec!["type:wifi".to_string()];
@@ -163,12 +203,48 @@ pub fn nm_conf_current(path: &Path, pref: Preference, adapters: &[Adapter]) -> b
     std::fs::read_to_string(path).ok() == nm_conf_text(pref, adapters)
 }
 
+/// The sysctl drop-in for a preference: only `usb-live`, where two Wi-Fi
+/// interfaces are up on the same subnet. `all` and `default` keys, so an
+/// adapter plugged in later is covered too (the kernel takes the larger of
+/// `all` and the interface's own value for these three).
+pub fn sysctl_text(pref: Preference) -> Option<String> {
+    if !pref.is_live() {
+        return None;
+    }
+    let mut out = String::from(
+        "# Managed by Sentry USB (Settings > Network > Preferred Wi-Fi adapter: usb-live).\n\
+         # Two Wi-Fi interfaces on one subnet: each address is answered and announced\n\
+         # only by its own interface, and replies may come back on either.\n",
+    );
+    for (key, value, _) in SYSCTL_KEYS {
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    Some(out)
+}
+
+/// True when the sysctl drop-in at `path` already matches `pref`.
+pub fn sysctl_current(path: &Path, pref: Preference) -> bool {
+    std::fs::read_to_string(path).ok() == sysctl_text(pref)
+}
+
+/// Writes or removes the sysctl drop-in at `path`; true when it changed.
+/// The caller holds the root file system writable.
+pub fn apply_sysctl_at(path: &Path, pref: Preference) -> std::io::Result<bool> {
+    apply_text_at(path, sysctl_text(pref))
+}
+
 /// Writes or removes the connection default at `path`. Returns true when
 /// the file changed (NetworkManager then needs `nmcli general reload conf`).
 /// The caller holds the root file system writable.
 pub fn apply_nm_conf_at(path: &Path, pref: Preference, adapters: &[Adapter]) -> std::io::Result<bool> {
+    apply_text_at(path, nm_conf_text(pref, adapters))
+}
+
+/// Writes `text` to `path` (atomically, only when it differs) or removes
+/// the file for None. True when the file changed.
+fn apply_text_at(path: &Path, text: Option<String>) -> std::io::Result<bool> {
     let current = std::fs::read_to_string(path).ok();
-    match nm_conf_text(pref, adapters) {
+    match text {
         None => match std::fs::remove_file(path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -179,7 +255,7 @@ pub fn apply_nm_conf_at(path: &Path, pref: Preference, adapters: &[Adapter]) -> 
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            let tmp = path.with_extension("conf.sentryusb-new");
+            let tmp = path.with_extension("sentryusb-new");
             std::fs::write(&tmp, text)?;
             std::fs::rename(&tmp, path)?;
             Ok(true)
@@ -217,6 +293,48 @@ mod tests {
         assert!(nm_conf_current(&path, Preference::Usb, &adapters));
         assert!(!nm_conf_current(&path, Preference::Builtin, &adapters));
         assert!(!nm_conf_current(&path, Preference::Auto, &adapters));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn both_prefers_usb_and_keeps_the_backup_connected() {
+        assert_eq!(Preference::parse(Some("usb-live")), Preference::UsbLive);
+        assert_eq!(Preference::parse(Some("USB-LIVE")), Preference::UsbLive);
+        assert_eq!(Preference::parse(Some("both")), Preference::UsbLive);
+        assert_eq!(Preference::UsbLive.as_str(), "usb-live");
+        assert_eq!(Preference::UsbLive.base(), Preference::Usb);
+        assert!(Preference::UsbLive.is_live());
+        assert!(!Preference::Usb.is_live() && !Preference::Builtin.is_live() && !Preference::Auto.is_live());
+        let both = [a("wlan0", false, "brcmfmac"), a("wlan1", true, "rtw89_8922au")];
+        // Same route order as USB preferred, and the hotspot on the built-in adapter.
+        let text = nm_conf_text(Preference::UsbLive, &both).unwrap();
+        assert!(text.contains("\nmatch-device=driver:brcmfmac\n") && text.contains("\nipv4.route-metric=700\n"));
+        assert_eq!(hotspot_parent(Preference::UsbLive, &both).as_deref(), Some("wlan0"));
+    }
+
+    #[test]
+    fn the_same_subnet_sysctls_are_written_only_for_both() {
+        for pref in [Preference::Auto, Preference::Usb, Preference::Builtin] {
+            assert_eq!(sysctl_text(pref), None);
+        }
+        let text = sysctl_text(Preference::UsbLive).unwrap();
+        for line in ["net.ipv4.conf.all.arp_ignore=1", "net.ipv4.conf.default.arp_ignore=1",
+                     "net.ipv4.conf.all.arp_announce=2", "net.ipv4.conf.default.arp_announce=2",
+                     "net.ipv4.conf.all.rp_filter=2", "net.ipv4.conf.default.rp_filter=2"] {
+            assert!(text.lines().any(|l| l == line), "{line}");
+        }
+        let dir = std::env::temp_dir().join(format!("sentryusb-wifi-pref-sysctl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("sysctl.d/90-sentryusb-wifi-live-backup.conf");
+        assert!(sysctl_current(&path, Preference::Usb));
+        assert!(!sysctl_current(&path, Preference::UsbLive));
+        assert!(apply_sysctl_at(&path, Preference::UsbLive).unwrap());
+        assert!(!apply_sysctl_at(&path, Preference::UsbLive).unwrap());
+        assert!(sysctl_current(&path, Preference::UsbLive));
+        assert!(!sysctl_current(&path, Preference::Usb));
+        assert!(apply_sysctl_at(&path, Preference::Usb).unwrap());
+        assert!(!path.exists());
+        assert!(!apply_sysctl_at(&path, Preference::Auto).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

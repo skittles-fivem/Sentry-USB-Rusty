@@ -279,3 +279,66 @@ test("an alias saved by hand selects the matching choice", async () => harness(
     assert.equal(pressed?.textContent, "Internal Wi-Fi")
   },
 ))
+
+test("Both: the traffic, the connected backup and the last archive's links are shown", async () => harness(
+  { PREFERRED_WIFI_ADAPTER: "usb-live" }, {}, () => ({}),
+  async (h) => {
+    const pref = {
+      setting: "usb-live" as const, preferred: "wlan1", backup: "wlan0", in_use: "wlan1", backup_active: false, standby: "",
+      reason: "", since: 0, note: "", usb_adapter: "1-1.2 (USB 2)", usb_missing: false, window_seconds: 300,
+      backup_mode: "live" as const, backup_connected: true, backup_healthy: true, backup_addr: "192.168.1.7",
+      failed_over: false, failover_reason: "", failover_since: 0,
+    }
+    const links = { links: 2 as const, bps: 41_000_000, single_bps: 28_000_000, reason: "", at: 0 }
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({ wifi_preference: pref, archive_links: links }) }))
+    const pressed = h.container.querySelector('[aria-label="Preferred Wi-Fi adapter"] button[aria-pressed="true"]')
+    assert.equal(pressed?.textContent, "Both")
+    assert.ok(h.text().includes("Traffic: USB Wi-Fi (wlan1). Backup: Internal Wi-Fi (wlan0) connected."), h.text())
+    assert.ok(h.text().includes("Last archive: both links, 41.0 MB/s (USB alone 28.0 MB/s)"))
+    assert.ok(!h.text().includes("Backup in use"))
+    assert.ok(!h.text().includes("Traffic on the backup"))
+
+    // Moved to the backup, and the last archive went over one link.
+    const moved = { ...pref, in_use: "wlan0", backup_active: true, reason: "wlan1: gateway not answering for 15 s",
+      failed_over: true, failover_reason: "wlan1: gateway not answering for 15 s" }
+    const one = { links: 1 as const, bps: 29_000_000, single_bps: 28_000_000, reason: "both links were not faster (29.0 MB/s vs 28.0 MB/s over wlan1 alone)", at: 0 }
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({ wifi_preference: moved, archive_links: one }) }))
+    assert.ok(h.text().includes("Traffic: Internal Wi-Fi (wlan0)."))
+    assert.ok(h.text().includes("Traffic on the backup: wlan1: gateway not answering for 15 s. It moves back after the USB adapter has worked for 5 min."))
+    assert.ok(h.text().includes("Last archive: one link: both links were not faster (29.0 MB/s vs 28.0 MB/s over wlan1 alone)."))
+    assert.ok(!h.text().includes("Backup in use"))
+
+    const refused = { links: 1 as const, bps: 0, single_bps: 0, reason: "second connection refused: mount error(13)", at: 0 }
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({ wifi_preference: { ...pref, backup_connected: false }, archive_links: refused }) }))
+    assert.ok(h.text().includes("Backup: Internal Wi-Fi (wlan0) not connected."))
+    assert.ok(h.text().includes("Last archive: one link: second connection refused"))
+  },
+))
+
+test("Both can be chosen, and the old standby status is not read as Both", async () => harness(
+  { PREFERRED_WIFI_ADAPTER: "usb" }, {}, () => ({}),
+  async (h) => {
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({}) }))
+    const both = [...h.container.querySelectorAll("button")].find((button) => button.textContent === "Both")!
+    await act(async () => both.click())
+    await h.settle()
+    assert.equal(configDraft.getState().draft.PREFERRED_WIFI_ADAPTER, "usb-live")
+    // Saved as Both but archiveloop still reports the standby mode (not applied yet): no live notes.
+    const pref = {
+      setting: "usb" as const, preferred: "wlan1", backup: "wlan0", in_use: "wlan1", backup_active: false, standby: "wlan0",
+      reason: "", since: 0, note: "", usb_adapter: "", usb_missing: false, window_seconds: 300,
+    }
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({ wifi_preference: pref }) }))
+    assert.ok(!h.text().includes("Traffic:"))
+    assert.ok(h.text().includes("In use now: USB Wi-Fi (wlan1)"))
+  },
+))
+
+test("a hand-saved alias of Both selects Both", async () => harness(
+  { PREFERRED_WIFI_ADAPTER: "both" }, {}, () => ({}),
+  async (h) => {
+    await h.render(createElement(WifiPreferenceRow, { status: wifiStatus({}) }))
+    const pressed = h.container.querySelector('[aria-label="Preferred Wi-Fi adapter"] button[aria-pressed="true"]')
+    assert.equal(pressed?.textContent, "Both")
+  },
+))

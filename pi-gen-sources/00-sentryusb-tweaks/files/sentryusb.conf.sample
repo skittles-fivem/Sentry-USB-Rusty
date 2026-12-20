@@ -654,6 +654,14 @@ export TEMPERATURE_POSTARCHIVE=true
 # follows at the next start of the web server). When the Wi-Fi checks stop
 # (archiveloop stopped), the backup may connect by itself again.
 # With only one Wi-Fi adapter present the setting does nothing.
+# usb-live ("Both"): the USB adapter carries the traffic and the internal
+# Wi-Fi stays connected as a live backup (never on standby). When the USB
+# adapter disappears or its gateway stops answering for about 20 seconds the
+# traffic moves to the internal Wi-Fi (policy routing rules, logged as "Live
+# Wi-Fi backup"), and back once the USB adapter has worked for 5 minutes.
+# Archiving to a CIFS share then also tries both links at once and keeps
+# doing so only when it is at least 15% faster (ARCHIVE_DUAL_LINK=no turns
+# that part off).
 # export PREFERRED_WIFI_ADAPTER=auto
 
 # Stuck-Pi recovery. A Pi can have power and still be dead: the card or drive

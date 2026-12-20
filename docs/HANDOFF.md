@@ -261,6 +261,47 @@ To check on the Pi: `systemctl status sentryusb-wifi-keeper`;
 `grep -a 'Wi-Fi: ' /mutable/archiveloop.log | tail`; whether a restart cuts power to the
 USB adapter (if not, it may not cure a hung one).
 
+## Wi-Fi "Both": live backup and archiving over both links (branch `wifi-hot-standby-wip`, not run on a Pi yet)
+
+Settings > Network > Preferred Wi-Fi adapter has a fourth choice, **Both**
+(`PREFERRED_WIFI_ADAPTER=usb-live`; `both` and `usb-hot` are read the same). Automatic,
+USB adapter and Internal Wi-Fi behave exactly as before.
+
+- Both adapters stay connected (no standby). The USB adapter carries the traffic (the
+  built-in one's routes keep metric 700, the same NetworkManager connection default).
+- Same subnet: `/etc/sysctl.d/90-sentryusb-wifi-live-backup.conf` (arp_ignore=1,
+  arp_announce=2, rp_filter=2 for `all`/`default`), written by the web server with the
+  setting and at startup, removed when the setting changes (then the keys go back to 0
+  and `sysctl --system` runs). archiveloop sets them at runtime too.
+- `wifilivechecker` (archiveloop, own loop, every 5 s): per-address routing (table
+  1000+ifindex, `from <addr> lookup` it); the USB adapter checked with the link
+  watchdog's health check (one 2 s ping); moved to the built-in adapter at once when
+  the interface disappears, else after 3 bad checks over 10 s (about 20-30 s) if the
+  backup works. The move is policy rules 1100 (`to <subnet> lookup 1199`), 1101 (`lookup
+  main suppress_prefixlength 0`), 1102 (`lookup 1199`): the share is on-link, so a
+  metric change alone would not move it. Back after the USB adapter worked for 5 min
+  (doubling per move within an hour, as with standby), or at once if the backup dies.
+  Logged as `Live Wi-Fi backup: ...`; `/run/sentryusb_wifi_live.switched` notes each move.
+  Setup and updates hold moves off; the hotspot and Travel Mode don't.
+- Archive (CIFS): in Both the share is mounted with `echo_interval=10,nosharesock`
+  (a dead connection is noticed in 20-30 s). A move during a copy: the monitor stops
+  rsync after 20 s without progress, archive-clips.sh remounts and copies again (twice
+  at most); archiveloop retries a cut cycle in 10 s without a failure notice.
+- Dual upload: `run/cifs_archive/archive-dual-link.sh` (installed with the CIFS
+  scripts) runs a first pass before the usual one: a second mount `/mnt/archive-b` with
+  `srcaddr=<built-in address>`, two rsync workers on one chunk queue, USB alone 60 s,
+  then both 120 s; under 15% faster, a refused second mount, the traffic on the backup,
+  Travel Mode or under 1 GB: one link (the usual pass, unchanged). Result in
+  `/run/sentryusb_archive_links.json`, shown under the setting. `ARCHIVE_DUAL_LINK=no`
+  turns it off.
+
+To check on the Pi: `ip rule; ip route show table 1199`; `sysctl
+net.ipv4.conf.all.arp_ignore`; whether `mount -o echo_interval=10,nosharesock /mnt/archive`
+merges with the fstab options on this kernel; that the share takes a second session
+(`/mnt/archive-b`) and whether both links are faster at all (same AP and channel share
+airtime); unplug the USB adapter during an archive and watch
+`grep -a 'Live Wi-Fi backup\|Dual-link\|link switch' /mutable/archiveloop.log`.
+
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)
 - On test.59. Wi-Fi through a USB Realtek 8922AU (out-of-tree rtw89), on a network
   with Wi-Fi 7 multi-link; drops at weak signal. Suggested moving the Pi to the
