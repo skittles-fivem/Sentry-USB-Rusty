@@ -54,7 +54,7 @@ pub const VERIFY_NOW_FLAG: &str = "/mutable/archive_verify_now";
 pub const ARCHIVED: &str = "/mutable/sentry_files_archived";
 /// archiveloop's default and maximum for ARCHIVE_VERIFY_PARALLEL.
 const DEFAULT_PARALLEL: u32 = 32;
-const MAX_PARALLEL: u32 = 32;
+const MAX_PARALLEL: u32 = 126;
 /// The archive skips `.mp4` files below this size as short recordings.
 const SHORT_RECORDING_BYTES: u64 = 100_000;
 
@@ -70,7 +70,7 @@ pub struct ArchiveSettings {
     pub trust_unconfirmed: bool,
     /// ARCHIVE_VERIFY_MODE=basic: compare size and frames only (SMB/NFS).
     pub basic: bool,
-    /// ARCHIVE_VERIFY_PARALLEL: clips checked at once (1-32, default 32),
+    /// ARCHIVE_VERIFY_PARALLEL: clips checked at once (1-126, default 32),
     /// clamped like archiveloop's archive_verify_parallel.
     pub parallel: u32,
     pub saved: bool,
@@ -404,7 +404,7 @@ struct SettingsBody {
     /// "basic" (size and frames) or "full" (SHA-256 where the server or
     /// Sentry Manager's record has it, else the SMB/NFS quick check).
     mode: &'static str,
-    /// Clips checked at once (1-32).
+    /// Clips checked at once (1-126).
     parallel: u32,
     archive_system: String,
     /// False when RecentClips aren't archived: snapshots holding them can
@@ -496,13 +496,13 @@ pub struct SettingsUpdate {
     /// "basic" or "full".
     #[serde(default)]
     mode: Option<String>,
-    /// Clips checked at once, 1-32.
+    /// Clips checked at once, 1-126.
     #[serde(default)]
     parallel: Option<u32>,
 }
 
 /// POST /api/archive-verify/settings —
-/// `{"verify"?: bool, "auto_delete"?: bool, "trust_unconfirmed"?: bool, "mode"?: "basic" | "full", "parallel"?: 1-32}`.
+/// `{"verify"?: bool, "auto_delete"?: bool, "trust_unconfirmed"?: bool, "mode"?: "basic" | "full", "parallel"?: 1-126}`.
 ///
 /// Writes `ARCHIVE_VERIFY` / `ARCHIVE_AUTO_DELETE_VERIFIED` to sentryusb.conf.
 /// archiveloop reads both fresh each cycle, so no restart is needed.
@@ -740,7 +740,7 @@ mod tests {
     fn parallel_is_read_and_clamped_like_archiveloop() {
         let mut cfg = sentryusb_config::SetupConfig::new();
         assert_eq!(ArchiveSettings::from_config(&cfg).parallel, 32);
-        for (v, want) in [("8", 8), ("0", 1), ("500", 32), ("x", 32), (" 16 ", 16)] {
+        for (v, want) in [("8", 8), ("0", 1), ("500", 126), ("126", 126), ("64", 64), ("x", 32), (" 16 ", 16)] {
             cfg.insert("ARCHIVE_VERIFY_PARALLEL".into(), v.into());
             assert_eq!(ArchiveSettings::from_config(&cfg).parallel, want, "value {v:?}");
         }

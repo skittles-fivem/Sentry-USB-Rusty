@@ -10,7 +10,7 @@ const MODE_OPTIONS: { value: VerifyMode; label: string }[] = [
   { value: "basic", label: "Basic" },
 ]
 
-const PARALLEL_OPTIONS = ["4", "8", "16", "32"] as const
+const PARALLEL_OPTIONS = ["4", "8", "16", "32", "64", "126"] as const
 type ParallelOption = (typeof PARALLEL_OPTIONS)[number]
 
 interface ArchiveVerifySettings {
@@ -19,7 +19,7 @@ interface ArchiveVerifySettings {
   trust_unconfirmed?: boolean
   /** "basic": size and frames; "full": SHA-256 when available, else the quick check. */
   mode?: VerifyMode
-  /** Clips checked at once, 1-32. */
+  /** Clips checked at once, 1-126. */
   parallel?: number
   archive_system: string
   recent_clips_archived: boolean
@@ -210,9 +210,10 @@ export function ArchiveVerifySection() {
               the same time. More at once finishes sooner and uses more of the network and the server.
             </p>
             <p>
-              Lower it if the Pi or the archive server is sluggish while verification runs.
+              Lower it if the Pi or the archive server is sluggish while verification runs. Above 32 uses more
+              memory (several hundred MB at 126), so use it on a Pi with 4 GB or more.
             </p>
-            <p>Saved as ARCHIVE_VERIFY_PARALLEL in sentryusb.conf (1 to 32, default 32).</p>
+            <p>Saved as ARCHIVE_VERIFY_PARALLEL in sentryusb.conf (1 to 126, default 32).</p>
           </InfoButton>
           <RowSegmented<ParallelOption>
             label="Clips checked at once"

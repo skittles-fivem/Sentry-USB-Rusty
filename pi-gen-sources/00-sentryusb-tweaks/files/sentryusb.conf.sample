@@ -120,8 +120,10 @@ export SHARE_PASSWORD='password'
 # back whole. Also in Settings > Archive verification.
 #export ARCHIVE_VERIFY_MODE=basic
 
-# How many clips verification checks at the same time (1 to 32, default 32).
+# How many clips verification checks at the same time (1 to 126, default 32).
 # The checks mostly wait on the archive server, so more at once is faster.
+# Above 32 needs memory: each check at once is a few small processes, so 126
+# can use several hundred MB at peak; best on a Pi with 4 GB or more.
 # Lower it (e.g. 8) if the Pi or the archive server is sluggish while
 # verification runs. Reading whole clips back uses at most 4 at once (one
 # per CPU core) whatever this says. Also in Settings > Archive verification.
