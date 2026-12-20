@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { RowButton, RowError, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { carlink, parseLogPage, parseLogVerify, piTime, type LogEntryView, type LogVerify } from "./api"
 import { droppedRelock, fields } from "./logText"
 
 const PAGE = 50
+/** Entries shown before the list scrolls. */
+export const VISIBLE = 5
 
 /** The Pi's append-only command log (D.8), newest first, and its chain check. */
 export function PiLogCard({ headN }: { headN: number }) {
@@ -12,6 +14,18 @@ export function PiLogCard({ headN }: { headN: number }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [verify, setVerify] = useState<LogVerify | null>(null)
+  const list = useRef<HTMLUListElement>(null)
+  const [maxHeight, setMaxHeight] = useState<number | undefined>(undefined)
+
+  // The list is as tall as its first VISIBLE entries; the rest scroll.
+  useLayoutEffect(() => {
+    const ul = list.current
+    if (!ul) return
+    const items = ul.querySelectorAll<HTMLLIElement>(":scope > li")
+    if (items.length <= VISIBLE) { setMaxHeight(undefined); return }
+    const last = items[VISIBLE - 1]
+    setMaxHeight(last.offsetTop + last.offsetHeight + 1)
+  }, [entries])
 
   // The newest page again whenever the log grows.
   useEffect(() => {
@@ -62,7 +76,13 @@ export function PiLogCard({ headN }: { headN: number }) {
           {error && <RowError>{error}</RowError>}
           {entries.length === 0 && !error && <p className="t-xs">Nothing logged yet.</p>}
           {entries.length > 0 && (
-            <ul aria-label="Pi log" className="divide-y divide-white/[0.06] overflow-hidden rounded-[10px] border border-white/[0.06]">
+            <ul ref={list} aria-label="Pi log" style={{ maxHeight }}
+              onScroll={(e) => {
+                // Nearing the end loads the next older page.
+                const el = e.currentTarget
+                if (more && !loading && el.scrollHeight - el.scrollTop - el.clientHeight < 40) void older()
+              }}
+              className="relative divide-y divide-white/[0.06] overflow-y-auto overscroll-contain rounded-[10px] border border-white/[0.06]">
               {entries.map((entry) => (
                 <li key={entry.n} className="px-3 py-1.5">
                   <details>
