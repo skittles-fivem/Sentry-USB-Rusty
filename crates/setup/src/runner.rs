@@ -950,6 +950,7 @@ async fn fix_cmdline_modules(env: &SetupEnv, emitter: &SetupEmitter) -> Result<b
         None => return Ok(false),
     };
 
+    let _cmdline = crate::env::cmdline_lock();
     let content = std::fs::read_to_string(&cmdline_path)?;
     if content.contains("dwc2") && content.contains("g_ether") {
         return Ok(false);
@@ -981,6 +982,7 @@ async fn fix_uas_quirks(env: &SetupEnv, emitter: &SetupEmitter) -> Result<()> {
 
     let known_quirks = known_uas_quirk_ids();
 
+    let _cmdline = crate::env::cmdline_lock();
     let content = std::fs::read_to_string(&cmdline_path)?;
     match plan_uas_quirks(&content, &known_quirks) {
         UasQuirkPlan::UpToDate => Ok(()),
@@ -1036,6 +1038,7 @@ async fn disable_os_auto_expand(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
     let mut changed = false;
 
     if let Some(cmdline_path) = &env.cmdline_path {
+        let _cmdline = crate::env::cmdline_lock();
         if let Ok(content) = std::fs::read_to_string(cmdline_path) {
             let (cleaned, stripped) = strip_auto_expand_tokens(&content);
             if stripped {

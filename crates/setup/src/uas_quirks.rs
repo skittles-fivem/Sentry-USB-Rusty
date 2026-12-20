@@ -10,6 +10,10 @@
 //! The kernel's buffer holds 127 characters, 12 per entry with the comma, so
 //! at most 10 entries fit. Keep this list to drives with real evidence; the
 //! runtime error trigger covers the rest, one drive at a time.
+//!
+//! Every in-process writer of cmdline.txt (setup and the server's check)
+//! holds [`crate::env::cmdline_lock`] from its read to its write, so one
+//! never writes back a copy the other changed meanwhile.
 
 /// `vendor:product` (lowercase hex) and what the drive is.
 pub const KNOWN_UAS_QUIRKS: &[(&str, &str)] = &[
@@ -20,7 +24,9 @@ pub const KNOWN_UAS_QUIRKS: &[(&str, &str)] = &[
     ("04e8:6201", "Samsung PSSD T5 EVO (same drive after a USB re-enumeration)"),
     ("174c:55aa", "ASMedia ASM1051E (common in USB-SATA enclosures)"),
     ("152d:0578", "JMicron JMS578 (common in USB-SATA enclosures)"),
-    ("0781:55b0", "SanDisk Portable SSD (E30, SDSSDE30-*)"),
+    // Not 0781:55b0 (SanDisk Portable SSD E30, SDSSDE30-*): no report of it
+    // failing under UAS. The server's error trigger adds it on a Pi where it
+    // does fail.
 ];
 
 /// The ids of [`KNOWN_UAS_QUIRKS`], in order.
@@ -48,6 +54,23 @@ pub fn has_entry(content: &str, id: &str) -> bool {
         })
 }
 
+/// The flags of `id`'s entry in the `usb-storage.quirks=` parameter
+/// (`Some("u")` for `0781:55b0:u`, `Some("")` for an empty opt-out entry),
+/// or None when there is no entry. Ids match regardless of case.
+pub fn entry_flags(content: &str, id: &str) -> Option<String> {
+    let id = id.to_ascii_lowercase();
+    content
+        .split_whitespace()
+        .filter(|t| is_usb_storage_quirks(t))
+        .flat_map(|t| t[USB_STORAGE_QUIRKS.len()..].split(','))
+        .find_map(|e| {
+            e.to_ascii_lowercase()
+                .strip_prefix(id.as_str())
+                .and_then(|rest| rest.strip_prefix(':'))
+                .map(str::to_string)
+        })
+}
+
 pub const USB_STORAGE_QUIRKS: &str = "usb-storage.quirks=";
 /// The kernel's usb-storage quirks buffer holds 127 characters and rejects
 /// a longer value outright, which would drop every entry.
@@ -64,8 +87,15 @@ pub enum UasQuirkPlan {
 /// device missing from `usb-storage.quirks=`. Only that parameter counts:
 /// others (such as `usbcore.quirks=`) can name the same vendor:product
 /// without disabling UAS. An existing entry with other flags was set by
-/// hand and is left alone.
+/// hand and is left alone. A cmdline.txt of more than one non-empty line is
+/// left alone too: the kernel command line is its first line, and editing
+/// it as a whole could move a stray line's tokens into it.
 pub fn plan_uas_quirks(content: &str, known: &[&str]) -> UasQuirkPlan {
+    if content.lines().filter(|l| !l.trim().is_empty()).count() > 1 {
+        return UasQuirkPlan::Skip(
+            "cmdline.txt has more than one line (it must be one line)".to_string(),
+        );
+    }
     let params: Vec<&str> = content
         .split_whitespace()
         .filter(|t| is_usb_storage_quirks(t))
@@ -255,17 +285,17 @@ mod tests {
     fn the_full_known_list_fits_on_a_fresh_cmdline() {
         let ids = known_uas_quirk_ids();
         let (content, added) = written(plan_uas_quirks("console=tty1 rootwait\n", &ids));
-        assert_eq!(added.len(), 95, "8 entries of 11 characters plus 7 commas");
+        assert_eq!(added.len(), 83, "7 entries of 11 characters plus 6 commas");
         assert!(added.len() <= USB_STORAGE_QUIRKS_MAX_LEN);
-        assert!(content.contains("0781:55b0:u"));
+        assert!(content.contains("04e8:4001:u"));
         assert!(content.ends_with('\n') && content.lines().count() == 1);
     }
 
     #[test]
     fn the_known_list_plus_user_entries_over_the_limit_is_skipped() {
         let ids = known_uas_quirk_ids();
-        // Three hand-set entries (35 chars) plus the 95-character list is 131.
-        let cmdline = "usb-storage.quirks=1111:1111:u,2222:2222:u,3333:3333:u\n";
+        // Four hand-set entries (47 chars) plus the 83-character list is 131.
+        let cmdline = "usb-storage.quirks=1111:1111:u,2222:2222:u,3333:3333:u,4444:4444:u\n";
         assert!(matches!(plan_uas_quirks(cmdline, &ids), UasQuirkPlan::Skip(_)));
     }
 
@@ -291,10 +321,34 @@ mod tests {
     }
 
     #[test]
-    fn the_sandisk_e30_is_known_in_any_case() {
-        assert!(is_known("0781:55b0"));
-        assert!(is_known("0781:55B0"));
+    fn is_known_ignores_case_and_the_sandisk_e30_is_not_on_the_list() {
+        assert!(is_known("04e8:4001"));
+        assert!(is_known("04E8:4001"));
+        assert!(!is_known("0781:55b0"));
         assert!(!is_known("0781:55e8"));
+    }
+
+    #[test]
+    fn entry_flags_reads_one_entry() {
+        let c = "rootwait usb_storage.quirks=1234:5678:mu,0781:55B0:,04e8:4001:u\n";
+        assert_eq!(entry_flags(c, "1234:5678").as_deref(), Some("mu"));
+        assert_eq!(entry_flags(c, "0781:55b0").as_deref(), Some(""));
+        assert_eq!(entry_flags(c, "04e8:4001").as_deref(), Some("u"));
+        assert_eq!(entry_flags(c, "04e8:4011"), None);
+        assert_eq!(entry_flags("usbcore.quirks=04e8:4011:u", "04e8:4011"), None);
+    }
+
+    #[test]
+    fn a_cmdline_of_more_than_one_line_is_left_alone() {
+        for c in [
+            "root=PARTUUID=1 rootwait usb-storage.quirks=1234:5678:u\nroot=/dev/sda1\n",
+            "root=PARTUUID=1 rootwait\nconsole=tty1\n",
+        ] {
+            assert!(matches!(plan_uas_quirks(c, &["0781:55b0"]), UasQuirkPlan::Skip(_)), "{c}");
+        }
+        // Trailing blank lines are fine.
+        let (content, _) = written(plan_uas_quirks("root=PARTUUID=1 rootwait\n\n", &["0781:55b0"]));
+        assert_eq!(content, "root=PARTUUID=1 rootwait usb-storage.quirks=0781:55b0:u\n");
     }
 
     #[test]

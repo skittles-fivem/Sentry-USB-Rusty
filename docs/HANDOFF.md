@@ -268,34 +268,44 @@ usb-storage instead of UAS. Some USB SSDs reset, stall or give I/O errors under 
 
 - One list for setup and the server: `KNOWN_UAS_QUIRKS` in `crates/setup/src/uas_quirks.rs`,
   twin `KNOWN_UAS_QUIRK_DEVICES` in `setup/pi/setup-sentryusb` (a Rust test checks they match;
-  `test/uas-quirks.test.sh` runs the shell function). Added `0781:55b0` (SanDisk Portable SSD
-  E30, SDSSDE30-2T00, the owner's 2 TB drive; ID from smartmontools' drivedb, no public report of
-  it failing under UAS, so a precaution). Left off on purpose: `0781:55e8` (the kernel ignores
-  UAS for it since 6.12), 55af/55ae/558c (no merged fix or no UAS evidence). The kernel buffer
-  holds 127 characters, 10 entries at most; 8 take 95.
-- Setup still adds the whole list. New: `crates/api/src/uas_quirk.rs`, started at every server
-  start (every boot and after every update, with the new binary's list). It looks only at the
-  data drive (`DATA_DRIVE`, and only if it is the disk holding `/backingfiles`), only when it is
-  on USB (NVMe, SD: nothing) and still bound to `uas`, and adds only that drive's entry when
+  `test/uas-quirks.test.sh` runs the shell function). 7 entries, 83 of the kernel's 127
+  characters (12 per entry). Keep it to drives with real reports.
+- The owner's SanDisk Portable SSD 2 TB (E30, SDSSDE30-2T00) is `0781:55b0` (smartmontools'
+  drivedb lists that exact model with that ID; not read from the owner's drive yet). It is **not**
+  on the list: no report of it failing under UAS, and it may not even offer UAS (check
+  `lsusb -t`: `Driver=uas` or `Driver=usb-storage`). If it fails under UAS, the error trigger
+  below adds it. Left off too: `0781:55e8` (the kernel ignores UAS for it since 6.12),
+  55af/55ae/558c (no merged fix or no UAS evidence).
+- Setup still adds the whole list. `crates/api/src/uas_quirk.rs` runs at every server start
+  (every boot and after every update). It looks only at the data drive (`DATA_DRIVE`, and only
+  if it is the disk holding `/backingfiles`), only when it is on USB (NVMe, SD: nothing) and
+  still bound to `uas`, and adds only that drive's entry when
   - the drive is on the known list (at once), or
-  - this boot's kernel log shows it failing under UAS: 2 UAS reset-handler runs
-    (`uas_eh_*_reset_handler start`), or 2 USB resets of its port plus an I/O error. One reset
-    or one I/O error is not enough (a weak port or power gives the same lines). The lines come
-    from storage-health's `/dev/kmsg` reader and must name the drive (`[sda]`, `dev sda,`,
-    `scsi hostN:`, `usb 2-1:`).
-  It writes cmdline.txt atomically inside `WritableRoot` (unlocks / and the boot partition,
-  relocks them), keeps every other entry and flag, skips (with the line to add by hand in
+  - the kernel log shows it failing under UAS: 2 bad episodes within 15 minutes. An episode is
+    a burst of lines about the drive less than 10 s apart; it is bad with a UAS reset-handler
+    run (`uas_eh_*_reset_handler start`) or a USB reset of its port plus a failed command.
+    One episode (however many lines), episodes hours apart, and episodes within 60 s of
+    `Undervoltage detected` (power, not UAS) do not count; `hostbyte=DID_OK` failures (the
+    drive's own medium errors) are not counted. Lines come from storage-health's `/dev/kmsg`
+    reader and must name the drive (`[sda]`, `dev sda,`, `scsi hostN:`, `usb 2-1:`); after the
+    drive drops off and comes back as sdb/host1 on the same port, the new names are followed.
+  It waits while setup runs (or is about to apply saved settings), then, inside
+  `WritableRoot` and under `sentryusb_setup::env::cmdline_lock` (which setup's own cmdline
+  edits hold too), reads cmdline.txt again, writes it atomically and reads it back. It never
+  writes a cmdline.txt that is empty, has no `root=`, or has more than one line, keeps every
+  other entry and flag, and skips (with the line to add by hand in
   `/mutable/archiveloop.log`, tag `[uas-quirk]`) over 127 characters or with two quirks
-  parameters. It never reboots, rebinds drivers or writes `/sys/module/usb_storage/parameters`:
-  the change takes effect at the next restart.
+  parameters. A locked boot partition or failed write is tried again after 1 and 5 minutes.
+  It never reboots, rebinds drivers or writes `/sys/module/usb_storage/parameters`: the change
+  takes effect at the next restart.
 - To check after a restart: `lsusb -t` shows `Driver=usb-storage` for the drive;
   `dmesg | grep -i -e 'Quirks match' -e 'UAS is ignored'` shows
   `Quirks match for vid 0781 pid 55b0: 800000` and `UAS is ignored for this device`.
   `grep -a uas-quirk /mutable/archiveloop.log` shows what the server did.
-- To undo by hand: `/root/bin/remountfs_rw`, remove the entry from
-  `usb-storage.quirks=` in `/boot/firmware/cmdline.txt` (keep it one line), restart. Setup or
-  the server adds a known drive's entry again; to keep one, leave it with other flags (any
-  existing entry for the id counts as set by hand and is never changed).
+- To undo by hand: `/root/bin/remountfs_rw`, change the entry in `usb-storage.quirks=` in
+  `/boot/firmware/cmdline.txt` to `vvvv:pppp:` (empty flags; keep it one line), restart. Any
+  entry for the id counts as set by hand, so neither setup nor the server adds it again.
+  Removing the entry entirely lets setup (for a listed drive) or the error trigger add it back.
 - If errors go on under usb-storage, suspect power (a Pi 4's USB ports share 1.2 A).
 
 ## Facts from the owner's Pi 4 (Raspberry Pi OS trixie, kernel 6.18.60+rpt-rpi-v8)

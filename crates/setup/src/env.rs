@@ -217,6 +217,16 @@ pub fn find_cmdline_path() -> Option<String> {
     .map(|s| s.to_string())
 }
 
+/// Held by every in-process writer of cmdline.txt (setup's edits and the
+/// server's UAS check, `sentryusb_api::uas_quirk`) from its read to its
+/// write, so neither writes back a copy the other changed meanwhile, nor
+/// reads the file in the moment a plain write has emptied it. Hold it only
+/// around synchronous code (never across an `.await`).
+pub fn cmdline_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Copy legacy config keys to their current names, matching the table in
 /// bash `envsetup.sh:62-94`. New-name wins: if the user has already set
 /// the new key, we don't overwrite it from the old one.

@@ -708,6 +708,7 @@ async fn ensure_mutable_mounted(emitter: &SetupEmitter) {
 
 /// Append a parameter to cmdline.txt if it's not already present.
 fn append_cmdline_param(path: &str, param: &str) -> Result<()> {
+    let _cmdline = crate::env::cmdline_lock();
     let content = std::fs::read_to_string(path)?;
     let trimmed = content.trim();
     if trimmed.split_whitespace().any(|w| w == param) {
@@ -721,6 +722,7 @@ fn append_cmdline_param(path: &str, param: &str) -> Result<()> {
 /// Remove a parameter from cmdline.txt if present. Preserves the rest of the
 /// one-line kernel command line exactly.
 fn remove_cmdline_param(path: &str, param: &str) -> Result<()> {
+    let _cmdline = crate::env::cmdline_lock();
     let content = std::fs::read_to_string(path)?;
     let trimmed = content.trim();
     let words: Vec<&str> = trimmed.split_whitespace().filter(|w| *w != param).collect();
