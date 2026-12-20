@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { ProgressActivityIcon } from "@/components/icons"
 import { RowButton, RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { useSystemPackages, type PendingPackage } from "@/components/settings/areas/updates/useSystemPackages"
@@ -24,6 +24,59 @@ function PendingList({ pending, includeBoot }: { pending: PendingPackage[]; incl
           </li>
         ))}
       </ul>
+    </details>
+  )
+}
+
+interface PackagesLog {
+  lines: string[]
+  truncated: boolean
+}
+
+/**
+ * apt's output as it is written. Polls while it is open and the check or
+ * install runs (a service restart mid-install would drop a live socket),
+ * and keeps the newest line in view unless the reader scrolled up.
+ */
+function LiveOutput({ running, defaultOpen }: { running: boolean; defaultOpen: boolean }) {
+  const [open, setOpen] = useState(defaultOpen)
+  const [log, setLog] = useState<PackagesLog | null>(null)
+  const box = useRef<HTMLPreElement>(null)
+  const pinned = useRef(true)
+
+  useEffect(() => {
+    if (!open) return
+    let stopped = false
+    const load = () => {
+      fetch("/api/system/packages/log")
+        .then((response) => response.ok ? response.json() : null)
+        .then((data: PackagesLog | null) => { if (data && !stopped) setLog(data) })
+        .catch(() => { /* the next poll tries again */ })
+    }
+    load()
+    if (!running) return () => { stopped = true }
+    const timer = window.setInterval(load, 1500)
+    return () => { stopped = true; window.clearInterval(timer) }
+  }, [open, running])
+
+  useEffect(() => {
+    const el = box.current
+    if (el && pinned.current) el.scrollTop = el.scrollHeight
+  }, [log])
+
+  const last = log?.lines.length ? log.lines[log.lines.length - 1] : null
+  return (
+    <details className="text-xs text-slate-500" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary className="cursor-pointer select-none hover:text-slate-300">
+        Live output{!open && running && last ? <span className="t-mono ml-2 text-slate-400">{last}</span> : null}
+      </summary>
+      <pre ref={box} data-testid="packages-live-output"
+        onScroll={(e) => { const el = e.currentTarget; pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24 }}
+        className="t-mono mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-white/[0.06] bg-black/30 px-3 py-2 text-[11px] leading-relaxed text-slate-300">
+        {log == null ? "Loading…"
+          : log.lines.length === 0 ? (running ? "Waiting for output…" : "No output yet.")
+            : (log.truncated ? "… earlier lines left out\n" : "") + log.lines.join("\n")}
+      </pre>
     </details>
   )
 }
@@ -60,6 +113,9 @@ export function SystemPackages() {
             </div>
           )}
           {failure && <RowError>{failure}</RowError>}
+          {(busy || status.state === "failed" || restartNeeded) && (
+            <LiveOutput running={busy} defaultOpen={busy || status.state === "failed"} />
+          )}
           {checked && !installing && !restartNeeded && status.pending.length > 0 && (
             <PendingList pending={status.pending} includeBoot={includeBoot} />
           )}
