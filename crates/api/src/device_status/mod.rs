@@ -339,13 +339,24 @@ async fn tick(router: &axum::Router) {
     }
 }
 
-/// Files the removed Sentry Manager link left behind (its key and pin,
-/// its security log). Nothing reads them any more.
-const STALE_LINK_FILES: [&str; 3] = [
-    "/root/.sentryusb-manager-link.json",
-    "/mutable/sentryusb-manager-link.log",
-    "/mutable/sentryusb-manager-link.log.1",
-];
+/// Files the removed Sentry Manager link left behind (its key and pin).
+/// Nothing reads them any more. `/mutable/sentryusb-manager-link.log` (and
+/// `.1`) is kept: the Sentry Mate log uploads write their failures there
+/// (`docs/sentry-usb-logs.md` section 7) and send it.
+const STALE_LINK_FILES: [&str; 1] = ["/root/.sentryusb-manager-link.json"];
+
+/// The web UI's diagnostics report (`POST /api/diagnostics/download` on the
+/// router), for the Sentry Mate log uploads (`diagnostics.txt`).
+pub(crate) async fn diagnostics_report() -> Option<String> {
+    let router = ROUTER.get()?;
+    let req = Request::post("/api/diagnostics/download").body(Body::empty()).ok()?;
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(120), router.clone().oneshot(req)).await.ok()?.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = axum::body::to_bytes(resp.into_body(), 8 * 1024 * 1024).await.ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 /// Starts the 5-minute / car-change writer for the mounted share, and makes
 /// the router available to the two routes. Call once with the full router

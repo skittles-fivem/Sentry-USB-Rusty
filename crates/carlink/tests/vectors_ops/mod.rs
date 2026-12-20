@@ -3,6 +3,7 @@
 use sentryusb_carlink::carcode::{self, CcOutcome, Slot, SlotUse};
 use sentryusb_carlink::encoding::{self, ItemId, Ulid};
 use sentryusb_carlink::envelope::{self, Topic};
+use sentryusb_carlink::files;
 use sentryusb_carlink::json::{self, ParseOptions};
 use sentryusb_carlink::keys::{self, KeyRole, PiKey, PublicKey};
 use sentryusb_carlink::check;
@@ -382,6 +383,8 @@ fn more3(op: &str, x: &J) -> J {
         }
         // ---------------------------------------------------- checks.json
         "i3" => i3(x),
+        // ---------------------------------------------------- pi-logs.json
+        op if op.starts_with("files_") => pi_logs(op, x),
         _ => panic!("unknown op {op}"),
     }
 }
@@ -485,4 +488,142 @@ fn i3(x: &J) -> J {
     };
     out["persist_seq"] = json!(fake.received);
     out
+}
+
+// ---------------------------------------------------------------- pi-logs.json
+
+/// `pi-logs.json`'s fixtures (the `fill` text of `files_answers`).
+fn pi_logs_fixtures() -> &'static J {
+    static F: std::sync::OnceLock<J> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors/pi-logs.json");
+        let v: J = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+        v["fixtures"].clone()
+    })
+}
+
+fn files_refused(e: files::Refused) -> J {
+    match e {
+        files::Refused::BadUpload(d) => json!({"result": "bad_upload", "detail": d}),
+        r => json!({"result": r.code()}),
+    }
+}
+
+fn strict_to_serde(o: &json::Obj) -> J {
+    serde_json::from_slice(&o.to_bytes()).unwrap()
+}
+
+/// The bytes `from..to` of a generation in `files_answers`: `fill` over and over.
+fn fill_bytes(from: u64, to: u64) -> Vec<u8> {
+    let fill = s(pi_logs_fixtures(), "fill").as_bytes();
+    (from..to).map(|i| fill[(i % fill.len() as u64) as usize]).collect()
+}
+
+fn pi_logs(op: &str, x: &J) -> J {
+    match op {
+        "files_name" => json!({"ok": files::name_ok(s(x, "text"))}),
+        "files_seal" => {
+            let payload = bytes_of(&x["payload"]);
+            let line = files::seal(&key(s(x, "signer")), &payload);
+            json!({
+                "message_hex": encoding::hex_lower(&files::signed_message(&payload)),
+                "envelope": String::from_utf8(line.clone()).unwrap(),
+                "envelope_len": line.len(),
+            })
+        }
+        "files_kid" => json!({"kid": files::kid_of(&bytes_of(&x["envelope"]))}),
+        "files_body" => {
+            let line = files::seal(&key(s(x, "signer")), &bytes_of(&x["payload"]));
+            let packed: Vec<Vec<u8>> = x["packed"].as_array().unwrap().iter().map(|h| unhex(h.as_str().unwrap())).collect();
+            // The given streams unpack to the fixture texts (a check of the reader).
+            let texts = pi_logs_fixtures()["unpacked"].as_array().unwrap();
+            for (p, t) in packed.iter().zip(texts) {
+                let t = t.as_str().unwrap().as_bytes();
+                assert_eq!(files::gunzip_exact(p, t.len() as u64).as_deref(), Some(t));
+            }
+            let refs: Vec<&[u8]> = packed.iter().map(Vec::as_slice).collect();
+            let body = files::body(&line, &refs);
+            json!({"body_hex": encoding::hex_lower(&body), "body_len": body.len(), "body_sha256": files::sha256_hex(&body)})
+        }
+        "files_open" => {
+            let pinned = key(s(x, "pinned")).public();
+            let pairings: Vec<(String, String)> = x["pairings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| (s(p, "car").to_string(), s(p, "sm_kid").to_string()))
+                .collect();
+            match files::open(&bytes_of(&x["envelope"]), &pinned, &pairings) {
+                Ok(up) => json!({"result": "ok", "upload": strict_to_serde(&up.to_view())}),
+                Err(e) => files_refused(e),
+            }
+        }
+        "files_payload" => {
+            // Sealed with the Pi's key and opened with it, for whatever car it names.
+            let payload = bytes_of(&x["payload"]);
+            let line = files::seal(&key("pi"), &payload);
+            match files::read_payload(&payload, line.len()) {
+                Ok(_) => json!({"result": "ok"}),
+                Err(e) => files_refused(e),
+            }
+        }
+        "files_answers" => {
+            let mut marks = files::sm::Marks::default();
+            let mut answers = Vec::new();
+            for up_in in x["uploads"].as_array().unwrap() {
+                let mut parts = Vec::new();
+                let mut packed = Vec::new();
+                for f in up_in["files"].as_array().unwrap() {
+                    let (from, to) = (u(f, "from"), u(f, "to"));
+                    let bytes = fill_bytes(from, to);
+                    let z = files::gzip(&bytes);
+                    let bad = f.get("bad").is_some_and(|b| b.as_bool().unwrap());
+                    let mut other = bytes.clone();
+                    other[0] ^= 1;
+                    parts.push(files::Part {
+                        name: s(f, "name").into(),
+                        kind: files::Kind::parse(s(f, "kind")).unwrap(),
+                        gen_no: u(f, "gen"),
+                        boot: None,
+                        from,
+                        to,
+                        lost: f.get("lost").is_some_and(|b| b.as_bool().unwrap()),
+                        sha256: files::sha256_hex(if bad { &other } else { &bytes }),
+                        packed: z.len() as u64,
+                    });
+                    packed.push(z);
+                }
+                let up = files::Upload {
+                    car: "c1".into(),
+                    sm_kid: "56475aa75463474c".into(),
+                    n: u(up_in, "n"),
+                    at_ms: 0,
+                    synced: true,
+                    boot: "0f".repeat(16),
+                    tz_min: 0,
+                    more: false,
+                    files: parts,
+                };
+                let refs: Vec<&[u8]> = packed.iter().map(Vec::as_slice).collect();
+                answers.push(match marks.upload_body(&up, &refs) {
+                    Ok(list) => {
+                        let files: Vec<J> = list
+                            .iter()
+                            .map(|a| {
+                                let mut e = json!({"name": a.name, "gen": a.gen_no, "confirmed": a.confirmed, "code": a.code.as_str()});
+                                if let Some(g) = a.newest_gen {
+                                    e["newest_gen"] = json!(g);
+                                }
+                                e
+                            })
+                            .collect();
+                        json!({"status": 200, "n": up.n, "files": files})
+                    }
+                    Err(o) => json!({"status": 409, "code": "old_upload", "last_n": o.last_n, "gens": o.gens}),
+                });
+            }
+            json!({"answers": answers})
+        }
+        _ => panic!("unknown op {op}"),
+    }
 }

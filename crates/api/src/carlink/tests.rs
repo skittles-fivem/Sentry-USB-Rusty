@@ -192,7 +192,7 @@ pub(super) fn logs(outs: &[Out], pi: &PublicKey) -> Vec<LogEntry> {
 /// not a Model X.
 pub(super) fn check_verbs(verbs: &[String]) {
     assert_eq!(verbs, super::core::supported_verbs(&super::verbs::CarFacts::default()).as_slice());
-    for v in ["ping", "cancel", "log-sync", "rotate-key", "wake", "lock", "unlock", "climate-on", "key-remove"] {
+    for v in ["ping", "cancel", "log-sync", "log-push-now", "rotate-key", "wake", "lock", "unlock", "climate-on", "key-remove"] {
         assert!(verbs.iter().any(|x| x == v), "{v}");
     }
     for v in ["door-open", "door-close"] {

@@ -488,13 +488,15 @@ async fn notify_event(title: &str, message: &str, summary: &str) {
 /// parked-power diagnosis.
 fn log_persistent(event: &str) {
     use std::io::Write;
-    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
+    // ISO 8601 with the zone (docs/sentry-usb-logs.md section 4: Sentry Mate
+    // reads the time at the start of each line).
+    let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z");
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open("/mutable/keep-accessory.log")
     {
-        let _ = writeln!(f, "[{ts}] keep-accessory: {event}");
+        let _ = writeln!(f, "{ts} keep-accessory: {event}");
     }
 }
 

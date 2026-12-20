@@ -2917,6 +2917,7 @@ dependencies = [
  "base64 0.23.1",
  "data-encoding",
  "ed25519-dalek",
+ "flate2",
  "getrandom 0.3.4",
  "libc",
  "p256",

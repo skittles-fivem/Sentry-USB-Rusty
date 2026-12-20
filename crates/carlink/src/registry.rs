@@ -342,11 +342,11 @@ impl Resolved {
     }
 
     /// I.4: counted against the owner's limits and refused `rate_limited` by
-    /// them. Not [`Resolved::first`], and not `ping` and `log-sync`, which
-    /// Sentry Mate sends itself and which do nothing to the car.
+    /// them. Not [`Resolved::first`], and not `ping`, `log-sync` and
+    /// `log-push-now`, which Sentry Mate sends itself and which do nothing to the car.
     // SPEC-Q27, SPEC-Q126
     pub fn limited(&self) -> bool {
-        !self.first() && !matches!(self.row.verb, "ping" | "log-sync")
+        !self.first() && !matches!(self.row.verb, "ping" | "log-sync" | "log-push-now")
     }
 
     /// D.3 `est_ms`: what one BLE send of this verb may take, for the check
@@ -403,7 +403,7 @@ pub const BLOCK: &[&str] = &[
 pub const RESERVED: &[&str] = &["navigation-share", "boombox", "calendar-sync", "nearby-chargers"];
 
 /// The system verbs (E.4): SM issues them itself.
-pub const SYSTEM: &[&str] = &["ping", "cancel", "log-sync", "rotate-key"];
+pub const SYSTEM: &[&str] = &["ping", "cancel", "log-sync", "log-push-now", "rotate-key"];
 
 /// I.4 opening verbs (tonneau and sunroof only for their opening args, see
 /// [`Resolved::opening`]).
@@ -1297,6 +1297,8 @@ static ROWS: &[Row] = &[
     row!("ping", System, 0, NotApplicable, 25, [], P1, NO_ARGS, none),
     row!("cancel", System, 0, NotApplicable, 25, [], P1, &[o("ids"), o("all")], cancel),
     row!("log-sync", System, 0, NotApplicable, 25, [], P1, &[a("from_n")], log_sync),
+    // v1.3.6: "send every log now" (docs/sentry-usb-logs.md section 6).
+    row!("log-push-now", System, 0, NotApplicable, 25, [], P2, NO_ARGS, none),
     row!("rotate-key", System, 2, NotApplicable, 60, [], P1, &[a("new_pub"), a("new_kid")], rotate_key),
 ];
 
@@ -1333,8 +1335,8 @@ mod tests {
             assert!(!BLOCK.contains(&r.verb) && !RESERVED.contains(&r.verb));
             assert_eq!(r.backend, "pi");
         }
-        assert_eq!(rows().len(), 81);
-        assert_eq!(wire_verbs().count(), 73);
+        assert_eq!(rows().len(), 82);
+        assert_eq!(wire_verbs().count(), 74);
     }
 
     #[test]

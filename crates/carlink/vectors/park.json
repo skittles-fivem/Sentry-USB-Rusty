@@ -678,6 +678,23 @@
     },
     {
       "in": {
+        "args": {},
+        "bcs": {
+          "read": "not_taken"
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "log-push-now"
+      },
+      "name": "log-push-now: exempt",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
         "args": {
           "new_kid": "03396219237f75a6",
           "new_pub": "smk1:JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0"

@@ -604,11 +604,13 @@ fn diagnostics_download_response(report: String) -> axum::response::Response {
 /// file that `/api/logs/diagnostics` serves.
 async fn gather_diagnostics(state: DiagnosticsState) -> anyhow::Result<String> {
     let capture_time = chrono::Utc::now().to_rfc3339();
-    let script = sentryusb_shell::run_with_timeout(
-        std::time::Duration::from_secs(60),
-        "bash",
-        &["-c", DIAGNOSTICS_SCRIPT],
-    );
+    // The report for Sentry Mate's log uploads runs at the lowest CPU and disk
+    // priority (docs/sentry-usb-logs.md section 7); the web UI's at the normal one.
+    let low = LOW_PRIORITY.try_with(|v| *v).unwrap_or(false);
+    let low_script = format!("ionice -c 3 -p $$ >/dev/null 2>&1; {DIAGNOSTICS_SCRIPT}");
+    let (program, args): (&str, Vec<&str>) =
+        if low { ("nice", vec!["-n", "19", "bash", "-c", &low_script]) } else { ("bash", vec!["-c", DIAGNOSTICS_SCRIPT]) };
+    let script = sentryusb_shell::run_with_timeout(std::time::Duration::from_secs(60), program, &args);
     // Include the UI's status sample without relying on a loopback proxy,
     // configured HTTP port, or auth cookie. Raw USB probes below are live.
     let status = async {
@@ -628,6 +630,11 @@ async fn gather_diagnostics(state: DiagnosticsState) -> anyhow::Result<String> {
     let (report, status) = tokio::join!(script, status);
     let report = format!("{}\n====== UI status sample (capture started {capture_time}; may be cached) ======\n{status}\n", report?);
     Ok(tokio::task::spawn_blocking(move || sanitize_diagnostics(&report)).await?)
+}
+
+tokio::task_local! {
+    /// Set for a report made at the lowest priority (the log uploader's).
+    pub(crate) static LOW_PRIORITY: bool;
 }
 
 /// Inline diagnostics gathering script.

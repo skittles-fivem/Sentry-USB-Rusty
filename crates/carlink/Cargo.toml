@@ -25,6 +25,8 @@ unicode-normalization = "0.1"
 unicode-general-category = "1"
 # key-add / key-remove / key-temporary `pub`: an uncompressed SEC1 point on P-256.
 p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+# docs/sentry-usb-logs.md: one gzip member per part (the build the binaries already carry).
+flate2 = "1"
 
 [dev-dependencies]
 serde_json = { workspace = true }

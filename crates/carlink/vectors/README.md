@@ -1,10 +1,11 @@
 # Car-control test vectors (contract v1.3, 2026-12-11)
 
-These files are the normative test vectors of `docs/car-control.md` (section B.1a and the cases K names). Both
-sides, Sentry Mate (`crates/carlink`) and the Sentry USB Pi, must produce the same `out` for every case. When a
-vector and the spec disagree, that is a spec bug: raise it, and don't quietly match one side. The readings below
-("Readings the vectors encode") are all written into the spec's prose as of v1.3; `docs/car-control-answers.md`
-lists the Pi team's questions Q1 to Q114 and where each answer now lives.
+These files are the normative test vectors of `docs/car-control.md` (section B.1a and the cases K names). One
+file, `pi-logs.json`, belongs to `docs/sentry-usb-logs.md` (the uploads of the Sentry USB's logs) and names that
+contract instead. Both sides, Sentry Mate (`crates/carlink`) and the Sentry USB Pi, must produce the same `out` for
+every case. When a vector and the spec disagree, that is a spec bug: raise it, and don't quietly match one side. The
+readings below ("Readings the vectors encode") are all written into the spec's prose as of v1.3;
+`docs/car-control-answers.md` lists the Pi team's questions Q1 to Q114 and where each answer now lives.
 
 **Copying into the Pi repo (I.8).** Copy every file of this folder **except `pi-extra/`** unchanged into the Pi repo as
 `crates/carlink/vectors/`, and write the Sentry Mate commit it was copied from into `vectors/SOURCE` (one line, the
@@ -38,6 +39,7 @@ Never use these seeds or secrets for anything real.
 | `sched.json` | S.2 to S.4, B.1a | The `sched` message schema, `days` (bit 0 = Sunday, windows that cross midnight), the °F/°C deci rules, micro-degrees, `latlon_equal`, the S.4 mirror action, and the Pi's car-name normalisation |
 | `log.json` | D.8 | The hash chain, batch checks, and a signed log |
 | `checks.json` | I.3 | The full I.3 check order on raw req envelopes, with drop/final/accept and whether seq is persisted |
+| `pi-logs.json` | `docs/sentry-usb-logs.md` 2 to 5 | The signed list of a log upload (type `files`): sealing, every refusal, the payload's and its parts' schema edges and sizes, a Pi pinned for two cars, the rule of file names, a whole request body, and the answers to uploads one after the other (marks, `lost`, bad parts, generations, kinds, upload numbers) |
 
 ## Format
 
@@ -46,7 +48,7 @@ Each file is one JSON object:
 ```
 {
   "file": "envelope.json",
-  "contract": "docs/car-control.md v1.3 2026-12-11",
+  "contract": "docs/car-control.md v1.3 2026-12-11",    (pi-logs.json: "docs/sentry-usb-logs.md v1.0 2026-12-19")
   "sections": "...",
   "about": "what the ops in this file mean, in a few lines",
   "fixtures": { ... shared inputs (keys, state) ... },
@@ -75,8 +77,8 @@ for a BOM and invalid UTF-8).
 | Name | Seed (hex) | Role |
 |---|---|---|
 | `sm` | `000102...1f` | Sentry Mate's signing key (signs `req`) |
-| `pi` | `202122...3f` | The Pi's signing key (signs `res`, `status`, `log`, `sched`, `will`) |
-| `sm2` | `404142...5f` | A second SM key (rotate-key, wrong-kid cases) |
+| `pi` | `202122...3f` | The Pi's signing key (signs `res`, `status`, `log`, `sched`, `will`, and `files`) |
+| `sm2` | `404142...5f` | A second SM key (rotate-key, wrong-kid cases; in `pi-logs.json` any other key) |
 
 The public keys and kids are in each file's `fixtures`. Ed25519 signing is deterministic (RFC 8032), so `seal`
 outputs must match byte for byte. Other fixtures: actor secret `a0a1...bf`, car `c1`, and the RFC 6238 SHA-1 car-code
@@ -114,6 +116,18 @@ secret `3132333435363738393031323334353637383930` ("12345678901234567890").
 - **sched_message / days_active / days_to_protocol / f_from_dc / dc_from_f / micro_degrees / latlon_equal / mirror / car_name**: section S. `car_name` `{name}` → `{name}`: the name the Pi publishes for a car schedule (`null`: no `name` key).
 - **entry_hash / log_batch**: D.8. Issues are reported as `<issue>@<n>`. An entry line over 2048 bytes is `bad_entry`.
 - **i3** `{payload, envelope, state?, lookups?}`: the Pi's I.3 checks. `state` and `lookups` replace keys of `fixtures.state` / `fixtures.lookups`. `payload` is only for reading; the input is `envelope`. Out: `drop` + `check` (silent), `republish_cached`, `final` + `status` + `code` (sent as the only result), or `accept` + `tier` + `pi_only`. `persist_seq` is true when the seq check has passed, so last_seq is persisted before acting. `lookups.id_cache` is `no`, `in_progress`, `accepted`, `final` or `orphaned` (D.5); `idem_earlier` returns only ids that were accepted (refusals and I.3 `expired` record no `idem`).
+- **files_seal** `{signer, payload}` → `{message_hex` (`"sentrymate-cmd/v1/files"` ‖ 0x00 ‖ payload), `envelope`, `envelope_len}`. The envelope is one line, without its line feed.
+- **files_kid** `{envelope}` → `{kid}`: the kid an envelope line names, before anything is verified; `null` when the line is no envelope of type `files`.
+- **files_open** `{pinned, pairings, envelope}` → `{result}`: `ok` + `upload` (the payload as read: an absent `boot` of a part is `null`, an absent `lost` is `false`), or the code of the HTTP answer: `bad_upload` + `detail`, `not_paired`, `too_large`. `pairings` is a list of `{car, sm_kid}`: the cars the key `pinned` is pinned for, each with the kid of Sentry Mate's key in its pairing. Only Sentry Mate runs it; a Pi may skip it. `detail` is informative here. Order: the size of the line, its shape (no line feed, the outer object, `t`, `kid`, `p`, `sig`), the kid, the signature (`verify_strict`), the payload (strict JSON, then the fields, then that a state file's `(name, gen)` comes once), the sizes it names (`too_large`), and then `car` and `sm_kid`.
+- **files_payload** `{payload}` → the same for a payload that is sealed with the Pi's key and opened with it, for whatever `car` and `sm_kid` it names. A Pi can run it on what it builds.
+- **files_name** `{text}` → `{ok}`: whether a file may have this name.
+- **files_body** `{signer, payload, packed}` → `{body_hex, body_len, body_sha256}`: the whole request body: the envelope, a line feed, then the gzip streams given as hex in `packed`. `fixtures.unpacked` has the texts they unpack to, for a check of `sha256` and of the gzip reader; a Pi's own compressor may give other bytes for the same text, so compare only what is made from the given ones.
+- **files_answers** `{uploads}` → `{answers}`: what a Sentry Mate that has had nothing from this Pi key for this car answers to these uploads, one after the other. A Pi runs it for the server it tests against, and Sentry Mate also against its real store.
+  - An upload is `{n, files}`, a part of it `{name, kind, gen, from, to}`, with `lost: true` and `bad: true` where they are so (left out when false). What the payload has besides is free.
+  - **The bytes of a part:** `fixtures.fill` (ASCII) over and over, counted from the start of the generation, the same for every file and generation: the byte at offset `i` is the one at `i` mod the length of `fill`. A part has those from `from` up to `to`, `to` not included, packed as one gzip stream, with its right `packed` and `sha256`.
+  - **`bad: true`:** the part is made in the same way, but its `sha256` in the list is the one of other bytes. (A wrong length or a broken gzip stream must give the same answer.)
+  - An answer is `{status: 200, n, files}`, each of `files` with `name`, `gen`, `confirmed` (counted after the whole upload), `code`, and `newest_gen` with `old_gen`; or `{status: 409, code: "old_upload", last_n, gens}`, where `code` is the one in the body's `error`. Left out of the body here: `ok`, `max_body`, and the `message` of an error.
+  - What Sentry Mate has stored may be deleted between two uploads (by age, by size, by an admin): the answers stay the same.
 
 ## Ed25519: what both sides must refuse
 
@@ -158,7 +172,7 @@ Each of these is in the spec's prose (v1.1, extended in v1.2 and v1.3). If the P
 **Commands (I.3, E, B.5)**
 
 13. Bad fields needed before the id-cache step (`v`, `car`, `vin_h`, `id`, `seq`) are a silent drop (`checks.json` `check`: `wrong_car`, `wrong_vin_h`, `bad_id`, `bad_seq`). Every other bad field is checked at its own I.3 step and answers `bad_args`: a missing `issued_ms`, `tier` outside 0..=2, a `tier` above the verb's, a malformed `cc`, a `verb` that is not a string.
-14. I.3 order: envelope; car; vin_h; id and seq format; id cache (`in_progress` = silent drop, `accepted` or `final` = `republish_cached` of the latest cached result, `orphaned` = the restart answer `failed`/`internal`); seq replay (drop); `clock_unsynced`; `clock_skew` (> 5000 ms ahead); `expired` (now > deadline; now = deadline passes); verb name (`blocked_verb`, or `unknown_verb` for reserved, internal, unknown or unsupported); window (0 < deadline − issued ≤ the verb's window, else `bad_args`); actor; idem (absent exactly when the actor is `sys`); args; tier (`tier_too_low`); 14a the actor binding (`ping`, `cancel`, `log-sync` need `sys`, and `sys` is refused with any other verb; `rotate-key` needs a `u-` actor; a `sched-` actor is refused with a system verb, an S verb or a tier-2 command: `bad_args`); `cc` presence; `control_off` (`ping`, `cancel`, `log-sync` exempt); `group_off`; car code; `rate_limited` (a limit the owner set; never for `lock`, `trunk-stop`, `tonneau` stop, `warmup-test-stop`, `cancel`, `ping` and `log-sync`); `duplicate_of:<id>`; `busy` (Pi-only verbs are busy only when the schedule-store queue is full; `cancel`, `ping`, `log-sync` never). seq is persisted for every outcome after the replay check.
+14. I.3 order: envelope; car; vin_h; id and seq format; id cache (`in_progress` = silent drop, `accepted` or `final` = `republish_cached` of the latest cached result, `orphaned` = the restart answer `failed`/`internal`); seq replay (drop); `clock_unsynced`; `clock_skew` (> 5000 ms ahead); `expired` (now > deadline; now = deadline passes); verb name (`blocked_verb`, or `unknown_verb` for reserved, internal, unknown or unsupported); window (0 < deadline − issued ≤ the verb's window, else `bad_args`); actor; idem (absent exactly when the actor is `sys`); args; tier (`tier_too_low`); 14a the actor binding (`ping`, `cancel`, `log-sync`, `log-push-now` need `sys`, and `sys` is refused with any other verb; `rotate-key` needs a `u-` actor; a `sched-` actor is refused with a system verb, an S verb or a tier-2 command: `bad_args`); `cc` presence; `control_off` (`ping`, `cancel`, `log-sync`, `log-push-now` exempt); `group_off`; car code; `rate_limited` (a limit the owner set; never for `lock`, `trunk-stop`, `tonneau` stop, `warmup-test-stop`, `cancel`, `ping`, `log-sync` and `log-push-now`); `duplicate_of:<id>`; `busy` (Pi-only verbs are busy only when the schedule-store queue is full; `cancel`, `ping`, `log-sync`, `log-push-now` never). seq is persisted for every outcome after the replay check.
 15. `wake` is refused `group_off` when the only group on is `schedules` (E.4: `schedules` never implies `basic`).
 16. `cc`: on a T0/T1 verb it is `bad_args`. On a T2 verb a `cc` is always verified, even with the Pi's switch off; a T2 verb without `cc` is `car_code_needed` only when the switch is on.
 17. Car code: ±1 step; the accepted step must be greater than the slot's `last_step`, and the greatest matching step wins; a reused step is a failure; a failure exactly 900 s old no longer counts; the 5th failure within 15 min locks the slot for 15 min (that answer is still `car_code_wrong`, and the failures are cleared); attempts while locked are not counted; the slot unlocks once now ≥ `locked_until`; an unknown slot is `car_code_wrong` and is not counted. First, the clock-step clamp: a failure stamped more than 900 s after now is re-stamped to now, and a lock is cut to at most now + 900 s; `last_step` never moves back. A verified step is used up at once, even when a later I.3 step refuses (the `car_code` lookup in `checks.json` has already updated the slot).

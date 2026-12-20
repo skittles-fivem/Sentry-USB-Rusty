@@ -2482,6 +2482,29 @@
     },
     {
       "in": {
+        "verb": "log-push-now"
+      },
+      "name": "verb log-push-now",
+      "op": "verb",
+      "out": {
+        "admin_only_verb": true,
+        "args": [],
+        "backend": "pi",
+        "can": [],
+        "evidence": "reply",
+        "group": "system",
+        "internal": false,
+        "phase": "P2",
+        "s_verb": false,
+        "state_keys": [],
+        "tier": 0,
+        "wake": "not_applicable",
+        "was": null,
+        "window_s": 25
+      }
+    },
+    {
+      "in": {
         "verb": "rotate-key"
       },
       "name": "verb rotate-key",
@@ -5594,6 +5617,40 @@
         "verb": "log-sync"
       },
       "name": "log-sync unknown arg key",
+      "op": "args",
+      "out": {
+        "field": "zz_unknown",
+        "result": "bad_args",
+        "why": "unknown_field"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "log-push-now"
+      },
+      "name": "log-push-now base args",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "system",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "not_applicable"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "zz_unknown": 1
+        },
+        "verb": "log-push-now"
+      },
+      "name": "log-push-now unknown arg key",
       "op": "args",
       "out": {
         "field": "zz_unknown",
@@ -8762,6 +8819,21 @@
         "result": "ok",
         "tier": 0,
         "wake": "not_applicable"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "from_n": 1
+        },
+        "verb": "log-push-now"
+      },
+      "name": "log-push-now with an arg",
+      "op": "args",
+      "out": {
+        "field": "from_n",
+        "result": "bad_args",
+        "why": "unknown_field"
       }
     },
     {

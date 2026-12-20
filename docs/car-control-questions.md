@@ -1767,3 +1767,71 @@ Entries Q91 to Q98 come from the review of piece 3.
   `tonneau` `close` refused `rate_limited`. Until then one case of the present file fails, as it still has the old rule:
   "ping with the caps reached" (`rate_limited` there). The new cases are in the Pi's own test
   `decide_with_caps_ok_false`.
+
+## Q127. `log-push-now` and the 1-hour and 6-hour holds of the log uploads
+
+- **Section:** `docs/sentry-usb-logs.md` v1.0 section 3 (status table, "Waiting between tries"), section 6.
+- **Issue:** section 6 says `log-push-now` means "send everything you have now". Section 3 says `400 bad_input`,
+  `403 csrf`, `415 bad_type` and `409 moved` try again in an hour, and `404`/`405` in 6 hours or at the next
+  connection of the link. It names `log-push-now` only as restarting the waiting between tries, and `Retry-After` as
+  always kept. It does not say whether the verb also ends those holds.
+- **What the Pi does** (`crates/api/src/carlink/pilogs/mod.rs`, `SPEC-Q127`): it follows section 3's text. The verb
+  restarts the waiting between tries (5 s again), ends the archive pause, and asks for a new report. It keeps
+  `Retry-After` and the 1-hour and 6-hour holds. A `401` hold ends anyway: the verb is a correctly signed `req`.
+- **Proposal:** section 6: "`log-push-now` ends a `401` hold (it is a signed `req`) and the `404`/`405` hold (SM lists
+  the verb only when it takes logs). The 1-hour holds and `Retry-After` stay."
+
+## Q128. A `Retry-After` without a bound
+
+- **Section:** `docs/sentry-usb-logs.md` v1.0 section 3 (`429`, `503`, "`Retry-After` is always kept to").
+- **Issue:** anything that answers `503` (a proxy, a captive portal) can send a `Retry-After` of days or more. The
+  Pi keeps to it, so its uploads stop for that long. A new network does not end it either.
+- **What the Pi does** (`SPEC-Q128`): it keeps to every `Retry-After` (the sum cannot overflow), and has no cap.
+- **Proposal:** "The Pi keeps to `Retry-After` up to 1 hour; a longer one counts as 1 hour. A new network ends it."
+
+## Q129. `kernel.log` on this Pi is one file over the boots, cut by a rewrite
+
+- **Section:** `docs/sentry-usb-logs.md` v1.0 section 4 ("kept anew per boot (`kernel.log`, the journal)").
+- **Issue:** archiveloop's kernel mirror appends to `/mutable/kernel.log` over every boot. Each boot starts with a
+  line `===== boot <ISO time> =====`. When the file passes 2 MB it is rewritten with its last 8000 lines under a new
+  inode.
+- **What the Pi does** (`crates/api/src/carlink/pilogs/book.rs`): a new generation begins at each boot's
+  `===== boot ` line. Lines of the old boot written after the restart stay in the old generation. The rewrite is a
+  new file, so it is a new generation from 0: lines Sentry Mate holds already are sent again under that number,
+  and nothing is lost.
+- **Question:** is this the generation per boot that section 4 means? If Sentry Mate prefers, the Pi can stop
+  starting generations at the boot line.
+
+## Q130. "ISO 8601 with a zone in every log it controls"
+
+- **Section:** `docs/sentry-usb-logs.md` v1.0 section 4 ("Times").
+- **Issue:** section 4 says the Pi writes ISO 8601 with a zone in every log it controls. The same section lists
+  `date`'s own format (`Sat Dec 19 18:29:04 CST 2026`) as a format Sentry Mate reads, using `tz_min` for zone letters.
+  `archiveloop.log` has many writers (the script, and about ten Rust modules), and all of them write `date`'s format
+  with zone letters. The web UI and a shell test rely on that format.
+- **What the Pi does:** `keep-accessory.log` (it was `[YYYY-MM-DD HH:MM:SS ZONE]`, with no time at the start of the
+  line) and `kernel.log`'s boot line now write ISO 8601 with an offset. `dmesg` lines were ISO already.
+  `archiveloop.log` keeps `date`'s format.
+- **Question:** is `date`'s format with zone letters enough for `archiveloop.log`? Lines written during a DST change
+  are the only ones `tz_min` can read wrong. If it is not enough, every writer moves to ISO 8601 in a change of its own.
+
+## Q131. What counts as "a state version that can't be sent"
+
+- **Section:** `docs/sentry-usb-logs.md` v1.0 section 7 ("A state version that can't be sent three times in a row is
+  skipped until its content changes").
+- **Issue:** the rule does not say which failures count. If header refusals (`400 bad_input`, `403`, `415`,
+  `409 moved`) or outages counted, rarely changing files would be skipped after three hours of a bug on one side, and
+  never sent until their content changed.
+- **What the Pi does** (`SPEC-Q131`): it counts only answers about the version itself: `bad_part` for that part,
+  `400 bad_upload` when the file was sent alone, `408` and `413`. Broken connections, `401`, `404`/`405`, `429`,
+  `503` and the header refusals do not count.
+- **Proposal:** write that list into section 7.
+
+## Q132. The URL's port: "web port" or the broker URL's
+
+- **Section:** `docs/sentry-usb-logs.md` v1.0 section 2 (`POST https://<host>:<web port>/…` and "Host and port are the
+  ones of the broker URL").
+- **Issue:** the line names the web port, and the next sentence names the broker URL's port.
+- **What the Pi does:** it uses the broker URL's host and port. Sentry Mate serves MQTT on its web port
+  (`docs/car-control.md`), so the two are the same.
+- **Proposal:** write `<broker port>` in the request line, or say that the two are the same.

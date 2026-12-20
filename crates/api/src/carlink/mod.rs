@@ -1,10 +1,12 @@
 //! Sentry Mate car control on the Pi (`docs/car-control-pi-design.md`).
 //! Piece 2: the link to Sentry Mate's broker, the signed status, the system
-//! verbs (`ping`, `cancel`, `log-sync`, `rotate-key`), the D.8 log and the
+//! verbs (`ping`, `cancel`, `log-sync`, `log-push-now`, `rotate-key`), the D.8 log and the
 //! local pages' operations. Piece 3: the car verbs, run one at a time by the
 //! serial executor (`exec`) over a BLE lease (`port`), with the Park gate on
 //! fresh reads before every send, and the I.6 side effects (`sidefx`): the
-//! auto-relock, the remote-start re-lock and the Sentry hold.
+//! auto-relock, the remote-start re-lock and the Sentry hold. The Sentry USB's
+//! logs go to Sentry Mate over HTTPS while paired (`pilogs`,
+//! `docs/sentry-usb-logs.md`).
 //!
 //! Off by default: nothing connects until the owner pairs on the Pi's own
 //! page, and the master switch "Accept commands from Sentry Mate" and every
@@ -15,6 +17,7 @@ pub(crate) mod env;
 pub(crate) mod exec;
 pub(crate) mod heat;
 pub(crate) mod link;
+pub(crate) mod pilogs;
 pub(crate) mod port;
 pub(crate) mod qr;
 pub mod routes;
@@ -228,6 +231,8 @@ pub fn spawn() {
     let host: Arc<dyn Host> = Arc::new(HostRef(svc));
     tokio::spawn(link::run(svc.link_cfg.subscribe(), host, svc.outbox.clone(), Timing::default()));
     tokio::spawn(service_loop(svc, events));
+    // docs/sentry-usb-logs.md: the logs go to Sentry Mate while paired (idle otherwise).
+    pilogs::start(state_root());
     // P4.5: the car's schedule lists are re-read while it is awake.
     tokio::spawn(crate::schedules::reread_loop());
 }
@@ -424,6 +429,7 @@ impl Service {
                 Out::DropWatches => self.drop_watch_handles(),
                 Out::Sched(bytes) => self.outbox.push(Msg::new(Topic::Sched, bytes)),
                 Out::SchedQueued => self.start_applier(),
+                Out::LogPushNow => pilogs::push_now(),
             }
         }
     }
@@ -944,6 +950,7 @@ impl Service {
             }
             LinkEvent::Up { broker, .. } => {
                 *c = ConnState { state: "connected", detail: Some(broker.clone()), since_ms: Some(now), retry_in_ms: None };
+                pilogs::link_up();
             }
             LinkEvent::Down { error, retry_in_ms, .. } => {
                 *c = match error {
@@ -1253,6 +1260,16 @@ impl Service {
     #[cfg(test)]
     pub(crate) fn outbox(&self) -> &Arc<Outbox> {
         &self.outbox
+    }
+
+    /// The log uploader's target, while paired (see `Core::pilogs_target`).
+    pub(crate) fn pilogs_target(&self) -> Option<pilogs::Target> {
+        lock(&self.core).as_ref().ok()?.pilogs_target()
+    }
+
+    /// An upload's envelope line, signed by the pairing's Pi key.
+    pub(crate) fn pilogs_seal(&self, owner: &pilogs::book::Owner, payload: &[u8]) -> Option<Vec<u8>> {
+        lock(&self.core).as_ref().ok()?.pilogs_seal(owner, payload)
     }
 
     #[cfg(test)]

@@ -330,6 +330,8 @@ pub async fn request_poweroff(reason: &str) -> anyhow::Result<()> {
 }
 
 async fn request(action: PowerAction, reason: &str) -> anyhow::Result<()> {
+    // docs/sentry-usb-logs.md section 4: one upload of the logs first, for at most 5 s.
+    crate::carlink::pilogs::before_restart().await;
     tracing::info!("{} requested: {reason}", action.word());
     note(&format!("{} requested: {reason}", action.word())).await;
     request_with(&Shell, action, &own_binary(), Path::new(FORCED_REBOOT_MARKER)).await

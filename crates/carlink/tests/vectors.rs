@@ -34,18 +34,20 @@ fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors")
 }
 
-/// The 10 shared files and their case counts (1,405 in all, `vectors/README.md`).
+/// The 11 shared files and their case counts (1,628 in all, `vectors/README.md`;
+/// `pi-logs.json` is the contract `docs/sentry-usb-logs.md`).
 const FILES: &[(&str, usize)] = &[
     ("fp.json", 74),
     ("hash.json", 16),
     ("encoding.json", 232),
     ("envelope.json", 89),
-    ("registry.json", 584),
-    ("park.json", 105),
+    ("registry.json", 588),
+    ("park.json", 106),
     ("cc.json", 38),
     ("sched.json", 131),
     ("log.json", 25),
-    ("checks.json", 117),
+    ("checks.json", 122),
+    ("pi-logs.json", 207),
 ];
 
 /// Keys the README calls informative: compared only when both the case and the op have them.
@@ -140,7 +142,7 @@ fn shared_vectors_pass() {
         total += n;
         results.push((name.to_string(), n, pass, fails));
     }
-    assert_eq!(total, 1411);
+    assert_eq!(total, 1628);
     assert!(report(&results), "some shared vectors fail (see above)");
 }
 

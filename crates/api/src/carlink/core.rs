@@ -164,6 +164,9 @@ pub(crate) enum Out {
     /// A Pi-only S edit joined the schedule-store queue (S.3 step 1, E.2):
     /// wake the queue's applier.
     SchedQueued,
+    /// `log-push-now` was taken (its final is out): the log uploader sends
+    /// everything now, with a new diagnostics report.
+    LogPushNow,
 }
 
 /// What one connection to the broker needs.
@@ -623,6 +626,28 @@ impl Core {
         Some(self.link.as_ref()?.config(&p.car))
     }
 
+    /// The log uploader's target (`docs/sentry-usb-logs.md`): whose marks
+    /// (the Pi key, Sentry Mate's key, the car) and the broker's host, port and
+    /// pin. Only while paired with a broker address.
+    pub(crate) fn pilogs_target(&self) -> Option<super::pilogs::Target> {
+        let p = self.pairing()?;
+        let key = self.key.as_ref()?;
+        let cfg = self.link.as_ref()?.config(&p.car);
+        Some(super::pilogs::Target {
+            owner: super::pilogs::book::Owner { pi_kid: key.public().kid(), sm_kid: p.sm_kid(), car: p.car.clone() },
+            server: super::pilogs::http::Server { broker: cfg.broker, pin: cfg.pin },
+        })
+    }
+
+    /// An upload's envelope line, signed with the pairing's Pi key, while
+    /// `owner` is still the pairing.
+    pub(crate) fn pilogs_seal(&self, owner: &super::pilogs::book::Owner, payload: &[u8]) -> Option<Vec<u8>> {
+        let p = self.pairing()?;
+        let key = self.key.as_ref()?;
+        (key.public().kid() == owner.pi_kid && p.sm_kid() == owner.sm_kid && p.car == owner.car)
+            .then(|| sentryusb_carlink::files::seal(key, payload))
+    }
+
     // ------------------------------------------------------------ log
 
     /// Append one entry and return its `t:"log"` message (while paired).
@@ -708,6 +733,11 @@ impl Core {
             Err(e) if received(self) => return Err(CoreError::fatal(format!("could not save a command record: {e}"))),
             Err(e) => return Err(e.into()),
         };
+        // docs/sentry-usb-logs.md section 3: a correctly signed `req` lets a
+        // log upload refused `401` try again at once (a flag, nothing published).
+        if !matches!(outcome, Outcome::Drop(check::DropReason::NotPaired | check::DropReason::Envelope(_))) {
+            super::pilogs::signed_req();
+        }
         let answered = match outcome {
             Outcome::Drop(r) => {
                 self.drops.count(r.as_str(), receipt);
@@ -809,6 +839,7 @@ impl Core {
                     return Ok(());
                 }
                 let mut after = Vec::new();
+                let mut push_now = false;
                 let (status, code) = match a.resolved.row.verb {
                     "ping" => {
                         self.last_ping_ms = Some(receipt);
@@ -823,10 +854,19 @@ impl Core {
                         after.push(from_n);
                         (ResStatus::Done, "ok")
                     }
+                    // v1.3.6 (docs/sentry-usb-logs.md section 6): the final at once,
+                    // when it is taken; the logs then go over HTTPS.
+                    "log-push-now" => {
+                        push_now = true;
+                        (ResStatus::Done, "ok")
+                    }
                     "rotate-key" => self.rotate_key(&req.args, req.id, env, out)?,
                     _ => (ResStatus::Failed, "internal"),
                 };
                 self.finish(&head, status, code, None, receipt, env, out)?;
+                if push_now {
+                    out.push(Out::LogPushNow);
+                }
                 for from_n in after {
                     let (from_n, upto_n) = self.log_sync_range(from_n);
                     out.push(Out::LogSync { from_n, upto_n });

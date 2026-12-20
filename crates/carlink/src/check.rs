@@ -146,8 +146,9 @@ pub const RESTART_MSG: &str = "Pi restarted during the command; it may have happ
 
 /// System verbs that pass the master switch and never wait for the executor
 /// (I.3 step 16, I.5, I.7): none touches the car or changes trust.
-// SPEC-Q23: rotate-key is not among them.
-pub const SWITCH_EXEMPT: [&str; 3] = ["ping", "cancel", "log-sync"];
+// SPEC-Q23: rotate-key is not among them. v1.3.6: `log-push-now` is treated
+// like `log-sync` in every rule.
+pub const SWITCH_EXEMPT: [&str; 4] = ["ping", "cancel", "log-sync", "log-push-now"];
 
 /// The group check of I.3: `system` always; `basic` when any group other than
 /// `schedules` is allowed; any other group when listed.
@@ -160,7 +161,8 @@ pub fn group_allowed(allow: &[Group], g: Group) -> bool {
     }
 }
 
-/// I.3 step 14a, the actor binding: `ping`, `cancel` and `log-sync` need `sys`,
+/// I.3 step 14a, the actor binding: `ping`, `cancel`, `log-sync` and
+/// `log-push-now` need `sys`,
 /// and `sys` is refused with every other verb; `rotate-key` needs a `u-` actor;
 /// a `sched-` actor is refused with a system verb, an S verb, or a tier-2
 /// command (J.10).

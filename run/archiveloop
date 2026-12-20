@@ -6384,7 +6384,7 @@ function kmsgmirror {
   local out=/mutable/kernel.log
   local n=0
   {
-    echo "===== boot $(date) ====="
+    echo "===== boot $(date --iso-8601=seconds) ====="
     dmesg --time-format iso 2>/dev/null || dmesg 2>/dev/null || true
   } >> "$out" 2>/dev/null || true
   # Trim right after the boot dump too — on a reboot-heavy box with a

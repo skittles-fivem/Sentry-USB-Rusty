@@ -207,6 +207,7 @@ mod tests {
             ("ping", "{}"),
             ("cancel", r#"{"all":true}"#),
             ("log-sync", r#"{"from_n":1}"#),
+            ("log-push-now", "{}"),
             ("lock", "{}"),
             ("trunk-stop", "{}"),
             ("tonneau", r#"{"action":"stop"}"#),
