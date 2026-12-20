@@ -362,6 +362,7 @@ pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
 
         if let Some(cmdline) = &env.cmdline_path {
             if Path::new(cmdline).exists() {
+                let _cmdline = crate::env::cmdline_lock();
                 let content = std::fs::read_to_string(cmdline).unwrap_or_default();
                 std::fs::write(cmdline, content.replace(&orig_id, &new_id))?;
             }

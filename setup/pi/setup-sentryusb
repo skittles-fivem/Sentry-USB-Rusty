@@ -756,11 +756,20 @@ KNOWN_UAS_QUIRK_DEVICES=(
   "04e8:6201"   # Samsung PSSD T5 EVO (same drive after a USB re-enumeration)
   "174c:55aa"   # ASMedia ASM1051E (common in USB-SATA enclosures)
   "152d:0578"   # JMicron JMS578 (common in USB-SATA enclosures)
+  # Not 0781:55b0 (SanDisk Portable SSD E30): no report of it failing under
+  # UAS. The server's error trigger adds it on a Pi where it does fail.
 )
 
 function fix_uas_quirks() {
   if [ ! -f "$CMDLINE_PATH" ]; then
     setup_progress "cmdline.txt does not exist, skipping UAS quirks"
+    return
+  fi
+
+  # The kernel command line is one line; the edits below work per line and
+  # would add a parameter to every line of a file with more.
+  if [ "$(grep -c '[^[:space:]]' "$CMDLINE_PATH" || true)" -gt 1 ]; then
+    setup_progress "WARNING: cmdline.txt has more than one line (it must be one line); leaving UAS quirks unchanged"
     return
   fi
 
@@ -810,8 +819,13 @@ function fix_uas_quirks() {
   fi
 
   if [ -z "$params" ]; then
-    # No quirks param yet — append one
-    sed -i "s|\$| usb-storage.quirks=${new_value}|" "$CMDLINE_PATH"
+    # No quirks param yet: append one to the one line (blank lines and
+    # surrounding spaces dropped, as the Rust planner does).
+    local line
+    line=$(grep -m1 '[^[:space:]]' "$CMDLINE_PATH" || true)
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    printf '%s\n' "${line:+$line }usb-storage.quirks=${new_value}" > "$CMDLINE_PATH"
   else
     sed -i -E "s/(^|[[:space:]])usb[-_]storage\.quirks=[^[:space:]]*/\1usb-storage.quirks=${new_value}/" "$CMDLINE_PATH"
   fi

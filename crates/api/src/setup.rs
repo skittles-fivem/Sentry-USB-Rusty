@@ -41,7 +41,7 @@ const SETUP_STARTED_PATHS: &[&str] = &[
 /// root.
 const APPLY_ON_RESTART_MARKER: &str = "/mutable/sentryusb-apply-on-restart";
 
-fn apply_on_restart_pending() -> bool {
+pub(crate) fn apply_on_restart_pending() -> bool {
     std::path::Path::new(APPLY_ON_RESTART_MARKER).exists()
 }
 

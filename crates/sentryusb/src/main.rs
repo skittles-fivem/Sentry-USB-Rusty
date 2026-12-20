@@ -308,6 +308,11 @@ async fn main() {
         // Watches the footage drive for XFS corruption, shutdown and I/O
         // errors while running, and alerts the owner.
         sentryusb_api::storage_health::spawn();
+        // Adds the USB data drive's usb-storage.quirks entry (UAS off from
+        // the next restart) when it is a known UAS-troubled drive or keeps
+        // resetting under UAS (2 episodes within 15 minutes). Waits while
+        // setup runs. Never reboots.
+        sentryusb_api::uas_quirk::spawn();
         // Warms a plugged-in car's battery in winter when the owner turned
         // it on (Settings, Winter precondition). Idle otherwise.
         sentryusb_api::winter_precondition::spawn();
