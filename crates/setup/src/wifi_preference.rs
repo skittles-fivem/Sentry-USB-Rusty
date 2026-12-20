@@ -38,14 +38,15 @@ pub const SYSCTL_CONF: &str = "/etc/sysctl.d/90-sentryusb-wifi-live-backup.conf"
 /// archiveloop's last archive run over one or both links (`usb-live`).
 pub const ARCHIVE_LINKS_FILE: &str = "/run/sentryusb_archive_links.json";
 /// The keys [`SYSCTL_CONF`] sets, with the value it sets and the kernel
-/// default it goes back to when the mode is turned off.
+/// default it goes back to when the mode is turned off. `all` only: the
+/// kernel takes the larger of `all` and an interface's own value for these
+/// three, so every interface is covered (also one added later), and no
+/// `default` value is copied onto interfaces made while the mode is on,
+/// where resetting `all` would not undo it.
 pub const SYSCTL_KEYS: &[(&str, &str, &str)] = &[
     ("net.ipv4.conf.all.arp_ignore", "1", "0"),
-    ("net.ipv4.conf.default.arp_ignore", "1", "0"),
     ("net.ipv4.conf.all.arp_announce", "2", "0"),
-    ("net.ipv4.conf.default.arp_announce", "2", "0"),
     ("net.ipv4.conf.all.rp_filter", "2", "0"),
-    ("net.ipv4.conf.default.rp_filter", "2", "0"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,9 +205,8 @@ pub fn nm_conf_current(path: &Path, pref: Preference, adapters: &[Adapter]) -> b
 }
 
 /// The sysctl drop-in for a preference: only `usb-live`, where two Wi-Fi
-/// interfaces are up on the same subnet. `all` and `default` keys, so an
-/// adapter plugged in later is covered too (the kernel takes the larger of
-/// `all` and the interface's own value for these three).
+/// interfaces are up on the same subnet. `all` keys, so an adapter plugged
+/// in later is covered too (see [`SYSCTL_KEYS`]).
 pub fn sysctl_text(pref: Preference) -> Option<String> {
     if !pref.is_live() {
         return None;
@@ -318,11 +318,13 @@ mod tests {
             assert_eq!(sysctl_text(pref), None);
         }
         let text = sysctl_text(Preference::UsbLive).unwrap();
-        for line in ["net.ipv4.conf.all.arp_ignore=1", "net.ipv4.conf.default.arp_ignore=1",
-                     "net.ipv4.conf.all.arp_announce=2", "net.ipv4.conf.default.arp_announce=2",
-                     "net.ipv4.conf.all.rp_filter=2", "net.ipv4.conf.default.rp_filter=2"] {
+        for line in ["net.ipv4.conf.all.arp_ignore=1", "net.ipv4.conf.all.arp_announce=2",
+                     "net.ipv4.conf.all.rp_filter=2"] {
             assert!(text.lines().any(|l| l == line), "{line}");
         }
+        // No `default` keys: they would be copied onto interfaces made while
+        // the mode is on, and resetting `all` would not undo those copies.
+        assert!(!text.contains(".default."), "{text}");
         let dir = std::env::temp_dir().join(format!("sentryusb-wifi-pref-sysctl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sysctl.d/90-sentryusb-wifi-live-backup.conf");

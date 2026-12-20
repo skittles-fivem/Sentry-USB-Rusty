@@ -1432,12 +1432,14 @@ function run_archive_cycle () {
   # per-attempt push notifications so automatic retries don't
   # spam the phone (first failure and eventual success still notify).
   # A cycle cut by a Wi-Fi link switch sent no failure notice: the next one
-  # counts as a fresh attempt, so a failure that persists is still told.
-  if [ "${ARCHIVE_CYCLE_FAILED:-0}" = "1" ] && [ "${ARCHIVE_LINK_SWITCH_FAILED:-0}" != "1" ] &&
+  # is a retry (no second start push), but a failure of its own is still
+  # told (ARCHIVE_FAILURE_UNTOLD).
+  if [ "${ARCHIVE_CYCLE_FAILED:-0}" = "1" ] &&
      { [ "${ARCHIVE_HOME_RETRY_PENDING:-0}" = "1" ] || { travel_mode_active && travel_mode_fast_retry_active; }; }; then
     ARCHIVE_RETRY_ATTEMPT=1
+    if [ "${ARCHIVE_LINK_SWITCH_FAILED:-0}" = "1" ]; then ARCHIVE_FAILURE_UNTOLD=1; fi
   else
-    ARCHIVE_RETRY_ATTEMPT=0
+    ARCHIVE_RETRY_ATTEMPT=0 ARCHIVE_FAILURE_UNTOLD=0
   fi
   ARCHIVE_LINK_SWITCH_FAILED=0
   ARCHIVE_HOME_RETRY_PENDING=0
@@ -1588,11 +1590,12 @@ function wait_for_departure_or_manual_sync () {
   done
 }
 
-# The live Wi-Fi backup moved the traffic at or after $1 (epoch seconds).
-function archive_link_switched_since () {
-  local at=''
-  read -r at _ 2>/dev/null < "${WIFI_LIVE_SWITCHED_FILE:-/run/sentryusb_wifi_live.switched}" || return 1
-  [[ $at =~ ^[0-9]+$ ]] && [ "$at" -ge "$1" ]
+# The archive copy says it was cut by a move of the live Wi-Fi backup (a
+# connection-type failure after a move away from a failed link; written by
+# the CIFS archive-clips.sh and the connection monitor), not by a failure
+# of its own.
+function archive_link_switch_cut () {
+  [ -e "${ARCHIVE_LINK_SWITCH_MARKER:-/tmp/archive-link-switch-cut}" ]
 }
 
 function home_archive_retry_pace () {
@@ -1600,10 +1603,11 @@ function home_archive_retry_pace () {
   # After a failed transfer, retry without requiring the car to leave home.
   # Cap the backoff, not the number of attempts: a temporary share outage
   # must not strand the remaining clips until the next departure.
+  local delay
   if [ "${ARCHIVE_LINK_SWITCH_FAILED:-0}" = "1" ]; then
-    # Cut by a Wi-Fi link switch: the new path works, so try again soon
-    # without stepping up the back-off.
-    ARCHIVE_HOME_RETRY_DELAY=10
+    # Cut by a Wi-Fi link switch: the new path works, so try again soon,
+    # leaving the back-off step where it was.
+    delay=10
   else
     case "${ARCHIVE_HOME_RETRY_DELAY:-0}" in
       60) ARCHIVE_HOME_RETRY_DELAY=120 ;;
@@ -1611,10 +1615,11 @@ function home_archive_retry_pace () {
       240|300) ARCHIVE_HOME_RETRY_DELAY=300 ;;
       *) ARCHIVE_HOME_RETRY_DELAY=60 ;;
     esac
+    delay=$ARCHIVE_HOME_RETRY_DELAY
   fi
   ARCHIVE_HOME_RETRY_PENDING=1
-  log "Archive transfer failed; automatic retry in ${ARCHIVE_HOME_RETRY_DELAY}s"
-  local deadline=$((SECONDS + ARCHIVE_HOME_RETRY_DELAY))
+  log "Archive transfer failed; automatic retry in ${delay}s"
+  local deadline=$((SECONDS + delay))
   # A single failed probe on Wi-Fi is not a departure. Treating it as one
   # cleared the retry state, so every later failed attempt announced itself
   # as a fresh cycle.
@@ -1678,7 +1683,7 @@ function home_verify_backlog () {
     ARCHIVE_VERIFY_RAN=0 ARCHIVE_VERIFY_STOPPED="" ARCHIVE_VERIFY_MATCHED=0
     ARCHIVE_VERIFY_RESEND=0 ARCHIVE_VERIFY_NOSOURCE=0 ARCHIVE_VERIFY_LEFT=0 ARCHIVE_VERIFY_CONVERTED=0
     ARCHIVE_VERIFY_WAITING=0
-    if ! archive_run_command /root/bin/connect-archive.sh
+    if ! ARCHIVE_MOUNT_REFRESH=1 archive_run_command /root/bin/connect-archive.sh
     then
       log "Couldn't connect to the archive to check the backlog; trying again next cycle"
       archive_cycle_end || true
@@ -1876,15 +1881,57 @@ function retry () {
 # s instead of 2-3 min) and replaced by a new connection of its own
 # (nosharesock: never one a lazily unmounted dead mount still holds), which
 # then takes the new path. Added to the fstab options (mount merges them).
+# Only while the saved setting is "Both" and the live checker runs in it (a
+# status file left from before a change does not count).
 function archive_mount_extra_options () {
+  local status=${WIFI_LIVE_STATUS_FILE:-/run/sentryusb_wifi_pref.json}
   [ "$1" = "${ARCHIVE_MOUNT:-}" ] && [ "${ARCHIVE_SYSTEM:-}" = cifs ] || return 1
-  grep -q '"backup_mode":"live"' "${WIFI_LIVE_STATUS_FILE:-/run/sentryusb_wifi_pref.json}" 2>/dev/null || return 1
+  grep -q '"setting":"usb-live"' "$status" 2>/dev/null && grep -q '"backup_mode":"live"' "$status" 2>/dev/null || return 1
+  if declare -F wifi_pref_mode > /dev/null && [ "$(wifi_pref_mode)" != usb-live ]; then return 1; fi
   printf 'echo_interval=%s,nosharesock\n' "${ARCHIVE_CIFS_ECHO_INTERVAL:-10}"
 }
 
-function ensure_mountpoint_is_mounted () {
-  local mount_point="$1" extra
+# The archive share, already mounted when an archive run connects, with
+# "Both" on: why it should be mounted again, if it should. A mount made
+# before "Both" was chosen lacks the quick dead-connection options; a
+# connection made while the traffic was on the backup keeps the backup's
+# address after the move back (its per-address route keeps it working, but
+# on the slower link). Only called by connect-archive.sh, under the archive
+# mount lock, while nothing copies.
+function archive_mount_refresh_reason () {
+  local mount_point=$1 extra opts in_use addr server status=${WIFI_LIVE_STATUS_FILE:-/run/sentryusb_wifi_pref.json}
+  extra=$(archive_mount_extra_options "$mount_point") || return 1
+  opts=$(timeout -k 1 5 findmnt -n -o OPTIONS --mountpoint "$mount_point" 2>/dev/null) || return 1
+  if [[ ,$opts, != *,echo_interval=${ARCHIVE_CIFS_ECHO_INTERVAL:-10},* || ,$opts, != *,nosharesock,* ]]; then
+    echo "it was mounted without $extra"
+    return 0
+  fi
+  server=${ARCHIVE_SERVER:-}
+  [[ $server =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  command -v ss > /dev/null 2>&1 || return 1
+  in_use=$(sed -nE 's/.*"in_use":"([^"]*)".*/\1/p' "$status" 2>/dev/null)
+  [[ $in_use =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || return 1
+  addr=$(timeout -k 1 2 ip -4 -o addr show dev "$in_use" 2>/dev/null |
+    awk '{for (i = 1; i < NF; i++) if ($i == "inet") {split($(i + 1), a, "/"); print a[1]; exit}}')
+  [ -n "$addr" ] || return 1
+  # Connections to the server's SMB port: none from the address the
+  # traffic uses, but one from another address.
+  timeout -k 1 5 ss -tnH state established "( dport = :445 )" 2>/dev/null |
+    awk -v a="$addr" -v s="$server" '{ l = $(NF - 1); p = $NF; sub(/:[0-9]+$/, "", l); sub(/:[0-9]+$/, "", p)
+        if (p != s) next; if (l == a) mine = 1; else other = 1 }
+      END { exit !(other && !mine) }' || return 1
+  echo "its connection is not on $in_use"
+}
 
+function ensure_mountpoint_is_mounted () {
+  local mount_point="$1" extra why
+
+  if findmnt --mountpoint "$mount_point" > /dev/null && [ "${ARCHIVE_MOUNT_REFRESH:-0}" = 1 ] &&
+     why=$(archive_mount_refresh_reason "$mount_point")
+  then
+    log "Mounting $mount_point again: $why"
+    timeout 10 umount -l "$mount_point" >> "$LOG_FILE" 2>&1 || true
+  fi
   if findmnt --mountpoint "$mount_point" > /dev/null
   then
     log "$mount_point is already mounted."
@@ -5195,9 +5242,9 @@ function archive_teslacam_clips () {
     write_share_status || log "WARNING: could not write $SHARE_STATUS_DIR/$SHARE_STATUS_NAME to the archive"
     ARCHIVE_SHARE_STATE=idle
 
-    local travel_active=0 copy_started
+    local travel_active=0
     if travel_mode_active; then travel_active=1; fi
-    copy_started=$(date +%s)
+    rm -f "${ARCHIVE_LINK_SWITCH_MARKER:-/tmp/archive-link-switch-cut}" 2>/dev/null || true
     if TRAVEL_MODE_ACTIVE="$travel_active" archive_run_command /root/bin/archive-clips.sh "$overlaymerged" "${sentrylist}" "${triggerdir}" "${triggerlist}"
     then
       message="Archiving completed successfully. "
@@ -5207,7 +5254,7 @@ function archive_teslacam_clips () {
       message="Error during archiving (archive-clips.sh exit code $arc_exit). "
       archive_success=false
       if [ "$arc_exit" = 75 ]; then ARCHIVE_RSYNC_TIMEOUT=1; fi
-      if archive_link_switched_since "$copy_started"; then
+      if archive_link_switch_cut; then
         # The live Wi-Fi backup moved the traffic mid-copy: nothing is lost
         # (unfinished files keep their source), and the next try follows
         # in seconds over the new path, without a failure notice.
@@ -5341,14 +5388,15 @@ function archive_teslacam_clips () {
       else
         log "Archive destination still full: suppressing repeat notification (${message})"
       fi
-    elif [ "$archive_success" = "false" ] && { [ "${ARCHIVE_RETRY_ATTEMPT:-0}" = "1" ] || [ "${ARCHIVE_LINK_SWITCH_FAILED:-0}" = "1" ]; }; then
+    elif [ "$archive_success" = "false" ] && { [ "${ARCHIVE_LINK_SWITCH_FAILED:-0}" = "1" ] ||
+         { [ "${ARCHIVE_RETRY_ATTEMPT:-0}" = "1" ] && [ "${ARCHIVE_FAILURE_UNTOLD:-0}" != "1" ]; }; }; then
       # Still failing on a retry: log it, but don't push a failure
       # notification every minute. The eventual success (or the first
       # failure of a normal cycle) still notifies.
       log "Retry attempt failed: suppressing archive-finish notification (${message})"
     else
       local notification_category=archive_complete
-      if [[ "$archive_success" == false ]]; then notification_category=archive_error; fi
+      if [[ "$archive_success" == false ]]; then notification_category=archive_error; ARCHIVE_FAILURE_UNTOLD=0; fi
       /root/bin/send-push-message "$NOTIFICATION_TITLE:" "${message}" finish "$notification_category" \
         "$(archive_finish_summary "$archive_success" "$total_count" "$((sentry_archived + trackmode_archived))" "$delta")"
       # Live activity: the copy is done but the cycle isn't. Keep it up
@@ -5656,7 +5704,7 @@ function archive_clips () {
   ARCHIVE_VERIFY_RAN=0 ARCHIVE_VERIFY_STOPPED="" ARCHIVE_VERIFY_MATCHED=0
   ARCHIVE_VERIFY_RESEND=0 ARCHIVE_VERIFY_NOSOURCE=0 ARCHIVE_VERIFY_LEFT=0 ARCHIVE_VERIFY_CONVERTED=0
 
-  if ! archive_run_command /root/bin/connect-archive.sh
+  if ! ARCHIVE_MOUNT_REFRESH=1 archive_run_command /root/bin/connect-archive.sh
   then
     if archive_cancel_requested; then archive_cancel_cleanup; return 125; fi
     log "ERROR: connect-archive.sh failed (exit $?), skipping archive step."
@@ -7653,13 +7701,19 @@ function wifi_link_fault_evidence {
 
 # Prints why no recovery may run now (hotspot, Travel Mode, setup, update).
 function wifi_link_block_reason {
-  local marker started=no finished=no failed=no lock dev inode key
   if [ -e "${WIFI_SYSFS:-/sys}/class/net/ap0" ] || away_mode_active; then
     echo 'the Away Mode hotspot is active'; return 0
   fi
   if travel_mode_active; then
     echo 'Travel Mode is on'; return 0
   fi
+  wifi_link_setup_update_reason
+}
+
+# Prints why nothing about the network may change now: setup or an update
+# is running (the part of wifi_link_block_reason the live backup obeys).
+function wifi_link_setup_update_reason {
+  local marker started=no finished=no failed=no lock dev inode key
   # Setup is running while a STARTED marker exists and no FINISHED one
   # (the same rule as the web API). A run that stopped with an error left its
   # STARTED marker, for good if it is never repeated; the next run removes the
@@ -8563,9 +8617,12 @@ function wifi_pref_status {
     "$missing" "$WIFI_PREF_WINDOW" "${WIFI_LIVE_MODE:-standby}" "${WIFI_LIVE_B_CONNECTED:-false}" \
     "${WIFI_LIVE_B_HEALTHY:-false}" "${WIFI_LIVE_B_ADDR:-}" "${WIFI_LIVE_FAILED_OVER:-false}" \
     "$(wifi_pref_live_reason)" "${WIFI_LIVE_FAIL_SINCE:-0}")
-  [ "$text" != "$WIFI_PREF_STATUS" ] || return 0
-  WIFI_PREF_STATUS=$text
   file="$(wifi_link_runtime)/sentryusb_wifi_pref.json"
+  # Compared with the file, not only with what this process wrote last: in
+  # "Both" the live checker (another process) writes it, and leaving that
+  # mode must rewrite it even when this text is what it was before.
+  [ "$text" != "$WIFI_PREF_STATUS" ] || [ "$text" != "$(cat "$file" 2>/dev/null)" ] || return 0
+  WIFI_PREF_STATUS=$text
   { printf '%s\n' "$text" > "$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || true
 }
 
@@ -8806,7 +8863,7 @@ function wifi_pref_classify {
 # the traffic and writes the status.
 function wifi_pref_live_hold {
   local auto
-  WIFI_PREF_REASON=''
+  WIFI_PREF_REASON='' WIFI_PREF_STATUS=''
   wifi_pref_classify
   wifi_pref_release 'the backup Wi-Fi adapter stays connected (Both)'
   [ -n "$WIFI_PREF_B" ] || return 0
@@ -8828,37 +8885,46 @@ function wifi_pref_live_hold {
 #    rp_filter=2 for all interfaces; also in /etc/sysctl.d, written with the
 #    setting), so each address is answered and announced only by its own
 #    interface;
-#  - gives each Wi-Fi address its own routing table (1000 + ifindex) and a
-#    rule `from <addr> lookup <table>`, so traffic from an address leaves by
+#  - gives each Wi-Fi address its own routing table (1000 + a slot kept per
+#    interface name in /run) and a rule `from <addr> lookup <table>`, so traffic from an address leaves by
 #    its own interface (the second archive mount, bound to the backup's
 #    address, relies on it);
 #  - checks the USB adapter with the link watchdog's health check (one quick
 #    ping of its gateway on that interface instead of three slow ones) and
 #    moves the traffic to the backup at once when the interface disappeared,
 #    or after 3 failed checks over at least 10 s (about 20-30 s), if the
-#    backup works. The move is policy rules 1100-1102 (table 1199: the
+#    backup works (connected, with an address, and its own check passing). The move is policy rules 1100-1102 (table 1199: the
 #    backup's subnet and default route; the main table without its default
 #    routes for everything else). NetworkManager never touches those, so the
 #    USB adapter reconnecting can't take the traffic back early.
 # Moving back needs the USB adapter healthy for the return window (5 min,
 # doubling for each move within an hour, back to 5 after 6 stable hours, as
-# with standby), or at once when the backup stops working while the USB
-# adapter works. Every move is logged with its reason and noted in
-# /run/sentryusb_wifi_live.switched (`<epoch> <from> <to>`), which the
-# archive copy watches to reconnect its share. Nothing moves while setup or
-# an update runs; the hotspot and Travel Mode don't block it (no radio is
-# touched). Its own loop, so the link watchdog's recovery ladder (minutes)
-# never holds up a move. Turning the mode off removes the rules and puts the
-# kernel settings back.
+# with standby), or comes sooner when the backup fails 2 checks in a row
+# while the USB adapter works. Every move is logged with its reason and
+# noted in /run/sentryusb_wifi_live.switched (`<epoch> <from> <to>
+# <down|up>`: whether the link moved away from still works), which the
+# archive copy watches to reconnect its share after a move away from a
+# failed link. Nothing moves while setup or an update runs (also with the
+# hotspot or Travel Mode on); the hotspot and Travel Mode alone don't block
+# it (no radio is touched). Its own loop, so the link watchdog's recovery
+# ladder (minutes) never holds up a move. The link watchdog keeps
+# recovering the USB adapter; a backup that stays connected without a
+# working link for 5 minutes while the traffic is on the USB adapter is
+# reconnected here (NetworkManager, in the background, then every 10, 20,
+# up to 60 minutes). A stop of the checks (service restart, shutdown)
+# leaves a move in place; turning the mode off removes the rules and puts
+# the kernel settings back.
 WIFI_LIVE_RULE_BASE=1000
 WIFI_LIVE_OVERRIDE_PREF=1100
 WIFI_LIVE_OVERRIDE_TABLE=1199
-WIFI_LIVE_SYSCTLS='net.ipv4.conf.all.arp_ignore=1 net.ipv4.conf.default.arp_ignore=1 net.ipv4.conf.all.arp_announce=2 net.ipv4.conf.default.arp_announce=2 net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.default.rp_filter=2'
+# `all` only: the kernel takes the larger of `all` and the interface's own
+# value for these three, so every interface (also one added later) is
+# covered, and turning the mode off leaves no per-interface copies behind.
+WIFI_LIVE_SYSCTLS='net.ipv4.conf.all.arp_ignore=1 net.ipv4.conf.all.arp_announce=2 net.ipv4.conf.all.rp_filter=2'
 
 function wifilivechecker {
   echo -n wifilivechecker > /proc/self/comm
-  # Stopped: traffic follows the route metrics again (USB first) until a
-  # restart puts a move to the backup back in place.
+  # Stopped: a move to the backup stays in place until the checks run again.
   trap 'wifi_live_exit || true' EXIT
   trap 'exit 143' TERM
   wifi_live_init
@@ -8874,7 +8940,8 @@ function wifi_live_init {
   WIFI_LIVE_FAILED_AT=-100000 WIFI_LIVE_BACK_AT=-100000 WIFI_LIVE_WINDOW=300 WIFI_LIVE_SWITCHES=0
   WIFI_LIVE_BAD=0 WIFI_LIVE_BAD_SINCE=-1 WIFI_LIVE_OK_SINCE=-1 WIFI_LIVE_NOTED='' WIFI_LIVE_P='' WIFI_LIVE_B=''
   WIFI_LIVE_MODE=standby WIFI_LIVE_IN_USE='' WIFI_LIVE_B_CONNECTED=false WIFI_LIVE_B_HEALTHY=false WIFI_LIVE_B_ADDR=''
-  WIFI_LIVE_SLEEP=5 WIFI_LIVE_SYSCTL_NEXT=0
+  WIFI_LIVE_SLEEP=5 WIFI_LIVE_SYSCTL_NEXT=0 WIFI_LIVE_B_BAD=0 WIFI_LIVE_B_BAD_SINCE=-1
+  WIFI_LIVE_B_FIX_AT=0 WIFI_LIVE_B_FIX_WAIT=600
   WIFI_LINK_ARPING='' WIFI_LINK_GW_OK=''
   declare -gA WIFI_LINK_RX=()
   file="$(wifi_link_runtime)/sentryusb_wifi_link.gateway"
@@ -8983,21 +9050,41 @@ function wifi_live_sysctl_restore {
   rm -f "$saved"
 }
 
+# A table slot (1-99) per interface name, kept in /run: interface indexes
+# only grow (every USB reset, driver reload or hotspot), names stay.
+function wifi_live_slot {
+  local file name slot used=' ' i
+  file="$(wifi_link_runtime)/sentryusb_wifi_live.slots"
+  while read -r name slot; do
+    [[ $slot =~ ^[0-9]+$ ]] || continue
+    if [ "$name" = "$1" ]; then printf '%s\n' "$slot"; return 0; fi
+    used="$used$slot "
+  done < <(cat "$file" 2>/dev/null)
+  for ((i = 1; i <= 99; i++)); do
+    [[ $used == *" $i "* ]] && continue
+    printf '%s %s\n' "$1" "$i" >> "$file" 2>/dev/null || return 1
+    printf '%s\n' "$i"
+    return 0
+  done
+  # All taken (99 names): start over.
+  printf '%s 1\n' "$1" > "$file" 2>/dev/null || return 1
+  echo 1
+}
+
 # Per-address routing: each Wi-Fi interface with an IPv4 address gets table
-# 1000 + ifindex (its subnet with its own source address, its default
+# 1000 + its slot (its subnet with its own source address, its default
 # route) and the rule `from <addr> lookup <table>`. Sockets without a source
 # address skip these rules; a socket bound to an address keeps its interface
 # (the second archive mount). Stale rules (address changed, interface gone)
 # are removed and their tables emptied.
 function wifi_live_rules {
-  local sys=${WIFI_SYSFS:-/sys} iface addr plen idx table gw net want=' ' pref from to tbl present=' '
+  local iface addr plen idx table gw net want=' ' pref from to tbl present=' '
   local -A routes=()
   for iface in $(wifi_link_interfaces); do
     addr='' plen=''
     read -r addr plen < <(wifi_live_addr "$iface") || true
     [[ ${addr:-} =~ ^[0-9.]{7,15}$ ]] && [[ ${plen:-} =~ ^[0-9]+$ ]] || continue
-    idx=''
-    read -r idx 2>/dev/null < "$sys/class/net/$iface/ifindex" || true
+    idx=$(wifi_live_slot "$iface") || continue
     [[ $idx =~ ^[0-9]+$ ]] && [ "$idx" -ge 1 ] && [ "$idx" -le 99 ] || continue
     table=$((WIFI_LIVE_RULE_BASE + idx))
     gw=$(wifi_live_gateway "$iface") || gw=''
@@ -9061,10 +9148,12 @@ function wifi_live_override_off {
   timeout -k 1 2 ip -4 route flush table "$WIFI_LIVE_OVERRIDE_TABLE" >/dev/null 2>&1 || true
 }
 
+# $1 from, $2 to, $3 down (the link moved away from failed: connections on
+# it are dead) or up (it still works: connections on it keep working).
 function wifi_live_switched {
   local file
   file="$(wifi_link_runtime)/sentryusb_wifi_live.switched"
-  { printf '%s %s %s\n' "$(date +%s)" "${1:-none}" "${2:-none}" > "$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || true
+  { printf '%s %s %s %s\n' "$(date +%s)" "${1:-none}" "${2:-none}" "${3:-down}" > "$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || true
 }
 
 # The link watchdog's health check, quick: one ping of the gateway (2 s)
@@ -9076,12 +9165,7 @@ function wifi_live_check {
 # Only setup and an update hold off a move (the hotspot and Travel Mode
 # don't: no radio is touched).
 function wifi_live_blocked {
-  local reason
-  reason=$(wifi_link_block_reason) || return 1
-  case $reason in
-    'setup is running'|'an update is installing') printf '%s\n' "$reason"; return 0 ;;
-  esac
-  return 1
+  wifi_link_setup_update_reason
 }
 
 # The interface the traffic leaves by: a route lookup (policy rules
@@ -9099,16 +9183,18 @@ function wifi_live_failover {
   WIFI_LIVE_FAILED_AT=$3 WIFI_LIVE_SWITCHES=$((WIFI_LIVE_SWITCHES + 1)) WIFI_LIVE_OK_SINCE=-1
   wifi_live_override_on "$1" || true
   wifi_live_save
-  wifi_live_switched "${WIFI_LIVE_P:-usb}" "$1"
+  wifi_live_switched "${WIFI_LIVE_P:-usb}" "$1" down
   log "Live Wi-Fi backup: traffic moved to $1: $2"
 }
 
-# $1 preferred, $2 backup, $3 why, $4 now.
+# $1 preferred, $2 backup, $3 why, $4 now, $5 up/down (the backup still
+# works / failed).
 function wifi_live_back {
   WIFI_LIVE_FAILED_OVER=false WIFI_LIVE_FAIL_REASON='' WIFI_LIVE_FAIL_SINCE=0 WIFI_LIVE_BACK_AT=$4
+  WIFI_LIVE_B_BAD=0 WIFI_LIVE_B_BAD_SINCE=-1
   wifi_live_override_off
   wifi_live_save
-  wifi_live_switched "$2" "$1"
+  wifi_live_switched "$2" "$1" "${5:-down}"
   log "Live Wi-Fi backup: traffic back on $1: $3"
 }
 
@@ -9130,17 +9216,40 @@ function wifi_live_cleanup {
     timeout -k 1 2 ip -4 route flush table "$pref" >/dev/null 2>&1 || true
   done < <(wifi_live_rule_list)
   wifi_live_sysctl_restore
+  # The status written in "Both" goes; wifilinkchecker writes the new one.
+  if grep -q '"setting":"usb-live"' "$(wifi_link_runtime)/sentryusb_wifi_pref.json" 2>/dev/null; then
+    rm -f "$(wifi_link_runtime)/sentryusb_wifi_pref.json"
+  fi
+  rm -f "$(wifi_link_runtime)/sentryusb_wifi_live.slots"
   WIFI_LIVE_ACTIVE=no WIFI_LIVE_FAILED_OVER=false WIFI_LIVE_FAIL_REASON='' WIFI_LIVE_FAIL_SINCE=0 WIFI_LIVE_MODE=standby
   WIFI_LIVE_B_CONNECTED=false WIFI_LIVE_B_HEALTHY=false WIFI_LIVE_B_ADDR='' WIFI_LIVE_BAD=0 WIFI_LIVE_BAD_SINCE=-1 WIFI_LIVE_OK_SINCE=-1
   wifi_live_save
-  [ "$was" != true ] || wifi_live_switched "${WIFI_LIVE_B:-backup}" "${WIFI_LIVE_P:-usb}"
+  [ "$was" != true ] || wifi_live_switched "${WIFI_LIVE_B:-backup}" "${WIFI_LIVE_P:-usb}" down
   log "Live Wi-Fi backup: off ($1); its routing rules are removed"
 }
 
+# A stop (service restart, update, shutdown) leaves a move to the backup in
+# place: the USB adapter may still be dead. The next start reads the state
+# and checks again; leaving the mode removes it (wifi_live_cleanup).
 function wifi_live_exit {
   [ "${WIFI_LIVE_ACTIVE:-no}" = yes ] || return 0
-  wifi_live_override_off
-  [ "$WIFI_LIVE_FAILED_OVER" != true ] || log "Live Wi-Fi backup: checks stopped; traffic follows the route metrics until they run again"
+  [ "$WIFI_LIVE_FAILED_OVER" != true ] || log "Live Wi-Fi backup: checks stopped; the traffic stays on the backup until they run again"
+}
+
+# The backup connected without a working link (brcmfmac can stay
+# associated and pass nothing) while the USB adapter carries the traffic:
+# after 5 minutes NetworkManager connects it again, in the background so no
+# check waits, then every 10, 20, up to 60 minutes while it stays broken.
+# $1 backup, $2 why, $3 now.
+function wifi_live_fix_backup {
+  [ "$WIFI_LIVE_B_BAD_SINCE" -ge 0 ] && [ $(($3 - WIFI_LIVE_B_BAD_SINCE)) -ge "${WIFI_LIVE_FIX_AFTER:-300}" ] || return 0
+  [ "$3" -ge "$WIFI_LIVE_B_FIX_AT" ] || return 0
+  command -v nmcli >/dev/null 2>&1 || return 0
+  log "Live Wi-Fi backup: $1 has had no working link for $(( ($3 - WIFI_LIVE_B_BAD_SINCE) / 60 )) min ($2); connecting it again"
+  ( timeout -k 2 35 nmcli --wait 30 device connect "$1" >/dev/null 2>&1 || true ) &
+  WIFI_LIVE_B_FIX_AT=$(($3 + WIFI_LIVE_B_FIX_WAIT))
+  WIFI_LIVE_B_FIX_WAIT=$((WIFI_LIVE_B_FIX_WAIT * 2))
+  [ "$WIFI_LIVE_B_FIX_WAIT" -le 3600 ] || WIFI_LIVE_B_FIX_WAIT=3600
 }
 
 function wifi_live_tick {
@@ -9177,7 +9286,7 @@ function wifi_live_tick {
   if [ -z "$b" ]; then
     # No built-in adapter: nothing to move to.
     if [ "$WIFI_LIVE_FAILED_OVER" = true ]; then
-      wifi_live_back "${p:-$WIFI_LIVE_P}" backup 'the backup Wi-Fi adapter is gone' "$now"
+      wifi_live_back "${p:-$WIFI_LIVE_P}" backup 'the backup Wi-Fi adapter is gone' "$now" down
     fi
     wifi_live_status 'only one Wi-Fi adapter'
     return 0
@@ -9186,13 +9295,25 @@ function wifi_live_tick {
   if [ "$WIFI_LIVE_B_CONNECTED" = true ]; then
     if wifi_live_check "$b"; then b_ok=true WIFI_LIVE_B_HEALTHY=true; else bwhy=$WIFI_LINK_FAIL_REASON; fi
   fi
+  if [ "$b_ok" = true ]; then
+    WIFI_LIVE_B_BAD=0 WIFI_LIVE_B_BAD_SINCE=-1 WIFI_LIVE_B_FIX_AT=0 WIFI_LIVE_B_FIX_WAIT=600
+  else
+    WIFI_LIVE_B_BAD=$((WIFI_LIVE_B_BAD + 1))
+    [ "$WIFI_LIVE_B_BAD_SINCE" -ge 0 ] || WIFI_LIVE_B_BAD_SINCE=$now
+  fi
   if [ -z "$p" ]; then
     # The USB adapter is gone (unplugged, re-enumerating): its routes went
-    # with it, and the rules make sure nothing waits for it.
-    if [ "$WIFI_LIVE_FAILED_OVER" != true ]; then
+    # with it, and the rules make sure nothing waits for it. Only a backup
+    # that is connected (with an address) can take the traffic; until then
+    # nothing is recorded as moved.
+    if [ "$WIFI_LIVE_FAILED_OVER" = true ]; then
+      wifi_live_override_on "$b" || true
+    elif [ "$WIFI_LIVE_B_CONNECTED" = true ]; then
       wifi_live_failover "$b" "${WIFI_LIVE_P:-the USB adapter} disappeared" "$now"
     else
-      wifi_live_override_on "$b" || true
+      WIFI_LIVE_BAD=0 WIFI_LIVE_BAD_SINCE=-1 WIFI_LIVE_OK_SINCE=-1
+      wifi_live_status "${WIFI_LIVE_P:-the USB adapter} is gone and $b is not connected"
+      return 0
     fi
     WIFI_LIVE_BAD=0 WIFI_LIVE_BAD_SINCE=-1 WIFI_LIVE_OK_SINCE=-1
     wifi_live_status ''
@@ -9200,6 +9321,8 @@ function wifi_live_tick {
   fi
   if reason=$(wifi_live_blocked); then
     [ "$WIFI_LIVE_FAILED_OVER" != true ] || wifi_live_override_on "$b" || true
+    # Checks from before the block don't count after it.
+    WIFI_LIVE_BAD=0 WIFI_LIVE_BAD_SINCE=-1 WIFI_LIVE_OK_SINCE=-1
     wifi_live_status "no switching: $reason"
     return 0
   fi
@@ -9213,10 +9336,12 @@ function wifi_live_tick {
     [ "$WIFI_LIVE_BAD_SINCE" -ge 0 ] || WIFI_LIVE_BAD_SINCE=$now
   fi
   if [ "$WIFI_LIVE_FAILED_OVER" = true ]; then
-    if [ "$WIFI_LIVE_OK_SINCE" -ge 0 ] && [ "$b_ok" != true ]; then
-      wifi_live_back "$p" "$b" "$b stopped working ($bwhy) and $p works" "$now"
+    # Moving back early needs the backup to fail twice in a row (one lost
+    # ping on a busy link is not a dead link).
+    if [ "$WIFI_LIVE_OK_SINCE" -ge 0 ] && [ "$WIFI_LIVE_B_BAD" -ge "${WIFI_LIVE_BACKUP_FAIL_CHECKS:-2}" ]; then
+      wifi_live_back "$p" "$b" "$b stopped working ($bwhy) and $p works" "$now" down
     elif [ "$WIFI_LIVE_OK_SINCE" -ge 0 ] && [ $((now - WIFI_LIVE_OK_SINCE)) -ge "$WIFI_LIVE_WINDOW" ]; then
-      wifi_live_back "$p" "$b" "it has worked for $(( (now - WIFI_LIVE_OK_SINCE) / 60 )) min" "$now"
+      wifi_live_back "$p" "$b" "it has worked for $(( (now - WIFI_LIVE_OK_SINCE) / 60 )) min" "$now" "$([ "$b_ok" = true ] && echo up || echo down)"
     else
       wifi_live_override_on "$b" || true
     fi
@@ -9227,6 +9352,11 @@ function wifi_live_tick {
   if [ "$WIFI_LIVE_WINDOW" -gt 300 ] && [ $((now - WIFI_LIVE_BACK_AT)) -ge 21600 ]; then
     WIFI_LIVE_WINDOW=300 WIFI_LIVE_SWITCHES=0
     wifi_live_save
+  fi
+  # The traffic is on the USB adapter and it works: a backup connected
+  # without a working link is connected again (it is the failover path).
+  if [ "$WIFI_LIVE_BAD" = 0 ] && [ "$WIFI_LIVE_B_CONNECTED" = true ] && [ "$b_ok" != true ]; then
+    wifi_live_fix_backup "$b" "$bwhy" "$now"
   fi
   if [ "$WIFI_LIVE_BAD" -ge "${WIFI_LIVE_FAIL_CHECKS:-3}" ] && [ $((now - WIFI_LIVE_BAD_SINCE)) -ge "${WIFI_LIVE_FAIL_SECONDS:-10}" ]; then
     if [ "$b_ok" = true ]; then
@@ -9309,6 +9439,8 @@ function apply_cpu_governor () {
 
 export -f ensure_mountpoint_is_mounted
 export -f archive_mount_extra_options
+export -f archive_mount_refresh_reason
+export -f wifi_pref_mode
 export -f retry
 export -f ensure_mountpoint_is_mounted_with_retry
 export -f log

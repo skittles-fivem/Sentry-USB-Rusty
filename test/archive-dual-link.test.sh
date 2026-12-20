@@ -40,7 +40,7 @@ w=main
 case $log in *archive-rsync-a.log) w=a ;; *archive-rsync-b.log) w=b ;; esac
 if [ "$dest" = "$ARCHIVE_MOUNT" ]; then iface=wlan1; else iface=wlan0; fi
 echo "$w $list" >> "$work/rsync-calls"
-if [ "$w" = main ] && [ -e "$work/ctl/main.failonce" ]; then rm -f "$work/ctl/main.failonce"; exit 12; fi
+if [ "$w" = main ] && [ -e "$work/ctl/main.failonce" ]; then rm -f "$work/ctl/main.failonce"; exit "$(cat "$work/ctl/main.rc" 2>/dev/null || echo 12)"; fi
 factor=1; [ ! -r "$work/ctl/$w.factor" ] || factor=$(cat "$work/ctl/$w.factor")
 n=0
 while IFS= read -r f; do
@@ -69,8 +69,10 @@ exit 0
 STUB
 cat > "$work/bin/findmnt" <<'STUB'
 #!/bin/bash
+# ctl/unmounted: the archive share is not mounted (any more).
 case "$*" in
   *--fstab*) echo '//192.168.1.57/Sub/Sentry rw,noauto,credentials=/root/.teslaCamArchiveCredentials,iocharset=utf8,vers=3.1.1' ;;
+  *"--mountpoint $ARCHIVE_MOUNT") [ ! -e "$RSYNC_WORK/ctl/unmounted" ] ;;
   *"--mountpoint $ARCHIVE_MOUNT_B"*) [ -L "$ARCHIVE_MOUNT_B" ] ;;
   *) exit 0 ;;
 esac
@@ -90,6 +92,14 @@ STUB
 # nc -z -w 5 -s <addr> <server> 445: ctl/unreachable-<addr> makes it fail.
 printf '#!/bin/bash\n[ ! -e "$RSYNC_WORK/ctl/unreachable-$5" ]\n' > "$work/bin/nc"
 printf '#!/bin/bash\necho "3: wlan1    inet 192.168.1.5/24 scope global"\n' > "$work/bin/ip"
+# ss: ctl/conn-<addr> is an established SMB connection from that address.
+cat > "$work/bin/ss" <<'STUB'
+#!/bin/bash
+for f in "$RSYNC_WORK"/ctl/conn-*; do
+  [ -e "$f" ] || continue
+  echo "0 0 ${f##*/conn-}:50000 192.168.1.57:445"
+done
+STUB
 chmod +x "$work/bin/"*
 export PATH="$work/bin:$PATH" RSYNC_WORK=$work
 
@@ -101,6 +111,9 @@ export ARCHIVE_SYSTEM=cifs ARCHIVE_SERVER=192.168.1.57
 export ARCHIVE_DUAL_MIN_BYTES=50000000 ARCHIVE_DUAL_CHUNK_BYTES=8000000 ARCHIVE_DUAL_POLL=0.2
 export ARCHIVE_DUAL_BASE_SECONDS=2 ARCHIVE_DUAL_BASE_MIN_SECONDS=1 ARCHIVE_DUAL_TEST_SECONDS=2
 export ARCHIVE_DUAL_STALL_SECONDS=60 ARCHIVE_DUAL_KILL_WAIT=30
+# Any measured byte counts (a loaded runner may copy little in 2 s); the
+# not-measurable case below copies with a link factor of 0.
+export ARCHIVE_DUAL_MIN_BASE_BPS=1
 log() { printf '%s\n' "$*" >> "$work/log"; }
 export -f log
 # shellcheck source=/dev/null
@@ -150,9 +163,17 @@ world 80; status_live false false; refused 'wlan0 has no working link' 80
 world 80; ARCHIVE_DUAL_LINK=no refused 'turned off' 80
 world 80; ARCHIVE_SYSTEM=nfs refused 'only for a CIFS share' 80
 world 80; touch "$work/ctl/refuse"; refused 'second connection refused: mount error(13): Permission denied' 80
+world 80; touch "$work/ctl/unmounted"; refused 'the share is not mounted' 80
+world 80; touch "$work/ctl/conn-192.168.1.7"; refused "the share's connection is on wlan0" 80
 #    Not in "Both": silent, nothing recorded.
 world 80; sed -i 's/"backup_mode":"live"/"backup_mode":"standby"/' "$WIFI_LIVE_STATUS_FILE"; prepass
 [[ ! -e $work/rsync-calls && ! -e $work/links.json && $(left) == 80 ]] || fail 'acted outside Both'
+#    A "Both" status left behind after a change of the setting: the setting
+#    in the status, and the saved setting, must both say Both.
+world 80; sed -i 's/"setting":"usb-live"/"setting":"auto"/' "$WIFI_LIVE_STATUS_FILE"; prepass
+[[ ! -e $work/rsync-calls && ! -e $work/links.json && $(left) == 80 ]] || fail 'acted on a stale status'
+world 80; ( wifi_pref_mode() { echo auto; }; dual_link_prepass "$work/src" "$work/list" )
+[[ ! -e $work/rsync-calls && ! -e $work/links.json && $(left) == 80 ]] || fail 'acted with the setting no longer Both'
 echo 'PASS: every refusal leaves the clips to the usual single-link pass'
 
 # 2. Both links faster: both workers copy, each file once, the second mount
@@ -177,7 +198,17 @@ grep -q 'Dual-link archive: one link: both links were not faster' "$work/log" ||
 copied_once
 [[ $(left) -gt 0 ]] || fail 'the first pass went on after both links were not faster'
 [[ $(( $(left) + $(wc -l < "$work/copies") )) == 160 ]] || fail 'files lost'
-echo 'PASS: not faster: one link, logged, the rest left to the usual pass'
+#    The slower link is stopped at once, not after its (big) chunk: it
+#    copied only during the 2 s test (40 files at most at 0.05 s each).
+[[ $(grep -c '^b ' "$work/copies") -lt 45 ]] || fail "the slow link went on alone: $(grep -c '^b ' "$work/copies") files"
+[[ ! -e $work/tmp/archive-dual/skip ]] || fail 'a stopped (not stuck) copy left a skip list'
+#    The USB link alone too slow to measure (the share's connection is not
+#    on it): one link, the second worker never starts.
+world 160; echo 0 > "$work/ctl/a.factor"; prepass
+grep -q '"links":1,.*"reason":"wlan1 alone could not be measured' "$work/links.json" || fail "not measured: $(cat "$work/links.json")"
+grep -q '^b ' "$work/copies" && fail 'the second worker ran without a measurement'
+grep -q 'mount -t cifs' "$work/mounts" || fail 'second mount not tried'
+echo 'PASS: not faster: one link at once, logged, the rest left to the usual pass'
 
 # 4. The second link fails mid-chunk: its files go back to the first worker.
 world 160; echo 3 > "$work/ctl/b.fail"; prepass
@@ -202,8 +233,23 @@ while IFS= read -r f; do
 done < "$work/tmp/archive-dual/skip"
 copied_once
 grep -q 'a copy is stuck on a dead connection' "$work/log" || fail 'stuck log'
+#    The next run while it still lives: no first pass, the skip list stays.
+cp "$work/tmp/archive-dual/skip" "$work/skip.before"
+prepass
+cmp -s "$work/skip.before" "$work/tmp/archive-dual/skip" || fail 'skip list lost while the stuck copy lives'
+grep -q '"reason":"a copy from an earlier run is still stuck"' "$work/links.json" || fail "stuck refusal: $(cat "$work/links.json")"
 pkill -9 -f "$work/bin/rsync" 2>/dev/null || true
-echo 'PASS: a stuck copy: its files are skipped this cycle, never copied twice at once'
+echo 'PASS: a stuck copy: its files are skipped while it lives, never copied twice at once'
+
+# 5b. A worker never copies onto an unmounted destination (the bare
+#     mountpoint on the SD card).
+world 160; ( sleep 1.2; touch "$work/ctl/unmounted" ) & prepass; wait
+copied_once
+n=$(grep -c '^a ' "$work/copies" || true)
+[[ $(( $(left) + $(wc -l < "$work/copies") )) == 160 ]] || fail 'files lost'
+grep -q 'wlan1 copy stopped (rsync unmounted)' "$work/log" || fail "unmounted stop: $(cat "$work/log")"
+[[ $n -lt 160 ]] || fail 'copied on after the share went away'
+echo 'PASS: an unmounted share ends its worker'
 
 # 6. archive-clips.sh: the usual pass after the first pass skips what moved
 #    and what is on the skip list; nothing is copied twice.
@@ -221,7 +267,7 @@ cp "$root/run/cifs_archive/archive-dual-link.sh" "$work/dual.sh"
 { sed -n '/^MONITOR_RSYNC_LOG=/,/^function connectionmonitor/p' "$root/run/mounted-archive-monitor.sh" | sed '$d'
   echo 'connectionmonitor() { :; }'; } > "$work/monitor.sh"
 export ARCHIVE_DUAL_DIR=$work/tmp/archive-dual
-ensure_mountpoint_is_mounted() { echo "ensure $1" >> "$work/mounts"; }
+ensure_mountpoint_is_mounted() { echo "ensure $1" >> "$work/mounts"; [ ! -e "$work/ctl/mountfail" ] || touch "$work/ctl/unmounted"; }
 export -f ensure_mountpoint_is_mounted
 clips() { bash "$work/clips.sh" "$work/src" "$work/list" > /dev/null 2>&1; }
 world 160; clips || fail 'archive-clips.sh failed'
@@ -243,13 +289,33 @@ touch "$work/ctl/main.failonce"; echo $(( $(date +%s) + 5 )) > "$work/switched"
 clips || fail 'no retry after a link switch'
 [[ $(grep -c '^main ' "$work/rsync-calls") == 2 ]] || fail 'not copied again after the switch'
 grep -q "umount -f -l $ARCHIVE_MOUNT" "$work/mounts" && grep -q "ensure $ARCHIVE_MOUNT" "$work/mounts" || fail "share not reconnected: $(cat "$work/mounts")"
-grep -q 'Wi-Fi link switched during the archive copy; reconnecting the share and copying again (1)' "$work/log" || fail 'switch retry log'
+grep -q 'Wi-Fi link switched during the archive copy (rsync 12); reconnecting the share and copying again (1)' "$work/log" || fail 'switch retry log'
 [[ $(left) == 0 ]] || fail 'files left after the retry'
 world 10; sed -i 's/"backup_mode":"live"/"backup_mode":"standby"/' "$WIFI_LIVE_STATUS_FILE"
 touch "$work/ctl/main.failonce"; echo $(( $(date +%s) - 3600 )) > "$work/switched"
 if clips; then fail 'an old switch hid a failure'; fi
 [[ $(grep -c '^main ' "$work/rsync-calls") == 1 ]] || fail 'retried without a switch during the copy'
-echo 'PASS: a link switch mid-copy reconnects the share and copies again'
+[[ ! -e $work/tmp/archive-link-switch-cut ]] || fail 'a plain failure marked as cut by a switch'
+#    A failure that is not a lost connection (rsync 3, say) is not retried
+#    and not blamed on the switch.
+world 10; touch "$work/ctl/main.failonce"; echo 3 > "$work/ctl/main.rc"; echo $(( $(date +%s) + 5 )) > "$work/switched"
+if clips; then fail 'rsync 3 after a switch did not fail'; fi
+[[ $(grep -c '^main ' "$work/rsync-calls") == 1 ]] || fail 'retried a non-connection failure'
+[[ ! -e $work/tmp/archive-link-switch-cut ]] || fail 'a non-connection failure marked as cut by a switch'
+#    A move back from a link that still works ("up") is no reason either.
+world 10; touch "$work/ctl/main.failonce"; echo "$(( $(date +%s) + 5 )) wlan0 wlan1 up" > "$work/switched"
+if clips; then fail 'an "up" move hid a failure'; fi
+[[ $(grep -c '^main ' "$work/rsync-calls") == 1 ]] || fail 'retried after an "up" move'
+#    The share does not come back after the switch: the run ends, nothing is
+#    copied onto the bare mountpoint, and archiveloop is told it was the
+#    switch.
+world 10; touch "$work/ctl/main.failonce" "$work/ctl/mountfail"; echo $(( $(date +%s) + 5 )) > "$work/switched"
+if clips; then fail 'went on without the share'; fi
+[[ $(grep -c '^main ' "$work/rsync-calls") == 1 ]] || fail 'copied again without the share'
+[[ $(left) == 10 ]] || fail 'files moved without the share'
+[[ -e $work/tmp/archive-link-switch-cut ]] || fail 'switch cut not marked'
+grep -q 'The archive share did not come back after the Wi-Fi link switch' "$work/log" || fail 'remount failure log'
+echo 'PASS: a link switch mid-copy reconnects the share and copies again; nothing else does'
 
 # 8. The monitor stops rsync (not the script) once a switch left the copy
 #    without progress.
@@ -267,4 +333,25 @@ kill -0 "$fake" 2>/dev/null && fail 'rsync not stopped after the switch'
 kill -0 "$mon" 2>/dev/null || fail 'the monitor ended (it must keep watching the retry)'
 kill "$mon" 2>/dev/null || true; wait "$mon" 2>/dev/null || true
 grep -q 'Wi-Fi link switched and no file completed' "$work/log" || fail 'monitor switch log'
-echo 'PASS: the monitor stops a copy stalled by a link switch and keeps watching'
+[[ -e $work/tmp/archive-link-switch-cut ]] || fail 'monitor did not mark the switch cut'
+#    A switch before the monitor started but after the copy did (during the
+#    first pass) counts when the copy's start is given.
+rm -f "$work/tmp/archive-link-switch-cut" "$work/log"
+bash -c "exec -a 'rsync -avhRL --log-file=$work/tmp/archive-rsync-cmd.log' sleep 60" &
+fake=$!
+echo "$(( $(date +%s) - 5 ))" > "$work/switched"
+ARCHIVE_SWITCH_STALL_SECONDS=0 connectionmonitor $$ "$(( $(date +%s) - 30 ))" &
+mon=$!
+for _ in $(seq 1 40); do kill -0 "$fake" 2>/dev/null || break; sleep 0.25; done
+kill -0 "$fake" 2>/dev/null && fail 'a switch during the first pass was missed'
+kill "$mon" 2>/dev/null || true; wait "$mon" 2>/dev/null || true
+#    A move back from a working link ("up") leaves the copy alone.
+bash -c "exec -a 'rsync -avhRL --log-file=$work/tmp/archive-rsync-cmd.log' sleep 60" &
+fake=$!
+rm -f "$work/switched"
+ARCHIVE_SWITCH_STALL_SECONDS=0 connectionmonitor $$ &
+mon=$!
+sleep 1; echo "$(date +%s) wlan0 wlan1 up" > "$work/switched"; sleep 6
+kill -0 "$fake" 2>/dev/null || fail 'an "up" move stopped the copy'
+kill "$mon" "$fake" 2>/dev/null || true; wait "$mon" 2>/dev/null || true
+echo 'PASS: the monitor stops a copy stalled by a link switch away from a failed link and keeps watching'

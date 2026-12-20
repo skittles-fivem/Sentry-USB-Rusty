@@ -1575,7 +1575,8 @@ mod wifi_preference_tests {
         assert_eq!(out[0], reload);
         assert_eq!(out[1][..3], ["sysctl", "-q", "-w"].map(String::from));
         assert!(out[1].contains(&"net.ipv4.conf.all.arp_ignore=0".to_string()));
-        assert!(out[1].contains(&"net.ipv4.conf.default.arp_announce=0".to_string()));
+        assert!(out[1].contains(&"net.ipv4.conf.all.rp_filter=0".to_string()));
+        assert!(!out[1].iter().any(|kv| kv.contains(".default.")), "{:?}", out[1]);
         assert_eq!(out[2], ["sysctl", "-q", "--system"].map(String::from).to_vec());
         assert_eq!(out.len(), 3);
         // The other preferences never write it.
