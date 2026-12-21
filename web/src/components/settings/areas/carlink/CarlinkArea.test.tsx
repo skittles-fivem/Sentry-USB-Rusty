@@ -8,6 +8,7 @@ import CarlinkArea from "../../../../pages/settings/areas/CarlinkArea.tsx"
 import { rows } from "../../../../pages/settings/areas/carlink.rows.ts"
 import { carFromUser, groupFingerprint, parseView } from "./api.ts"
 import { droppedRelock, fields } from "./logText.ts"
+import { PiLogCard } from "./PiLogCard.tsx"
 
 const SM_FP = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567"
 const SM2_FP = "BCDE-FGHI-JKLM-NOPQ-RSTU-VWXY-Z234-5672"
@@ -1361,4 +1362,43 @@ test("an answer that comes after a newer one does not show control on again", as
     await dom.click(dom.input(MASTER))
     assert.deepEqual(dom.sent.at(-1)?.body, { master_on: true, settings_rev: "a-2" })
   })
+})
+
+test("Pi log: an older page that comes after the list went back to the newest is dropped, not appended after a gap", async () => {
+  const entry = (n: number) => ({ n, at_ms: 1_765_390_000_000, kind: "cmd", line: JSON.stringify({ n, kind: "cmd" }) })
+  const page = (top: number, more: boolean) => ({ head_n: top, more, entries: Array.from({ length: 50 }, (_, i) => entry(top - i)) })
+  let head = 200
+  let release: (() => void) | null = null
+  function Card() {
+    const [headN, setHeadN] = useState(200)
+    return createElement("div", {},
+      createElement("button", { onClick: () => setHeadN(202) }, "Grow"),
+      createElement(PiLogCard, { headN }))
+  }
+  await render(async (_method, url) => {
+    if (url === "/api/carlink/log?limit=50") return { body: page(head, true) }
+    if (url === "/api/carlink/log?before=151&limit=50") {
+      // The older page waits until the list was reset to the newest one.
+      await new Promise<void>((resolve) => { release = resolve })
+      return { body: page(150, true) }
+    }
+    return { status: 404, body: {} }
+  }, async (dom) => {
+    const shown = () => [...dom.container.querySelectorAll("li summary span.font-mono")].map((el) => el.textContent)
+    assert.equal(shown()[0], "#200")
+    assert.equal(shown().at(-1), "#151")
+    await dom.click(dom.button("Older"))
+    assert.ok(release, "the older page was asked for")
+    head = 202
+    await dom.click(dom.button("Grow"))
+    assert.equal(shown()[0], "#202")
+    release!()
+    await dom.settle()
+    await dom.settle()
+    assert.equal(shown().length, 50, "the late older page is not appended")
+    assert.equal(shown().at(-1), "#153")
+    assert.ok(!shown().includes("#150"))
+    // Older still works from the list as it is now.
+    assert.equal(dom.button("Older").disabled, false)
+  }, Card)
 })

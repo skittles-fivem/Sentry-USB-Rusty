@@ -1224,6 +1224,10 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
   // Polls must not overwrite what the user is typing.
   const dirtyRef = useRef(dirty)
   useEffect(() => { dirtyRef.current = dirty })
+  // Only the newest read may write the card, and a save makes every read
+  // started before its answer old: a poll the Pi answered from the state
+  // before the save can't bring the old settings back.
+  const fetchSeq = useRef(0)
 
   const adopt = useCallback((body: WinterResponse, force: boolean) => {
     setServer(body)
@@ -1236,14 +1240,16 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
   }, [])
 
   const fetchState = useCallback(async () => {
+    const seq = ++fetchSeq.current
     try {
       const res = await fetch("/api/winter-precondition", { cache: "no-store" })
       const body = await readBody(res)
+      if (seq !== fetchSeq.current) return
       if (!res.ok) { setLoadError(errorText(body, `Couldn't load (${res.status}).`)); return }
       setLoadError(null)
       adopt(body as unknown as WinterResponse, false)
     } catch {
-      setLoadError("Couldn't reach the Pi.")
+      if (seq === fetchSeq.current) setLoadError("Couldn't reach the Pi.")
     }
   }, [adopt])
 
@@ -1286,6 +1292,7 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
     setSaving(true)
     setSaveError(null)
     setHoldLifted(false)
+    fetchSeq.current++
     try {
       const res = await fetch("/api/winter-precondition", {
         method: "PUT",
@@ -1293,6 +1300,8 @@ function WinterCard({ sync, onChanged }: { sync: SyncState; onChanged: () => voi
         body: JSON.stringify(body),
       })
       const reply = await readBody(res)
+      // A read started while the save was on its way may hold the old state.
+      fetchSeq.current++
       if (!res.ok) { setSaveError(errorText(reply, `Couldn't save (${res.status}).`)); return }
       setPass("")
       setClearPass(false)
