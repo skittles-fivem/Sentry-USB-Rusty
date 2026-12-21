@@ -803,3 +803,36 @@ test("a car edit not read back yet says so", async () => {
     await page.cleanup()
   }
 })
+
+test("winter: a poll the Pi answered before a save cannot put the old settings back", async () => {
+  let hold: Promise<void> | null = null
+  let release: () => void = () => {}
+  const saved = { ...WINTER, settings: { ...WINTER.settings, lowF: 35 } }
+  const page = await mount(call => {
+    if (call.method === "PUT") return Response.json(saved)
+    if (call.path === "/api/winter-precondition" && hold) {
+      const waited = hold
+      hold = null
+      // Read from the state before the save, answered after it.
+      return waited.then(() => Response.json(WINTER))
+    }
+    return undefined
+  })
+  try {
+    await winterLoaded(page)
+    const low = page.container.querySelector<HTMLInputElement>('[aria-label="Heat when below"]')!
+    await act(async () => typeInto(page, low, "35"))
+    hold = new Promise<void>(resolve => { release = resolve })
+    const polls = page.calls.length
+    await reactAct(async () => { page.win.document.dispatchEvent(new page.win.Event("visibilitychange")) })
+    assert.ok(page.calls.slice(polls).some(c => c.method === "GET" && c.path === "/api/winter-precondition"), "a poll is in flight")
+    await act(async () => page.button("Save")!.click())
+    assert.equal(page.container.querySelector<HTMLInputElement>('[aria-label="Heat when below"]')!.value, "35")
+    release()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+    assert.equal(page.container.querySelector<HTMLInputElement>('[aria-label="Heat when below"]')!.value, "35", "the late poll is dropped")
+    assert.equal(page.button("Save")!.disabled, true, "nothing shows as unsaved")
+  } finally {
+    await page.cleanup()
+  }
+})

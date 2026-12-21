@@ -16,6 +16,9 @@ export function PiLogCard({ headN }: { headN: number }) {
   const [verify, setVerify] = useState<LogVerify | null>(null)
   const list = useRef<HTMLUListElement>(null)
   const [maxHeight, setMaxHeight] = useState<number | undefined>(undefined)
+  // Bumped when the list goes back to the newest page, so an older page asked
+  // for before that is dropped instead of appended after a gap.
+  const generation = useRef(0)
 
   // The list is as tall as its first VISIBLE entries; the rest scroll.
   useLayoutEffect(() => {
@@ -30,6 +33,7 @@ export function PiLogCard({ headN }: { headN: number }) {
   // The newest page again whenever the log grows.
   useEffect(() => {
     let current = true
+    generation.current++
     carlink("GET", `/log?limit=${PAGE}`, parseLogPage)
       .then((page) => {
         if (!current) return
@@ -44,13 +48,15 @@ export function PiLogCard({ headN }: { headN: number }) {
   async function older() {
     const last = entries.at(-1)
     if (!last) return
+    const asked = generation.current
     setLoading(true)
     try {
       const page = await carlink("GET", `/log?before=${last.n}&limit=${PAGE}`, parseLogPage)
+      if (asked !== generation.current) return
       setEntries((shown) => [...shown, ...page.entries.filter((entry) => entry.n < last.n)])
       setMore(page.more)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (asked === generation.current) setError(err instanceof Error ? err.message : String(err))
     } finally {
       setLoading(false)
     }

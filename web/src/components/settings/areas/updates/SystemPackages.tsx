@@ -34,9 +34,10 @@ interface PackagesLog {
 }
 
 /**
- * apt's output as it is written. Polls while it is open and the check or
- * install runs (a service restart mid-install would drop a live socket),
- * and keeps the newest line in view unless the reader scrolled up.
+ * apt's output as it is written. Polls while the check or install runs, open
+ * or closed, since the closed summary shows the newest line (a service restart
+ * mid-install would drop a live socket); reads once when opened afterwards.
+ * Keeps the newest line in view unless the reader scrolled up.
  */
 function LiveOutput({ running, defaultOpen }: { running: boolean; defaultOpen: boolean }) {
   const [open, setOpen] = useState(defaultOpen)
@@ -45,7 +46,7 @@ function LiveOutput({ running, defaultOpen }: { running: boolean; defaultOpen: b
   const pinned = useRef(true)
 
   useEffect(() => {
-    if (!open) return
+    if (!open && !running) return
     let stopped = false
     const load = () => {
       fetch("/api/system/packages/log")
