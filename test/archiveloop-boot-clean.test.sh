@@ -116,6 +116,41 @@ fixture; clean_cam_mount freespace
 [ "$trims" = 1 ] || fail "freespace must always trim"
 rm -f "$CAM_CLEANUP_PENDING"
 
+# freespace deletes oldest first across the whole drive, also when the list
+# is longer than one xargs command line (about 2,000 clips here): files are
+# made alternately in two folders, so any per-batch sort mixes the ages. The
+# free space is "enough" once half of them are gone; those must be the oldest.
+rm -rf "$CAM_MOUNT"
+mkdir -p "$CAM_MOUNT/TeslaCam/SentryClips/2026-12-01_10-00-00" "$CAM_MOUNT/TeslaCam/SavedClips/2026-12-01_10-00-00"
+for ((i = 0; i < 1000; i++)); do
+  printf -v n %05d "$i"
+  for d in SentryClips SavedClips; do
+    : > "$CAM_MOUNT/TeslaCam/$d/2026-12-01_10-00-00/2026-12-01_10-00-00-clip-$n-front.json"
+  done
+done
+(cd "$CAM_MOUNT" && find . -type f -printf '%C@ %P\n') > "$work/ctimes"
+: > "$work/stat_calls"
+stat() { # called once before each delete
+  echo x >> "$work/stat_calls"
+  if [ "$(wc -l < "$work/stat_calls")" -gt 1000 ]; then echo 'echo 30000000000'; else echo 'echo 0'; fi
+}
+: > "$CAM_CLEANUP_PENDING"
+clean_cam_mount freespace
+unset -f stat
+deleted_max=0 kept_min='' kept=0
+while IFS=' ' read -r t p; do
+  if [ -e "$CAM_MOUNT/$p" ]; then
+    kept=$((kept + 1))
+    if [ -z "$kept_min" ] || awk -v a="$t" -v b="$kept_min" 'BEGIN { exit !(a < b) }'; then kept_min=$t; fi
+  elif awk -v a="$t" -v b="$deleted_max" 'BEGIN { exit !(a > b) }'; then
+    deleted_max=$t
+  fi
+done < "$work/ctimes"
+[ "$kept" = 1000 ] || fail "freespace kept $kept of 2000 files, expected 1000"
+awk -v a="$deleted_max" -v b="$kept_min" 'BEGIN { exit !(a <= b) }' ||
+  fail "freespace deleted a newer file ($deleted_max) before an older one ($kept_min)"
+rm -f "$CAM_CLEANUP_PENDING"
+
 # A successful cam trim touches the stamp; a failed one or another mount doesn't.
 eval "$real_trim"
 findmnt() { echo "$1 /dev/loop9 vfat rw"; }

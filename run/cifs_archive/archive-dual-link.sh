@@ -288,6 +288,10 @@ function dual_link_prepass {
     return 0
   fi
   rm -rf "${DUAL_DIR:?}"
+  # rsync appends to its --log-file, and these live in RAM-backed /tmp next
+  # to (not in) DUAL_DIR: a stale log would grow every run and seed
+  # dual_progress's completed-file count. Kept above while a copy is stuck.
+  rm -f "$DUAL_LOG_DIR"/archive-rsync-{a,b}.log
   mkdir -p "$DUAL_DIR/queue" || return 0
   rc=0
   dual_gate "$src" "$list" > "$DUAL_DIR/gate" || rc=$?

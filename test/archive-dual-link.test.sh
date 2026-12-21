@@ -178,8 +178,12 @@ echo 'PASS: every refusal leaves the clips to the usual single-link pass'
 
 # 2. Both links faster: both workers copy, each file once, the second mount
 #    bound to the backup address, and "2 links" recorded.
-world 160; prepass
+world 160
+#    Logs of an earlier run are not appended to (they grew forever in /tmp).
+printf 'old >f stale\n' | tee "$work/tmp/archive-rsync-a.log" > "$work/tmp/archive-rsync-b.log"
+prepass
 [[ $(left) == 0 ]] || fail "files left after the first pass: $(left)"
+! grep -qs 'old >f stale' "$work/tmp/archive-rsync-a.log" "$work/tmp/archive-rsync-b.log" || fail 'a stale worker log was kept'
 copied_once
 [[ $(wc -l < "$work/copies") == 160 ]] || fail 'not every file copied'
 grep -q '^a ' "$work/copies" && grep -q '^b ' "$work/copies" || fail 'not both links used'

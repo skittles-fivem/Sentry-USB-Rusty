@@ -286,7 +286,7 @@ case "${SENTRY_CASE}" in
           -H "Authorization: Bearer $TESLAFI_API_TOKEN" \
           -H "Accept: application/json" \
           -H "User-Agent: github.com/Sentry-Six/Sentry-USB-Rusty" \
-          "https://www.teslafi.com/feed.php?command=set_sentry_mode&sentryMode=false&noWake=true")
+          "https://www.teslafi.com/feed.php?command=set_sentry_mode&sentryMode=false&noWake=true") || http_response=000
 
       log "TeslaFi: Command sent to disable Sentry Mode."
       # Extract HTTP status code
@@ -333,7 +333,7 @@ case "${SENTRY_CASE}" in
           -H "Authorization: Bearer $TESSIE_API_TOKEN" \
           -H "Accept: application/json" \
           -H "User-Agent: github.com/Sentry-Six/Sentry-USB-Rusty" \
-          "https://api.tessie.com/$TESSIE_VIN/command/disable_sentry")
+          "https://api.tessie.com/$TESSIE_VIN/command/disable_sentry") || http_response=000
 
         log "Tessie: Command sent to disable Sentry Mode (attempt $tessie_attempt/3)."
         # Extract HTTP status code

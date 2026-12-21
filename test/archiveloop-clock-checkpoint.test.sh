@@ -1,7 +1,7 @@
 #!/bin/bash
 # Tests for save_clock_checkpoint (run/archiveloop): keeps fake-hwclock's
 # saved time current on Pis without a battery-backed RTC, never moving it
-# backwards.
+# backwards while the clock is not NTP-synced.
 set -euo pipefail
 
 script=${1:-run/archiveloop}
@@ -14,6 +14,10 @@ for fn in save_clock_checkpoint restore_clock_from_checkpoint; do
 done
 CLOCK_CHECKPOINT_FILE="$workdir/mutable/clock_checkpoint"
 SNAPSHOT_LOG="$workdir/mutable/snapshot_log.tsv"
+# Not NTP-synced unless a case says so (the box running the tests may be).
+ntp_synced=no
+# shellcheck disable=SC2317 # called by the extracted functions
+timedatectl() { echo "$ntp_synced"; }
 logs=""
 log() { logs+="$*"$'\n'; }
 
@@ -66,6 +70,18 @@ echo garbage > "$CLOCK_CHECKPOINT_FILE"
 save_clock_checkpoint
 [[ "$(cat "$CLOCK_CHECKPOINT_FILE")" =~ ^[0-9]+$ ]] || fail "a corrupt own checkpoint isn't replaced"
 
+# NTP-synced: the clock is right, so a checkpoint saved while it ran ahead is
+# moved back to now (both files), or every later boot without network time
+# would be set forward to that wrong time.
+echo 4102444800 > "$CLOCK_CHECKPOINT_FILE"
+echo "2099-01-01 00:00:00" > "$data"
+ntp_synced=yes save_clock_checkpoint
+age=$(( $(date -u +%s) - $(cat "$CLOCK_CHECKPOINT_FILE") ))
+(( age >= 0 && age <= 5 )) || fail "a synced clock did not move a future checkpoint back: $(cat "$CLOCK_CHECKPOINT_FILE")"
+saved=$(date -u -d "$(cat "$data")" +%s)
+age=$(( $(date -u +%s) - saved ))
+(( age >= 0 && age <= 5 )) || fail "a synced clock did not move fake-hwclock's future time back: $(cat "$data")"
+
 # --- restore at startup ------------------------------------------------------
 set_to=""
 set_system_clock() { set_to=$1; }
@@ -76,11 +92,22 @@ echo $((now + 86400 + 3600)) > "$CLOCK_CHECKPOINT_FILE"; : > "$SNAPSHOT_LOG"; lo
 restore_clock_from_checkpoint
 [ "$set_to" = $((now + 86400 + 3600)) ] || fail "clock not moved forward to the checkpoint ($set_to)"
 grep -q "Clock was 1 day(s) 1 h behind its last checkpoint" <<< "$logs" || fail "restore not logged: $logs"
-# The newest snapshot in the snapshot log is a floor too.
-set_to=""; echo $((now - 100)) > "$CLOCK_CHECKPOINT_FILE"
+# The newest snapshot in the snapshot log is a floor too (no checkpoint yet,
+# or within the hour after it: every snapshot saves one right after).
+set_to=""; rm -f "$CLOCK_CHECKPOINT_FILE"
 printf 'snap-000001\t%s\t1\n-\t%s\t0\n' $((now + 7200)) $((now + 600)) > "$SNAPSHOT_LOG"
 restore_clock_from_checkpoint
 [ "$set_to" = $((now + 7200)) ] || fail "newest snapshot time not used as the floor ($set_to)"
+set_to=""; echo $((now - 100)) > "$CLOCK_CHECKPOINT_FILE"
+printf 'snap-000001\t%s\t1\n-\t%s\t0\n' $((now + 1800)) $((now + 600)) > "$SNAPSHOT_LOG"
+restore_clock_from_checkpoint
+[ "$set_to" = $((now + 1800)) ] || fail "newest snapshot within the hour after the checkpoint not used ($set_to)"
+# A snapshot stamped while the clock ran ahead (weeks past a checkpoint that
+# NTP moved back since) is no floor.
+set_to=""; echo $((now - 100)) > "$CLOCK_CHECKPOINT_FILE"
+printf 'snap-000001\t%s\t1\n' $((now + 21 * 86400)) > "$SNAPSHOT_LOG"
+restore_clock_from_checkpoint
+[ -z "$set_to" ] || fail "set the clock forward to a snapshot stamped while it ran ahead ($set_to)"
 # Clock already ahead: never moved back.
 set_to=""; echo $((now - 3600)) > "$CLOCK_CHECKPOINT_FILE"; : > "$SNAPSHOT_LOG"
 restore_clock_from_checkpoint

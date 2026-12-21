@@ -417,6 +417,7 @@ jobs:
           bash test/diagnostics-capture.test.sh
           bash test/ap-profile.test.sh
           bash test/keep-awake-webhook-pin.test.sh
+          bash test/keep-awake-curl-failure.test.sh
           python3 test/networkd-ap.test.py
           python3 test/ble-auth.test.py
           python3 test/avahi-service.test.py
@@ -428,6 +429,7 @@ jobs:
           bash test/archiveloop-archive-verify.test.sh
           bash test/archiveloop-clock-checkpoint.test.sh
           bash test/archiveloop-set-time.test.sh
+          bash test/archiveloop-travel-interval.test.sh
           bash test/archiveloop-home-verify.test.sh
           bash test/archiveloop-device-status.test.sh
           bash -n run/release_snapshot.sh

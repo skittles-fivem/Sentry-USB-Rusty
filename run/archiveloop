@@ -1327,13 +1327,26 @@ function travel_mode_interval () {
   # mid-trip toggle applies without restarting archiveloop) > the user's
   # SNAPSHOT_INTERVAL. Halving shrinks the window in which a full cam disk
   # can lose footage the car deletes before it was snapshotted + uploaded.
-  if [ -n "${TRAVEL_MODE_INTERVAL:-}" ]; then
-    echo "$TRAVEL_MODE_INTERVAL"
+  # Every value is checked like travel_mode_retry_interval's: a non-numeric
+  # override would kill archiveloop in travel_mode_pace's arithmetic, and 0
+  # (or 1 halved) would run snapshot+archive cycles back to back.
+  local interval=""
+  case "${TRAVEL_MODE_INTERVAL:-}" in
+    ''|*[!0-9]*) ;;
+    *) interval=$((10#$TRAVEL_MODE_INTERVAL)) ;;
+  esac
+  if [ "${interval:-0}" -gt 0 ]; then
+    [ "$interval" -ge 60 ] || interval=60
+    echo "$interval"
     return
   fi
   refresh_saved_settings SNAPSHOT_INTERVAL
   local base
   base=$(saved_whole_number SNAPSHOT_INTERVAL 3480)
+  base=$((10#$base))
+  # 0 is the default, as in snapshotloop and travel_mode.rs.
+  [ "$base" -gt 0 ] || base=3480
+  interval=$base
   local conf val
   for conf in /root/sentryusb.conf /boot/firmware/sentryusb.conf /boot/sentryusb.conf
   do
@@ -1341,13 +1354,13 @@ function travel_mode_interval () {
     val=$( set +eu; . "$conf" >/dev/null 2>&1; printf '%s' "${TRAVEL_MODE_HALF_SNAPSHOTS:-}" )
     case "${val,,}" in
       yes|true|1|on)
-        echo $((base / 2))
-        return
+        interval=$((base / 2))
         ;;
     esac
     break
   done
-  echo "$base"
+  [ "$interval" -ge 60 ] || interval=60
+  echo "$interval"
 }
 
 function travel_mode_fast_retry_active () {
@@ -4842,13 +4855,11 @@ function clean_cam_mount {
   then
     # Remove files, oldest first, until there is at least 20GB of free space
  
-    (cd "${CAM_MOUNT}"; find . -type f -a \( -path './TeslaCam/*' -o -path './TeslaTrackMode/*' \) -printf '%P\0') > /tmp/rmcandidates.txt
-    if [ -s /tmp/rmcandidates.txt ]
-    then
-      (cd "${CAM_MOUNT}"; xargs -a /tmp/rmcandidates.txt -0 ls -cr1) > /tmp/rmcandidatesbytime.txt
-    else
-      true > /tmp/rmcandidatesbytime.txt
-    fi
+    # One sort over the whole list (by change time, as "ls -cr" did): xargs
+    # split a long list into several ls runs, each sorted only on its own,
+    # so on a large drive the newest clips could come first.
+    (cd "${CAM_MOUNT}"; find . -type f -a \( -path './TeslaCam/*' -o -path './TeslaTrackMode/*' \) -printf '%C@ %P\n') |
+      LC_ALL=C sort -n | cut -d' ' -f2- > /tmp/rmcandidatesbytime.txt
  
     local freespace
     while read -r line
@@ -5871,12 +5882,17 @@ CLOCK_CHECKPOINT_FILE=/mutable/clock_checkpoint
 function save_clock_checkpoint () {
   # A battery-backed RTC (RTC_BATTERY_ENABLED, Pi 5) keeps time itself.
   [ "${RTC_BATTERY_ENABLED:-false}" != "true" ] || return 0
-  local file now saved cur
+  local file now saved cur synced=no
   now=$(date -u +%s)
-  # Only ever forward, like fake-hwclock's file below.
+  # Only ever forward while the clock is not NTP-synced, like fake-hwclock's
+  # file below. A synced clock is right, so it is written even when that
+  # moves the checkpoint back: a time saved while the clock ran ahead (a
+  # wrong lone time server, a bad car timestamp) would otherwise set every
+  # later boot without network time forward to it.
+  [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ] || synced=yes
   cur=$(cat "$CLOCK_CHECKPOINT_FILE" 2>/dev/null || true)
   [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
-  if [ "$now" -gt "$cur" ]
+  if [ "$synced" = yes ] || [ "$now" -gt "$cur" ]
   then
     { echo "$now" > "$CLOCK_CHECKPOINT_FILE.new" && mv -f "$CLOCK_CHECKPOINT_FILE.new" "$CLOCK_CHECKPOINT_FILE"; } 2>/dev/null || true
   fi
@@ -5884,7 +5900,7 @@ function save_clock_checkpoint () {
   [ -n "$file" ] && [ -d "${file%/*}" ] || return 0
   # Only ever move it forward: before time sync the clock may still hold
   # the old time, and writing that back would undo a newer checkpoint.
-  if [ -s "$file" ]; then
+  if [ -s "$file" ] && [ "$synced" = no ]; then
     saved=$(date -u -d "$(head -1 "$file")" +%s 2>/dev/null || echo 0)
     [ "$now" -gt "$saved" ] || return 0
   fi
@@ -5914,6 +5930,13 @@ function restore_clock_from_checkpoint () {
   v=$(cat "$CLOCK_CHECKPOINT_FILE" 2>/dev/null || true)
   [[ "$v" =~ ^[0-9]+$ ]] && floor=$v
   v=$(awk -F'\t' '$2 ~ /^[0-9]+$/ && $2 + 0 > m { m = $2 + 0 } END { print m + 0 }' "$SNAPSHOT_LOG" 2>/dev/null || echo 0)
+  # Every snapshot saves a checkpoint right after it, and the checkpoint is
+  # moved back once NTP syncs. So a snapshot more than an hour past a
+  # checkpoint was stamped while the clock ran ahead: never a floor.
+  if [[ "$v" =~ ^[0-9]+$ ]] && [ "$floor" -gt 0 ] && [ "$v" -gt $(( floor + 3600 )) ]
+  then
+    v=$floor
+  fi
   [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -gt "$floor" ] && floor=$v
   now=$(date -u +%s)
   [ "$floor" -gt "$now" ] || return 0
@@ -5933,6 +5956,14 @@ function restore_clock_from_checkpoint () {
 # The network script that asks every time server at once and hands the ones
 # that answer to systemd-timesyncd (setup/pi/nm-timesync.sh).
 TIME_SYNC_HOOK=/etc/NetworkManager/dispatcher.d/60-sentryusb-timesync
+# Tells the server the clock is right since this start (/run is cleared at
+# every start); the holiday theme schedule waits for it
+# (crates/api/src/holiday_schedule.rs).
+TIME_CHECKED_STAMP=/run/sentryusb_time_checked
+
+function mark_time_checked () {
+  date +%s > "$TIME_CHECKED_STAMP" 2>/dev/null || true
+}
 
 function clock_is_synced () {
   [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
@@ -5966,14 +5997,18 @@ function set_time () {
   # NTPSynchronized: adjtimex ok and maxerror < 16 s). Sentry Mate car control
   # relies on that clock (car-control contract D.4); stepping it is allowed
   # only while it is not synced.
+  # Every path that finds the clock right writes the stamp: with chrony or
+  # ntpsec (no timesyncd stamp) the step below is rarely reached.
   if clock_is_synced
   then
+    mark_time_checked
     save_clock_checkpoint || true
     return
   fi
   log "Trying to set time..."
   if set_time_with_timesyncd
   then
+    mark_time_checked
     save_clock_checkpoint || true
     return
   fi
@@ -5984,6 +6019,7 @@ function set_time () {
     # The NTP daemon may have been faster during a retry.
     if clock_is_synced
     then
+      mark_time_checked
       save_clock_checkpoint || true
       return
     fi
@@ -5994,9 +6030,7 @@ function set_time () {
       local -r clocktime_end=$(date +%s.%N)
       # The wall-clock change minus the time that really passed is the
       # step itself. A slow answer points at the network, not the clock.
-      # Tells the server the clock is right since this start (/run is
-      # cleared at every start); the holiday theme schedule waits for it.
-      date +%s > /run/sentryusb_time_checked 2>/dev/null || true
+      mark_time_checked
       log "$(awk "BEGIN {printf \"Clock corrected by %.2f seconds (the time server took %.1f seconds to answer)\", ($clocktime_end-$clocktime_start)-($uptime_end-$uptime_start), $uptime_end-$uptime_start}")"
       save_clock_checkpoint || true
       # timesyncd has to set the clock once more for it to count as synced.
