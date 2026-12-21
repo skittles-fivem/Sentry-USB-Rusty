@@ -93,15 +93,22 @@ restore_clock_from_checkpoint
 [ "$set_to" = $((now + 86400 + 3600)) ] || fail "clock not moved forward to the checkpoint ($set_to)"
 grep -q "Clock was 1 day(s) 1 h behind its last checkpoint" <<< "$logs" || fail "restore not logged: $logs"
 # The newest snapshot in the snapshot log is a floor too (no checkpoint yet,
-# or within the hour after it: every snapshot saves one right after).
+# or within a few hours after it: Samba and clips-refresh snapshots save no
+# checkpoint, and timesyncloop saves one only about hourly).
 set_to=""; rm -f "$CLOCK_CHECKPOINT_FILE"
 printf 'snap-000001\t%s\t1\n-\t%s\t0\n' $((now + 7200)) $((now + 600)) > "$SNAPSHOT_LOG"
 restore_clock_from_checkpoint
 [ "$set_to" = $((now + 7200)) ] || fail "newest snapshot time not used as the floor ($set_to)"
 set_to=""; echo $((now - 100)) > "$CLOCK_CHECKPOINT_FILE"
-printf 'snap-000001\t%s\t1\n-\t%s\t0\n' $((now + 1800)) $((now + 600)) > "$SNAPSHOT_LOG"
+printf 'snap-000001\t%s\t1\n-\t%s\t0\n' $((now + 7200)) $((now + 600)) > "$SNAPSHOT_LOG"
 restore_clock_from_checkpoint
-[ "$set_to" = $((now + 1800)) ] || fail "newest snapshot within the hour after the checkpoint not used ($set_to)"
+[ "$set_to" = $((now + 7200)) ] || fail "newest snapshot 2 h after the checkpoint not used ($set_to)"
+# Just over one sync interval past the checkpoint (a Samba snapshot before
+# timesyncloop's next save): still a floor.
+set_to=""; echo $((now - 100)) > "$CLOCK_CHECKPOINT_FILE"
+printf -- '-\t%s\t0\n' $((now - 100 + 3700)) > "$SNAPSHOT_LOG"
+restore_clock_from_checkpoint
+[ "$set_to" = $((now - 100 + 3700)) ] || fail "snapshot just past one sync interval not used ($set_to)"
 # A snapshot stamped while the clock ran ahead (weeks past a checkpoint that
 # NTP moved back since) is no floor.
 set_to=""; echo $((now - 100)) > "$CLOCK_CHECKPOINT_FILE"
