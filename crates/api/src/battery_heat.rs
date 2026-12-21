@@ -1788,7 +1788,7 @@ fn change(f: impl FnOnce(&mut Vec<Entry>) -> Result<u64, (StatusCode, String)>) 
     let mut entries = lock(&shared().entries);
     let mut next = entries.clone();
     let id = f(&mut next)?;
-    let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
+    // (the store is on /mutable: the root stays read-only)
     if let Err(e) = write_saved(&to_saved(&next, winter::mono_now(), winter::unix_now())) {
         let mut words = format!("Couldn't save the schedules: {e}");
         if stop_anyway(&mut entries, &next) {
@@ -1951,7 +1951,6 @@ fn stop_now(id: u64) -> Result<u64, (StatusCode, String)> {
     let shared = shared();
     end_now(&mut lock(&shared.entries), id)?;
     shared.wake.notify_one();
-    let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
     save(&lock(&shared.entries));
     Ok(id)
 }

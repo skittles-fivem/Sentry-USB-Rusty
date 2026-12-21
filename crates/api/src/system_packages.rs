@@ -36,17 +36,26 @@ const WORK_DIR: &str = "/backingfiles/apt";
 const STATE_DIR: &str = "/mutable/system-packages";
 const STATE_FILE: &str = "/mutable/system-packages/state.json";
 const LOG_FILE: &str = "/mutable/system-packages/last.log";
-/// How long the car is asked to stay awake for an install.
-const KEEP_AWAKE: Duration = Duration::from_secs(45 * 60);
+/// The kernel and firmware packages an install has put on hold, written
+/// before the hold and removed once it is released: an install cut off
+/// part way (power cut, restart) leaves them here, and the next check or
+/// install releases them (else they would pass for the owner's own holds).
+const HELD_FILE: &str = "/mutable/system-packages/held-by-install";
+/// How long the car is asked to stay awake for an install (ended as soon as
+/// the install is: only a session the install started itself).
+const KEEP_AWAKE: Duration = Duration::from_secs(2 * 60 * 60);
+/// The keep-awake mode of an install.
+const KEEP_AWAKE_MODE: &str = "system-update";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(40 * 60);
+/// When a dpkg step (never stopped part way) is logged as slow.
+const SLOW_WARNING: Duration = Duration::from_secs(40 * 60);
 /// A check older than this is forgotten and its lists deleted: they take
 /// footage space, and what they say is pending is out of date by then.
 const CHECK_KEPT: i64 = 24 * 60 * 60;
 
 /// One apt run at a time: a Settings > Updates check or install, or the
 /// background install of a package Sentry USB needs (see [`Busy`]).
-static RUNNING: AtomicBool = AtomicBool::new(false);
+pub(crate) static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Set while the busy flag is held by a background install, so a check
 /// or install from Settings can say what it is waiting for.
 static BACKGROUND: AtomicBool = AtomicBool::new(false);
@@ -60,7 +69,7 @@ impl Busy {
     /// None while a check or an install (from Settings or another
     /// background install) is running.
     pub(crate) fn try_take_for_background() -> Option<Busy> {
-        if RUNNING.swap(true, Ordering::SeqCst) {
+        if !take_unless(&RUNNING, crate::update::running_flag()) {
             return None;
         }
         BACKGROUND.store(true, Ordering::SeqCst);
@@ -73,6 +82,32 @@ impl Drop for Busy {
         BACKGROUND.store(false, Ordering::SeqCst);
         RUNNING.store(false, Ordering::SeqCst);
     }
+}
+
+/// Sets `own` unless it or `other` is set. Each side sets its own flag first
+/// and only then looks at the other's, so of two started together at least
+/// one sees the other and backs off. apt runs and a Sentry USB self-update
+/// (which reboots when it is done, killing dpkg part way) use it both ways.
+pub(crate) fn take_unless(own: &AtomicBool, other: &AtomicBool) -> bool {
+    if own.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    if other.load(Ordering::SeqCst) {
+        own.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// Takes the busy flag for a check or an install from Settings, or says why not.
+fn take_running() -> Result<(), &'static str> {
+    if take_unless(&RUNNING, crate::update::running_flag()) {
+        return Ok(());
+    }
+    if crate::update::update_running() && !RUNNING.load(Ordering::SeqCst) {
+        return Err("A Sentry USB update is installing. Try again after it restarts.");
+    }
+    Err(busy_message())
 }
 
 /// Whether any apt run (check, install or background install) is going on.
@@ -330,13 +365,18 @@ pub async fn check(State(s): State<AppState>) -> (StatusCode, Json<serde_json::V
     if !apt_available() {
         return crate::json_error(StatusCode::BAD_REQUEST, "This system has no apt package manager.");
     }
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return crate::json_error(StatusCode::CONFLICT, busy_message());
+    if let Err(why) = take_running() {
+        return crate::json_error(StatusCode::CONFLICT, why);
     }
     let hub = s.hub.clone();
     tokio::spawn(async move {
         let base = current_state();
         let base = step(&hub, &base, "checking", 0, "Checking");
+        // Holds an install cut off left would keep their upgrades off the list.
+        if !recorded_holds(HELD_FILE).is_empty() {
+            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+            release_leftover_holds(HELD_FILE).await;
+        }
         let result: anyhow::Result<Vec<Pending>> = async {
             for dir in ["lists/partial", "cache/archives/partial"] {
                 std::fs::create_dir_all(format!("{WORK_DIR}/{dir}"))?;
@@ -382,8 +422,8 @@ pub async fn install(State(s): State<AppState>, body: String) -> (StatusCode, Js
     if crate::drives_handler::is_archiving() {
         return crate::json_error(StatusCode::CONFLICT, "An archive is running. Install after it finishes.");
     }
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return crate::json_error(StatusCode::CONFLICT, busy_message());
+    if let Err(why) = take_running() {
+        return crate::json_error(StatusCode::CONFLICT, why);
     }
     let hub = s.hub.clone();
     let keep_awake = s.keep_awake.clone();
@@ -395,9 +435,15 @@ pub async fn install(State(s): State<AppState>, body: String) -> (StatusCode, Js
                 let _ = writeln!(f, "===== Install started {} =====", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
             }
         }
-        keep_awake.start("system-update".into(), KEEP_AWAKE).await;
+        // Not started over the owner's own session, and only ours is ended.
+        let ours = keep_awake_is_ours_to_start(&keep_awake.status().await);
+        if ours {
+            keep_awake.start(KEEP_AWAKE_MODE.into(), KEEP_AWAKE).await;
+        }
         let result = run_install(&hub, &base, req.include_boot).await;
-        keep_awake.stop().await;
+        if keep_awake_is_ours_to_stop(ours, &keep_awake.status().await) {
+            keep_awake.stop().await;
+        }
         match result {
             Ok(installed) => {
                 let done = PackagesState { pending: Vec::new(), ..base };
@@ -427,19 +473,25 @@ async fn run_install(hub: &sentryusb_ws::Hub, base: &PackagesState, include_boot
     // Finishes an install that a power cut interrupted.
     let mut finish = tokio::process::Command::new("dpkg");
     finish.args(["--configure", "-a", "--force-confdef", "--force-confold"]).env("DEBIAN_FRONTEND", "noninteractive");
-    run_logged(finish, INSTALL_TIMEOUT, |_| {}).await?;
+    run_dpkg_logged(finish, "dpkg --configure -a", SLOW_WARNING, |_| {}).await?;
+    // And the holds it had made.
+    release_leftover_holds(HELD_FILE).await;
 
     // The kernel and firmware group is skipped by holding it for the length
     // of the upgrade. Naming the other packages to `apt-get install` is not
     // the same thing: that resolves like a full upgrade and can ask to
     // remove packages, which a plain upgrade never does.
-    let held = if include_boot { Vec::new() } else { hold_boot_packages(&pending).await };
+    let held = if include_boot { Vec::new() } else { hold_boot_packages(&pending, HELD_FILE).await? };
     let result = upgrade(hub, base, wanted).await;
     if !held.is_empty() {
         let mut args = vec!["unhold"];
         args.extend(held.iter().map(String::as_str));
-        if let Err(e) = sentryusb_shell::run("apt-mark", &args).await {
-            warn!("[packages] could not release the holds on {held:?}: {e}");
+        match sentryusb_shell::run("apt-mark", &args).await {
+            Ok(_) => {
+                let _ = std::fs::remove_file(HELD_FILE);
+            }
+            // (still recorded: the next check or install releases them)
+            Err(e) => warn!("[packages] could not release the holds on {held:?}: {e}"),
         }
     }
     let installed = result?;
@@ -498,29 +550,103 @@ async fn remove_old_kernels() -> anyhow::Result<()> {
 
     let mut run = vec!["-y".to_string()];
     run.extend(args);
-    run_logged(apt_command(&run), INSTALL_TIMEOUT, |_| {}).await?;
+    run_dpkg_logged(apt_command(&run), "removing old kernels", SLOW_WARNING, |_| {}).await?;
     info!("[packages] removed {} old kernel packages", old.len());
     Ok(())
 }
 
 /// Holds the pending kernel and firmware packages and returns the ones this
-/// call held, leaving alone any the owner had already put on hold.
-async fn hold_boot_packages(pending: &[Pending]) -> Vec<String> {
+/// call held, leaving alone any the owner had already put on hold. The names
+/// are recorded in `record` first: an error if they cannot be, since a hold
+/// nothing remembers would never be released.
+async fn hold_boot_packages(pending: &[Pending], record: &str) -> anyhow::Result<Vec<String>> {
     let already = sentryusb_shell::run("apt-mark", &["showhold"]).await.unwrap_or_default();
     let already: Vec<&str> = already.lines().map(str::trim).collect();
     let names: Vec<String> = pending.iter().filter(|p| p.boot && !already.contains(&p.name.as_str())).map(|p| p.name.clone()).collect();
     if names.is_empty() {
-        return names;
+        return Ok(names);
     }
+    record_holds(record, &names).map_err(|e| anyhow::anyhow!("Could not record the kernel and firmware holds: {e}"))?;
     let mut args = vec!["hold"];
     args.extend(names.iter().map(String::as_str));
     match sentryusb_shell::run("apt-mark", &args).await {
-        Ok(_) => names,
+        Ok(_) => Ok(names),
         Err(e) => {
+            // (left recorded: some may be held all the same)
             warn!("[packages] could not hold {names:?}: {e}");
-            Vec::new()
+            Ok(Vec::new())
         }
     }
+}
+
+/// Writes the names about to be held to `path` (fsync, then renamed in).
+fn record_holds(path: &str, names: &[String]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Earlier names not yet released stay recorded beside the new ones.
+    let mut all = recorded_holds(path);
+    all.extend(names.iter().cloned());
+    all.sort();
+    all.dedup();
+    let tmp = format!("{path}.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(format!("{}\n", all.join("\n")).as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The names recorded in `path` (none when there is no file).
+fn recorded_holds(path: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
+/// Releases the holds an install cut off left (see [`HELD_FILE`]). The root
+/// must be writable. Kept recorded if `apt-mark` fails, to try again.
+async fn release_leftover_holds(path: &str) {
+    let names = recorded_holds(path);
+    if !names.is_empty() {
+        let mut args = vec!["unhold"];
+        args.extend(names.iter().map(String::as_str));
+        if let Err(e) = sentryusb_shell::run("apt-mark", &args).await {
+            warn!("[packages] could not release the holds an interrupted install left on {names:?}: {e}");
+            return;
+        }
+        info!("[packages] released the holds an interrupted install left on {names:?}");
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Whether an install starts its own keep-awake: only when none is on (the
+/// owner's own session is neither shortened nor taken over).
+fn keep_awake_is_ours_to_start(status: &serde_json::Value) -> bool {
+    status["state"] == "idle"
+}
+
+/// Whether an install ends the keep-awake: only the one it started, while
+/// it is still that one (the owner may have started their own since).
+fn keep_awake_is_ours_to_stop(ours: bool, status: &serde_json::Value) -> bool {
+    ours && status["state"] != "idle" && status["mode"] == KEEP_AWAKE_MODE
+}
+
+/// [`run_logged`] for a step that runs dpkg: never stopped part way (a
+/// half-configured kernel can keep the Pi from starting), only logged as
+/// slow once it has run `slow`. apt has its own network timeouts.
+async fn run_dpkg_logged(
+    cmd: tokio::process::Command,
+    what: &'static str,
+    slow: Duration,
+    on_line: impl FnMut(&str),
+) -> anyhow::Result<()> {
+    let warning = tokio::spawn(async move {
+        tokio::time::sleep(slow).await;
+        warn!("[packages] {what} is still running after {} minutes; waiting for it", slow.as_secs() / 60);
+    });
+    let r = run_logged(cmd, Duration::MAX, on_line).await;
+    warning.abort();
+    r
 }
 
 /// The count on apt's summary line, `N upgraded, ...`.
@@ -546,7 +672,7 @@ async fn upgrade(hub: &sentryusb_ws::Hub, base: &PackagesState, expected: usize)
     let counted = upgraded.clone();
     let hub2 = hub.clone();
     let base2 = base.clone();
-    run_logged(apt_command(&args), INSTALL_TIMEOUT, move |line| {
+    run_dpkg_logged(apt_command(&args), "the upgrade", SLOW_WARNING, move |line| {
         if let Some(n) = upgraded_count(line) {
             counted.store(n, Ordering::SeqCst);
         }
@@ -653,5 +779,62 @@ Conf openssl (3.5.4-1~deb13u1 Debian-Security:13/stable-security [arm64])
     #[test]
     fn nothing_to_upgrade_is_an_empty_list() {
         assert!(parse_simulation("Reading package lists...\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n").is_empty());
+    }
+
+    #[test]
+    fn apt_and_a_self_update_never_run_together() {
+        let (apt, update) = (AtomicBool::new(false), AtomicBool::new(false));
+        assert!(take_unless(&apt, &update));
+        // A self-update (which reboots) waits while apt runs, and backs out
+        // its own flag.
+        assert!(!take_unless(&update, &apt));
+        assert!(!update.load(Ordering::SeqCst));
+        assert!(!take_unless(&apt, &update), "one apt run at a time");
+        apt.store(false, Ordering::SeqCst);
+        assert!(take_unless(&update, &apt));
+        assert!(!take_unless(&apt, &update), "no install while the update runs");
+        assert!(!apt.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn holds_an_interrupted_install_made_stay_recorded() {
+        let dir = std::env::temp_dir().join(format!("sp-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state/held-by-install");
+        let path = path.to_str().unwrap();
+        assert!(recorded_holds(path).is_empty());
+        record_holds(path, &["linux-image-rpi-2712".into(), "firmware-brcm80211".into()]).unwrap();
+        // A second install cut off before the first was released adds to it.
+        record_holds(path, &["raspi-firmware".into(), "firmware-brcm80211".into()]).unwrap();
+        assert_eq!(recorded_holds(path), ["firmware-brcm80211", "linux-image-rpi-2712", "raspi-firmware"]);
+        assert!(!std::path::Path::new(&format!("{path}.tmp")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_install_keeps_its_hands_off_the_owners_keep_awake() {
+        let idle = serde_json::json!({"state": "idle", "mode": ""});
+        let owners = serde_json::json!({"state": "active", "mode": "manual"});
+        let pending = serde_json::json!({"state": "pending", "mode": "manual"});
+        let mine = serde_json::json!({"state": "active", "mode": KEEP_AWAKE_MODE});
+        assert!(keep_awake_is_ours_to_start(&idle));
+        assert!(!keep_awake_is_ours_to_start(&owners));
+        assert!(!keep_awake_is_ours_to_start(&pending));
+        assert!(keep_awake_is_ours_to_stop(true, &mine));
+        // Not started by the install, or replaced by the owner's since.
+        assert!(!keep_awake_is_ours_to_stop(false, &owners));
+        assert!(!keep_awake_is_ours_to_stop(false, &mine));
+        assert!(!keep_awake_is_ours_to_stop(true, &owners));
+        assert!(!keep_awake_is_ours_to_stop(true, &idle));
+    }
+
+    #[tokio::test]
+    async fn a_dpkg_step_is_never_stopped_part_way() {
+        // Runs well past its slow-warning time and still finishes.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 0.3; echo done"]);
+        let mut seen = Vec::new();
+        run_dpkg_logged(cmd, "test step", Duration::from_millis(20), |l| seen.push(l.to_string())).await.unwrap();
+        assert_eq!(seen, ["done"]);
     }
 }

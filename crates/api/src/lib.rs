@@ -127,6 +127,29 @@ mod tests {
         assert!((normalize_lon(540.0) - (-180.0)).abs() < 1e-9);
     }
 
+    /// `/root/bin/remountfs_rw` leaves / and the boot partition writable
+    /// until the next reboot: a settings save takes a `WritableRoot` guard,
+    /// which puts read-only back, instead (or nothing, for a file on /mutable).
+    #[test]
+    fn no_settings_save_runs_the_raw_remount() {
+        let raw = ["\"-c\", \"/root/bin/", "remountfs_rw\""].concat();
+        let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut seen = 0;
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    seen += 1;
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    assert!(!text.contains(&raw), "{} runs the raw remountfs_rw", p.display());
+                }
+            }
+        }
+        assert!(seen > 10);
+    }
+
     #[test]
     fn normalize_lon_half_open_range() {
         assert!((normalize_lon(180.0) - (-180.0)).abs() < 1e-9);

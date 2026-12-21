@@ -1232,3 +1232,23 @@ async fn kernel_log_finds_its_boot_line_past_a_piece() {
     assert_eq!(s.stored[&("kernel.log".to_string(), 1)], format!("===== boot one =====\nk0\n{late}").into_bytes());
     assert_eq!(s.stored[&("kernel.log".to_string(), 2)], b"===== boot two =====\nk3\n");
 }
+
+#[test]
+fn the_first_journal_read_takes_the_oldest_entries() {
+    // `-n N` with `--since` would give the newest N, and their cursor would
+    // skip every line before them.
+    let first = super::journal_args(None, 5000, true);
+    assert!(first.contains(&"--lines=+5000".to_string()), "{first:?}");
+    assert!(!first.iter().any(|a| a == "--lines=5000" || a.starts_with("--since")), "{first:?}");
+    // From a cursor `-n` counts on from it.
+    let next = super::journal_args(Some("s=1;i=2"), 312, true);
+    assert!(next.contains(&"--lines=312".to_string()) && next.contains(&"--after-cursor=s=1;i=2".to_string()), "{next:?}");
+    // An old journalctl: no `-n` at all on a first read (caps only).
+    let old = super::journal_args(None, 5000, false);
+    assert!(old.contains(&"--since=@0".to_string()) && !old.iter().any(|a| a.starts_with("--lines")), "{old:?}");
+    assert!(old.contains(&"--unit=sentryusb*".to_string()));
+    assert!(super::plus_lines_supported("systemd 257 (257.9-1~deb13u1)\n+PAM +AUDIT"));
+    assert!(super::plus_lines_supported("systemd 254 (254.5)"));
+    assert!(!super::plus_lines_supported("systemd 252 (252.39-1~deb12u1)"));
+    assert!(!super::plus_lines_supported(""));
+}
