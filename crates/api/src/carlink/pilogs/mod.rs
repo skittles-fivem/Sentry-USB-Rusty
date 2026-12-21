@@ -101,6 +101,8 @@ const LINE_ROOM: u64 = 64 * 1024;
 /// Waiting between tries: 5 s doubled up to 10 min, plus up to a fifth.
 const RETRY_FIRST_MS: u64 = 5_000;
 const RETRY_MAX_MS: u64 = 10 * 60_000;
+/// The longest `Retry-After` kept to (section 3, v1.0.1).
+const RETRY_AFTER_MAX_S: u64 = 3600;
 /// Uploads at most one a second (Sentry Mate takes 600 in 10 minutes).
 const SPACING_MS: u64 = 1_000;
 /// Looks for new lines this often when caught up.
@@ -278,13 +280,15 @@ impl<H: Host, N: Net> Uploader<H, N> {
         let now = self.host.mono_ms();
         self.book.set_owner(&t.owner);
         if s.push.swap(false, Ordering::SeqCst) {
-            // Everything now, with a new report; the waiting between tries starts
-            // again (section 3). Holds and `Retry-After` stay: a `401` hold ends
-            // anyway, as the verb is a signed `req`. SPEC-Q127
+            // Everything now, with a new report (section 6). The waiting between
+            // tries starts again, and the 1-hour and 6-hour waits end for one try:
+            // the same answer again starts them anew. `Retry-After` stays
+            // (section 3, v1.0.1, Q127).
             self.forced = true;
             self.diag_due = true;
             self.retry_until = 0;
             self.retry_ms = 0;
+            self.hold = None;
         }
         if s.link_up.swap(false, Ordering::SeqCst) && matches!(self.hold, Some((HoldWhy::NotPaired | HoldWhy::Older, _))) {
             self.hold = None;
@@ -294,9 +298,11 @@ impl<H: Host, N: Net> Uploader<H, N> {
         }
         let net = self.host.network();
         if self.last_net.as_ref().is_some_and(|n| *n != net) {
-            // A new network starts the waiting again at once.
+            // A new network starts the waiting again at once, and ends a
+            // `Retry-After` (section 3, v1.0.1, Q128).
             self.retry_until = 0;
             self.retry_ms = 0;
+            self.not_before = 0;
         }
         self.last_net = Some(net);
         let last_try = s.last_try.swap(false, Ordering::SeqCst);
@@ -559,11 +565,16 @@ impl<H: Host, N: Net> Uploader<H, N> {
             }
             (400, "bad_upload") => {
                 let names: std::collections::BTreeSet<&str> = parts.iter().map(|p| p.part.name.as_str()).collect();
-                if self.solo_until > now && names.len() == 1 {
-                    // Refused alone: a state version in it counts a try. SPEC-Q131
+                if names.len() == 1 {
+                    // Refused alone: a state version in it counts a try
+                    // (section 7, v1.0.1, Q131).
                     self.book.refused(parts);
-                    let name = names.into_iter().next().unwrap_or_default().to_string();
-                    self.solo_refused.insert(name, now + 24 * HOUR_MS);
+                    if self.solo_until > now {
+                        let name = names.into_iter().next().unwrap_or_default().to_string();
+                        self.solo_refused.insert(name, now + 24 * HOUR_MS);
+                    } else {
+                        self.solo_until = now + 24 * HOUR_MS;
+                    }
                 } else {
                     self.solo_until = now + 24 * HOUR_MS;
                 }
@@ -576,13 +587,18 @@ impl<H: Host, N: Net> Uploader<H, N> {
                 if let Some(m) = r.max_body {
                     self.max_body = m.min(files::MAX_BODY);
                 }
-                self.book.refused(parts);
+                // Counts a try only when the part was sent alone (section 7, v1.0.1, Q131).
+                let names: std::collections::BTreeSet<&str> = parts.iter().map(|p| p.part.name.as_str()).collect();
+                if names.len() == 1 {
+                    self.book.refused(parts);
+                }
                 self.smaller();
                 self.failed(now, &what)
             }
             (429, _) | (503, _) => {
-                let s = r.retry_after_s.unwrap_or(if r.status == 503 { 60 } else { 0 });
-                // Always kept to, with no cap. SPEC-Q128
+                // Kept to, up to 1 hour: a longer one counts as 1 hour; a new
+                // network ends it (section 3, v1.0.1, Q128).
+                let s = r.retry_after_s.unwrap_or(if r.status == 503 { 60 } else { 0 }).min(RETRY_AFTER_MAX_S);
                 self.not_before = now.saturating_add(s.saturating_mul(1000));
                 if s == 0 {
                     return self.failed(now, &what);
@@ -592,7 +608,8 @@ impl<H: Host, N: Net> Uploader<H, N> {
             }
             _ => {
                 // 400 bad_input, 403 csrf, 415 bad_type, 409 moved, and the rest of
-                // the table: a bug of one side, nothing about the versions sent. SPEC-Q131
+                // the table: a bug of one side, nothing about the versions sent
+                // (section 7, v1.0.1, Q131).
                 self.hold_for(HoldWhy::Hour, HOUR_MS, now, &what)
             }
         }

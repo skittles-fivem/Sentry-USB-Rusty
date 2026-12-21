@@ -1780,6 +1780,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   `Retry-After` and the 1-hour and 6-hour holds. A `401` hold ends anyway: the verb is a correctly signed `req`.
 - **Proposal:** section 6: "`log-push-now` ends a `401` hold (it is a signed `req`) and the `404`/`405` hold (SM lists
   the verb only when it takes logs). The 1-hour holds and `Retry-After` stay."
+- **Answered in sentry-usb-logs.md v1.0.1** (Sentry Mate `78d828c`): `log-push-now` ends every 1-hour and 6-hour wait at once, for one try; the same answer again starts the wait anew. It never ends a `Retry-After`. The Pi now does this.
 
 ## Q128. A `Retry-After` without a bound
 
@@ -1788,6 +1789,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   Pi keeps to it, so its uploads stop for that long. A new network does not end it either.
 - **What the Pi does** (`SPEC-Q128`): it keeps to every `Retry-After` (the sum cannot overflow), and has no cap.
 - **Proposal:** "The Pi keeps to `Retry-After` up to 1 hour; a longer one counts as 1 hour. A new network ends it."
+- **Answered in v1.0.1:** `Retry-After` is capped at 1 hour, and a new network ends it. The Pi now does this.
 
 ## Q129. `kernel.log` on this Pi is one file over the boots, cut by a rewrite
 
@@ -1801,6 +1803,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   and nothing is lost.
 - **Question:** is this the generation per boot that section 4 means? If Sentry Mate prefers, the Pi can stop
   starting generations at the boot line.
+- **Answered in v1.0.1:** yes, each boot in `kernel.log` is a generation, and so is the rewrite; some lines may arrive twice, none may be missing. Unchanged on the Pi.
 
 ## Q130. "ISO 8601 with a zone in every log it controls"
 
@@ -1814,6 +1817,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   `archiveloop.log` keeps `date`'s format.
 - **Question:** is `date`'s format with zone letters enough for `archiveloop.log`? Lines written during a DST change
   are the only ones `tz_min` can read wrong. If it is not enough, every writer moves to ISO 8601 in a change of its own.
+- **Answered in v1.0.1:** `archiveloop.log` may keep `date`'s own format. Unchanged on the Pi.
 
 ## Q131. What counts as "a state version that can't be sent"
 
@@ -1826,6 +1830,7 @@ Entries Q91 to Q98 come from the review of piece 3.
   `400 bad_upload` when the file was sent alone, `408` and `413`. Broken connections, `401`, `404`/`405`, `429`,
   `503` and the header refusals do not count.
 - **Proposal:** write that list into section 7.
+- **Answered in v1.0.1:** only answers about the version count: a `bad_part` for it, and `400 bad_upload`, `408` or `413` when it was sent alone. The Pi now counts `408`/`413` only for a part sent alone, and `bad_upload` for any upload of one file.
 
 ## Q132. The URL's port: "web port" or the broker URL's
 
@@ -1835,3 +1840,4 @@ Entries Q91 to Q98 come from the review of piece 3.
 - **What the Pi does:** it uses the broker URL's host and port. Sentry Mate serves MQTT on its web port
   (`docs/car-control.md`), so the two are the same.
 - **Proposal:** write `<broker port>` in the request line, or say that the two are the same.
+- **Answered in v1.0.1:** the broker URL's port, Sentry Mate's one web port. Unchanged on the Pi.

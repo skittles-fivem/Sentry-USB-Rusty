@@ -1107,7 +1107,7 @@ async fn the_last_try_keeps_to_retry_after() {
 }
 
 #[tokio::test]
-async fn log_push_now_restarts_the_waiting_but_keeps_an_hour_hold() {
+async fn log_push_now_restarts_the_waiting_and_ends_an_hour_hold_for_one_try() {
     let mut r = Rig::new();
     r.append("archiveloop.log", "a\n");
     r.sm.offline.store(true, Ordering::SeqCst);
@@ -1124,11 +1124,68 @@ async fn log_push_now_restarts_the_waiting_but_keeps_an_hour_hold() {
     r.host.advance(d.as_millis() as u64);
     r.sm.st().script.push_back(Script::Answer(403, None, r#"{"error":{"code":"csrf","message":"x"}}"#));
     assert_eq!(r.up.tick().await, Next::In(Duration::from_millis(HOUR_MS)));
+    // log-push-now ends the hour for one try (v1.0.1, Q127)...
+    r.sig.push.store(true, Ordering::SeqCst);
+    r.host.advance(1_000);
+    let n = r.uploads();
+    r.sm.st().script.push_back(Script::Answer(403, None, r#"{"error":{"code":"csrf","message":"x"}}"#));
+    assert_eq!(r.up.tick().await, Next::In(Duration::from_millis(HOUR_MS)), "the same answer starts the hour anew");
+    assert_eq!(r.uploads(), n + 1, "one try at once");
+    // ...and the hour is kept again without another push.
+    r.host.advance(1_000);
+    let Next::In(d) = r.up.tick().await else { panic!() };
+    assert!(d > Duration::from_secs(3000) && r.uploads() == n + 1, "the new hour is kept");
+}
+
+#[tokio::test]
+async fn log_push_now_ends_the_6_hour_wait_too() {
+    let mut r = Rig::new();
+    r.append("archiveloop.log", "a\n");
+    r.sm.st().script.push_back(Script::Answer(404, None, "<html>not found</html>"));
+    assert_eq!(r.up.tick().await, Next::In(Duration::from_millis(6 * HOUR_MS)));
+    r.sig.push.store(true, Ordering::SeqCst);
+    r.host.advance(1_000);
+    r.up.tick().await;
+    assert_eq!(r.sm.text("archiveloop.log"), "a\n", "sent at once");
+}
+
+#[tokio::test]
+async fn retry_after_is_capped_at_an_hour_and_a_new_network_ends_it() {
+    let mut r = Rig::new();
+    r.append("archiveloop.log", "a\n");
+    r.sm.st().script.push_back(Script::Answer(503, Some("86400"), r#"{"error":{"code":"busy","message":"x"}}"#));
+    assert_eq!(r.up.tick().await, Next::In(Duration::from_secs(3600)), "a day counts as an hour");
+    // log-push-now does not end it.
     r.sig.push.store(true, Ordering::SeqCst);
     r.host.advance(1_000);
     let n = r.uploads();
     let Next::In(d) = r.up.tick().await else { panic!() };
-    assert!(d > Duration::from_secs(3000) && r.uploads() == n, "the hour is kept");
+    assert!(d > Duration::from_secs(3000) && r.uploads() == n, "kept after log-push-now");
+    // A new network ends it.
+    r.host.st().network = "wlan0 0303A8C0".into();
+    r.host.advance(1_000);
+    r.up.tick().await;
+    assert_eq!(r.sm.text("archiveloop.log"), "a\n", "sent on the new network");
+}
+
+#[tokio::test]
+async fn a_413_counts_against_a_state_version_only_when_it_was_sent_alone() {
+    let mut r = Rig::new();
+    std::fs::write(r.file("sentry-mate-control-notes.txt"), b"notes\n").unwrap();
+    r.append("archiveloop.log", "a\n");
+    for _ in 0..4 {
+        r.sm.st().script.push_back(Script::Answer(413, None, r#"{"error":{"code":"too_large","message":"x"}}"#));
+        let lists_before = r.sm.st().lists.len();
+        r.up.tick().await;
+        let lists = r.sm.st().lists.clone();
+        if lists.len() > lists_before {
+            let names: std::collections::BTreeSet<_> = lists.last().unwrap().files.iter().map(|p| p.name.clone()).collect();
+            assert!(names.len() > 1, "sent together with the log");
+        }
+        r.host.advance(HOUR_MS);
+    }
+    r.settle(20).await;
+    assert_eq!(r.sm.text("sentry-mate-control-notes.txt"), "notes\n", "not skipped: never refused alone");
 }
 
 #[tokio::test]
