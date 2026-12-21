@@ -27,6 +27,12 @@
 //! Re-pairing (sending the add-key request) clears the VIN's record, so a
 //! car whose key really changed (module replacement) is recovered by
 //! re-pairing.
+//!
+//! The store fails closed: a trust file that exists but can't be read or
+//! parsed is an error, never an empty record (that would drop the pin and
+//! tag enforcement and then be saved over). Sessions are refused until the
+//! owner re-pairs, which sets the unreadable file aside as
+//! `<file>.corrupt` and starts a new one, or repairs the file by hand.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -75,48 +81,66 @@ impl TrustStore {
         &self.path
     }
 
-    fn load(&self) -> TrustFile {
+    /// The whole file; empty only when there is no file yet. A file that
+    /// can't be read, or doesn't parse (`InvalidData`), is an error.
+    fn load(&self) -> io::Result<TrustFile> {
         match std::fs::read(&self.path) {
-            Ok(body) => serde_json::from_slice(&body).unwrap_or_else(|e| {
-                warn!("trust: {} unreadable ({e}); starting fresh", self.path.display());
-                TrustFile::default()
+            Ok(body) => serde_json::from_slice(&body).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is corrupt: {e}", self.path.display()),
+                )
             }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => TrustFile::default(),
-            Err(e) => {
-                warn!("trust: could not read {}: {e}", self.path.display());
-                TrustFile::default()
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(TrustFile::default()),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("could not read {}: {e}", self.path.display()),
+            )),
         }
     }
 
     fn save(&self, file: &TrustFile) -> io::Result<()> {
+        use std::io::Write;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let body = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, body)?;
+        // Per-process tmp name: the daemon and a direct-BLE ble-action can
+        // both save; a shared tmp name would let one's rename publish the
+        // other's half-written file. Synced before the rename so a power
+        // cut can't leave an empty file behind.
+        let tmp = self
+            .path
+            .with_extension(format!("json.tmp.{}", std::process::id()));
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, &self.path)
     }
 
-    /// The record for `vin` / `domain` (default when there is none).
-    pub fn get(&self, vin: &str, domain: Domain) -> DomainTrust {
-        self.load()
+    /// The record for `vin` / `domain` (default when there is none). An
+    /// unreadable or corrupt file is an error: the caller must not treat
+    /// the car as unpinned.
+    pub fn get(&self, vin: &str, domain: Domain) -> io::Result<DomainTrust> {
+        Ok(self
+            .load()?
             .vins
             .get(vin)
             .and_then(|d| d.get(&domain_key(domain)))
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
-    /// Change the record for `vin` / `domain` and save it.
+    /// Change the record for `vin` / `domain` and save it. Never saves
+    /// over a file it couldn't read.
     pub fn update(
         &self,
         vin: &str,
         domain: Domain,
         change: impl FnOnce(&mut DomainTrust),
     ) -> io::Result<()> {
-        let mut file = self.load();
+        let mut file = self.load()?;
         let entry = file
             .vins
             .entry(vin.to_string())
@@ -131,9 +155,25 @@ impl TrustStore {
         self.save(&file)
     }
 
-    /// Forget everything about `vin` (re-pair, new key).
+    /// Forget everything about `vin` (re-pair, new key). Re-pairing is the
+    /// owner's way out of a corrupt file too: one that doesn't parse is
+    /// renamed to `<file>.corrupt` (kept for a look, and so the other
+    /// VINs' records could be restored by hand) and the store starts empty.
+    /// A file that can't be read at all is left alone and is an error.
     pub fn clear_vin(&self, vin: &str) -> io::Result<()> {
-        let mut file = self.load();
+        let mut file = match self.load() {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let aside = self.path.with_extension("json.corrupt");
+                std::fs::rename(&self.path, &aside)?;
+                warn!(
+                    "trust: {e}; re-pair set it aside as {} and starts a new trust record",
+                    aside.display()
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         if file.vins.remove(vin).is_none() {
             return Ok(());
         }
@@ -225,7 +265,7 @@ mod tests {
     fn store_round_trips_per_vin_and_domain_and_clears_per_vin() {
         let dir = tempfile::tempdir().unwrap();
         let store = TrustStore::new(dir.path().join("sub/trust.json"));
-        assert_eq!(store.get("VIN1", Domain::Infotainment), DomainTrust::default());
+        assert_eq!(store.get("VIN1", Domain::Infotainment).unwrap(), DomainTrust::default());
         store
             .update("VIN1", Domain::Infotainment, |t| t.tag_verified = true)
             .unwrap();
@@ -237,27 +277,68 @@ mod tests {
         store
             .update("VIN2", Domain::Infotainment, |t| t.tag_verified = true)
             .unwrap();
-        assert!(store.get("VIN1", Domain::Infotainment).tag_verified);
-        assert!(!store.get("VIN1", Domain::VehicleSecurity).tag_verified);
+        assert!(store.get("VIN1", Domain::Infotainment).unwrap().tag_verified);
+        assert!(!store.get("VIN1", Domain::VehicleSecurity).unwrap().tag_verified);
         assert_eq!(
-            store.get("VIN1", Domain::VehicleSecurity).public_key.as_deref(),
+            store.get("VIN1", Domain::VehicleSecurity).unwrap().public_key.as_deref(),
             Some("04ab")
         );
         store.clear_vin("VIN1").unwrap();
-        assert_eq!(store.get("VIN1", Domain::Infotainment), DomainTrust::default());
-        assert!(store.get("VIN2", Domain::Infotainment).tag_verified);
+        assert_eq!(store.get("VIN1", Domain::Infotainment).unwrap(), DomainTrust::default());
+        assert!(store.get("VIN2", Domain::Infotainment).unwrap().tag_verified);
+    }
+
+    // Fail closed: a corrupt file is an error for get and update (nothing
+    // is saved over it, so no pin is lost), until re-pairing sets it aside.
+    #[test]
+    fn a_corrupt_file_fails_closed_until_re_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.json");
+        let store = TrustStore::new(&path);
+        store
+            .update("VIN1", Domain::VehicleSecurity, |t| t.public_key = Some("04ab".into()))
+            .unwrap();
+        std::fs::write(&path, b"{\"vins\": {\"VIN1\"").unwrap();
+
+        let e = store.get("VIN1", Domain::VehicleSecurity).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("trust.json"), "{e}");
+        let e = store
+            .update("VIN1", Domain::Infotainment, |t| t.tag_verified = true)
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"vins\": {\"VIN1\"", "not saved over");
+
+        // Re-pair: the corrupt file is kept aside and the store starts over.
+        store.clear_vin("VIN1").unwrap();
+        assert!(!path.exists());
+        assert!(dir.path().join("trust.json.corrupt").exists());
+        assert_eq!(store.get("VIN1", Domain::VehicleSecurity).unwrap(), DomainTrust::default());
+    }
+
+    // A file that can't be read at all (here: a directory in its place) is
+    // an error too, and re-pair leaves it alone.
+    #[test]
+    fn an_unreadable_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.json");
+        std::fs::create_dir(&path).unwrap();
+        let store = TrustStore::new(&path);
+        assert!(store.get("VIN1", Domain::Infotainment).is_err());
+        assert!(store.update("VIN1", Domain::Infotainment, |t| t.tag_verified = true).is_err());
+        assert!(store.clear_vin("VIN1").is_err());
+        assert!(path.is_dir());
     }
 
     #[test]
-    fn an_unreadable_file_reads_as_empty() {
+    fn save_leaves_no_tmp_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("trust.json");
-        std::fs::write(&path, b"not json").unwrap();
-        let store = TrustStore::new(&path);
-        assert_eq!(store.get("VIN1", Domain::Infotainment), DomainTrust::default());
-        store
-            .update("VIN1", Domain::Infotainment, |t| t.tag_verified = true)
-            .unwrap();
-        assert!(store.get("VIN1", Domain::Infotainment).tag_verified);
+        let store = TrustStore::new(dir.path().join("trust.json"));
+        store.update("VIN1", Domain::Infotainment, |t| t.tag_verified = true).unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["trust.json".to_string()]);
     }
 }

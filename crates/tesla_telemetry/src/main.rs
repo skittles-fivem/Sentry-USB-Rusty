@@ -1847,6 +1847,14 @@ async fn handle_action_request(
     ble_session: &mut Option<sample_ble::SessionHandle>,
 ) {
     let verb = req.verb.clone();
+    // A request can wait in the queue behind a long sampler tick or an
+    // earlier action. If its caller already gave up (timed out, killed,
+    // or told "did not respond"), drop it: the caller reported a failure,
+    // so the car must not act on it later.
+    if req.caller_gone() {
+        info!("action_socket: verb={} dropped, its caller already gave up", verb);
+        return;
+    }
     info!("action_socket: IPC request received — verb={}", verb);
 
     // Same enable/VIN gate as the rest of the daemon — refuse the action
@@ -1945,6 +1953,12 @@ async fn handle_action_request(
                 return;
             }
         }
+    }
+
+    // Check again right before anything goes to the car.
+    if req.caller_gone() {
+        info!("action_socket: verb={} dropped before sending, its caller already gave up", verb);
+        return;
     }
 
     let session = &ble_session
@@ -2236,6 +2250,21 @@ mod tests {
         let got = serve_answering_busy(lease, &mut rx).await;
         let e = got.expect_err("refused");
         assert!(e.to_string().starts_with("busy:"), "{e}");
+    }
+
+    // A queued request whose caller gave up (its reply receiver is gone)
+    // is dropped before any config, session or radio work, so nothing
+    // reaches the car.
+    #[tokio::test]
+    async fn action_request_whose_caller_gave_up_is_not_run() {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        drop(reply_rx);
+        let req = action_socket::ActionRequest { verb: "charge-port-open".into(), reply: reply_tx };
+        let mut held_radio = false;
+        let mut ble_session = None;
+        handle_action_request(req, &mut held_radio, &mut ble_session).await;
+        assert!(!held_radio, "the radio must not be taken for a withdrawn request");
+        assert!(ble_session.is_none(), "no BLE session may be started for a withdrawn request");
     }
 
     // The startup nudge must only queue the GATT daemon's start: waiting

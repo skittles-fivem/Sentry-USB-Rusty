@@ -5,7 +5,8 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use tracing::{info, warn};
@@ -220,14 +221,26 @@ fn is_webui_keep_awake_wanted_at(flag_path: &Path) -> bool {
 /// can't pin Sentry on forever); while the hold is in effect the sampler
 /// ([`refresh_sentry_hold`]) and the no-daemon hold loop in awake_start
 /// refresh it, so a keep-awake longer than a day keeps holding Sentry.
+///
+/// The flag's mtime is wall-clock time, which jumps when NTP or
+/// `clock_sync` steps a Pi's stale clock forward. So a flag this daemon
+/// itself refreshed within the stale age (measured on the monotonic clock)
+/// also counts as fresh: a clock step must not end a hold in progress.
 pub fn sentry_hold_requested() -> bool {
-    sentry_hold_requested_at(Path::new(SENTRY_HOLD_FLAG))
+    let last = *SENTRY_HOLD_REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+    sentry_hold_requested_at(Path::new(SENTRY_HOLD_FLAG), last)
 }
 
-fn sentry_hold_requested_at(flag: &Path) -> bool {
+/// When this daemon last refreshed an existing hold flag (monotonic).
+static SENTRY_HOLD_REFRESHED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn sentry_hold_requested_at(flag: &Path, last_refresh: Option<Instant>) -> bool {
     let Ok(meta) = std::fs::metadata(flag) else {
         return false;
     };
+    if last_refresh.is_some_and(|t| t.elapsed().as_secs() < STALE_AFTER_SECS as u64) {
+        return true;
+    }
     meta.modified()
         .ok()
         .and_then(|m| SystemTime::now().duration_since(m).ok())
@@ -237,21 +250,25 @@ fn sentry_hold_requested_at(flag: &Path) -> bool {
 /// Bump the hold flag's mtime, if it still exists (never recreates it: a
 /// flag removed by awake_stop or a sentry-off stays removed).
 pub fn refresh_sentry_hold() {
-    refresh_sentry_hold_at(Path::new(SENTRY_HOLD_FLAG));
+    if refresh_sentry_hold_at(Path::new(SENTRY_HOLD_FLAG)) {
+        *SENTRY_HOLD_REFRESHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
 }
 
-fn refresh_sentry_hold_at(flag: &Path) {
+/// Returns whether the flag exists (and so the hold is still asked for).
+fn refresh_sentry_hold_at(flag: &Path) -> bool {
     let file = match std::fs::OpenOptions::new().append(true).open(flag) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
         Err(e) => {
             warn!("could not open {} to refresh it: {e}", flag.display());
-            return;
+            return flag.exists();
         }
     };
     if let Err(e) = file.set_modified(SystemTime::now()) {
         warn!("could not refresh {}: {e}", flag.display());
     }
+    true
 }
 
 /// The owner turned Sentry off through SentryUSB: stop holding it on until
@@ -405,9 +422,9 @@ mod tests {
     fn sentry_hold_flag_presence_and_staleness() {
         let dir = tempfile::tempdir().unwrap();
         let flag = dir.path().join("keep_awake_sentry_hold");
-        assert!(!sentry_hold_requested_at(&flag));
+        assert!(!sentry_hold_requested_at(&flag, None));
         std::fs::write(&flag, b"").unwrap();
-        assert!(sentry_hold_requested_at(&flag));
+        assert!(sentry_hold_requested_at(&flag, None));
         let old = SystemTime::now() - std::time::Duration::from_secs(STALE_AFTER_SECS as u64 + 60);
         std::fs::File::options()
             .write(true)
@@ -415,14 +432,36 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        assert!(!sentry_hold_requested_at(&flag), "a day-old flag is stale");
+        assert!(!sentry_hold_requested_at(&flag, None), "a day-old flag is stale");
         // Refreshing it while the hold lasts keeps it in effect.
-        refresh_sentry_hold_at(&flag);
-        assert!(sentry_hold_requested_at(&flag), "a refreshed flag holds");
+        assert!(refresh_sentry_hold_at(&flag));
+        assert!(sentry_hold_requested_at(&flag, None), "a refreshed flag holds");
         // A removed flag is never recreated by a refresh.
         std::fs::remove_file(&flag).unwrap();
-        refresh_sentry_hold_at(&flag);
+        assert!(!refresh_sentry_hold_at(&flag));
         assert!(!flag.exists());
+    }
+
+    // The wall clock is stepped forward by more than a day mid-hold (NTP or
+    // clock_sync fixing a Pi that booted days behind): the flag's mtime now
+    // looks a day old, but this daemon refreshed it a tick ago, so the hold
+    // goes on. Without a recent refresh the 24 h crash guard still applies,
+    // and a removed flag ends the hold whatever the refresh time.
+    #[test]
+    fn sentry_hold_survives_a_forward_clock_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("keep_awake_sentry_hold");
+        std::fs::write(&flag, b"").unwrap();
+        let stepped = SystemTime::now() - std::time::Duration::from_secs(STALE_AFTER_SECS as u64 + 3 * 86_400);
+        std::fs::File::options().write(true).open(&flag).unwrap().set_modified(stepped).unwrap();
+        let just_refreshed = Some(Instant::now());
+        assert!(sentry_hold_requested_at(&flag, just_refreshed), "a clock step must not end the hold");
+        assert!(!sentry_hold_requested_at(&flag, None), "no refresh by us: the crash guard applies");
+        if let Some(long_ago) = Instant::now().checked_sub(std::time::Duration::from_secs(STALE_AFTER_SECS as u64 + 60)) {
+            assert!(!sentry_hold_requested_at(&flag, Some(long_ago)), "a refresh a day ago does not count");
+        }
+        std::fs::remove_file(&flag).unwrap();
+        assert!(!sentry_hold_requested_at(&flag, just_refreshed), "a removed flag ends the hold");
     }
 
     #[test]

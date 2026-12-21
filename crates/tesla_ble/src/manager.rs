@@ -2557,7 +2557,20 @@ fn accept_session_info(
     tag_check: std::result::Result<(), session::SessionError>,
 ) -> std::result::Result<(), session::SessionError> {
     use crate::trust::Judgement;
-    let trust = state.trust.get(&state.vin, domain);
+    // Fail closed: with the trust file unreadable we can't tell whether
+    // this car's key is pinned or its tags enforced, so the session is
+    // refused (never treated as a first contact, which would pin any key).
+    let trust = state.trust.get(&state.vin, domain).map_err(|e| {
+        warn!(
+            "PersistentSession: {:?} SessionInfo refused, the trust record can't be read: {e} \
+             (re-pair from the SentryUSB UI to start a new one, or repair the file)",
+            domain
+        );
+        session::SessionError::Unauthenticated(format!(
+            "this Pi's trust record can't be read ({e}); re-pair from the SentryUSB UI to \
+             reset it"
+        ))
+    })?;
     let tag_error = tag_check.as_ref().err().map(|e| e.to_string());
     match crate::trust::judge(&trust, tag_error.as_deref(), vehicle_public_key) {
         Judgement::Accept { newly_verified } => {
@@ -3069,7 +3082,11 @@ async fn ensure_domain_session(state: &mut SessionState, domain: Domain) -> Resu
     // against the pinned one. A rejected SessionInfo is discarded and no
     // session is cached, as the reference client does. The tag check is
     // enforced once this car has produced a verifying tag (`crate::trust`).
-    let pinned = state.trust.get(&state.vin, domain).public_key.is_some();
+    // An unreadable trust file is refused by accept_session_info below.
+    let pinned = state
+        .trust
+        .get(&state.vin, domain)
+        .is_ok_and(|t| t.public_key.is_some());
     let key = match info.session_key(&state.keypair.secret).and_then(|key| {
         let tag_check = info.verify_tag(&key, state.vin.as_bytes());
         accept_session_info(state, domain, &info.parsed.public_key, tag_check).map(|()| key)
