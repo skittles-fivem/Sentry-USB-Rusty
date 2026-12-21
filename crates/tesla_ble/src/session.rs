@@ -57,6 +57,16 @@ pub enum SessionError {
          replaced), re-pair from the SentryUSB UI to reset"
     )]
     VehicleKeyChanged(Domain),
+    /// This Pi's trust record (`crate::trust`) exists but can't be read or
+    /// parsed, so whether this car's key is pinned or its tags enforced is
+    /// unknown and the session is refused (fail closed). Re-pairing sets a
+    /// corrupt file aside and starts a new record, so it is reported as a
+    /// re-pair, like [`SessionError::VehicleKeyChanged`].
+    #[error(
+        "this Pi's trust record can't be read ({0}) — refusing the session; \
+         re-pair from the SentryUSB UI to reset it"
+    )]
+    TrustUnreadable(String),
     /// Any other handshake failure (decode error, transport error,
     /// unexpected payload shape). Carries the underlying anyhow chain
     /// so existing call sites that just bail/propagate don't lose

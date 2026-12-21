@@ -218,7 +218,13 @@ pub(crate) async fn run<C: Car>(
         Step::CheckAwake => match car.ensure_awake().await {
             Ok(true) => {
                 info!("keep-awake: car was asleep; woke it (car confirmed awake)");
-                if mode == Some(Mode::SentryHold) {
+                if mode == Some(Mode::SentryHold) && st.refused_until.is_some_and(|t| now < t) {
+                    // The car refused Sentry-on not long ago: keep it awake,
+                    // but leave Sentry for when the refusal backoff ends.
+                    st.failures = 0;
+                    st.next_try = None;
+                    Outcome::Woke
+                } else if mode == Some(Mode::SentryHold) {
                     // A car that slept has Sentry off.
                     match enable_sentry(car, st, now).await {
                         Outcome::SentryEnabled => Outcome::Woke,
@@ -286,10 +292,12 @@ fn sentry_held(st: &mut State) {
     st.last_refusal_notify = None;
 }
 
+/// The car did what was asked (or is awake). Leaves the refusal backoff
+/// alone: only Sentry confirmed on ([`sentry_held`]) ends a refusal, so a
+/// car merely found awake doesn't get the refused command again at once.
 fn succeeded(st: &mut State) {
     st.failures = 0;
     st.next_try = None;
-    st.refused_until = None;
 }
 
 fn refused<C: Car>(car: &C, st: &mut State, now: Instant, reason: String) -> Outcome {
@@ -375,10 +383,22 @@ impl Car for SessionCar<'_> {
 
     fn notify(&self, body: &str, short: &str) {
         let title = std::env::var("NOTIFICATION_TITLE").unwrap_or_else(|_| "SentryUSB".into());
-        let _ = std::process::Command::new("/root/bin/send-push-message")
-            .args([&format!("{title}:"), body, "", NOTIFY_CATEGORY, short])
-            .spawn();
+        let mut cmd = std::process::Command::new("/root/bin/send-push-message");
+        cmd.args([&format!("{title}:"), body, "", NOTIFY_CATEGORY, short]);
+        if let Err(e) = spawn_reaped(cmd) {
+            warn!("keep-awake: could not send the push notification: {e}");
+        }
     }
+}
+
+/// Start `cmd` without waiting for it, and reap it when it exits. A dropped
+/// `std::process::Child` is never waited for, so in this long-running
+/// daemon each one would stay a zombie until the daemon restarts.
+fn spawn_reaped(mut cmd: std::process::Command) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let mut child = cmd.stdin(std::process::Stdio::null()).spawn()?;
+    Ok(std::thread::spawn(move || {
+        let _ = child.wait();
+    }))
 }
 
 #[cfg(test)]
@@ -387,6 +407,7 @@ mod tests {
     use sentryusb_tesla_ble::command::Refused;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::path::Path;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Call {
@@ -736,6 +757,58 @@ mod tests {
         let mut st = State::default();
         assert_eq!(tick(&car, &mut st, HOLD, None, true, now), Outcome::Woke);
         assert_eq!(car.calls(), vec![Call::EnsureAwake, Call::SentryOn]);
+    }
+
+    // After a refusal the car falls asleep and the polls fail: the wake
+    // must not re-send the refused Sentry-on, and finding the car awake
+    // must not end the refusal backoff early.
+    #[test]
+    fn a_wake_does_not_bypass_the_refusal_backoff() {
+        let now = Instant::now();
+        let mut st = State::default();
+        let car = FakeCar::default().sentry(vec![Reply::Refuse("low battery")]);
+        assert_eq!(
+            tick(&car, &mut st, HOLD, Some(SentryMode::Off), false, now),
+            Outcome::Refused("low battery".into())
+        );
+        let until = st.refused_until.unwrap();
+
+        // The car slept: woken, but no Sentry-on while refused.
+        let t1 = now + Duration::from_secs(120);
+        let car = FakeCar::default().awake(vec![Reply::Woke]);
+        assert_eq!(tick(&car, &mut st, HOLD, None, true, t1), Outcome::Woke);
+        assert_eq!(car.calls(), vec![Call::EnsureAwake]);
+        assert_eq!(st.refused_until, Some(until));
+
+        // Found awake on a later tick: the backoff still holds.
+        let t2 = t1 + Duration::from_secs(60);
+        let car = FakeCar::default();
+        assert_eq!(tick(&car, &mut st, HOLD, None, true, t2), Outcome::Awake);
+        assert_eq!(st.refused_until, Some(until));
+        assert_eq!(
+            plan(HOLD, false, Some(SentryMode::Off), false, t2 + AWAKE_RECHECK, &st),
+            Step::Wait
+        );
+
+        // Once the backoff is over, a wake turns Sentry on again.
+        let car = FakeCar::default().awake(vec![Reply::Woke]);
+        assert_eq!(tick(&car, &mut st, HOLD, None, true, until), Outcome::Woke);
+        assert_eq!(car.calls(), vec![Call::EnsureAwake, Call::SentryOn]);
+        assert_eq!(st.refused_until, None);
+    }
+
+    // A notification's child process is waited for, so the daemon keeps
+    // no zombie (`<defunct>`) behind.
+    #[test]
+    fn notification_child_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(format!("echo $$ > '{}'", pid_file.display()));
+        spawn_reaped(cmd).unwrap().join().unwrap();
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let proc_dir = format!("/proc/{}", pid.trim());
+        assert!(!Path::new(&proc_dir).exists(), "{proc_dir} still exists (zombie)");
     }
 
     #[test]

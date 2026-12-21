@@ -1846,12 +1846,90 @@ async fn handle_action_request(
     held_radio: &mut bool,
     ble_session: &mut Option<sample_ble::SessionHandle>,
 ) {
+    handle_action_request_with(req, held_radio, ble_session, &mut LiveActionPrep).await;
+}
+
+/// The work `handle_action_request` does before anything goes to the car:
+/// read the config, then start the session and take the radio. A seam so
+/// the tests can show a request whose caller gave up never gets past it.
+trait ActionPrep {
+    fn load_config(&mut self) -> Result<crate::config::BleConfig>;
+    /// Start or reuse the PersistentSession and hold the radio. The error
+    /// is the reply.
+    async fn session_and_radio(
+        &mut self,
+        cfg: &crate::config::BleConfig,
+        held_radio: &mut bool,
+        ble_session: &mut Option<sample_ble::SessionHandle>,
+    ) -> Result<()>;
+}
+
+struct LiveActionPrep;
+
+impl ActionPrep for LiveActionPrep {
+    fn load_config(&mut self) -> Result<crate::config::BleConfig> {
+        crate::config::BleConfig::load()
+    }
+
+    async fn session_and_radio(
+        &mut self,
+        cfg: &crate::config::BleConfig,
+        held_radio: &mut bool,
+        ble_session: &mut Option<sample_ble::SessionHandle>,
+    ) -> Result<()> {
+        // Lazy-spawn or reuse the PersistentSession on the configured
+        // VIN/adapter — exactly the same call the tick loop uses.
+        if let Err(e) = sample_ble::ensure_session_for(
+            ble_session,
+            &cfg.vin,
+            Some(&cfg.adapter),
+        ) {
+            anyhow::bail!("PersistentSession start failed: {e:#}");
+        }
+
+        // Acquire the radio if not already held (same as the Active tick;
+        // not shared because the early-return handling differs).
+        if !*held_radio {
+            match lock::try_acquire(OWNER) {
+                Ok(true) => {
+                    *held_radio = true;
+                    stop_ios_gatt().await;
+                }
+                Ok(false) => {
+                    anyhow::bail!(
+                        "radio held by {:?} — cannot service action right now",
+                        lock::current_owner()
+                    );
+                }
+                Err(e) => {
+                    anyhow::bail!("could not acquire radio lock: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn handle_action_request_with(
+    req: action_socket::ActionRequest,
+    held_radio: &mut bool,
+    ble_session: &mut Option<sample_ble::SessionHandle>,
+    prep: &mut impl ActionPrep,
+) {
     let verb = req.verb.clone();
+    // A request can wait in the queue behind a long sampler tick or an
+    // earlier action. If its caller already gave up (timed out, killed,
+    // or told "did not respond"), drop it: the caller reported a failure,
+    // so the car must not act on it later.
+    if req.caller_gone() {
+        info!("action_socket: verb={} dropped, its caller already gave up", verb);
+        return;
+    }
     info!("action_socket: IPC request received — verb={}", verb);
 
     // Same enable/VIN gate as the rest of the daemon — refuse the action
     // if BLE is off so ble-action can fall back.
-    let cfg = match crate::config::BleConfig::load() {
+    let cfg = match prep.load_config() {
         Ok(c) => c,
         Err(e) => {
             let _ = req.reply.send(Err(anyhow::anyhow!(
@@ -1910,41 +1988,15 @@ async fn handle_action_request(
         }
     };
 
-    // Lazy-spawn or reuse the PersistentSession on the configured
-    // VIN/adapter — exactly the same call the tick loop uses.
-    if let Err(e) = sample_ble::ensure_session_for(
-        ble_session,
-        &cfg.vin,
-        Some(&cfg.adapter),
-    ) {
-        let _ = req.reply.send(Err(anyhow::anyhow!(
-            "PersistentSession start failed: {e:#}"
-        )));
+    if let Err(e) = prep.session_and_radio(&cfg, held_radio, ble_session).await {
+        let _ = req.reply.send(Err(e));
         return;
     }
 
-    // Acquire the radio if not already held (same as the Active tick;
-    // not shared because the early-return handling differs).
-    if !*held_radio {
-        match lock::try_acquire(OWNER) {
-            Ok(true) => {
-                *held_radio = true;
-                stop_ios_gatt().await;
-            }
-            Ok(false) => {
-                let _ = req.reply.send(Err(anyhow::anyhow!(
-                    "radio held by {:?} — cannot service action right now",
-                    lock::current_owner()
-                )));
-                return;
-            }
-            Err(e) => {
-                let _ = req.reply.send(Err(anyhow::anyhow!(
-                    "could not acquire radio lock: {e}"
-                )));
-                return;
-            }
-        }
+    // Check again right before anything goes to the car.
+    if req.caller_gone() {
+        info!("action_socket: verb={} dropped before sending, its caller already gave up", verb);
+        return;
     }
 
     let session = &ble_session
@@ -2236,6 +2288,104 @@ mod tests {
         let got = serve_answering_busy(lease, &mut rx).await;
         let e = got.expect_err("refused");
         assert!(e.to_string().starts_with("busy:"), "{e}");
+    }
+
+    /// Stands in for the config read and the session/radio work: counts the
+    /// calls, gives an enabled config with a VIN, and (`give_up_in_prep`)
+    /// lets the caller give up while the radio is being taken.
+    struct FakeActionPrep {
+        loads: u32,
+        preps: u32,
+        give_up_in_prep: Option<tokio::sync::oneshot::Receiver<Result<String>>>,
+    }
+
+    impl ActionPrep for FakeActionPrep {
+        fn load_config(&mut self) -> Result<crate::config::BleConfig> {
+            self.loads += 1;
+            Ok(crate::config::BleConfig {
+                enabled: true,
+                vin: "5YJ3E1EA0KF000000".into(),
+                ..Default::default()
+            })
+        }
+
+        async fn session_and_radio(
+            &mut self,
+            _cfg: &crate::config::BleConfig,
+            held_radio: &mut bool,
+            _ble_session: &mut Option<sample_ble::SessionHandle>,
+        ) -> Result<()> {
+            self.preps += 1;
+            *held_radio = true;
+            // No session is made: a send after this would panic on the
+            // missing session, so getting past the second gate fails the test.
+            drop(self.give_up_in_prep.take());
+            Ok(())
+        }
+    }
+
+    // A queued request whose caller gave up (its reply receiver is gone)
+    // is dropped before any config, session or radio work, so nothing
+    // reaches the car.
+    #[tokio::test]
+    async fn action_request_whose_caller_gave_up_is_not_run() {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        drop(reply_rx);
+        let req = action_socket::ActionRequest { verb: "charge-port-open".into(), reply: reply_tx };
+        let mut prep = FakeActionPrep { loads: 0, preps: 0, give_up_in_prep: None };
+        let mut held_radio = false;
+        let mut ble_session = None;
+        handle_action_request_with(req, &mut held_radio, &mut ble_session, &mut prep).await;
+        assert_eq!(prep.loads, 0, "the config must not be read for a withdrawn request");
+        assert_eq!(prep.preps, 0, "no session or radio work for a withdrawn request");
+        assert!(!held_radio);
+        assert!(ble_session.is_none());
+    }
+
+    // The caller gives up while the session and radio are being made ready
+    // (the radio handoff can wait): the request is dropped right before the
+    // send, so the car gets nothing.
+    #[tokio::test]
+    async fn action_request_withdrawn_during_the_radio_handoff_is_not_sent() {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let req = action_socket::ActionRequest { verb: "charge-port-open".into(), reply: reply_tx };
+        let mut prep = FakeActionPrep { loads: 0, preps: 0, give_up_in_prep: Some(reply_rx) };
+        let mut held_radio = false;
+        let mut ble_session = None;
+        handle_action_request_with(req, &mut held_radio, &mut ble_session, &mut prep).await;
+        assert_eq!((prep.loads, prep.preps), (1, 1), "both gates were reached");
+        assert!(ble_session.is_none());
+    }
+
+    // The seam is the live path: a waiting caller goes through it and gets
+    // the prep's error as its reply.
+    #[tokio::test]
+    async fn waiting_action_request_goes_through_prep() {
+        struct FailingPrep;
+        impl ActionPrep for FailingPrep {
+            fn load_config(&mut self) -> Result<crate::config::BleConfig> {
+                Ok(crate::config::BleConfig {
+                    enabled: true,
+                    vin: "5YJ3E1EA0KF000000".into(),
+                    ..Default::default()
+                })
+            }
+            async fn session_and_radio(
+                &mut self,
+                _cfg: &crate::config::BleConfig,
+                _held_radio: &mut bool,
+                _ble_session: &mut Option<sample_ble::SessionHandle>,
+            ) -> Result<()> {
+                anyhow::bail!("radio held by elsewhere")
+            }
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let req = action_socket::ActionRequest { verb: "charge-port-open".into(), reply: reply_tx };
+        let mut held_radio = false;
+        let mut ble_session = None;
+        handle_action_request_with(req, &mut held_radio, &mut ble_session, &mut FailingPrep).await;
+        let e = reply_rx.await.unwrap().unwrap_err();
+        assert!(e.to_string().contains("radio held"), "{e}");
     }
 
     // The startup nudge must only queue the GATT daemon's start: waiting

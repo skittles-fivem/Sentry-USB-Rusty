@@ -2548,6 +2548,25 @@ async fn handle_add_key(state: &mut SessionState, role: PairingRole) -> Result<(
     Ok(())
 }
 
+/// The trust record a SessionInfo is judged against. An unreadable trust
+/// file is [`session::SessionError::TrustUnreadable`], which reports as
+/// "Re-pair required" (re-pairing sets a corrupt file aside), never as a
+/// first contact.
+fn trust_for_session(
+    trust: &crate::trust::TrustStore,
+    vin: &str,
+    domain: Domain,
+) -> std::result::Result<crate::trust::DomainTrust, session::SessionError> {
+    trust.get(vin, domain).map_err(|e| {
+        warn!(
+            "PersistentSession: {:?} SessionInfo refused, the trust record can't be read: {e} \
+             (re-pair from the SentryUSB UI to start a new one, or repair the file)",
+            domain
+        );
+        session::SessionError::TrustUnreadable(e.to_string())
+    })
+}
+
 /// Apply the per-car trust policy (`crate::trust`) to a SessionInfo naming
 /// `vehicle_public_key`, whose HMAC tag check gave `tag_check`.
 fn accept_session_info(
@@ -2557,7 +2576,10 @@ fn accept_session_info(
     tag_check: std::result::Result<(), session::SessionError>,
 ) -> std::result::Result<(), session::SessionError> {
     use crate::trust::Judgement;
-    let trust = state.trust.get(&state.vin, domain);
+    // Fail closed: with the trust file unreadable we can't tell whether
+    // this car's key is pinned or its tags enforced, so the session is
+    // refused (never treated as a first contact, which would pin any key).
+    let trust = trust_for_session(&state.trust, &state.vin, domain)?;
     let tag_error = tag_check.as_ref().err().map(|e| e.to_string());
     match crate::trust::judge(&trust, tag_error.as_deref(), vehicle_public_key) {
         Judgement::Accept { newly_verified } => {
@@ -2651,9 +2673,9 @@ fn clear_trust(state: &SessionState, why: &str) {
 
 fn fault_for_session_error(error: &session::SessionError) -> FaultKind {
     match error {
-        session::SessionError::KeyNotPaired | session::SessionError::VehicleKeyChanged(_) => {
-            FaultKind::RepairRequired
-        }
+        session::SessionError::KeyNotPaired
+        | session::SessionError::VehicleKeyChanged(_)
+        | session::SessionError::TrustUnreadable(_) => FaultKind::RepairRequired,
         session::SessionError::Unauthenticated(_) | session::SessionError::Other(_) => {
             FaultKind::ProtocolError
         }
@@ -2671,7 +2693,9 @@ fn fault_for_anyhow_error(error: &anyhow::Error) -> FaultKind {
         .is_some_and(|error| {
             matches!(
                 error,
-                session::SessionError::KeyNotPaired | session::SessionError::VehicleKeyChanged(_)
+                session::SessionError::KeyNotPaired
+                    | session::SessionError::VehicleKeyChanged(_)
+                    | session::SessionError::TrustUnreadable(_)
             )
         })
     {
@@ -2738,7 +2762,8 @@ async fn handle_check_pairing(state: &mut SessionState) -> Result<PairingStatus>
             Ok(PairingStatus::NotPaired)
         }
         Err(error @ (session::SessionError::Unauthenticated(_)
-        | session::SessionError::VehicleKeyChanged(_))) => {
+        | session::SessionError::VehicleKeyChanged(_)
+        | session::SessionError::TrustUnreadable(_))) => {
             record_health_fault(fault_for_session_error(&error));
             Err(anyhow::Error::new(error)).context("session-info handshake")
         }
@@ -3051,7 +3076,8 @@ async fn ensure_domain_session(state: &mut SessionState, domain: Domain) -> Resu
             );
         }
         Err(error @ (session::SessionError::Unauthenticated(_)
-        | session::SessionError::VehicleKeyChanged(_))) => {
+        | session::SessionError::VehicleKeyChanged(_)
+        | session::SessionError::TrustUnreadable(_))) => {
             record_health_fault(fault_for_session_error(&error));
             return Err(anyhow::Error::new(error)).with_context(|| {
                 format!("session-info handshake for {:?}", domain)
@@ -3069,7 +3095,11 @@ async fn ensure_domain_session(state: &mut SessionState, domain: Domain) -> Resu
     // against the pinned one. A rejected SessionInfo is discarded and no
     // session is cached, as the reference client does. The tag check is
     // enforced once this car has produced a verifying tag (`crate::trust`).
-    let pinned = state.trust.get(&state.vin, domain).public_key.is_some();
+    // An unreadable trust file is refused by accept_session_info below.
+    let pinned = state
+        .trust
+        .get(&state.vin, domain)
+        .is_ok_and(|t| t.public_key.is_some());
     let key = match info.session_key(&state.keypair.secret).and_then(|key| {
         let tag_check = info.verify_tag(&key, state.vin.as_bytes());
         accept_session_info(state, domain, &info.parsed.public_key, tag_check).map(|()| key)
@@ -3327,8 +3357,9 @@ mod tests {
     use super::{
         fault_for_anyhow_error, fault_for_session_error, inflate_zlib_reply, is_decrypt_error,
         is_query_response_timeout, is_repair_required_fault_code, is_response_too_large,
-        is_transport_error, is_unreadable_reply, ReplyDecodeError, ResponseTooLarge,
-        COMMAND_FLAGS, MAX_INFLATED_REPLY, STATE_QUERY_FLAGS,
+        is_transport_error, is_unreadable_reply, record_health_fault_at, trust_for_session,
+        Domain, ReplyDecodeError, ResponseTooLarge, COMMAND_FLAGS, MAX_INFLATED_REPLY,
+        STATE_QUERY_FLAGS,
     };
     use sentryusb_ble_health::FaultKind;
 
@@ -3455,6 +3486,37 @@ mod tests {
         assert_eq!(fault_for_anyhow_error(&error), FaultKind::RepairRequired);
         assert!(is_repair_required_fault_code(3));
         assert!(!is_repair_required_fault_code(5));
+    }
+
+    // A corrupt trust file refuses the session as "Re-pair required" (the
+    // owner's way out), not as a protocol fault shown as "Reconnecting".
+    #[test]
+    fn a_corrupt_trust_file_is_a_repair_required_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.json");
+        std::fs::write(&path, b"").unwrap();
+        let store = crate::trust::TrustStore::new(&path);
+        let error = trust_for_session(&store, "VIN1", Domain::VehicleSecurity).unwrap_err();
+        assert!(
+            matches!(error, crate::session::SessionError::TrustUnreadable(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("re-pair"), "{error}");
+        let fault = fault_for_session_error(&error);
+        assert_eq!(fault, FaultKind::RepairRequired);
+        let wrapped = anyhow::Error::new(error).context("session-info handshake");
+        assert_eq!(fault_for_anyhow_error(&wrapped), FaultKind::RepairRequired);
+
+        let health = dir.path().join("health.json");
+        record_health_fault_at(&health, fault, 100);
+        let status = sentryusb_ble_health::classify_health(&sentryusb_ble_health::HealthInput {
+            record: sentryusb_ble_health::read_at(&health).unwrap(),
+            last_authenticated_success_ts: 0,
+            radio_owner: None,
+            archiving: false,
+            now_ts: 200,
+        });
+        assert_eq!(status.label, "Re-pair required");
     }
 
     #[test]
