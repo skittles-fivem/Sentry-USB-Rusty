@@ -8,6 +8,7 @@ export const rows: SearchRow[] = [
   { id: "TIRE_PSI_BANDS", label: "Tire pressure ranges", group: "Units", keywords: "psi bar tyre bands optimal unsafe cybertruck" },
   { id: "TIME_ZONE", label: "Time zone", group: "Region", keywords: "timezone clock detect automatically" },
   { id: "time-server", label: "Time server", group: "Region", keywords: "clock sync ntp timesyncd udp port 123 router" },
-  { id: "holiday_theme", label: "Holiday theme", group: "Appearance", keywords: "christmas snow festive decorations season" },
+  { id: "holiday_theme", label: "Christmas theme", group: "Appearance", keywords: "holiday christmas snow festive decorations season" },
+  { id: "new_year_theme", label: "New Year theme", group: "Appearance", keywords: "holiday new year fireworks confetti celebration" },
   { id: "SYSTEM_TEMPERATURE_UNIT", label: "Pi temperatures", group: "Advanced", keywords: "system cpu celsius fahrenheit" },
 ]
