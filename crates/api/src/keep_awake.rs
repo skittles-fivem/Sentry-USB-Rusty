@@ -72,7 +72,35 @@ impl KeepAwakeManager {
     /// Start or extend a keep-awake session.
     pub async fn start(self: &Arc<Self>, mode: String, duration: Duration) {
         let mut inner = self.inner.lock().await;
+        self.start_locked(&mut inner, mode, duration);
+    }
 
+    /// Makes keep-awake last at least `duration` from now: a session that is
+    /// on (or queued) keeps its mode and owner and is only ever lengthened,
+    /// else one in `mode` is started. True when it started one (the caller's
+    /// own, to stop when done); false when it lengthened someone else's.
+    pub async fn start_or_extend_to_at_least(self: &Arc<Self>, mode: String, duration: Duration) -> bool {
+        let mut inner = self.inner.lock().await;
+        match inner.state {
+            KaState::Active => {
+                let want = SystemTime::now() + duration;
+                if inner.expires_at.is_none_or(|e| e < want) {
+                    inner.expires_at = Some(want);
+                }
+                false
+            }
+            KaState::Pending => {
+                inner.pending_duration = inner.pending_duration.max(duration);
+                false
+            }
+            KaState::Idle => {
+                self.start_locked(&mut inner, mode, duration);
+                true
+            }
+        }
+    }
+
+    fn start_locked(self: &Arc<Self>, inner: &mut KaInner, mode: String, duration: Duration) {
         if inner.state == KaState::Active {
             inner.expires_at = Some(SystemTime::now() + duration);
             inner.mode = mode;
@@ -131,15 +159,18 @@ impl KeepAwakeManager {
         {
             let mut inner = self.inner.lock().await;
             match inner.state {
+                // Never shortened: an install may have lengthened it (see
+                // `start_or_extend_to_at_least`).
                 KaState::Active => {
                     if inner.mode == "auto" {
-                        inner.expires_at = Some(SystemTime::now() + AUTO_TIMEOUT);
+                        let want = SystemTime::now() + AUTO_TIMEOUT;
+                        inner.expires_at = Some(inner.expires_at.map_or(want, |e| e.max(want)));
                     }
                     return KaState::Active;
                 }
                 KaState::Pending => {
                     if inner.mode == "auto" {
-                        inner.pending_duration = AUTO_TIMEOUT;
+                        inner.pending_duration = inner.pending_duration.max(AUTO_TIMEOUT);
                     }
                     return KaState::Pending;
                 }
@@ -322,6 +353,18 @@ impl KeepAwakeManager {
     }
 }
 
+#[cfg(test)]
+impl KeepAwakeManager {
+    /// Puts the manager in `state` without starting anything on the system.
+    pub(crate) async fn set_for_test(&self, state: KaState, mode: &str, left: Duration) {
+        let mut inner = self.inner.lock().await;
+        inner.state = state;
+        inner.mode = mode.into();
+        inner.expires_at = (state == KaState::Active).then(|| SystemTime::now() + left);
+        inner.pending_duration = left;
+    }
+}
+
 fn reason_label(mode: &str) -> String {
     match mode {
         "manual" => "Manual",
@@ -392,4 +435,53 @@ pub async fn stop(State(s): State<AppState>) -> (StatusCode, Json<serde_json::Va
 /// GET /api/keep-awake/status
 pub async fn status(State(s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     (StatusCode::OK, Json(s.keep_awake.status().await))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manager() -> Arc<KeepAwakeManager> {
+        KeepAwakeManager::new(Arc::new(|| false))
+    }
+
+    async fn set(m: &KeepAwakeManager, state: KaState, mode: &str, left: Duration) {
+        m.set_for_test(state, mode, left).await;
+    }
+
+    fn left(status: &serde_json::Value) -> u64 {
+        status["remaining_sec"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_session_nearly_over_is_lengthened_not_taken_over() {
+        let m = manager();
+        set(&m, KaState::Active, "manual", Duration::from_secs(3 * 60)).await;
+        assert!(!m.start_or_extend_to_at_least("system-update".into(), Duration::from_secs(2 * 3600)).await);
+        let st = m.status().await;
+        assert_eq!((st["state"].as_str(), st["mode"].as_str()), (Some("active"), Some("manual")), "{st}");
+        assert!(left(&st) >= 2 * 3600 - 5, "{st}");
+    }
+
+    #[tokio::test]
+    async fn a_longer_session_is_never_shortened() {
+        let m = manager();
+        set(&m, KaState::Active, "manual", Duration::from_secs(5 * 3600)).await;
+        assert!(!m.start_or_extend_to_at_least("system-update".into(), Duration::from_secs(2 * 3600)).await);
+        assert!(left(&m.status().await) > 4 * 3600);
+        // An auto heartbeat does not cut a lengthened session back to 10 min.
+        set(&m, KaState::Active, "auto", Duration::from_secs(60)).await;
+        assert!(!m.start_or_extend_to_at_least("system-update".into(), Duration::from_secs(2 * 3600)).await);
+        assert!(m.heartbeat().await == KaState::Active);
+        assert!(left(&m.status().await) >= 2 * 3600 - 5);
+    }
+
+    #[tokio::test]
+    async fn a_queued_session_waits_at_least_as_long() {
+        let m = manager();
+        set(&m, KaState::Pending, "manual", Duration::from_secs(60)).await;
+        assert!(!m.start_or_extend_to_at_least("system-update".into(), Duration::from_secs(2 * 3600)).await);
+        let inner = m.inner.lock().await;
+        assert_eq!((inner.mode.as_str(), inner.pending_duration), ("manual", Duration::from_secs(2 * 3600)));
+    }
 }

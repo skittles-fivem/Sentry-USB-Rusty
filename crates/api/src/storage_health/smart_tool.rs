@@ -548,13 +548,24 @@ mod tests {
         assert_eq!(decide(&Inputs { archiving: true, since_boot: MIN, ..fresh() }), Verdict::NotYet);
     }
 
-    #[test]
-    fn the_busy_flag_is_shared_with_settings_updates() {
+    // (one test: the flags are process-wide, and tests run side by side)
+    #[tokio::test]
+    async fn the_busy_flag_is_shared_with_settings_updates_and_the_self_update() {
         let held = system_packages::Busy::try_take_for_background().expect("free");
         assert!(system_packages::busy());
         assert!(system_packages::Busy::try_take_for_background().is_none());
+        // A self-update (which reboots) is refused while apt runs, and does
+        // not keep its flag set.
+        let refused = crate::update::acquire_update().await.err().expect("refused while apt runs");
+        assert!(refused.to_string().contains("OS package"), "{refused}");
+        assert!(!crate::update::update_running());
         drop(held);
         assert!(!system_packages::busy());
+        // And no apt run starts while an update installs.
+        crate::update::running_flag().store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(system_packages::Busy::try_take_for_background().is_none());
+        assert!(!system_packages::busy());
+        crate::update::running_flag().store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[test]

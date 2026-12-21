@@ -375,7 +375,7 @@ pub async fn check(State(s): State<AppState>) -> (StatusCode, Json<serde_json::V
         // Holds an install cut off left would keep their upgrades off the list.
         if !recorded_holds(HELD_FILE).is_empty() {
             let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
-            release_leftover_holds(HELD_FILE).await;
+            let _ = release_leftover_holds(HELD_FILE).await;
         }
         let result: anyhow::Result<Vec<Pending>> = async {
             for dir in ["lists/partial", "cache/archives/partial"] {
@@ -435,11 +435,10 @@ pub async fn install(State(s): State<AppState>, body: String) -> (StatusCode, Js
                 let _ = writeln!(f, "===== Install started {} =====", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
             }
         }
-        // Not started over the owner's own session, and only ours is ended.
-        let ours = keep_awake_is_ours_to_start(&keep_awake.status().await);
-        if ours {
-            keep_awake.start(KEEP_AWAKE_MODE.into(), KEEP_AWAKE).await;
-        }
+        // A session already on (the owner's, or another feature's) is made
+        // to last the install, never shortened or taken over; only one the
+        // install started itself is ended.
+        let ours = keep_awake.start_or_extend_to_at_least(KEEP_AWAKE_MODE.into(), KEEP_AWAKE).await;
         let result = run_install(&hub, &base, req.include_boot).await;
         if keep_awake_is_ours_to_stop(ours, &keep_awake.status().await) {
             keep_awake.stop().await;
@@ -461,11 +460,6 @@ pub async fn install(State(s): State<AppState>, body: String) -> (StatusCode, Js
 
 async fn run_install(hub: &sentryusb_ws::Hub, base: &PackagesState, include_boot: bool) -> anyhow::Result<usize> {
     step(hub, base, "installing", 1, "Preparing");
-    let pending = simulate().await?;
-    let wanted = pending.iter().filter(|p| include_boot || !p.boot).count();
-    if wanted == 0 {
-        anyhow::bail!("Nothing to install. Check again.");
-    }
     // Held to the end of the function; the partition is locked again by the
     // restart, since replaced libraries stay open in running programs.
     let _writable = sentryusb_config::rootfs::WritableRoot::acquire();
@@ -474,14 +468,27 @@ async fn run_install(hub: &sentryusb_ws::Hub, base: &PackagesState, include_boot
     let mut finish = tokio::process::Command::new("dpkg");
     finish.args(["--configure", "-a", "--force-confdef", "--force-confold"]).env("DEBIAN_FRONTEND", "noninteractive");
     run_dpkg_logged(finish, "dpkg --configure -a", SLOW_WARNING, |_| {}).await?;
-    // And the holds it had made.
-    release_leftover_holds(HELD_FILE).await;
+    // And the holds it had made, before the simulation: a held package has
+    // no `Inst` line, so it would be missing from `pending` and not held
+    // again below, and the upgrade would install it.
+    // (Stopped if they can't be: the file still names them, and this run's
+    // unhold would remove it with them still held.)
+    let leftover = recorded_holds(HELD_FILE);
+    if !release_leftover_holds(HELD_FILE).await {
+        anyhow::bail!("Could not release the kernel and firmware holds an interrupted install left.");
+    }
+
+    let pending = simulate().await?;
+    let wanted = pending.iter().filter(|p| include_boot || !p.boot).count();
+    if wanted == 0 {
+        anyhow::bail!("Nothing to install. Check again.");
+    }
 
     // The kernel and firmware group is skipped by holding it for the length
     // of the upgrade. Naming the other packages to `apt-get install` is not
     // the same thing: that resolves like a full upgrade and can ask to
     // remove packages, which a plain upgrade never does.
-    let held = if include_boot { Vec::new() } else { hold_boot_packages(&pending, HELD_FILE).await? };
+    let held = if include_boot { Vec::new() } else { hold_boot_packages(&pending, &leftover, HELD_FILE).await? };
     let result = upgrade(hub, base, wanted).await;
     if !held.is_empty() {
         let mut args = vec!["unhold"];
@@ -559,10 +566,10 @@ async fn remove_old_kernels() -> anyhow::Result<()> {
 /// call held, leaving alone any the owner had already put on hold. The names
 /// are recorded in `record` first: an error if they cannot be, since a hold
 /// nothing remembers would never be released.
-async fn hold_boot_packages(pending: &[Pending], record: &str) -> anyhow::Result<Vec<String>> {
+async fn hold_boot_packages(pending: &[Pending], leftover: &[String], record: &str) -> anyhow::Result<Vec<String>> {
     let already = sentryusb_shell::run("apt-mark", &["showhold"]).await.unwrap_or_default();
     let already: Vec<&str> = already.lines().map(str::trim).collect();
-    let names: Vec<String> = pending.iter().filter(|p| p.boot && !already.contains(&p.name.as_str())).map(|p| p.name.clone()).collect();
+    let names = boot_names_to_hold(pending, leftover, &already);
     if names.is_empty() {
         return Ok(names);
     }
@@ -577,6 +584,23 @@ async fn hold_boot_packages(pending: &[Pending], record: &str) -> anyhow::Result
             Ok(Vec::new())
         }
     }
+}
+
+/// The kernel and firmware packages an install without them holds: the
+/// pending ones, and those an interrupted install had held (released just
+/// before, so they are left out again whether or not the simulation saw
+/// them), except any the owner holds (`already`).
+fn boot_names_to_hold(pending: &[Pending], leftover: &[String], already: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = pending
+        .iter()
+        .filter(|p| p.boot)
+        .map(|p| p.name.clone())
+        .chain(leftover.iter().filter(|n| is_boot_package(n)).cloned())
+        .filter(|n| !already.contains(&n.as_str()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Writes the names about to be held to `path` (fsync, then renamed in).
@@ -604,25 +628,20 @@ fn recorded_holds(path: &str) -> Vec<String> {
 }
 
 /// Releases the holds an install cut off left (see [`HELD_FILE`]). The root
-/// must be writable. Kept recorded if `apt-mark` fails, to try again.
-async fn release_leftover_holds(path: &str) {
+/// must be writable. Kept recorded if `apt-mark` fails, to try again (false).
+async fn release_leftover_holds(path: &str) -> bool {
     let names = recorded_holds(path);
     if !names.is_empty() {
         let mut args = vec!["unhold"];
         args.extend(names.iter().map(String::as_str));
         if let Err(e) = sentryusb_shell::run("apt-mark", &args).await {
             warn!("[packages] could not release the holds an interrupted install left on {names:?}: {e}");
-            return;
+            return false;
         }
         info!("[packages] released the holds an interrupted install left on {names:?}");
     }
     let _ = std::fs::remove_file(path);
-}
-
-/// Whether an install starts its own keep-awake: only when none is on (the
-/// owner's own session is neither shortened nor taken over).
-fn keep_awake_is_ours_to_start(status: &serde_json::Value) -> bool {
-    status["state"] == "idle"
+    true
 }
 
 /// Whether an install ends the keep-awake: only the one it started, while
@@ -811,15 +830,83 @@ Conf openssl (3.5.4-1~deb13u1 Debian-Security:13/stable-security [arm64])
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn boot(name: &str) -> Pending {
+        Pending { name: name.into(), from: "1".into(), to: "2".into(), boot: is_boot_package(name) }
+    }
+
+    #[test]
+    fn holds_left_by_an_interrupted_install_are_made_again() {
+        // The kernel was still held when the owner pressed Install again, so
+        // the simulation listed no kernel: it is held again all the same.
+        let pending = [boot("openssl")];
+        let leftover = ["linux-image-rpi-2712".to_string(), "firmware-brcm80211".to_string()];
+        assert_eq!(boot_names_to_hold(&pending, &leftover, &[]), ["firmware-brcm80211", "linux-image-rpi-2712"]);
+        // Listed both ways: once. The owner's own holds are not ours.
+        let pending = [boot("linux-image-rpi-2712"), boot("raspi-firmware"), boot("rsync")];
+        assert_eq!(boot_names_to_hold(&pending, &leftover, &["raspi-firmware"]), ["firmware-brcm80211", "linux-image-rpi-2712"]);
+        // Only kernel and firmware names are taken from the file.
+        assert!(boot_names_to_hold(&[], &["openssl".into()], &[]).is_empty());
+    }
+
+    /// The source of `fn name` in this file, to its closing brace.
+    fn source_of(name: &str) -> &'static str {
+        let src = include_str!("system_packages.rs");
+        let start = src.find(&format!("\nasync fn {name}(")).or_else(|| src.find(&format!("\npub async fn {name}("))).expect(name);
+        let end = src[start..].find("\n}\n").expect("end") + start;
+        &src[start..end]
+    }
+
+    #[test]
+    fn an_install_releases_leftover_holds_before_it_simulates() {
+        let body = source_of("run_install");
+        let release = body.find("release_leftover_holds(HELD_FILE)").expect("releases");
+        let simulate = body.find("simulate().await").expect("simulates");
+        let hold = body.find("hold_boot_packages(&pending, &leftover").expect("holds again");
+        assert!(release < simulate && simulate < hold, "release, then simulate, then hold");
+    }
+
+    #[test]
+    fn only_apt_update_has_a_timeout() {
+        // dpkg must never be stopped part way: every other step goes through
+        // run_dpkg_logged (Duration::MAX).
+        let src = include_str!("system_packages.rs");
+        let src = &src[..src.find("#[cfg(test)]").expect("tests")];
+        let mut timed = 0;
+        for line in src.lines().filter(|l| l.contains("run_logged(") && !l.contains("fn run_logged")) {
+            let l = line.trim();
+            if l.starts_with("let r = run_logged(cmd, Duration::MAX") {
+                continue;
+            }
+            assert!(l.contains("apt_command(&[\"update\".into()]), CHECK_TIMEOUT"), "a timed step: {l}");
+            timed += 1;
+        }
+        assert_eq!(timed, 1);
+        for f in ["run_install", "upgrade", "remove_old_kernels"] {
+            let body = source_of(f);
+            assert!(body.contains("run_dpkg_logged(") && !body.contains("run_logged("), "{f}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_install_lengthens_a_session_nearly_over_and_leaves_it_on() {
+        // The owner's session has 3 minutes left as a 2-hour install starts.
+        let ka = crate::keep_awake::KeepAwakeManager::new(std::sync::Arc::new(|| false));
+        ka.set_for_test(crate::keep_awake::KaState::Active, "manual", Duration::from_secs(3 * 60)).await;
+        let ours = ka.start_or_extend_to_at_least(KEEP_AWAKE_MODE.into(), KEEP_AWAKE).await;
+        assert!(!ours);
+        let st = ka.status().await;
+        assert_eq!(st["mode"], "manual");
+        assert!(st["remaining_sec"].as_u64().unwrap() >= KEEP_AWAKE.as_secs() - 5, "{st}");
+        assert!(!keep_awake_is_ours_to_stop(ours, &st), "the owner's session stays on after");
+    }
+
     #[test]
     fn an_install_keeps_its_hands_off_the_owners_keep_awake() {
         let idle = serde_json::json!({"state": "idle", "mode": ""});
         let owners = serde_json::json!({"state": "active", "mode": "manual"});
         let pending = serde_json::json!({"state": "pending", "mode": "manual"});
         let mine = serde_json::json!({"state": "active", "mode": KEEP_AWAKE_MODE});
-        assert!(keep_awake_is_ours_to_start(&idle));
-        assert!(!keep_awake_is_ours_to_start(&owners));
-        assert!(!keep_awake_is_ours_to_start(&pending));
+        assert!(!keep_awake_is_ours_to_stop(false, &pending));
         assert!(keep_awake_is_ours_to_stop(true, &mine));
         // Not started by the install, or replaced by the owner's since.
         assert!(!keep_awake_is_ours_to_stop(false, &owners));
