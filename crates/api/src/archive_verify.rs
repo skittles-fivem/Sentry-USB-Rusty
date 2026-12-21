@@ -549,8 +549,11 @@ pub async fn set_settings(
             anyhow::ensure!(!v || verify_on, "Turn on archive verification before auto-delete");
             active.insert("ARCHIVE_AUTO_DELETE_VERIFIED".into(), v.to_string());
         }
-        let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
-        sentryusb_config::write_file(path, &active)?;
+        {
+            // The config is on the read-only root: writable only for the write.
+            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+            sentryusb_config::write_file(path, &active)?;
+        }
         ArchiveSettings::read_at(path).ok_or_else(|| anyhow::anyhow!("config unreadable after write"))
     })
     .await;

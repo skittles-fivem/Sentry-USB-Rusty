@@ -83,6 +83,8 @@ pub struct Inputs {
     pub setup_running: bool,
     /// A Settings > Updates check or install (or another apt run) is going on.
     pub packages_busy: bool,
+    /// A Sentry USB self-update is installing (it ends in a reboot).
+    pub update_running: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +121,9 @@ pub fn decide(i: &Inputs) -> Verdict {
     }
     if i.packages_busy {
         return Verdict::Blocked("a package check or install is running");
+    }
+    if i.update_running {
+        return Verdict::Blocked("a Sentry USB update is installing");
     }
     Verdict::Try
 }
@@ -284,6 +289,7 @@ async fn run(keep_awake: Arc<KeepAwakeManager>) {
             archiving: crate::drives_handler::is_archiving(),
             setup_running,
             packages_busy: system_packages::busy(),
+            update_running: crate::update::update_running(),
         };
         match decide(&inputs) {
             Verdict::Try => {}
@@ -464,6 +470,7 @@ mod tests {
             archiving: false,
             setup_running: false,
             packages_busy: false,
+            update_running: false,
         }
     }
 
@@ -535,17 +542,30 @@ mod tests {
         assert_eq!(decide(&Inputs { archiving: true, ..fresh() }), Verdict::Blocked("an archive is running"));
         assert_eq!(decide(&Inputs { setup_running: true, ..fresh() }), Verdict::Blocked("setup is running"));
         assert_eq!(decide(&Inputs { packages_busy: true, ..fresh() }), Verdict::Blocked("a package check or install is running"));
+        // A self-update reboots when it is done: dpkg must not be running then.
+        assert_eq!(decide(&Inputs { update_running: true, ..fresh() }), Verdict::Blocked("a Sentry USB update is installing"));
         // Not due yet beats an archive: nothing is logged before it's time.
         assert_eq!(decide(&Inputs { archiving: true, since_boot: MIN, ..fresh() }), Verdict::NotYet);
     }
 
-    #[test]
-    fn the_busy_flag_is_shared_with_settings_updates() {
+    // (one test: the flags are process-wide, and tests run side by side)
+    #[tokio::test]
+    async fn the_busy_flag_is_shared_with_settings_updates_and_the_self_update() {
         let held = system_packages::Busy::try_take_for_background().expect("free");
         assert!(system_packages::busy());
         assert!(system_packages::Busy::try_take_for_background().is_none());
+        // A self-update (which reboots) is refused while apt runs, and does
+        // not keep its flag set.
+        let refused = crate::update::acquire_update().await.err().expect("refused while apt runs");
+        assert!(refused.to_string().contains("OS package"), "{refused}");
+        assert!(!crate::update::update_running());
         drop(held);
         assert!(!system_packages::busy());
+        // And no apt run starts while an update installs.
+        crate::update::running_flag().store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(system_packages::Busy::try_take_for_background().is_none());
+        assert!(!system_packages::busy());
+        crate::update::running_flag().store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[test]

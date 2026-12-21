@@ -161,7 +161,9 @@ pub(crate) async fn read_reply<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Re
             if size == 0 {
                 break out;
             }
-            if out.len() + size > MAX_ANSWER {
+            // (`size` is checked before any sum: a huge one would wrap past the
+            // checks below and slice backwards)
+            if size > MAX_ANSWER - out.len() {
                 return Err("the answer is too long".into());
             }
             while rest.len() < p + 2 + size + 2 {
@@ -224,6 +226,19 @@ mod tests {
         assert!(read_reply(&mut cut).await.is_err());
         let mut nothing: &[u8] = b"";
         assert!(read_reply(&mut nothing).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_huge_chunk_size_is_refused_not_wrapped() {
+        // After a 5-byte chunk, 5 + this size wraps to 0 and the end of the
+        // slice to below its start: an error, never a panic.
+        let wrap = format!("{:x}", usize::MAX - 4);
+        for size in [wrap.as_str(), "ffffffffffffffff", "7fffffffffffffff"] {
+            let raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n{size}\r\nab\r\n0\r\n\r\n");
+            let mut r = raw.as_bytes();
+            // (too long on 64-bit; on 32-bit the size does not even parse)
+            assert!(read_reply(&mut r).await.is_err());
+        }
     }
 
     #[tokio::test]

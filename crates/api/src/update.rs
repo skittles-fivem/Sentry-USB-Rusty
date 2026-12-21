@@ -27,7 +27,15 @@ impl Drop for UpdateGuard {
     fn drop(&mut self) { UPDATE_RUNNING.store(false, Ordering::SeqCst); }
 }
 pub(crate) async fn acquire_update() -> anyhow::Result<UpdateGuard> {
-    if UPDATE_RUNNING.swap(true, Ordering::SeqCst) { anyhow::bail!("Update already in progress"); }
+    // An update ends in a reboot, which would kill an apt or dpkg run part
+    // way (an OS package install, or the smartmontools install). Both sides
+    // take their own flag and then look at the other's (`take_unless`).
+    if !crate::system_packages::take_unless(&UPDATE_RUNNING, &crate::system_packages::RUNNING) {
+        if crate::system_packages::busy() && !UPDATE_RUNNING.load(Ordering::SeqCst) {
+            anyhow::bail!("An OS package install or check is running. Update after it finishes.");
+        }
+        anyhow::bail!("Update already in progress");
+    }
     let result = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
         std::path::Path::new("/tmp/sentryusb-update.lock"), std::time::Duration::ZERO)).await;
     match result {
@@ -42,6 +50,11 @@ pub(crate) async fn acquire_update() -> anyhow::Result<UpdateGuard> {
 /// True while a manual or automatic install holds the update lock.
 pub(crate) fn update_running() -> bool {
     UPDATE_RUNNING.load(Ordering::SeqCst)
+}
+
+/// The flag behind [`update_running`], for `system_packages::take_unless`.
+pub(crate) fn running_flag() -> &'static AtomicBool {
+    &UPDATE_RUNNING
 }
 
 /// Keep fixed to preserve pseudonymous fingerprint continuity.
@@ -320,7 +333,8 @@ pub async fn set_update_source(body: String) -> (StatusCode, Json<serde_json::Va
             // Omitting the key comments it out, restoring the official default.
             None => { active.remove("REPO"); }
         }
-        let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
+        // The config is on the read-only root: writable only for the write.
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(config_path, &active)
     }).await;
     match persist {

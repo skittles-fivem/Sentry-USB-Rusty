@@ -1232,3 +1232,37 @@ async fn kernel_log_finds_its_boot_line_past_a_piece() {
     assert_eq!(s.stored[&("kernel.log".to_string(), 1)], format!("===== boot one =====\nk0\n{late}").into_bytes());
     assert_eq!(s.stored[&("kernel.log".to_string(), 2)], b"===== boot two =====\nk3\n");
 }
+
+#[test]
+fn the_first_journal_read_takes_the_oldest_entries() {
+    // `-n N` with `--since` would give the newest N, and their cursor would
+    // skip every line before them.
+    use super::JournalFrom;
+    let first = super::journal_args(JournalFrom::Oldest, 5000);
+    assert!(first.contains(&"--lines=+5000".to_string()), "{first:?}");
+    assert!(!first.iter().any(|a| a == "--lines=5000" || a.starts_with("--since")), "{first:?}");
+    // From a cursor `-n` counts on from it.
+    let next = super::journal_args(JournalFrom::After("s=1;i=2"), 312);
+    assert!(next.contains(&"--lines=312".to_string()) && next.contains(&"--after-cursor=s=1;i=2".to_string()), "{next:?}");
+    // An old journalctl (no `+N`): from the boot's first entry, still at
+    // most `entries`, so a cut-off read is followed by a smaller one.
+    let old = super::journal_args(JournalFrom::At("s=1;i=1"), 1250);
+    assert!(old.contains(&"--lines=1250".to_string()) && old.contains(&"--cursor=s=1;i=1".to_string()), "{old:?}");
+    assert!(!old.iter().any(|a| a.starts_with("--since") || a.starts_with("--after-cursor")), "{old:?}");
+    assert!(old.contains(&"--unit=sentryusb*".to_string()));
+    // Every read is bounded by `entries`.
+    for from in [JournalFrom::Oldest, JournalFrom::After("c"), JournalFrom::At("c")] {
+        assert!(super::journal_args(from, 7).iter().any(|a| a.starts_with("--lines=")), "{from:?}");
+    }
+    let probe = super::first_cursor_args();
+    assert!(probe.contains(&"json".to_string()) && probe.contains(&"-b".to_string()) && !probe.iter().any(|a| a.starts_with("--lines")));
+    let json = b"{\"__CURSOR\":\"s=ab;i=1;b=cd\",\"__REALTIME_TIMESTAMP\":\"1\"}\n{\"__CURSOR\":\"s=ab;i=2\"}\n";
+    assert_eq!(super::first_cursor(json).as_deref(), Some("s=ab;i=1;b=cd"));
+    // No entry yet, or only part of the first line.
+    assert_eq!(super::first_cursor(b""), None);
+    assert_eq!(super::first_cursor(b"{\"__CURSOR\":\"s=a"), None);
+    assert!(super::plus_lines_supported("systemd 257 (257.9-1~deb13u1)\n+PAM +AUDIT"));
+    assert!(super::plus_lines_supported("systemd 254 (254.5)"));
+    assert!(!super::plus_lines_supported("systemd 252 (252.39-1~deb12u1)"));
+    assert!(!super::plus_lines_supported(""));
+}

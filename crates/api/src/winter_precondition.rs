@@ -3624,7 +3624,8 @@ fn migrate_config() {
     }
     let s = Settings::from_config(&active);
     s.write_to(&mut active);
-    let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
+    // The config is on the read-only root: writable only for the write.
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     match sentryusb_config::write_file(path, &active) {
         Ok(()) => tracing::info!("[winter-precondition] temperatures migrated to deci-°C"),
         Err(e) => tracing::warn!("[winter-precondition] could not migrate the temperatures: {e}"),
@@ -4119,8 +4120,11 @@ pub(crate) fn apply_warmup_set(body: &sentryusb_carlink::payload::ItemBody) -> R
     let (mut active, _) = sentryusb_config::parse_file(path).map_err(|e| format!("{e}"))?;
     let (s, on) = warmup_set_settings(Settings::from_config(&active), body)?;
     s.write_to(&mut active);
-    let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
-    sentryusb_config::write_file(path, &active).map_err(|e| format!("{e}"))?;
+    {
+        // The config is on the read-only root: writable only for the write.
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        sentryusb_config::write_file(path, &active).map_err(|e| format!("{e}"))?;
+    }
     reconfigure(s);
     // Q120: `on:false` and then `on:true` ends what was saved on an
     // unsynced clock; a plain `warmup-set` that keeps it on does not.
@@ -4184,8 +4188,11 @@ pub async fn put(Json(body): Json<serde_json::Value>) -> (StatusCode, Json<serde
             let (settings, on) =
                 page_save_settings(Settings::from_config(&active), update).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
             settings.write_to(&mut active);
-            let _ = std::process::Command::new("bash").args(["-c", "/root/bin/remountfs_rw"]).status();
-            sentryusb_config::write_file(path, &active).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+            {
+                // The config is on the read-only root: writable only for the write.
+                let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+                sentryusb_config::write_file(path, &active).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+            }
             // The running warm-up (and the `wu` item the store reads) follow at once.
             reconfigure(settings.clone());
             // Q120: switching it off and then on ends what was saved on an

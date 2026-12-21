@@ -829,28 +829,47 @@ const JOURNAL_UNITS: &[&str] = &["sentryusb*", "avahi-sentryusb.service"];
 const JOURNAL_READ_MAX: u64 = 4 * 1024 * 1024;
 
 /// `journalctl -b -o short-iso-precise` of the Sentry USB services, the
-/// oldest first: after the cursor, or from the boot's start (`--since=@0`,
-/// as `-n` alone would give the newest), at most `entries` entries, 30 s and
-/// 4 MiB. With a cursor or a `--since`, `-n` counts from there on: nothing is
-/// skipped, the next read goes on from the cursor printed last.
+/// oldest first, at most 30 s and 4 MiB: see [`journal_args`].
 fn read_journal(after: Option<&str>, entries: u32) -> Option<(Vec<u8>, Option<String>)> {
-    let mut cmd = std::process::Command::new("journalctl");
-    cmd.args(["-b", "-o", "short-iso-precise", "--no-pager", "--show-cursor", "-q"]);
-    cmd.arg(format!("--lines={}", entries.max(1)));
-    for u in JOURNAL_UNITS {
-        cmd.arg(format!("--unit={u}"));
-    }
-    match after {
-        Some(c) => cmd.arg(format!("--after-cursor={c}")),
-        None => cmd.arg("--since=@0"),
+    static PLUS_LINES: OnceLock<bool> = OnceLock::new();
+    let plus = *PLUS_LINES.get_or_init(|| {
+        std::process::Command::new("journalctl")
+            .arg("--version")
+            .output()
+            .map(|o| plus_lines_supported(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or(false)
+    });
+    let first;
+    let from = match after {
+        Some(c) => JournalFrom::After(c),
+        None if plus => JournalFrom::Oldest,
+        // An older journalctl: the cursor of the boot's first entry, and on
+        // from it (so the read is bounded by `entries` here too).
+        None => {
+            let out = journalctl_capped(&first_cursor_args(), 64 * 1024)?;
+            let Some(c) = first_cursor(&out) else {
+                // (no entry yet, or the probe was cut off: try again next time)
+                return Some((Vec::new(), None));
+            };
+            first = c;
+            JournalFrom::At(&first)
+        }
     };
+    let out = journalctl_capped(&journal_args(from, entries), JOURNAL_READ_MAX)?;
+    Some(split_cursor(&out))
+}
+
+/// Runs `journalctl` with `args`: its output, at most `max` bytes and 30 s.
+fn journalctl_capped(args: &[String], max: u64) -> Option<Vec<u8>> {
+    let mut cmd = std::process::Command::new("journalctl");
+    cmd.args(args);
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).stdin(std::process::Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let mut out = Vec::new();
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         use std::io::Read as _;
-        let _ = (&mut stdout).take(JOURNAL_READ_MAX).read_to_end(&mut out);
+        let _ = (&mut stdout).take(max).read_to_end(&mut out);
         out
     });
     let started = std::time::Instant::now();
@@ -868,8 +887,74 @@ fn read_journal(after: Option<&str>, entries: u32) -> Option<(Vec<u8>, Option<St
             }
         }
     }
-    let out = reader.join().ok()?;
-    Some(split_cursor(&out))
+    reader.join().ok()
+}
+
+/// Where a journal read starts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum JournalFrom<'a> {
+    /// After the cursor printed last.
+    After(&'a str),
+    /// A first read: the boot's oldest entries (`--lines=+N`, journalctl 254+).
+    Oldest,
+    /// A first read on an older journalctl: at the boot's first entry, whose
+    /// cursor [`first_cursor`] found.
+    At(&'a str),
+}
+
+/// The arguments of [`read_journal`]: at most `entries` entries, the oldest
+/// first, from `from`. With a cursor `-n` counts on from it. A first read
+/// takes the oldest `entries` (`--lines=+N`): `-n N` with `--since` gives the
+/// NEWEST N, and the cursor of the last would skip every line before them for
+/// good. journalctl before 254 has no `+N`: there a first read starts at the
+/// boot's first entry (`--cursor`, which `-n` counts on from as well).
+pub(crate) fn journal_args(from: JournalFrom<'_>, entries: u32) -> Vec<String> {
+    let mut a: Vec<String> =
+        ["-b", "-o", "short-iso-precise", "--no-pager", "--show-cursor", "-q"].iter().map(|s| s.to_string()).collect();
+    match from {
+        JournalFrom::After(c) => {
+            a.push(format!("--lines={}", entries.max(1)));
+            a.push(format!("--after-cursor={c}"));
+        }
+        JournalFrom::Oldest => a.push(format!("--lines=+{}", entries.max(1))),
+        JournalFrom::At(c) => {
+            a.push(format!("--lines={}", entries.max(1)));
+            a.push(format!("--cursor={c}"));
+        }
+    }
+    for u in JOURNAL_UNITS {
+        a.push(format!("--unit={u}"));
+    }
+    a
+}
+
+/// The arguments that print the boot's entries of the units as JSON, the
+/// oldest first: [`first_cursor`] takes the first one's cursor.
+pub(crate) fn first_cursor_args() -> Vec<String> {
+    let mut a: Vec<String> =
+        ["-b", "-o", "json", "--output-fields=__CURSOR", "--no-pager", "-q"].iter().map(|s| s.to_string()).collect();
+    for u in JOURNAL_UNITS {
+        a.push(format!("--unit={u}"));
+    }
+    a
+}
+
+/// The `__CURSOR` of the first whole line of `journalctl -o json` output.
+pub(crate) fn first_cursor(out: &[u8]) -> Option<String> {
+    let end = out.iter().position(|b| *b == b'\n')?;
+    let v: serde_json::Value = serde_json::from_slice(&out[..end]).ok()?;
+    v["__CURSOR"].as_str().filter(|c| !c.is_empty()).map(str::to_string)
+}
+
+/// Whether `journalctl --version` (`systemd 257 (257.9-1~deb13u1)`) takes
+/// `--lines=+N` (systemd 254 and later).
+pub(crate) fn plus_lines_supported(version: &str) -> bool {
+    version
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|v| v.parse::<u32>().ok())
+        .is_some_and(|v| v >= 254)
 }
 
 /// The text and the cursor of `journalctl --show-cursor` output.
