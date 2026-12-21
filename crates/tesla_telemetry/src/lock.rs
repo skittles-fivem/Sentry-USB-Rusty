@@ -223,22 +223,29 @@ fn is_webui_keep_awake_wanted_at(flag_path: &Path) -> bool {
 /// refresh it, so a keep-awake longer than a day keeps holding Sentry.
 ///
 /// The flag's mtime is wall-clock time, which jumps when NTP or
-/// `clock_sync` steps a Pi's stale clock forward. So a flag this daemon
-/// itself refreshed within the stale age (measured on the monotonic clock)
-/// also counts as fresh: a clock step must not end a hold in progress.
+/// `clock_sync` steps a Pi's stale clock forward, before or after the
+/// daemon first sees the flag. So the guard also runs on the monotonic
+/// clock: a flag this daemon first saw, or last refreshed, within the
+/// stale age counts as fresh, whatever its mtime says. A clock step can't
+/// end a hold, and a flag left behind still stops counting once it has
+/// sat a day under this daemon with no hold refreshing it. (The flag is
+/// in /tmp, so nothing is left behind across a reboot.)
 pub fn sentry_hold_requested() -> bool {
-    let last = *SENTRY_HOLD_REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
-    sentry_hold_requested_at(Path::new(SENTRY_HOLD_FLAG), last)
+    let mut vouched = SENTRY_HOLD_VOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    sentry_hold_requested_at(Path::new(SENTRY_HOLD_FLAG), &mut vouched, Instant::now())
 }
 
-/// When this daemon last refreshed an existing hold flag (monotonic).
-static SENTRY_HOLD_REFRESHED: Mutex<Option<Instant>> = Mutex::new(None);
+/// When this daemon first saw the hold flag, or last refreshed it,
+/// whichever is later (monotonic); `None` while there is no flag.
+static SENTRY_HOLD_VOUCHED: Mutex<Option<Instant>> = Mutex::new(None);
 
-fn sentry_hold_requested_at(flag: &Path, last_refresh: Option<Instant>) -> bool {
+fn sentry_hold_requested_at(flag: &Path, vouched: &mut Option<Instant>, now: Instant) -> bool {
     let Ok(meta) = std::fs::metadata(flag) else {
+        *vouched = None;
         return false;
     };
-    if last_refresh.is_some_and(|t| t.elapsed().as_secs() < STALE_AFTER_SECS as u64) {
+    let since = *vouched.get_or_insert(now);
+    if now.saturating_duration_since(since).as_secs() < STALE_AFTER_SECS as u64 {
         return true;
     }
     meta.modified()
@@ -250,9 +257,9 @@ fn sentry_hold_requested_at(flag: &Path, last_refresh: Option<Instant>) -> bool 
 /// Bump the hold flag's mtime, if it still exists (never recreates it: a
 /// flag removed by awake_stop or a sentry-off stays removed).
 pub fn refresh_sentry_hold() {
-    if refresh_sentry_hold_at(Path::new(SENTRY_HOLD_FLAG)) {
-        *SENTRY_HOLD_REFRESHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-    }
+    let exists = refresh_sentry_hold_at(Path::new(SENTRY_HOLD_FLAG));
+    *SENTRY_HOLD_VOUCHED.lock().unwrap_or_else(|e| e.into_inner()) =
+        exists.then(Instant::now);
 }
 
 /// Returns whether the flag exists (and so the hold is still asked for).
@@ -422,9 +429,14 @@ mod tests {
     fn sentry_hold_flag_presence_and_staleness() {
         let dir = tempfile::tempdir().unwrap();
         let flag = dir.path().join("keep_awake_sentry_hold");
-        assert!(!sentry_hold_requested_at(&flag, None));
+        let now = Instant::now();
+        let a_day_on = now + std::time::Duration::from_secs(STALE_AFTER_SECS as u64 + 60);
+        let mut vouched = None;
+        assert!(!sentry_hold_requested_at(&flag, &mut vouched, now));
+        assert!(vouched.is_none());
         std::fs::write(&flag, b"").unwrap();
-        assert!(sentry_hold_requested_at(&flag, None));
+        assert!(sentry_hold_requested_at(&flag, &mut vouched, now));
+        assert_eq!(vouched, Some(now), "the first sight is remembered");
         let old = SystemTime::now() - std::time::Duration::from_secs(STALE_AFTER_SECS as u64 + 60);
         std::fs::File::options()
             .write(true)
@@ -432,21 +444,26 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        assert!(!sentry_hold_requested_at(&flag, None), "a day-old flag is stale");
+        // Still within a day of the first sight: it counts.
+        assert!(sentry_hold_requested_at(&flag, &mut vouched, now));
+        // A day under this daemon with no refresh: the crash guard applies.
+        assert!(!sentry_hold_requested_at(&flag, &mut vouched, a_day_on), "a day-old flag is stale");
         // Refreshing it while the hold lasts keeps it in effect.
         assert!(refresh_sentry_hold_at(&flag));
-        assert!(sentry_hold_requested_at(&flag, None), "a refreshed flag holds");
-        // A removed flag is never recreated by a refresh.
+        assert!(sentry_hold_requested_at(&flag, &mut vouched, a_day_on), "a refreshed flag holds");
+        // A removed flag is never recreated by a refresh, and is forgotten.
         std::fs::remove_file(&flag).unwrap();
         assert!(!refresh_sentry_hold_at(&flag));
         assert!(!flag.exists());
+        assert!(!sentry_hold_requested_at(&flag, &mut vouched, a_day_on));
+        assert!(vouched.is_none(), "a removed flag resets the first sight");
     }
 
     // The wall clock is stepped forward by more than a day mid-hold (NTP or
-    // clock_sync fixing a Pi that booted days behind): the flag's mtime now
-    // looks a day old, but this daemon refreshed it a tick ago, so the hold
-    // goes on. Without a recent refresh the 24 h crash guard still applies,
-    // and a removed flag ends the hold whatever the refresh time.
+    // clock_sync fixing a Pi that booted days behind), more than a day after
+    // the daemon first saw the flag: the flag's mtime now looks days old,
+    // but this daemon refreshed it a tick ago, so the hold goes on. A
+    // removed flag ends the hold whatever the refresh time.
     #[test]
     fn sentry_hold_survives_a_forward_clock_step() {
         let dir = tempfile::tempdir().unwrap();
@@ -454,14 +471,31 @@ mod tests {
         std::fs::write(&flag, b"").unwrap();
         let stepped = SystemTime::now() - std::time::Duration::from_secs(STALE_AFTER_SECS as u64 + 3 * 86_400);
         std::fs::File::options().write(true).open(&flag).unwrap().set_modified(stepped).unwrap();
-        let just_refreshed = Some(Instant::now());
-        assert!(sentry_hold_requested_at(&flag, just_refreshed), "a clock step must not end the hold");
-        assert!(!sentry_hold_requested_at(&flag, None), "no refresh by us: the crash guard applies");
-        if let Some(long_ago) = Instant::now().checked_sub(std::time::Duration::from_secs(STALE_AFTER_SECS as u64 + 60)) {
-            assert!(!sentry_hold_requested_at(&flag, Some(long_ago)), "a refresh a day ago does not count");
-        }
+        let refreshed = Instant::now();
+        let mut vouched = Some(refreshed);
+        let next_tick = refreshed + std::time::Duration::from_secs(5);
+        assert!(sentry_hold_requested_at(&flag, &mut vouched, next_tick), "a clock step must not end the hold");
         std::fs::remove_file(&flag).unwrap();
-        assert!(!sentry_hold_requested_at(&flag, just_refreshed), "a removed flag ends the hold");
+        assert!(!sentry_hold_requested_at(&flag, &mut vouched, next_tick), "a removed flag ends the hold");
+    }
+
+    // The clock is stepped before the daemon's first look: awake_start
+    // touched the flag on a Pi days behind, then NTP fixed the clock. On the
+    // very first check the mtime already looks days old, yet the hold is
+    // asked for (the daemon has only just seen it), and it keeps holding on
+    // later ticks.
+    #[test]
+    fn sentry_hold_survives_a_clock_step_before_the_first_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("keep_awake_sentry_hold");
+        std::fs::write(&flag, b"").unwrap();
+        let stepped = SystemTime::now() - std::time::Duration::from_secs(STALE_AFTER_SECS as u64 + 3 * 86_400);
+        std::fs::File::options().write(true).open(&flag).unwrap().set_modified(stepped).unwrap();
+        let now = Instant::now();
+        let mut vouched = None;
+        assert!(sentry_hold_requested_at(&flag, &mut vouched, now), "first check after the step");
+        let later = now + std::time::Duration::from_secs(3600);
+        assert!(sentry_hold_requested_at(&flag, &mut vouched, later), "and an hour on");
     }
 
     #[test]
