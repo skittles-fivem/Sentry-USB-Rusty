@@ -472,7 +472,7 @@ export function WelcomeStep({ data: _data, onChange: _onChange, onBatchChange }:
                                 minute: "2-digit",
                               })}
                               {" · "}
-                              {b.location === "archive" ? "Archive server" : "Local SSD"}
+                              {b.location === "archive" ? "Archive server" : "This Pi"}
                               {" · "}
                               {(b.size / 1024).toFixed(1)} KB
                             </p>

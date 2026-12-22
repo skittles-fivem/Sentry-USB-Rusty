@@ -62,6 +62,7 @@ export function NotificationHistoryItem({
           <p data-notification-summary className="mt-0.5 whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-300">{event.summary?.trim() || event.message}</p>
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="text-xs text-slate-500" title={absoluteTime}>{timeLabel || absoluteTime}</span>
+            {providers.length === 0 && <span className="text-xs text-slate-500">No delivery recorded</span>}
             {providers.map(provider => (
               <span key={provider} title={results[provider] === "ok" ? "Accepted by provider" : results[provider] ? "Provider reported an error" : "Delivery status unavailable"}
                 className={cn("rounded-md px-1.5 py-0.5 text-[10px] font-medium",

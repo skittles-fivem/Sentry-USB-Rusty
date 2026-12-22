@@ -30,6 +30,15 @@ interface Deletion {
   entries: SnapshotEntry[]
   estimate: number | null
   through: boolean
+  /** Opened from a phone's one Delete button: the dialog asks which of the two. */
+  chooseFor?: SnapshotEntry
+}
+/** Rows shown before Show more. One an hour is under a day's worth. */
+const PAGE_ROWS = 20
+const SORT_KEY = "snapshots-sort"
+function rememberedSort(): string {
+  try { if (localStorage.getItem(SORT_KEY) === "newest") return "newest" } catch { /* not remembered */ }
+  return "oldest"
 }
 const buttonClass =
   "inline-flex min-h-9 items-center justify-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-sm text-slate-300 hover:bg-white/5 disabled:opacity-50"
@@ -340,7 +349,7 @@ export default function Snapshots() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
-  const [sort, setSort] = useState("oldest")
+  const [sort, setSort] = useState(rememberedSort)
   const [hoverPreview, setHoverPreview] = useState<{ id: string; through: boolean } | null>(null)
   const [focusPreview, setFocusPreview] = useState<{ id: string; through: boolean } | null>(null)
   const [deletion, setDeletion] = useState<Deletion | null>(null)
@@ -354,6 +363,7 @@ export default function Snapshots() {
   const [openTag, setOpenTag] = useState<string | null>(null)
   // Until when to look often for a check that was just asked for.
   const [verifyAsked, setVerifyAsked] = useState(false)
+  const [rows, setRows] = useState(PAGE_ROWS)
   const inFlight = useRef(false)
   const requestId = useRef(0)
   const abort = useRef<AbortController | null>(null)
@@ -457,13 +467,13 @@ export default function Snapshots() {
   const previewSnapshot = previewTarget && snapshots.find(s => s.id === previewTarget.id)
   const preview = deletion ?? (previewSnapshot && previewTarget ? selectionFor(previewSnapshot, previewTarget.through) : null)
   const previewIds = new Set(preview?.entries.map(s => s.id))
-  function askDelete(snapshot: SnapshotEntry, through: boolean) {
+  function askDelete(snapshot: SnapshotEntry, through: boolean, choose = false) {
     setError(null)
     setCompleted(0)
     setHoverPreview(null)
     setFocusPreview(null)
     setConfirmWord("")
-    setDeletion(selectionFor(snapshot, through))
+    setDeletion({ ...selectionFor(snapshot, through), chooseFor: choose && snapshot.older_count > 0 ? snapshot : undefined })
   }
   // Deleting footage that may exist nowhere else needs the word typed.
   const unverifiedSelected = deletion ? unverifiedCount(deletion.entries) : 0
@@ -596,7 +606,7 @@ export default function Snapshots() {
         <p id="snapshot-delete-preview" role="status" aria-live="polite" className={`text-sm ${preview ? "text-red-200" : "text-slate-400"}`}>
           {preview ? `${preview.entries.length} ${preview.entries.length === 1 ? "snapshot" : "snapshots"} would be deleted${preview.estimate === null ? " · space estimate unavailable" : ` · ~${formatBytes(preview.estimate)} freed`}` : "Sizes show the space freed by deleting a snapshot and everything older"}
         </p>
-        <SelectMenu label="Sort snapshots" value={sort} onChange={value => { setHoverPreview(null); setFocusPreview(null); setSort(value) }} align="end" options={[{ value: "oldest", label: "Oldest first" }, { value: "newest", label: "Newest first" }]} />
+        <SelectMenu label="Sort snapshots" value={sort} onChange={value => { setHoverPreview(null); setFocusPreview(null); setSort(value); try { localStorage.setItem(SORT_KEY, value) } catch { /* not remembered */ } }} align="end" options={[{ value: "oldest", label: "Oldest first" }, { value: "newest", label: "Newest first" }]} />
       </div>
       <LiveRow onSnapshotTaken={onSnapshotTaken} reloadKey={liveReload} />
       <VerifyBanner progress={verification} onAsked={() => { setVerifyAsked(true); void refresh() }} />
@@ -608,10 +618,10 @@ export default function Snapshots() {
         <p className="glass-card p-8 text-center text-slate-400">No snapshots on this device.</p>
       ) : (
         <ul className="glass-card divide-y divide-white/10 overflow-hidden">
-          {visible.map((s) => (
+          {visible.slice(0, rows).map((s) => (
             <li key={s.id} data-snapshot-id={s.id} data-delete-preview={previewIds.has(s.id) || undefined}
               className={`flex flex-wrap items-center justify-between gap-3 border-l-2 px-4 py-3 transition-colors ${previewIds.has(s.id) ? "border-l-red-400 bg-red-500/10 shadow-[inset_0_0_20px_rgba(239,68,68,0.04)]" : "border-l-transparent"}`}>
-              <div className="min-w-48 flex-1">
+              <div className="min-w-0 flex-1 sm:min-w-48">
                 <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-200">
                   {formatDate(s.created_unix)}
                   {bothDrives && (
@@ -640,7 +650,16 @@ export default function Snapshots() {
                     : `~${formatBytes(s.cumulative_reclaim_bytes)} for this + ${s.older_count} older`}
                 </p>
               </div>
-              <div className="flex flex-wrap gap-2 max-sm:w-full">
+              <button
+                className={`${buttonClass} shrink-0 sm:hidden`}
+                disabled={deleting}
+                aria-label={`Delete ${s.id}…`}
+                onClick={() => askDelete(s, false, true)}
+              >
+                <DeleteIcon className="h-4 w-4" />
+                Delete…
+              </button>
+              <div className="hidden flex-wrap gap-2 sm:flex">
                 <button
                   className={buttonClass}
                   disabled={deleting}
@@ -653,8 +672,7 @@ export default function Snapshots() {
                   onClick={() => askDelete(s, false)}
                 >
                   <DeleteIcon className="h-4 w-4" />
-                  <span className="sm:hidden">Delete</span>
-                  <span className="hidden sm:inline">Delete only this</span>
+                  Delete only this
                 </button>
                 {s.older_count > 0 && (
                   <button
@@ -668,18 +686,24 @@ export default function Snapshots() {
                     onBlur={() => setFocusPreview(null)}
                     onClick={() => askDelete(s, true)}
                   >
-                    <span className="sm:hidden">Delete + older</span>
-                    <span className="hidden sm:inline">Delete through this date</span>
+                    Delete through this date
                   </button>
                 )}
               </div>
             </li>
           ))}
+          {visible.length > rows && (
+            <li>
+              <button type="button" onClick={() => setRows(rows + PAGE_ROWS)} className="w-full py-3 text-center text-sm text-slate-300 hover:bg-white/5">
+                Show more · {rows} of {visible.length}
+              </button>
+            </li>
+          )}
         </ul>
       )}
       {deletion && (
         <Modal
-          title={deletion.through ? "Delete through this date?" : "Delete this snapshot?"}
+          title={deletion.chooseFor ? "Delete snapshots?" : deletion.through ? "Delete through this date?" : "Delete this snapshot?"}
           onClose={() => setDeletion(null)}
           dismissable={!deleting}
           footer={
@@ -699,6 +723,18 @@ export default function Snapshots() {
             </div>
           }
         >
+          {deletion.chooseFor && (
+            <fieldset disabled={deleting} className="mb-3 space-y-1">
+              <legend className="sr-only">What to delete</legend>
+              {[{ through: false, label: "Only this one" }, { through: true, label: `This and all older (${selectionFor(deletion.chooseFor, true).entries.length})` }].map((choice) => (
+                <label key={String(choice.through)} className="flex min-h-10 cursor-pointer items-center gap-2.5 rounded-lg px-1 text-sm text-slate-200">
+                  <input type="radio" name="delete-which" className="h-4 w-4 accent-red-500" checked={deletion.through === choice.through}
+                    onChange={() => { if (deletion.chooseFor) askDelete(deletion.chooseFor, choice.through, true) }} />
+                  {choice.label}
+                </label>
+              ))}
+            </fieldset>
+          )}
           <p className="text-sm text-slate-200">
             {deletion.entries.length} {deletion.entries.length === 1 ? "snapshot" : "snapshots"}{" "}
             selected.

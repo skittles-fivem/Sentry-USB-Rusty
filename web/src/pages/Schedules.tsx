@@ -150,7 +150,8 @@ export default function Schedules() {
   const battery = useBatteryHeat()
   const { sync, refresh: refreshSync } = useSync()
   const [busyKey, setBusyKey] = useState<string | null>(null)
-  const [actionError, setActionError] = useState<string | null>(null)
+  /** Why the last change failed, and the row it was made on. */
+  const [actionError, setActionError] = useState<{ key: string; text: string } | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   // Only the newest load may write the list, so a slow earlier answer can't
   // bring back a schedule that was just deleted.
@@ -212,28 +213,29 @@ export default function Schedules() {
     setNotice(null)
     const failure = await save(kind, { ...schedule, enabled: !schedule.enabled })
     setBusyKey(null)
-    if (failure) setActionError(failure)
+    if (failure) setActionError({ key, text: failure })
     void load(false)
   }
 
   async function confirmDelete() {
     if (!deleting) return
     const { kind, schedule } = deleting
-    setBusyKey(`${kind}-${schedule.id}`)
+    const key = `${kind}-${schedule.id}`
+    setBusyKey(key)
     setActionError(null)
     const path = kind === "battery-heat" ? `/api/battery-heat/${schedule.id}` : carDeletePath(kind, schedule.id, listVer)
     try {
       const res = await fetch(path, { method: "DELETE" })
       const body = await readBody(res)
       if (!res.ok || body.ok === false) {
-        setActionError(kind === "battery-heat"
+        setActionError({ key, text: kind === "battery-heat"
           ? errorText(body, `Couldn't delete the schedule (${res.status}).`)
-          : carEditFailure(res.status, body, "delete").message)
+          : carEditFailure(res.status, body, "delete").message })
       }
       else if (kind === "battery-heat") battery.adopt(body as unknown as BatteryHeatResponse)
       else if (body.readBack === false) setNotice("Sent; not read back yet. The Pi checks it at the next read of the car.")
     } catch {
-      setActionError("Couldn't reach the Pi. Try again.")
+      setActionError({ key, text: "Couldn't reach the Pi. Try again." })
     }
     setBusyKey(null)
     setDeleting(null)
@@ -248,10 +250,10 @@ export default function Schedules() {
     try {
       const res = await fetch(path, init)
       const body = await readBody(res)
-      if (!res.ok || body.ok === false) setActionError(errorText(body, `That didn't work (${res.status}).`))
+      if (!res.ok || body.ok === false) setActionError({ key, text: errorText(body, `That didn't work (${res.status}).`) })
       else battery.adopt(body as unknown as BatteryHeatResponse)
     } catch {
-      setActionError("Couldn't reach the Pi. Try again.")
+      setActionError({ key, text: "Couldn't reach the Pi. Try again." })
     }
     setBusyKey(null)
     void refreshSync()
@@ -279,6 +281,13 @@ export default function Schedules() {
   // The lists on screen: live, or the last copy, which can only be looked at.
   const shown = data ?? last
   const readOnly = data == null
+  // An error shows on its row; one whose row is gone (its list could not be read again) shows here.
+  const rowKeys = new Set([
+    ...(shown?.charge ?? []).map(s => `charge-${s.id}`),
+    ...(shown?.precondition ?? []).map(s => `precondition-${s.id}`),
+    ...(battery.state.kind === "ready" ? battery.state.data.items : []).map(i => `battery-heat-${i.schedule.id}`),
+  ])
+  const errorOn = (key: string) => actionError?.key === key ? actionError.text : null
 
   return (
     <div className="space-y-6">
@@ -342,9 +351,9 @@ export default function Schedules() {
         </div>
       )}
 
-      {actionError && (
+      {actionError && !rowKeys.has(actionError.key) && (
         <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
-          {actionError}
+          {actionError.text}
         </div>
       )}
 
@@ -359,7 +368,7 @@ export default function Schedules() {
           >
             {shown.charge.map(s => (
               <ScheduleRow key={`charge-${s.id}`} kind="charge" schedule={s} times={chargeTimes(s)} sync={sync}
-                busy={busyKey === `charge-${s.id}`} readOnly={readOnly}
+                busy={busyKey === `charge-${s.id}`} error={errorOn(`charge-${s.id}`)} readOnly={readOnly}
                 onToggle={() => void toggleEnabled("charge", s)}
                 onEdit={() => setEditor({ kind: "charge", schedule: s })}
                 onDelete={() => setDeleting({ kind: "charge", schedule: s })} />
@@ -374,7 +383,7 @@ export default function Schedules() {
           >
             {shown.precondition.map(s => (
               <ScheduleRow key={`precondition-${s.id}`} kind="precondition" schedule={s} times={preconditionTimes(s)} sync={sync}
-                busy={busyKey === `precondition-${s.id}`} readOnly={readOnly}
+                busy={busyKey === `precondition-${s.id}`} error={errorOn(`precondition-${s.id}`)} readOnly={readOnly}
                 onToggle={() => void toggleEnabled("precondition", s)}
                 onEdit={() => setEditor({ kind: "precondition", schedule: s })}
                 onDelete={() => setDeleting({ kind: "precondition", schedule: s })} />
@@ -387,6 +396,7 @@ export default function Schedules() {
         state={battery.state}
         sync={sync}
         busyKey={busyKey}
+        errorOn={errorOn}
         onToggle={s => void batteryAction(`battery-heat-${s.id}`, "/api/battery-heat", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...s, enabled: !s.enabled }),
         })}
@@ -401,7 +411,8 @@ export default function Schedules() {
       {(data || battery.state.kind === "ready") && (
         <div>
           <button type="button" className={cn(primaryButton, "inline-flex items-center gap-1.5")}
-            onClick={() => setEditor({ kind: null, schedule: null })}>
+            // The car's list can't be changed now: battery heat is what can be added.
+            onClick={() => setEditor({ kind: data === null && battery.state.kind === "ready" && list.kind !== "loading" ? "battery-heat-new" : null, schedule: null })}>
             <AddIcon className="h-4 w-4" /> Add schedule
           </button>
         </div>
@@ -414,6 +425,9 @@ export default function Schedules() {
           target={editor}
           data={data}
           carLoading={list.kind === "loading"}
+          asleep={list.kind === "asleep"}
+          reading={refreshing}
+          onWake={list.kind === "asleep" || list.kind === "error" ? () => void load(true) : undefined}
           battery={battery.state.kind === "ready" ? battery.state.data : null}
           onClose={() => setEditor(null)}
           onSave={save}
@@ -423,14 +437,14 @@ export default function Schedules() {
       )}
 
       {deleting && (
-        <Modal title="Delete schedule?" size="sm" onClose={() => setDeleting(null)}
+        <Modal title="Delete schedule?" size="sm" onClose={() => setDeleting(null)} dismissable={busyKey === null}
           footer={
             <div className="flex justify-end gap-2">
-              <button type="button" className={secondaryButton} onClick={() => setDeleting(null)}>Cancel</button>
+              <button type="button" className={secondaryButton} disabled={busyKey !== null} onClick={() => setDeleting(null)}>Cancel</button>
               <button type="button" disabled={busyKey !== null}
                 className="rounded-lg bg-red-500 px-4 py-2 text-sm font-medium text-white hover:bg-red-400 disabled:opacity-40"
                 onClick={() => void confirmDelete()}>
-                Delete
+                {busyKey !== null ? "Deleting…" : "Delete"}
               </button>
             </div>
           }>
@@ -528,12 +542,19 @@ function ScheduleSection({ title, icon, count, max, empty, children }: {
   )
 }
 
-function ScheduleRow({ kind, schedule, times, sync, busy, readOnly, onToggle, onEdit, onDelete }: {
+/** Under a row's name: that its change is on the way, or why it failed. */
+function RowState({ busy, error }: { busy: string | null; error: string | null }) {
+  if (busy) return <div className="t-xs mt-0.5 flex items-center gap-1.5 text-sky-300" role="status"><ProgressActivityIcon className="h-3 w-3 animate-spin" />{busy}</div>
+  return error ? <div className="t-xs mt-0.5 text-red-300" role="alert">{error}</div> : null
+}
+
+function ScheduleRow({ kind, schedule, times, sync, busy, error, readOnly, onToggle, onEdit, onDelete }: {
   kind: ScheduleKind
   schedule: AnySchedule
   times: string
   sync: SyncState
   busy: boolean
+  error: string | null
   /** From the last copy: shown, not changed. */
   readOnly: boolean
   onToggle: () => void
@@ -547,6 +568,7 @@ function ScheduleRow({ kind, schedule, times, sync, busy, readOnly, onToggle, on
         <div className="t-md truncate">{title}</div>
         <div className="t-xs mt-0.5">{daySummary(schedule.daysOfWeek, schedule.oneTime)} · {times}</div>
         <OriginBadge sync={sync} id={syncId(kind, schedule.id)} />
+        <RowState busy={busy ? "Sending to the car…" : null} error={error} />
       </div>
       <input type="checkbox" className="toggle-switch disabled:opacity-50" checked={schedule.enabled} disabled={busy || readOnly}
         aria-label={`${title} enabled`} onChange={onToggle} />
@@ -677,12 +699,18 @@ function draftToSchedule(draft: Draft, id: number): AnySchedule {
   return { ...common, preconditionTime: inputToMinutes(draft.readyBy) ?? -1 }
 }
 
-function ScheduleEditor({ target, data, carLoading, battery, onClose, onSave, onSaveBattery, onSaved }: {
+function ScheduleEditor({ target, data, carLoading, asleep, reading, onWake, battery, onClose, onSave, onSaveBattery, onSaved }: {
   target: EditorTarget
   /** The car's schedules, when they could be read. */
   data: SchedulesResponse | null
   /** The car's schedules are still being read. */
   carLoading: boolean
+  /** They could not be read because the car sleeps. */
+  asleep: boolean
+  /** A read is under way. */
+  reading: boolean
+  /** Wakes the car and reads them; absent when waking would not help. */
+  onWake?: () => void
   battery: BatteryHeatResponse | null
   onClose: () => void
   onSave: (kind: ScheduleKind, schedule: AnySchedule) => Promise<string | null>
@@ -774,7 +802,20 @@ function ScheduleEditor({ target, data, carLoading, battery, onClose, onSave, on
             </p>}
             {carUnavailable && (carLoading
               ? <p className="t-xs mt-1 text-slate-400">Loading the car's schedules…</p>
-              : <p className="t-xs mt-1 text-amber-300">The car's schedules couldn't be read. Load them first to add one.</p>)}
+              : (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <p className="t-xs min-w-0 flex-1 basis-48 text-amber-300">
+                    {asleep ? "The car is asleep. Its schedules" : "The car's schedules couldn't be read. They"} have to be loaded before one can be added.
+                    {onWake && " What you typed stays."}
+                  </p>
+                  {onWake && (
+                    <button type="button" className={secondaryButton} disabled={reading} onClick={onWake}>
+                      {reading && <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" />}
+                      {reading ? "Waking the car…" : "Wake the car and load"}
+                    </button>
+                  )}
+                </div>
+              ))}
           </Field>
         )}
 
@@ -1037,10 +1078,12 @@ function useBatteryHeat() {
   return { state, reload, adopt }
 }
 
-function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, onRun, onStop, onSeen, onAdd }: {
+function BatteryHeatSection({ state, sync, busyKey, errorOn, onToggle, onEdit, onDelete, onRun, onStop, onSeen, onAdd }: {
   state: BatteryListState
   sync: SyncState
   busyKey: string | null
+  /** Why the last change of this row failed. */
+  errorOn: (key: string) => string | null
   onToggle: (s: BatteryHeatSchedule) => void
   onEdit: (s: BatteryHeatSchedule) => void
   onDelete: (s: BatteryHeatSchedule) => void
@@ -1123,6 +1166,7 @@ function BatteryHeatSection({ state, sync, busyKey, onToggle, onEdit, onDelete, 
                     <div className="t-xs mt-0.5 text-amber-300">Over the limit of {data.maxSchedules}: delete another schedule. Until then this one doesn't run and isn't shared with Sentry Mate.</div>
                   )}
                   <OriginBadge sync={sync} id={syncId("battery-heat", s.id)} />
+                  <RowState busy={busy ? "Saving…" : null} error={errorOn(`battery-heat-${s.id}`)} />
                 </div>
                 {(running || status.maybeHeating) && (
                   <button type="button" className={secondaryButton} disabled={busy} onClick={() => onStop(s)} aria-label={`Stop ${title}`}>

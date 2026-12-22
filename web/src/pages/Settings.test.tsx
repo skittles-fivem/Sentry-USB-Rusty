@@ -282,7 +282,7 @@ test("staged changes wait in the pending bar, and the review shows what applying
   assert.equal(dialog()?.querySelector("h2")?.textContent, "Apply 1 change")
   assert.ok(dialog()?.textContent?.includes("Time zoneAmerica/Edmonton → Detect automatically"))
   assert.ok(dialog()?.textContent?.includes("Your data is safe. Setup will only update settings — the dashcam drive, snapshots, and other drives will be preserved."))
-  assert.ok(dialog()?.textContent?.includes("The device may reboot during setup."))
+  assert.ok(dialog()?.textContent?.includes("The car's drive disconnects for a few minutes."))
   await dom.click("Cancel")
   assert.equal(dialog(), null)
 

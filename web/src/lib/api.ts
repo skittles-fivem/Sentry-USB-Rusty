@@ -126,6 +126,8 @@ export interface PiStatus {
   /** The preferred Wi-Fi adapter switch, as archiveloop last reported it. */
   wifi_preference?: WifiPreferenceStatus
   archive_links?: ArchiveLinksStatus
+  /** Sentry Mate turned Sentry Mode off and keep-awake leaves it off; absent when it does not. */
+  sentry_hold?: { since_ms: number | null }
   wifi_ssid: string
   wifi_strength: string
   wifi_ip: string

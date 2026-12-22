@@ -13,7 +13,9 @@ import {
   DownloadIcon,
   FilterAltIcon,
   HardDriveIcon,
+  KeyIcon,
   LocalFireDepartmentIcon,
+  LockIcon,
   MusicNoteIcon,
   NotificationsIcon,
   NotificationsOffIcon,
@@ -27,6 +29,7 @@ import {
 import { MobileNotificationsSection } from "@/components/settings/sections/MobileNotificationsSection"
 import { TabBar } from "@/components/ui/TabBar"
 import { cn } from "@/lib/utils"
+import { deliveryMissing } from "@/components/notifications/deliveryMissing"
 import { NotificationHistoryItem, type NotificationEvent } from "@/components/notifications/NotificationHistoryItem"
 
 const ProviderConfigSection = lazy(() => import("@/components/notifications/ProviderConfigSection").then(module => ({ default: module.ProviderConfigSection })))
@@ -50,6 +53,8 @@ interface NotificationSettings {
   usb_drive: boolean
   car_usb: boolean
   footage_risk: boolean
+  car_unlocked: boolean
+  car_key: boolean
 }
 
 interface HistoryResponse {
@@ -80,6 +85,8 @@ const NOTIFICATION_TYPES: { key: keyof NotificationSettings; label: string; desc
   { key: "car_usb", label: "Car USB Connection", description: "When the car had no USB drive for a while, or its USB connection stalled", icon: UsbIcon, types: ["drive_absent", "gadget_stall"] },
   { key: "usb_drive", label: "USB Drive", description: "When the removable USB drive drops out, needs attention or is back", icon: HardDriveIcon },
   { key: "battery_heat", label: "Battery Heat", description: "When a scheduled battery heat did not run, or heating may still be on", icon: LocalFireDepartmentIcon },
+  { key: "car_unlocked", label: "Car May Be Unlocked", description: "When the Pi could not lock the car again after an unlock or remote start from Sentry Mate", icon: LockIcon },
+  { key: "car_key", label: "Bluetooth Key Rejected", description: "When the car no longer accepts the Pi's Bluetooth key and has to be paired again", icon: KeyIcon },
 ]
 
 /** The switch an event of `type` belongs to. */
@@ -109,7 +116,8 @@ function typeColor(type: string): string {
     case "rtc_battery": return "text-yellow-400"
     case "music_sync": return "text-pink-400"
     case "storage_repair": return "text-rose-400"
-    case "footage_risk": return "text-red-400"
+    case "footage_risk": case "car_unlocked": return "text-red-400"
+    case "car_key": return "text-amber-400"
     case "car_usb": case "usb_drive": return "text-amber-400"
     case "battery_heat": return "text-orange-400"
     default: return "text-slate-400"
@@ -128,7 +136,8 @@ function typeBgColor(type: string): string {
     case "rtc_battery": return "bg-yellow-500/15"
     case "music_sync": return "bg-pink-500/15"
     case "storage_repair": return "bg-rose-500/15"
-    case "footage_risk": return "bg-red-500/15"
+    case "footage_risk": case "car_unlocked": return "bg-red-500/15"
+    case "car_key": return "bg-amber-500/15"
     case "car_usb": case "usb_drive": return "bg-amber-500/15"
     case "battery_heat": return "bg-orange-500/15"
     default: return "bg-white/5"
@@ -222,6 +231,16 @@ export default function Notifications() {
     if (activeTab === "events") void loadSettings()
     return () => { settingsRequest.current?.abort() }
   }, [activeTab, loadSettings])
+
+  // Whether an alert can reach the owner at all; read again after Delivery.
+  const [nowhere, setNowhere] = useState(false)
+  const onDelivery = activeTab === "delivery"
+  useEffect(() => {
+    if (onDelivery) return
+    const controller = new AbortController()
+    void deliveryMissing(controller.signal).then((missing) => { if (!controller.signal.aborted) setNowhere(missing) })
+    return () => controller.abort()
+  }, [onDelivery])
 
   // Save settings
   async function handleToggle(key: keyof NotificationSettings) {
@@ -325,6 +344,16 @@ export default function Notifications() {
           return <><tab.icon className="hidden h-3.5 w-3.5 sm:block" />{tab.label}</>
         }}
       />
+
+      {nowhere && activeTab !== "delivery" && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-4 py-3">
+          <p className="min-w-0 flex-1 basis-52 text-sm text-amber-200">Alerts are only listed here. Nothing is sent to your phone yet.</p>
+          <button type="button" onClick={() => selectTab("delivery")}
+            className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-1.5 text-sm font-medium text-amber-200 transition-colors hover:bg-amber-400/20">
+            Set up delivery
+          </button>
+        </div>
+      )}
 
       {/* ── History Tab ──────────────────────────────────────────────── */}
       {activeTab === "history" && (

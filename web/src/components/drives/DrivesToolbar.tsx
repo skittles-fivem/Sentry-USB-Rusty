@@ -35,7 +35,7 @@ interface DrivesToolbarProps {
 
 export function DrivesToolbar(props: DrivesToolbarProps) {
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-2 sm:gap-x-3">
       <DatePopover range={props.range} onChange={props.onRangeChange} />
       <FilterPopover
         drives={props.drives}
@@ -73,7 +73,7 @@ export function DrivesToolbar(props: DrivesToolbarProps) {
             onClick={props.onToggleSelectMode}
             className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.03] px-3.5 py-1.5 text-sm font-medium text-slate-200 transition-colors hover:bg-white/[0.06]"
           >
-            <CheckBoxIcon className="h-4 w-4" />
+            <CheckBoxIcon className="hidden h-4 w-4 sm:block" />
             Select
           </button>
         )}

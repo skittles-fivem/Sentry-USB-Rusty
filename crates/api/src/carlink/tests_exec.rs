@@ -1279,6 +1279,8 @@ async fn auto_relock_window_failed_final_read_and_refusal() {
     r.watches_end().await;
     assert_eq!(r.relocks()[0].1, ResStatus::Failed);
     assert_eq!(r.relocks()[0].2, "car_refused");
+    assert_eq!(*r.svc.told.lock().unwrap(),
+        ["The Pi could not lock the car again after an unlock from Sentry Mate (the car refused). Check that it is locked."]);
 
     // The car's "already locked" is done/already (I.6).
     let mut r = rig();
@@ -1338,6 +1340,7 @@ async fn master_off_and_unpair_drop_the_watches_with_entries() {
     r.svc.set_settings_now(SettingsUpdate { master_on: Some(false), ..Default::default() }).unwrap();
     r.watches_end().await;
     assert_eq!(dropped_relocks(&r), vec![(id, "internal".to_string(), "master_off".to_string(), 0)]);
+    assert!(r.svc.told.lock().unwrap().is_empty(), "the page warned already");
     assert!(r.relocks().iter().all(|x| x.1 == ResStatus::Failed));
     let kinds: Vec<&'static str> = r.log_kinds().iter().rev().map(|e| e.kind.name()).collect();
     let k = kinds.iter().rposition(|k| *k == "kill").unwrap();

@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom"
 import { DeviceModals } from "@/components/settings/areas/system/DeviceModals"
 import { WifiFirmwareOfferSection } from "@/components/settings/sections/WifiFirmwareOfferSection"
 import { BackupRestore } from "@/components/settings/areas/system/BackupRestore"
@@ -13,6 +14,8 @@ import {
 } from "@/components/settings/rows/SettingsRows"
 import { useAreaScope } from "@/components/settings/rows/rowContext"
 import { useSetting, useTypedSetting } from "@/lib/settings/configDraft"
+import { settingsHref } from "@/lib/settings/areas"
+import { useDrives } from "@/lib/storage/usbDrive"
 import { useUnits } from "@/lib/units"
 import { useSettingsShell } from "../shellContext"
 
@@ -43,6 +46,7 @@ export default function SystemArea() {
   const { status, refreshStatus, version, hostname, runSetup, setupBusy } = useSettingsShell()
   const { filter } = useAreaScope()
   const tools = useDeviceTools(status, refreshStatus)
+  const { drives } = useDrives()
   const { systemTempF } = useUnits()
   const postArchive = useSetting("TEMPERATURE_POSTARCHIVE")
   const systemUnit = useSetting("SYSTEM_TEMPERATURE_UNIT")
@@ -66,7 +70,16 @@ export default function SystemArea() {
         </SettingRow>
         <SettingRow id="pi-tools" below={tools.error ? <RowError>{tools.error}</RowError>
           : filter && tools.restartNote ? <p className="text-[11.5px] text-amber-300" role="status">{tools.restartNote}</p>
-          : tools.confirmDisconnect && <p className="t-xs text-[11.5px]" role="status">The car can't record until you connect it again.</p>}>
+          : tools.confirmDisconnect ? (
+            <p className="text-[11.5px] text-amber-300" role="status">
+              The car can&apos;t record until you connect it again.
+              {drives?.removable_mode && (
+                <> To unplug the USB drive, use{" "}
+                  <Link to={settingsHref({ area: "footage", row: "usb-drive-state" })} className="text-blue-400 underline">Switch to SD now</Link> instead.
+                </>
+              )}
+            </p>
+          ) : tools.carWithoutDrive && <p className="text-[11.5px] text-amber-300" role="status">The car can&apos;t record: its drive is disconnected.</p>}>
           <div className="flex flex-wrap gap-2">
             {/* Health check and Restart Pi are at the top of the page; search results have no top. */}
             {filter && <RowButton onClick={tools.openHealth}>Health check</RowButton>}

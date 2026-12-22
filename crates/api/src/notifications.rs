@@ -620,6 +620,31 @@ pub(crate) struct DispatchOutcome {
     pub providers: Vec<String>,
     /// "Provider: error text" for each failure
     pub failures: Vec<String>,
+    /// The event is in the history the page shows.
+    pub recorded: bool,
+}
+
+impl DispatchOutcome {
+    /// The owner can know of it: a provider took it, or the history lists it
+    /// while no provider is set up.
+    pub fn announced(&self) -> bool {
+        self.providers.len() > self.failures.len() || (self.providers.is_empty() && self.recorded)
+    }
+}
+
+/// Sends a push of type `ntype` on its own task: a slow provider never holds
+/// up the caller. The type's switch on the Events tab applies.
+pub(crate) fn push_soon(ntype: &'static str, text: String) {
+    if cfg!(test) {
+        return;
+    }
+    tokio::spawn(async move {
+        dispatch_and_record(&push_title(), &text, Some(ntype), Some("warning"), None, Some(&text)).await;
+    });
+}
+
+pub(crate) fn push_title() -> String {
+    format!("{}:", std::env::var("NOTIFICATION_TITLE").unwrap_or_else(|_| "SentryUSB".into()))
 }
 
 /// Internal (non-HTTP) notification dispatch: gate by type, fan out to
@@ -656,9 +681,10 @@ async fn dispatch_and_record_using(
     request: &SendNotificationRequest,
     record: impl FnOnce(crate::notification_center::NotificationEvent) -> std::io::Result<crate::notification_center::NotificationEvent>,
 ) -> DispatchOutcome {
-    let (event, outcome) = dispatch_to_providers(config, request).await;
-    if let Err(e) = record(event) {
-        tracing::warn!("[notifications] Failed to record history event: {}", e);
+    let (event, mut outcome) = dispatch_to_providers(config, request).await;
+    match record(event) {
+        Ok(_) => outcome.recorded = true,
+        Err(e) => tracing::warn!("[notifications] Failed to record history event: {}", e),
     }
     outcome
 }
@@ -725,7 +751,7 @@ async fn dispatch_to_providers(
         providers: providers.clone(),
         results: result_map,
     };
-    (event, DispatchOutcome { providers, failures })
+    (event, DispatchOutcome { providers, failures, recorded: false })
 }
 
 /// POST /api/notifications/send
@@ -832,5 +858,18 @@ mod tests {
         clean_expired_codes(&mut codes);
         assert_eq!(codes.len(), 1);
         assert_eq!(codes[0].code, "NEW");
+    }
+
+    #[test]
+    fn announced_means_a_provider_took_it_or_the_history_has_it() {
+        let out = |providers: &[&str], failures: &[&str], recorded| super::DispatchOutcome {
+            providers: providers.iter().map(|s| s.to_string()).collect(),
+            failures: failures.iter().map(|s| s.to_string()).collect(),
+            recorded,
+        }.announced();
+        assert!(out(&["ntfy", "slack"], &["slack: down"], true));
+        assert!(!out(&["slack"], &["slack: down"], true));
+        assert!(out(&[], &[], true));
+        assert!(!out(&[], &[], false));
     }
 }

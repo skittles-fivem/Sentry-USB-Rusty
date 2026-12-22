@@ -130,8 +130,10 @@ test('a developer build offers the way back to the latest pre-release as well as
   const oldFetch = globalThis.fetch
   let status: Record<string, unknown> = {}
   let check: Record<string, unknown> = {}
-  globalThis.fetch = (input) => {
+  const writes: string[] = []
+  globalThis.fetch = (input, init) => {
     const url = String(input)
+    if (init?.method === 'POST') writes.push(url)
     if (url === '/api/system/update-status') return Promise.resolve(Response.json(status))
     if (url === '/api/system/check-update') return Promise.resolve(Response.json(check))
     if (url === '/api/system/version') return Promise.resolve(Response.json({ version: '2026.50.7d', developer_build: true, device_mark: '3878', boot_id: 'boot' }))
@@ -164,6 +166,19 @@ test('a developer build offers the way back to the latest pre-release as well as
     assert.ok(buttons(one.container).includes('Return to official release'))
     assert.equal(buttons(one.container).some(label => label?.startsWith('Return to pre-release')), false)
     await act(async () => one.root.unmount())
+
+    // An update is under way (another tab started it): it is followed, never started again.
+    const running = await render({ running: true, progress: { status: 'installing', message: 'Installing the new files' }, stable: { available: true, ...official } })
+    const dialog = () => win.document.querySelector('[role="dialog"]')?.textContent
+    assert.match(dialog() ?? '', /Installing the new files/)
+    assert.equal(buttons(running.container).includes('Install'), false)
+    assert.deepEqual(writes, [])
+    await act(async () => running.root.unmount())
+    // One that ended is not.
+    const over = await render({ running: false, progress: { status: 'installing', message: 'Installing the new files' }, stable: { available: true, ...official } })
+    assert.equal(dialog(), undefined)
+    assert.ok(buttons(over.container).includes('Install'))
+    await act(async () => over.root.unmount())
 
     // Nothing loaded yet: one press checks and goes on to the question.
     check = { revert_stable: official }

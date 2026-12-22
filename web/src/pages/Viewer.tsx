@@ -170,12 +170,13 @@ export default function Viewer() {
     return () => controller.abort()
   }, [askedMs])
 
-  function loadMoreClips() {
+  // The clips older than those loaded; the first of them, for the Older button.
+  function loadMoreClips(): Promise<ClipEntry | undefined> {
     const group = groups.find((g) => g.name === category)
     const lastClip = group?.clips[group.clips.length - 1]
-    if (!group?.hasMore || !lastClip) return
+    if (!group?.hasMore || !lastClip) return Promise.resolve(undefined)
     setLoadingMore(true)
-    fetchClips(category, `limit=${CLIPS_PAGE_SIZE}&before=${lastClip.date}`)
+    return fetchClips(category, `limit=${CLIPS_PAGE_SIZE}&before=${lastClip.date}`)
       .then((data) => {
         const more = data.find((g) => g.name === category)
         if (more) {
@@ -184,8 +185,26 @@ export default function Viewer() {
           )))
         }
         setLoadingMore(false)
+        return more?.clips.find((c) => !group.clips.some((have) => have.date === c.date))
       })
-      .catch(() => setLoadingMore(false))
+      .catch(() => { setLoadingMore(false); return undefined })
+  }
+
+  // The Newer and Older buttons.
+  const places = useRef<Record<string, number>>({})
+  const playing = useRef<string | null>(null)
+  useEffect(() => { playing.current = selectedClip?.path ?? null })
+  async function stepClip(by: -1 | 1) {
+    const clips = groups.find((g) => g.name === category)?.clips ?? []
+    const at = clips.findIndex((c) => c.date === selectedClip?.date)
+    if (at < 0) return
+    const next = clips[at + by]
+    if (next) { selectClip(next); return }
+    if (by < 0) return
+    const from = selectedClip?.path
+    const older = await loadMoreClips()
+    // Something else may have been picked while the page loaded.
+    if (older && playing.current === from) selectClip(older)
   }
 
   function changeCategory(next: string) {
@@ -252,7 +271,7 @@ export default function Viewer() {
       onCategory={changeCategory}
       loading={loading}
       loadingMore={loadingMore}
-      onLoadMore={loadMoreClips}
+      onLoadMore={() => void loadMoreClips()}
       selected={selectedClip}
       onSelect={selectClip}
       onDelete={deleteClip}
@@ -263,6 +282,8 @@ export default function Viewer() {
       freshReadAt={freshReadAt}
       freshNote={freshNote}
       onGetNewest={() => void getNewest()}
+      placesRef={places}
+      onStep={(by) => void stepClip(by)}
     />
   )
 

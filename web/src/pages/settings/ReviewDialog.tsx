@@ -5,6 +5,7 @@ import { Callout, RowButton } from "@/components/settings/rows/SettingsRows"
 import { Modal } from "@/components/ui/Modal"
 import { canSkip } from "@/lib/setup/destructive"
 import type { PendingChange, ReviewView } from "@/lib/settings/configDraft"
+import { useRestartNote } from "@/lib/useRestartNote"
 import { cn } from "@/lib/utils"
 
 interface Props {
@@ -43,6 +44,8 @@ function Changes({ pending }: { pending: PendingChange[] }) {
  * erased, or the plain list of changes.
  */
 export function ReviewDialog({ view, busy, error, onClose, onSkipDestructive, onApply, onApplyLater }: Props) {
+  const { facts } = useRestartNote()
+  const note = facts && <p role="status" className="text-[12.5px] text-amber-300">{facts.note}</p>
   let title: ReactNode
   let body: ReactNode
   let actions: ReactNode
@@ -82,6 +85,7 @@ export function ReviewDialog({ view, busy, error, onClose, onSkipDestructive, on
           ))}
         </ul>
         {view.others > 0 && <p className="t-sm text-slate-600">Also applying {view.others} other change{view.others === 1 ? "" : "s"}.</p>}
+        {note}
       </>
     )
     actions = (
@@ -101,14 +105,15 @@ export function ReviewDialog({ view, busy, error, onClose, onSkipDestructive, on
             Your data is safe. Setup will only update settings — the dashcam drive, snapshots, and other drives will be preserved.
           </Callout>
         )}
-        <p className="t-sm text-slate-600">The device may reboot during setup.</p>
+        {note ?? <p className="t-sm text-slate-600">The device may reboot during setup.</p>}
+        {facts?.interrupts && <p className="text-[12.5px] text-slate-300">Apply at next restart saves the changes now and interrupts nothing. Or apply now.</p>}
       </>
     )
     actions = (
       <>
         <RowButton onClick={onClose} disabled={busy}>Cancel</RowButton>
-        <RowButton onClick={onApplyLater} disabled={busy}>Apply at next restart</RowButton>
-        <RowButton kind="solid" onClick={onApply} disabled={busy}>{spinner}Apply &amp; restart</RowButton>
+        <RowButton kind={facts?.interrupts ? "solid" : undefined} onClick={onApplyLater} disabled={busy}>Apply at next restart</RowButton>
+        <RowButton kind={facts?.interrupts ? undefined : "solid"} onClick={onApply} disabled={busy}>{spinner}Apply &amp; restart</RowButton>
       </>
     )
   }

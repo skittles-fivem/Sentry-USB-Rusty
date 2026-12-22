@@ -581,9 +581,9 @@ export function ArchiveStep({ data, onChange }: StepProps) {
             )}
           >
             <HardDriveIcon className="mb-1 h-4 w-4" />
-            <span className="font-semibold">Local SSD</span>
+            <span className="font-semibold">This Pi</span>
             <br />
-            <span className="text-[10px] opacity-60">On the data drive</span>
+            <span className="text-[10px] opacity-60">Lost if the Pi's card or drive fails</span>
           </button>
         </div>
       </div>

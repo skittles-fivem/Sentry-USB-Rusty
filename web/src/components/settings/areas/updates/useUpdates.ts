@@ -38,6 +38,22 @@ interface UpdateReply {
   revert_prerelease?: ReleaseInfo
   /** When the Pi last asked GitHub. */
   checked_at?: string
+  /** An update is under way now, started here, from a file or by itself; `progress` is what it last said. */
+  running?: boolean
+  progress?: UpdateMessage
+}
+
+/** One `update_status` message. */
+interface UpdateMessage { status?: string; message?: string; error?: string; output?: string; percent?: number | null }
+
+/** The kernel's id of this start of the Pi, or null when it can't be read. */
+async function readBootId(): Promise<string | null> {
+  try {
+    const response = await fetch("/api/system/version", { cache: "no-store" })
+    return response.ok ? (await response.json()).boot_id || null : null
+  } catch {
+    return null
+  }
 }
 
 function release(info: ReleaseInfo): ReleaseInfo {
@@ -105,27 +121,6 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     return () => clearTimeout(timer)
   }, [showModal, updateStatus])
 
-  useEffect(() => {
-    const controller = new AbortController()
-    initialRequest.current = controller
-    fetch("/api/system/update-status", { signal: controller.signal })
-      .then((response) => {
-        if (!response.ok) throw new Error("Could not read available updates. Check again.")
-        return response.json()
-      })
-      .then((data: UpdateReply) => {
-        if (controller.signal.aborted) return
-        const found = offers(data)
-        setCheckedAt(data.checked_at ?? null)
-        if (found.stable) setStable(found.stable)
-        if (found.prerelease) setPrerelease(found.prerelease)
-        if (found.revert) setRevert(found.revert)
-        if (found.revertPrerelease) setRevertPrerelease(found.revertPrerelease)
-      })
-      .catch(() => { if (!controller.signal.aborted) setUpdateError("Could not read available updates. Check again.") })
-    return () => controller.abort()
-  }, [])
-
   /** Looks for updates. Resolves to the offers, or null when that failed. */
   async function check(): Promise<ReturnType<typeof offers> | null> {
     initialRequest.current?.abort()
@@ -180,20 +175,64 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     setUpdateMessage("Checking internet connection...")
     setShowModal(true)
     setDownloadPercent(null)
-    // Retain the target version while the pre-reboot daemon serves the old one.
-    const preUpdateVersion = version
-    let newVersion: string | null = targetVersion ?? null
-    setInstalledVersion(newVersion)
-
     // Version files change before reboot, so require a new kernel boot_id.
     // Missing boot IDs never prove success; the watchdog handles that case.
-    let preBootId: string | null = null
+    const following = follow(targetVersion ?? null, await readBootId(), false)
     try {
-      const response = await fetch("/api/system/version", { cache: "no-store" })
-      if (response.ok) preBootId = (await response.json()).boot_id || null
-    } catch {
-      /* gate refuses success without a baseline */
+      const checkResponse = await fetch("/api/system/check-internet")
+      const checkData = await checkResponse.json()
+      if (!checkData.connected) {
+        following.cleanup()
+        setShowModal(false)
+        setUpdateStatus("error")
+        setUpdateError("No internet connection. Connect to WiFi first.")
+        setUpdateMessage(null)
+        return
+      }
+
+      const response = await fetch("/api/system/update", {
+        method: "POST",
+        headers: targetVersion ? { "Content-Type": "application/json" } : {},
+        body: targetVersion ? JSON.stringify({ version: targetVersion }) : undefined,
+      })
+      if (!response.ok) throw new Error(await replyError(response, "Failed to start update"))
+
+      following.waitForRestart()
+    } catch (error) {
+      following.cleanup()
+      setShowModal(false)
+      setUpdateStatus("error")
+      setUpdateError(error instanceof Error ? error.message : "Update failed")
+      setInstallFailed(true)
+      setUpdateMessage(null)
+      setInstalledVersion(null)
+      setRevert(null)
+      setRevertPrerelease(null)
     }
+  }
+
+  /** An update that was already under way when this page opened: followed, never started. */
+  async function resume(progress: UpdateMessage, signal: AbortSignal) {
+    setUpdateStatus("installing")
+    setUpdateMessage(null)
+    setShowModal(true)
+    const bootId = await readBootId()
+    if (signal.aborted) return
+    const following = follow(null, bootId, true)
+    following.handle(progress)
+    following.waitForRestart()
+  }
+
+  /**
+   * Follows a running update to the end: its `update_status` messages, then
+   * the restart. `expected` is the version it installs, null when unknown;
+   * with `anyVersion` a new boot is enough then.
+   */
+  function follow(expected: string | null, preBootId: string | null, anyVersion: boolean) {
+    // Retain the target version while the pre-reboot daemon serves the old one.
+    const preUpdateVersion = version
+    let newVersion = expected
+    setInstalledVersion(newVersion)
 
     let sawRestartPending = false
     let enteredReconnect = false
@@ -203,8 +242,14 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     let restartTimer: ReturnType<typeof setTimeout> | null = null
     let giveUpTimer: ReturnType<typeof setTimeout> | null = null
 
-    const unsubscribe = wsClient.subscribe("update_status", (data: unknown) => {
-      const message = data as { status?: string; message?: string; error?: string; output?: string; percent?: number | null }
+    // Fallback when no progress or restart event arrives over WebSocket.
+    function waitForRestart() {
+      if (enteredReconnect) return
+      if (fallbackTimer) clearTimeout(fallbackTimer)
+      fallbackTimer = setTimeout(enterReconnect, 120000)
+    }
+
+    function handle(message: UpdateMessage) {
       if (message.error) {
         cleanup()
         setShowModal(false)
@@ -215,6 +260,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         return
       }
       if (enteredReconnect) return
+      if (fallbackTimer) waitForRestart()
       if (message.status) {
         const statusMap: Record<string, UpdateStatus> = {
           checking_internet: "checking_internet",
@@ -242,7 +288,8 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         restartTimer = setTimeout(enterReconnect, 3000)
       }
       if (message.message) setUpdateMessage(message.message)
-    })
+    }
+    const unsubscribe = wsClient.subscribe("update_status", (data: unknown) => handle(data as UpdateMessage))
 
     // A socket drop after restart begins is evidence to enter reconnect mode.
     const unsubscribeStatus = wsClient.onStatusChange((connected) => {
@@ -262,7 +309,6 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
       unsubscribeStatus()
       // Still listening: that the Pi did not restart is only known after
       // minutes, and can come later than the limit below.
-      stopListening.current = unsubscribe
       setUpdateStatus("reconnecting")
       setUpdateMessage("Waiting for device to come back online...")
 
@@ -277,7 +323,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         }
         const polled = result.version || ""
         // Require both a proven reboot and the expected version.
-        const versionOk = newVersion ? norm(polled) === norm(newVersion) : Boolean(polled) && polled !== preUpdateVersion
+        const versionOk = newVersion ? norm(polled) === norm(newVersion) : anyVersion || (Boolean(polled) && polled !== preUpdateVersion)
         if (!versionOk) return false
         reconnected = true
         unsubscribe()
@@ -310,39 +356,33 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
       }, 180000)
     }
 
-    try {
-      const checkResponse = await fetch("/api/system/check-internet")
-      const checkData = await checkResponse.json()
-      if (!checkData.connected) {
-        cleanup()
-        setShowModal(false)
-        setUpdateStatus("error")
-        setUpdateError("No internet connection. Connect to WiFi first.")
-        setUpdateMessage(null)
-        return
-      }
-
-      const response = await fetch("/api/system/update", {
-        method: "POST",
-        headers: targetVersion ? { "Content-Type": "application/json" } : {},
-        body: targetVersion ? JSON.stringify({ version: targetVersion }) : undefined,
-      })
-      if (!response.ok) throw new Error(await replyError(response, "Failed to start update"))
-
-      // Fallback when no progress or restart event arrives over WebSocket.
-      fallbackTimer = setTimeout(enterReconnect, 120000)
-    } catch (error) {
-      cleanup()
-      setShowModal(false)
-      setUpdateStatus("error")
-      setUpdateError(error instanceof Error ? error.message : "Update failed")
-      setInstallFailed(true)
-      setUpdateMessage(null)
-      setInstalledVersion(null)
-      setRevert(null)
-      setRevertPrerelease(null)
-    }
+    stopListening.current = cleanup
+    return { handle, cleanup, waitForRestart }
   }
+
+  const resumeRef = useRef(resume)
+  useEffect(() => { resumeRef.current = resume })
+  useEffect(() => {
+    const controller = new AbortController()
+    initialRequest.current = controller
+    fetch("/api/system/update-status", { signal: controller.signal })
+      .then((response) => {
+        if (!response.ok) throw new Error("Could not read available updates. Check again.")
+        return response.json()
+      })
+      .then((data: UpdateReply) => {
+        if (controller.signal.aborted) return
+        if (data.running && data.progress && !data.progress.error) void resumeRef.current(data.progress, controller.signal)
+        const found = offers(data)
+        setCheckedAt(data.checked_at ?? null)
+        if (found.stable) setStable(found.stable)
+        if (found.prerelease) setPrerelease(found.prerelease)
+        if (found.revert) setRevert(found.revert)
+        if (found.revertPrerelease) setRevertPrerelease(found.revertPrerelease)
+      })
+      .catch(() => { if (!controller.signal.aborted) setUpdateError("Could not read available updates. Check again.") })
+    return () => controller.abort()
+  }, [])
 
   const installing = updateStatus !== "idle" && updateStatus !== "error" && updateStatus !== "done"
 

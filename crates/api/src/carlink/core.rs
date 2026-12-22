@@ -1137,6 +1137,10 @@ impl Core {
         }
     }
 
+    pub(crate) fn master_on(&self) -> bool {
+        self.store.settings().master_on
+    }
+
     pub(crate) fn relock_s(&self) -> u32 {
         self.store.settings().relock_s
     }

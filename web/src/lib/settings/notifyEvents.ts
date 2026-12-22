@@ -11,6 +11,8 @@ export const EVENTS: { key: string; label: string }[] = [
   { key: "notify_car_usb", label: "Car USB connection" },
   { key: "notify_usb_drive", label: "Removable USB drive" },
   { key: "notify_battery_heat", label: "Battery heat" },
+  { key: "notify_car_unlocked", label: "Car may be unlocked" },
+  { key: "notify_car_key", label: "Bluetooth key rejected" },
   { key: "notify_storage_repair", label: "Storage repair" },
   { key: "notify_rtc_battery", label: "Clock battery low" },
   { key: "notify_drives", label: "New drives" },

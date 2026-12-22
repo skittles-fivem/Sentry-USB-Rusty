@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { normalizeLegacyStorage, needsLegacyStorageProbe, type HealthReport } from './healthReport.ts'
+import { normalizeLegacyStorage, needsLegacyStorageProbe, type HealthReport, reportText } from './healthReport.ts'
 const total = 1024 ** 4
 const reserve = { mounted: true, total_bytes: total, available_bytes: total * .054 }
 function report(detail = '5.4% free'): HealthReport {
@@ -45,4 +45,12 @@ test('normalizing legacy storage preserves other actionable findings and summary
   const normalized = normalizeLegacyStorage(original, reserve)
   assert.equal(normalized.summary, '1 issue needs attention')
   assert.equal(normalized.categories[1].items[0].status, 'fail')
+})
+
+test('the copied report has the version, the summary and only what is not healthy, with the raw values', () => {
+  const text = reportText({ summary: '1 issue needs attention', categories: [{ name: 'Hardware', items: [
+    { name: 'Uptime', status: 'pass', detail: '2 days' },
+    { name: 'Power and speed', status: 'fail', detail: 'Low voltage now', raw: '0x50005', advice: 'Use a short cable' },
+  ] }] }, 'v1.2.3')
+  assert.equal(text, 'Sentry USB v1.2.3 health check\n1 issue needs attention\n[fail] Hardware, Power and speed: Low voltage now (0x50005)')
 })

@@ -44,6 +44,8 @@ const TARGETS: [&str; 9] = [
 ];
 
 static LOG: OnceLock<UpdateLog> = OnceLock::new();
+/// The last progress message, for a page opened during an update. Memory only.
+static LATEST: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 
 /// Where the update log is.
 pub fn path() -> &'static str {
@@ -101,7 +103,18 @@ pub(crate) fn status(hub: &sentryusb_ws::Hub, data: serde_json::Value) {
     if let Some(log) = LOG.get() {
         log.status(&data);
     }
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(data.clone());
     hub.broadcast("update_status", data);
+}
+
+/// What [`status`] last said, or none since [`forget_status`].
+pub(crate) fn latest_status() -> Option<serde_json::Value> {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A new update starts: what the one before it said is over.
+pub(crate) fn forget_status() {
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Waits, briefly, until everything logged so far is on the card. For just

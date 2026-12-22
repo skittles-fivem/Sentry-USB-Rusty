@@ -337,8 +337,8 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
     seen unplugged) or when it is held after dropouts. archiveloop waits 10 s longer than the
     setting, 20 s at least, for the watcher's word.
 - **One writer per image.** archiveloop holds the gadget lock from the disconnect to the unmount
-  around its cam cleanup and music copy, in every mode, so "Connect USB" (`toggle_drives`) and a
-  switch wait for them. "Connect USB" also refuses while a loop device has one of the images. In
+  around its cam cleanup and music copy, in every mode, so "Connect to car" (`toggle_drives`) and a
+  switch wait for them. "Connect to car" also refuses while a loop device has one of the images. In
   removable-drive mode a move to SD
   stops the running command (`DRIVE_MAINTENANCE`, `archive_stop_requested`). Before a check and
   before the bind, `car_image_free` refuses an image that a loop device still has (by inode).
@@ -547,7 +547,7 @@ The car has the same images as USB drives, and two writers on one image corrupt 
 them read-only for listing (installed copies: `apply_auto_www_read_only`). Every change from Files (upload, new
 folder, move, copy, delete) goes through `crates/api/src/media_drive.rs`: refused with 423 while the gadget is
 bound, else done under the gadget cycle lock on a mount at `/mnt/<drive>` that is gone again before the lock is
-let go. Files offers Disconnect USB (with a confirmation) and Connect USB. Not built: staging the files and
+let go. Files offers Disconnect from car (with a confirmation) and Connect to car. Not built: staging the files and
 copying them in by itself during the next drive cycle.
 
 ## Car control: no limits unless the owner sets one

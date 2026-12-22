@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
+import { clockOrDay } from "@/lib/when"
 import { parseSizeGiB } from "@/lib/setup/sizes"
 
 // The removable USB car drive (GET /api/storage/drives): the car records on a
@@ -61,7 +62,12 @@ export interface Drives {
   usb_cam_size: string
   stores: DriveStore[]
   state: WatchState | null
-  prepare: { running: boolean; step: string; error: string | null; done: boolean } | null
+  prepare: {
+    running: boolean; step: string; error: string | null; done: boolean
+    /** Seconds since it started, and the Unix time it ended (newer Pis). */
+    elapsed_s?: number
+    finished?: number
+  } | null
   /** Files on the away USB drive, archived once it is back. */
   waiting_files?: number
   events?: DriveEvent[]
@@ -128,7 +134,6 @@ export function useDrives({ query = "", everyMs = 10_000 }: { query?: string; ev
   return { drives, reload: load }
 }
 
-const clock = (unix: number) => new Date(unix * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 
 export function waitText(seconds: number): string {
   return seconds < 90 ? `${Math.max(1, Math.round(seconds))} s` : `${Math.round(seconds / 60)} min`
@@ -159,7 +164,7 @@ export function driveNotice(drives: Drives | null): DriveNotice | null {
       }
       return {
         tone: "amber",
-        title: `USB drive away since ${clock(s.since)}`,
+        title: `USB drive away since ${clockOrDay(s.since * 1000)}`,
         text: `${reason}The car records to the SD card until it is back.`,
       }
     case "returning":
@@ -181,6 +186,24 @@ export function driveNotice(drives: Drives | null): DriveNotice | null {
     default:
       return null
   }
+}
+
+/** What the Pi does to a new drive, in order; `starts` is how its own step text begins. */
+export const PREPARE_STEPS = [
+  { starts: "Checking the tools", label: "Check the tools" },
+  { starts: "Erasing", label: "Erase the drive" },
+  { starts: "Formatting the drive", label: "Format it" },
+  { starts: "Making the car's drive", label: "Make the car's drive" },
+  { starts: "Writing everything", label: "Write everything to it" },
+  { starts: "Turning the drive on", label: "Turn it on" },
+]
+
+/** A drive was just set up and the car has not been on it yet. Needs the drive log. */
+export function newDriveReady(drives: Drives | null): boolean {
+  const p = drives?.prepare
+  if (!drives || !p?.done || !p.finished || !drives.removable_mode || drives.active !== "sd") return false
+  if (drives.state?.parked || ["away", "held", "needs_attention"].includes(drives.state?.state ?? "")) return false
+  return !(drives.events ?? []).some((e) => e.time > (p.finished ?? 0) && ["returned", "lost", "held", "switch"].includes(e.event))
 }
 
 const EVENTS: Record<string, string> = {

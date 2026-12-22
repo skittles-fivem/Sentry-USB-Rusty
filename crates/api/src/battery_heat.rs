@@ -1332,13 +1332,7 @@ fn notice(s: &Schedule, scheduled: bool, before: Option<&Last>, t: &Track) -> Op
 /// Sends a push of the `battery_heat` type on its own task: a slow provider
 /// never holds up a stop. It tells what is on record; the car is not contacted.
 pub(crate) fn push_notice(text: String) {
-    if cfg!(test) {
-        return;
-    }
-    tokio::spawn(async move {
-        let title = std::env::var("NOTIFICATION_TITLE").unwrap_or_else(|_| "SentryUSB".into());
-        crate::notifications::dispatch_and_record(&format!("{title}:"), &text, Some("battery_heat"), Some("warning"), None, Some(&text)).await;
-    });
+    crate::notifications::push_soon("battery_heat", text);
 }
 
 /// Finish an ended run: a one-time schedule turns off; a deleted one goes.

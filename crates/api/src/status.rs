@@ -411,6 +411,10 @@ struct PiStatus {
     /// with the measured speed; from archive-dual-link.sh.
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_links: Option<serde_json::Value>,
+    /// Sentry Mate turned Sentry Mode off and keep-awake leaves it off;
+    /// `since_ms` when known. Absent when it does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sentry_hold: Option<serde_json::Value>,
 }
 
 pub async fn get_status(
@@ -447,6 +451,8 @@ pub async fn get_status(
             adapter.rate_state = quality;
         }
     }
+    // After the cache, so that a release shows at once.
+    s.sentry_hold = crate::carlink::sentry_hold().map(|since| serde_json::json!({ "since_ms": since }));
     s.wifi_ssid = net.wifi_ssid;
     s.wifi_freq = net.wifi_freq;
     s.wifi_ip = net.wifi_ip;
@@ -525,6 +531,7 @@ fn status_fs_snapshot() -> PiStatus {
         archiving: false,
         wifi_preference: None,
         archive_links: None,
+        sentry_hold: None,
     };
 
     s.storage_health = managed_storage_health();

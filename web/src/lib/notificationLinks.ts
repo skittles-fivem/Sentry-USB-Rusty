@@ -12,6 +12,8 @@ const LINKS: Record<string, EventLink> = {
   drives: { label: "Open Drives", to: "/drives" },
   temperature: { label: "Open System", to: settingsHref({ area: "system" }) },
   battery_heat: { label: "Open Schedules", to: "/schedules" },
+  car_unlocked: { label: "See the Pi log", to: settingsHref({ area: "sentry-mate-control", row: "carlink-log" }) },
+  car_key: { label: "Pair again", to: settingsHref({ area: "car", row: "car-ble-pairing" }) },
   usb_drive: { label: "Open USB drive", to: settingsHref({ area: "footage", row: "usb-drive-state" }) },
   snapshot_gap: { label: "Open Snapshots", to: "/snapshots" },
   snapshot_health: { label: "Open Snapshots", to: "/snapshots" },

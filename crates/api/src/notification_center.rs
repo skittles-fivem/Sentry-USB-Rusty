@@ -122,6 +122,12 @@ pub struct NotificationSettings {
     /// `snapshot_gap`, `snapshot_health` and `storage_pressure` alerts.
     #[serde(default = "default_true")]
     pub footage_risk: bool,
+    /// The Pi could not lock the car again after a Sentry Mate command.
+    #[serde(default = "default_true")]
+    pub car_unlocked: bool,
+    /// The car no longer accepts the Pi's Bluetooth key.
+    #[serde(default = "default_true")]
+    pub car_key: bool,
 }
 
 fn default_true() -> bool {
@@ -146,6 +152,8 @@ impl Default for NotificationSettings {
             usb_drive: true,
             car_usb: true,
             footage_risk: true,
+            car_unlocked: true,
+            car_key: true,
         }
     }
 }
@@ -176,6 +184,8 @@ fn load_settings() -> NotificationSettings {
         usb_drive: bool_pref(&prefs, "notify_usb_drive", true),
         car_usb: bool_pref(&prefs, "notify_car_usb", true),
         footage_risk: bool_pref(&prefs, "notify_footage_risk", true),
+        car_unlocked: bool_pref(&prefs, "notify_car_unlocked", true),
+        car_key: bool_pref(&prefs, "notify_car_key", true),
     }
 }
 
@@ -201,6 +211,8 @@ fn save_settings(store:&sentryusb_drives::DriveStore,s:&NotificationSettings)->a
     put(prefs, "notify_usb_drive", s.usb_drive);
     put(prefs, "notify_car_usb", s.car_usb);
     put(prefs, "notify_footage_risk", s.footage_risk);
+    put(prefs, "notify_car_unlocked", s.car_unlocked);
+    put(prefs, "notify_car_key", s.car_key);
     Ok(true)
     })
 }
@@ -364,6 +376,8 @@ pub(crate) fn is_type_enabled(notification_type: Option<&str>) -> bool {
         "storage_repair" => s.storage_repair,
         "battery_heat" => s.battery_heat,
         "usb_drive" => s.usb_drive,
+        "car_unlocked" => s.car_unlocked,
+        "car_key" => s.car_key,
         "drive_absent" | "gadget_stall" => s.car_usb,
         "snapshot_gap" | "snapshot_health" | "storage_pressure" => s.footage_risk,
         _ => true,

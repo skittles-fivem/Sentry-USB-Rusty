@@ -103,6 +103,29 @@ export function formatClipListLabel(name: string, locale?: string): string {
   return name
 }
 
+/** `5:58 PM`, or `17:58` where the browser uses a 24-hour clock. */
+export function formatClipMinute(ms: number, locale?: string): string {
+  return formatter("list-time", locale, { hour: "numeric", minute: "2-digit" }).format(ms)
+}
+
+/**
+ * What a clip covers, from its file names: `7:00 AM to 4:59 PM, about 600 min`
+ * for a day, `11 min` for an event. The minutes are the files, counted once
+ * per moment, so parked time in between is not in them.
+ */
+export function formatClipSpan(files: string[], day: boolean, locale?: string): string {
+  const stamps = new Set<string>()
+  for (const file of files) if (/^.{19}-[a-z_]+\.mp4$/.test(file)) stamps.add(file.slice(0, 19))
+  if (stamps.size === 0) return `${files.length} ${files.length === 1 ? "file" : "files"}`
+  const length = `about ${stamps.size} min`
+  if (!day) return length
+  const sorted = [...stamps].sort()
+  const first = parseClipStamp(sorted[0])
+  const last = parseClipStamp(sorted[sorted.length - 1])
+  if (first === null || last === null) return length
+  return `${formatClipMinute(first, locale)} to ${formatClipMinute(last, locale)}, ${length}`
+}
+
 const EVENT_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/
 
 /**

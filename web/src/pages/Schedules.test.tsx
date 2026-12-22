@@ -647,8 +647,12 @@ test("battery heat can be added while the car's schedules can't be read", async 
   try {
     await batteryLoaded(page)
     await act(async () => page.button("Add schedule")!.click())
+    // Battery heat is what can be added now, so the form starts there.
     let d = inDialog(page)
-    assert.match(d.dialog.textContent ?? "", /Load them first/)
+    assert.equal(d.button("Battery heat (Pi)")!.getAttribute("aria-pressed"), "true")
+    await act(async () => d.button("Charge")!.click())
+    d = inDialog(page)
+    assert.match(d.dialog.textContent ?? "", /The car's schedules couldn't be read/)
     assert.equal(d.button("Save")!.disabled, true)
     await act(async () => d.button("Battery heat (Pi)")!.click())
     d = inDialog(page)
@@ -870,6 +874,50 @@ test("winter: a poll the Pi answered before a save cannot put the old settings b
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
     assert.equal(page.container.querySelector<HTMLInputElement>('[aria-label="Heat when below"]')!.value, "35", "the late poll is dropped")
     assert.equal(page.button("Save")!.disabled, true, "nothing shows as unsaved")
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("the form offers to wake a sleeping car, only on a tap, and keeps what was typed", async () => {
+  let woken = false
+  const page = await mount(call => {
+    if (call.path === "/api/schedules" && !woken) return Response.json({ error: "car asleep", asleep: true }, { status: 502 })
+    if (call.path === "/api/schedules?wake=1") woken = true
+    return undefined
+  })
+  try {
+    await batteryLoaded(page)
+    await act(async () => page.button("Add schedule")!.click())
+    await act(async () => inDialog(page).button("Precondition")!.click())
+    await act(async () => typeInto(page, inDialog(page).input("Name")!, "Early"))
+    assert.match(inDialog(page).dialog.textContent ?? "", /The car is asleep\./)
+    assert.equal(page.calls.some(c => c.path.includes("wake=1")), false, "nothing wakes the car by itself")
+    await act(async () => inDialog(page).button("Wake the car and load")!.click())
+    assert.equal(page.calls.filter(c => c.path.includes("wake=1")).length, 1)
+    assert.equal(inDialog(page).input("Name")!.value, "Early")
+    assert.equal(inDialog(page).button("Save")!.disabled, false)
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("a change shows on its row while it is sent, and why it failed; the switch waits for the car", async () => {
+  let answer: (r: Response) => void = () => {}
+  const page = await mount(call => call.method === "POST" && call.path === "/api/schedules/charge"
+    ? new Promise<Response>(resolve => { answer = resolve }) : undefined)
+  try {
+    const toggle = () => page.container.querySelector<HTMLInputElement>('[aria-label="Charge enabled"]')!
+    const before = toggle().checked
+    await act(async () => toggle().click())
+    assert.match(page.container.textContent ?? "", /Sending to the car…/)
+    assert.equal(toggle().checked, before)
+    await act(async () => answer(Response.json({ ok: false, error: "The car said no." }, { status: 502 })))
+    assert.doesNotMatch(page.container.textContent ?? "", /Sending to the car…/)
+    const alerts = [...page.container.querySelectorAll('[role="alert"]')]
+    assert.equal(alerts.length, 1)
+    assert.ok(alerts[0].parentElement?.textContent?.includes("Weekdays"), "on the schedule's own row")
+    assert.equal(toggle().checked, before)
   } finally {
     await page.cleanup()
   }

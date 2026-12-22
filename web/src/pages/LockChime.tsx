@@ -26,6 +26,7 @@ import {
 import MultiFileUploader, { type FileEntry } from "../components/upload/MultiFileUploader"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { useAppDialog } from "@/components/ui/useAppDialog"
+import { firstPart } from "@/lib/firstPart"
 import { useHoldReload } from "@/lib/holdReload"
 import { useObjectUrl } from "@/hooks/useObjectUrl"
 
@@ -200,9 +201,10 @@ function writeStr(view: DataView, offset: number, str: string) {
 }
 
 // Convert any audio file to mono 44.1kHz 16-bit WAV
-async function convertToWav(file: File): Promise<File> {
+async function convertToWav(file: File, firstSeconds?: number): Promise<File> {
   const audioBuffer = await decodeAudio(file)
-  const mono = mixToMono(audioBuffer)
+  let mono = mixToMono(audioBuffer)
+  if (firstSeconds !== undefined) mono = firstPart(mono, audioBuffer.sampleRate, firstSeconds)
   const resampled = await resampleMono(mono, audioBuffer.sampleRate, TARGET_SAMPLE_RATE)
   const wavBlob = encodeMonoWav(resampled, TARGET_SAMPLE_RATE)
   const baseName = file.name.replace(/\.[^/.]+$/, "")
@@ -326,6 +328,24 @@ function useToast() {
   return { showToast, ToastView }
 }
 
+// The car loses its drive for a moment: asked first when it is driving.
+async function mayChangeChime(dialogs: Pick<ReturnType<typeof useAppDialog>, "confirm">): Promise<boolean> {
+  const list = await fetch(`${API_BASE}/lockchime/list`).then(res => res.json() as Promise<ListResponse>).catch(() => null)
+  return !list?.driving || dialogs.confirm({
+    title: "The car isn't in Park",
+    message: "Changing the chime disconnects USB for about 5 seconds, and the car doesn't record then.",
+    confirmLabel: "Change it now",
+    danger: true,
+  })
+}
+
+async function activateChime(name: string, target: ChimeTarget): Promise<void> {
+  const endpoint = target === "summon" ? "activate-ass" : "activate"
+  const res = await fetch(`${API_BASE}/lockchime/${endpoint}/${encodeURIComponent(name)}`, { method: "POST" })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+}
+
 // ─────────────────────────────────────────────────────────────
 // My Library tab
 // ─────────────────────────────────────────────────────────────
@@ -411,16 +431,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
     return () => clearInterval(timer)
   }, [waitingForCar])
 
-  // The car loses its drive for a moment: asked first when it is driving.
-  async function mayDisconnect() {
-    const list = await fetch(`${API_BASE}/lockchime/list`).then(res => res.json() as Promise<ListResponse>).catch(() => null)
-    return !list?.driving || dialogs.confirm({
-      title: "The car isn't in Park",
-      message: "Changing the chime disconnects USB for about 5 seconds, and the car doesn't record then.",
-      confirmLabel: "Change it now",
-      danger: true,
-    })
-  }
+  const mayDisconnect = () => mayChangeChime(dialogs)
 
   const fetchRandomConfig = useCallback(async () => {
     return fetch(`${API_BASE}/lockchime/random-config`).then(async res => {
@@ -512,7 +523,11 @@ function MyLibraryTab({ volume }: { volume: number }) {
     setPlayingName(name)
   }
 
+  /** A sound over the limit, waiting for "use the first seconds". */
+  const [longSound, setLongSound] = useState<{ file: File; duration: number } | null>(null)
+
   async function handleFileSelected(file: File) {
+    setLongSound(null)
     if (!file.type.startsWith("audio/")) {
       showToast("Only audio files are supported", "error")
       return
@@ -520,21 +535,26 @@ function MyLibraryTab({ volume }: { volume: number }) {
     try {
       const duration = await getAudioDuration(file)
       if (duration > MAX_DURATION_SECONDS) {
-        showToast(`Sound is ${duration.toFixed(1)}s — must be ${MAX_DURATION_SECONDS}s or less`, "error")
+        setLongSound({ file, duration })
         return
       }
     } catch {
       showToast("Unsupported audio format", "error")
       return
     }
-    // Convert to WAV if needed, then check converted size
+    await prepareUpload(file)
+  }
+
+  /** Converts to WAV if needed and checks the size; then the name is asked. */
+  async function prepareUpload(file: File, firstSeconds?: number) {
     try {
-      const wavFile = await convertToWav(file)
+      const wavFile = await convertToWav(file, firstSeconds)
       if (wavFile.size > MAX_FILE_BYTES) {
         showToast(`Converted WAV is too large (${(wavFile.size / 1024).toFixed(0)} KB) — max 1 MB`, "error")
         return
       }
       setPendingFile(wavFile)
+      setLongSound(null)
     } catch {
       showToast("Failed to convert audio to WAV", "error")
       return
@@ -542,7 +562,8 @@ function MyLibraryTab({ volume }: { volume: number }) {
     setPendingName(file.name.replace(/\.[^/.]+$/, ""))
   }
 
-  async function handleUploadConfirm() {
+  async function handleUploadConfirm(setAsChime = false) {
+    if (uploading) return
     if (!pendingFile || !pendingName.trim()) return
     const cleanName = pendingName.trim()
     if (cleanName.toLowerCase() === "lockchime") {
@@ -550,8 +571,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
       return
     }
     setUploading(true)
-    setPendingFile(null)
-    setPendingName("")
+    let saved: string | null = null
     try {
       const renamedFile = new File([pendingFile], cleanName + ".wav", { type: pendingFile.type })
       const form = new FormData()
@@ -559,24 +579,30 @@ function MyLibraryTab({ volume }: { volume: number }) {
       const res = await fetch(`${API_BASE}/lockchime/upload`, { method: "POST", body: form })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-      showToast(`Uploaded "${data.name}"`, "success")
+      // Only now: after a failure the sound and its name are still there.
+      setPendingFile(null)
+      setPendingName("")
+      if (fileInputRef.current) fileInputRef.current.value = ""
+      saved = typeof data.name === "string" ? data.name : null
+      showToast(`Saved "${data.name}"`, "success")
       await fetchSounds()
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : "Upload failed", "error")
     } finally {
       setUploading(false)
-      if (fileInputRef.current) fileInputRef.current.value = ""
     }
+    if (setAsChime && saved) await handleActivate(saved, "lock", true)
   }
 
-  async function handleActivate(name: string, target: ChimeTarget = "lock") {
-    if (!(await mayDisconnect())) return
+  /** `justSaved`: the sound was uploaded for this, so a failure says it is still in the library. */
+  async function handleActivate(name: string, target: ChimeTarget = "lock", justSaved = false) {
+    if (!(await mayDisconnect())) {
+      if (justSaved) showToast(`"${name}" is saved in your library, but not set as the lock chime`, "success")
+      return
+    }
     setActivating({ name, target })
     try {
-      const endpoint = target === "summon" ? "activate-ass" : "activate"
-      const res = await fetch(`${API_BASE}/lockchime/${endpoint}/${encodeURIComponent(name)}`, { method: "POST" })
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      await activateChime(name, target)
       const targetLabel = target === "summon" ? "Summon chime" : "lock chime"
       showToast(
         `"${name}" is saved as the ${targetLabel}`,
@@ -584,7 +610,8 @@ function MyLibraryTab({ volume }: { volume: number }) {
       )
       await fetchSounds()
     } catch (e: unknown) {
-      showToast(e instanceof Error ? e.message : "Failed to activate", "error")
+      const why = e instanceof Error ? e.message : "Failed to activate"
+      showToast(justSaved ? `"${name}" is saved in your library, but could not be set as the lock chime: ${why}` : why, "error")
     } finally {
       setActivating(null)
     }
@@ -810,7 +837,6 @@ function MyLibraryTab({ volume }: { volume: number }) {
                       <button
                         // False positive: togglePlay touches audio refs but
                         // only runs on click, never during render.
-                        // eslint-disable-next-line react-hooks/refs
                         onClick={() => togglePlay(sound.name)}
                         className={`shrink-0 flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
                           isPlaying
@@ -1305,6 +1331,24 @@ function MyLibraryTab({ volume }: { volume: number }) {
         </div>
       )}
 
+      {longSound && !pendingFile && (
+        <div role="status" className="rounded-xl border border-amber-500/20 bg-amber-500/[0.06] p-3">
+          <p className="text-xs text-amber-200/80">
+            “{longSound.file.name}” is {formatDuration(longSound.duration)} long. The car takes sounds of up to {MAX_DURATION_SECONDS} seconds.
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button type="button" onClick={() => void prepareUpload(longSound.file, MAX_DURATION_SECONDS)}
+              className="rounded-lg bg-violet-600 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-violet-500">
+              Use the first {MAX_DURATION_SECONDS} seconds
+            </button>
+            <button type="button" onClick={() => setLongSound(null)}
+              className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-400 transition-colors hover:bg-white/5">
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Upload area / rename-and-confirm */}
       {pendingFile ? (
         <div className="rounded-xl border-2 border-violet-500/40 bg-violet-500/[0.06] p-4 space-y-3">
@@ -1320,23 +1364,31 @@ function MyLibraryTab({ volume }: { volume: number }) {
               type="text"
               value={pendingName}
               onChange={(e) => setPendingName(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleUploadConfirm()}
+              onKeyDown={(e) => e.key === "Enter" && void handleUploadConfirm()}
               maxLength={50}
               autoFocus
               className="mt-1 w-full rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-sm text-slate-200 placeholder:text-slate-600 focus:border-violet-500/50 focus:outline-none"
             />
             <p className="mt-1 text-xs text-slate-600">Will be saved as <code className="text-slate-400">{pendingName.trim() || "…"}.wav</code></p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
-              onClick={handleUploadConfirm}
+              onClick={() => void handleUploadConfirm(true)}
               disabled={!pendingName.trim() || uploading}
               className="flex items-center gap-1.5 rounded-lg bg-violet-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-violet-500 disabled:opacity-50"
             >
               {uploading ? <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> : <UploadIcon className="h-3.5 w-3.5" />}
-              {uploading ? "Uploading..." : "Upload"}
+              {uploading ? "Saving…" : "Save and set as lock chime"}
             </button>
             <button
+              onClick={() => void handleUploadConfirm()}
+              disabled={!pendingName.trim() || uploading}
+              className="rounded-lg border border-violet-500/40 px-4 py-2 text-xs font-medium text-violet-300 transition-colors hover:bg-violet-500/10 disabled:opacity-50"
+            >
+              Save
+            </button>
+            <button
+              disabled={uploading}
               onClick={() => { setPendingFile(null); setPendingName(""); if (fileInputRef.current) fileInputRef.current.value = "" }}
               className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-400 transition-colors hover:bg-white/5"
             >
@@ -1517,26 +1569,6 @@ function CommunityTab({ adminPasscode, volume }: { adminPasscode: string | null;
   )
 }
 
-function useFullRows<T>(items: T[], gridRef: React.RefObject<HTMLDivElement | null>): T[] {
-  const [cols, setCols] = useState(0)
-  useEffect(() => {
-    const el = gridRef.current
-    if (!el) return
-    const detect = () => {
-      const style = getComputedStyle(el)
-      const c = style.gridTemplateColumns.split(" ").length
-      setCols(c)
-    }
-    detect()
-    const ro = new ResizeObserver(detect)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [gridRef])
-  if (cols === 0 || items.length === 0) return items
-  const fullRowCount = Math.floor(items.length / cols) * cols
-  return fullRowCount > 0 ? items.slice(0, fullRowCount) : items
-}
-
 function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | null; volume: number }) {
   const [sounds, setSounds] = useState<CommunitySound[]>([])
   const [total, setTotal] = useState(0)
@@ -1546,13 +1578,16 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
   const [search, setSearch] = useState("")
   const [sort, setSort] = useState<SortOption>("newest")
   const [downloadingCode, setDownloadingCode] = useState<string | null>(null)
+  /** Sounds downloaded on this visit: their file names in the library. */
+  const [saved, setSaved] = useState<Record<string, string>>({})
+  const [settingCode, setSettingCode] = useState<string | null>(null)
+  const [chimeCode, setChimeCode] = useState<string | null>(null)
+  const dialogs = useAppDialog()
   const [playingCode, setPlayingCode] = useState<string | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const [editingSound, setEditingSound] = useState<CommunitySound | null>(null)
   const [deletingSound, setDeletingSound] = useState<CommunitySound | null>(null)
   const { showToast, ToastView } = useToast()
-  const gridRef = useRef<HTMLDivElement>(null)
-  const visibleSounds = useFullRows(sounds, gridRef)
 
   useEffect(() => {
     return () => { audioRef.current?.pause() }
@@ -1605,7 +1640,7 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
       setSounds(data.sounds ?? [])
       setTotal(data.total ?? 0)
     } catch {
-      setError("Community lock chimes are not available yet. Check back soon!")
+      setError("The community sounds could not be reached. Check the Pi's internet connection.")
       setSounds([])
     } finally {
       setLoading(false)
@@ -1625,11 +1660,26 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
       const res = await fetch(`${API_BASE}/lockchime/community/download/${sound.code}`, { method: "POST", headers })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      if (typeof data.filename === "string") setSaved((now) => ({ ...now, [sound.code]: data.filename }))
       showToast(`Downloaded "${sound.name}" to your library`, "success")
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : "Download failed", "error")
     } finally {
       setDownloadingCode(null)
+    }
+  }
+
+  async function setAsChime(sound: CommunitySound, name: string) {
+    if (!(await mayChangeChime(dialogs))) return
+    setSettingCode(sound.code)
+    try {
+      await activateChime(name, "lock")
+      setChimeCode(sound.code)
+      showToast(`"${sound.name}" is saved as the lock chime. My Library shows when the car has it.`, "success")
+    } catch (e: unknown) {
+      showToast(`Could not set the lock chime: ${e instanceof Error ? e.message : "try again"}`, "error")
+    } finally {
+      setSettingCode(null)
     }
   }
 
@@ -1695,7 +1745,8 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
       {!loading && error && (
         <div className="flex flex-col items-center gap-3 rounded-xl border border-white/10 bg-white/[0.02] py-16 text-center">
           <MusicNoteIcon className="h-10 w-10 text-slate-500" />
-          <p className="text-sm text-slate-400">{error}</p>
+          <p className="px-4 text-sm text-slate-400">{error}</p>
+          <button type="button" onClick={() => void fetchSounds()} className="text-sm font-medium text-violet-400 hover:text-violet-300">Retry</button>
         </div>
       )}
 
@@ -1710,8 +1761,8 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
       )}
 
       {!loading && !error && sounds.length > 0 && (
-        <div ref={gridRef} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {visibleSounds.map((sound) => (
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {sounds.map((sound) => (
             <div
               key={sound.code}
               className="group relative rounded-xl border border-white/10 bg-white/[0.02] p-4 transition-colors hover:bg-white/[0.04]"
@@ -1739,7 +1790,16 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
               </div>
 
               <div className="mt-3 flex items-center gap-2">
-                <button
+                {saved[sound.code] ? (
+                  <button
+                    onClick={() => void setAsChime(sound, saved[sound.code])}
+                    disabled={settingCode !== null || chimeCode === sound.code}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/10 px-3 py-2 text-xs font-medium text-violet-300 transition-colors hover:bg-violet-500/20 disabled:opacity-60"
+                  >
+                    {settingCode === sound.code ? <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> : <CheckCircleIcon className="h-3.5 w-3.5" />}
+                    {settingCode === sound.code ? "Setting…" : chimeCode === sound.code ? "Your lock chime" : "Set as lock chime"}
+                  </button>
+                ) : <button
                   onClick={() => handleDownload(sound)}
                   disabled={downloadingCode === sound.code}
                   className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-violet-600/80 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-violet-500 disabled:opacity-50"
@@ -1750,7 +1810,7 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
                     <DownloadIcon className="h-3.5 w-3.5" />
                   )}
                   {downloadingCode === sound.code ? "Downloading..." : "Download to Pi"}
-                </button>
+                </button>}
 
                 {adminPasscode && (
                   <>
@@ -1835,6 +1895,7 @@ function CommunityBrowse({ adminPasscode, volume }: { adminPasscode: string | nu
         </div>
       )}
 
+      {dialogs.dialog}
       {ToastView}
     </div>
   )

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { responseError } from "@/lib/file-upload"
 
-export const CAR_HAS_DRIVE = "The car is using this drive. Disconnect USB first."
+export const CAR_HAS_DRIVE = "The car is using this drive. Disconnect it from the car first."
 
 /**
  * Whether the car has the USB drives now. The Music, LightShow and Boombox

@@ -285,6 +285,28 @@ fn release_to_announce(reply: &serde_json::Value, prereleases: bool) -> Option<&
     (prereleases && reply["prerelease"]["available"] == true).then(|| &reply["prerelease"])
 }
 
+/// The last version announced as available, one line. On the card, as `/tmp`
+/// is empty after every power cut; the archive loop uses it too
+/// (`legacy_available_update_notification`).
+fn announced_path() -> std::path::PathBuf {
+    Path::new(sentryusb_config::mutable_dir()).join("sentryusb-update-announced")
+}
+
+/// Also remembered in memory, for a card that can't be written.
+static ANNOUNCED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn already_announced(path: &Path, tag: &str) -> bool {
+    ANNOUNCED.lock().is_ok_and(|a| a.as_deref() == Some(tag))
+        || std::fs::read_to_string(path).is_ok_and(|a| a.trim() == tag)
+}
+
+fn remember_announced(path: &Path, tag: &str) {
+    if let Ok(mut a) = ANNOUNCED.lock() { *a = Some(tag.to_string()); }
+    if let Err(e) = std::fs::write(path, format!("{tag}\n")) {
+        tracing::warn!("[auto-update] Could not note that {tag} was announced; it is announced again after a restart: {e}");
+    }
+}
+
 async fn available_notification(state: &AppState) -> Result<()> {
     let settings = prefs(state)?;
     if settings.get("auto_update_check").and_then(|v| v.as_str()) == Some("disabled") { return Ok(()); }
@@ -294,11 +316,11 @@ async fn available_notification(state: &AppState) -> Result<()> {
         || !crate::update::update_repo().eq_ignore_ascii_case(crate::update::OFFICIAL_UPDATE_REPO);
     let Some(release) = release_to_announce(&v, prereleases) else { return Ok(()); };
     let Some(tag) = release["version"].as_str().filter(|v| numeric_version(v).is_some()) else { return Ok(()); };
-    let marker = format!("/tmp/sentryusb-update-notified-{tag}");
-    if Path::new(&marker).exists() { return Ok(()); }
+    let marker = announced_path();
+    if already_announced(&marker, tag) { return Ok(()); }
     let text = format!("Update available: {tag}. Open Settings to install.");
     if let Some(out) = crate::notifications::dispatch_and_record("SentryUSB:", &text, Some("update"), Some("info"), None, Some(&text)).await {
-        if out.failures.is_empty() { std::fs::write(marker, b"")?; }
+        if out.announced() { remember_announced(&marker, tag); }
     }
     Ok(())
 }
@@ -1018,5 +1040,20 @@ mod tests {
         next.phase = "failed".into();
         assert!(outcome_path(&next).to_string_lossy().ends_with(&format!("{}.outcome.json", next.id)));
         assert_eq!(comparison_version("v4.0.0", Some(&next)), "v4.0.0");
+    }
+
+    #[test]
+    fn an_update_is_announced_once_and_a_newer_one_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("announced");
+        assert!(!already_announced(&path, "v2099.1.1"));
+        remember_announced(&path, "v2099.1.1");
+        // After a power cut only the file is left.
+        *ANNOUNCED.lock().unwrap() = None;
+        assert!(already_announced(&path, "v2099.1.1"));
+        assert!(!already_announced(&path, "v2099.1.2"));
+        // A card that can't be written: remembered until the restart.
+        remember_announced(&dir.path().join("no/such/folder"), "v2099.1.3");
+        assert!(already_announced(&path, "v2099.1.3"));
     }
 }

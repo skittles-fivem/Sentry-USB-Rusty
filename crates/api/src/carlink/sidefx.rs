@@ -302,6 +302,24 @@ pub(crate) struct WatchRecord {
 /// I.6: a record older than this at the (synced) restart is dropped.
 pub(crate) const RECORD_MAX_AGE_MS: u64 = 15 * 60_000;
 
+/// The push when the car was not locked again. `why`: the `relock` entry's
+/// code, or `restart` when the Pi restarted before it could.
+pub(crate) fn relock_notice(kind: WatchKind, why: &str) -> String {
+    let after = match kind {
+        WatchKind::Unlock => "an unlock",
+        WatchKind::RemoteStart => "a remote start",
+    };
+    let why = match why {
+        "car_refused" => "the car refused",
+        "no_session" => "the car did not accept the Pi's key",
+        "timeout" => "the car did not answer",
+        "ble_down" => "no Bluetooth connection to the car",
+        "restart" => "the Pi restarted",
+        _ => "a Bluetooth error",
+    };
+    format!("The Pi could not lock the car again after {after} from Sentry Mate ({why}). Check that it is locked.")
+}
+
 /// What a running watch did so far (for the `relock` entry of a watch that
 /// master off or unpair drops, D.8): lock frames written, the last try's code.
 #[derive(Debug, Default)]

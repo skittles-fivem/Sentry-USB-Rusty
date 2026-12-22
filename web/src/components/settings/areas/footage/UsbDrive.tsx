@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react"
+import { CheckIcon, ProgressActivityIcon } from "@/components/icons"
 import { Callout, RowButton, RowError, RowSwitch, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { Modal } from "@/components/ui/Modal"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { configDraft } from "@/lib/settings/configDraft"
 import {
-  camSizeProblem, driveInUse, driveNotice, eventName, usbAction, usbDriveChanged, useDrives, type Drives, type UsbDisk,
+  camSizeProblem, driveInUse, driveNotice, eventName, newDriveReady, PREPARE_STEPS, usbAction, usbDriveChanged, useDrives, type Drives, type UsbDisk,
 } from "@/lib/storage/usbDrive"
 import { cn, formatBytes } from "@/lib/utils"
 
@@ -43,14 +44,17 @@ export function UsbDrive() {
   const letGo = !on && state?.present === true && !driveInUse(drives)
   const notice = letGo
     ? { tone: "blue" as const, title: "Recording to the SD card", text: "The USB drive is safe to unplug." }
-    : driveNotice(drives)
+    : newDriveReady(drives)
+      ? { tone: "green" as const, title: "The USB drive is ready", text: "The car moves to it at a quiet moment." }
+      : driveNotice(drives)
   const away = state && state.state !== "usb_active"
   return (
     <>
       <SettingRow id="usb-drive" label="Removable USB drive"
         hint="The car records on a USB drive you can unplug any time. While it is away, it records on the SD card."
-        below={(error || drives?.unsupported || drives?.prepare?.error) && (
+        below={(error || drives?.unsupported || drives?.prepare?.error || preparing) && (
           <div className="space-y-2">
+            {preparing && drives?.prepare && <PrepareSteps step={drives.prepare.step} elapsed={drives.prepare.elapsed_s} onSd={drives.active === "sd"} />}
             {error && <RowError>{error}</RowError>}
             {drives?.prepare?.error && <RowError>The drive could not be prepared: {drives.prepare.error}</RowError>}
             {drives?.unsupported && <p className="t-xs">{drives.unsupported}</p>}
@@ -61,7 +65,7 @@ export function UsbDrive() {
         )}
         {drives && !drives.unsupported && (
           <RowButton disabled={busy || preparing} onClick={() => { setError(null); setChoosing(true) }}>
-            {preparing ? `${drives.prepare?.step || "Preparing"}…` : drives.prepared ? "Use another drive" : "Set up a USB drive"}
+            {preparing ? "Setting up…" : drives.prepared ? "Use another drive" : "Set up a USB drive"}
           </RowButton>
         )}
       </SettingRow>
@@ -87,6 +91,27 @@ export function UsbDrive() {
       {!!drives?.events?.length && <History drives={drives} />}
       {choosing && <PrepareDialog onClose={() => { setChoosing(false); usbDriveChanged() }} />}
     </>
+  )
+}
+
+/** How far the Pi is with a new drive. It goes on whether or not this page is open. */
+function PrepareSteps({ step, elapsed, onSd }: { step: string; elapsed?: number; onSd: boolean }) {
+  const current = PREPARE_STEPS.findIndex((s) => step.startsWith(s.starts))
+  return (
+    <Callout tone="blue" title={elapsed === undefined ? "Setting up the USB drive" : `Setting up the USB drive, ${elapsed < 60 ? `${elapsed} s` : `${Math.floor(elapsed / 60)} min ${elapsed % 60} s`} so far`}>
+      <ol className="my-1.5 space-y-1">
+        {PREPARE_STEPS.map((s, i) => (
+          <li key={s.starts} aria-current={i === current ? "step" : undefined}
+            className={cn("flex items-center gap-2", i === current ? "font-medium text-slate-100" : i < current ? "text-slate-400" : "text-slate-500")}>
+            <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+              {i < current ? <CheckIcon className="h-3.5 w-3.5 text-accent" /> : i === current ? <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> : <span className="h-1 w-1 rounded-full bg-current" />}
+            </span>
+            {s.label}
+          </li>
+        ))}
+      </ol>
+      {onSd && "The car keeps recording on the SD card. "}You can leave this page.
+    </Callout>
   )
 }
 

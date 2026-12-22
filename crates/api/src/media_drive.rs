@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::system::{DRIVE_BUSY, MediaHold, mounted_not_autofs};
 
 pub(crate) const CAR_HAS_IT: &str =
-    "The car is using this drive. Disconnect USB first, then change the files and connect it again.";
+    "The car is using this drive. Disconnect it from the car first, then change the files and connect it again.";
 
 /// The name under `/var/www/html/fs`, and the fstab mount point.
 const DRIVES: [(&str, &str); 3] =

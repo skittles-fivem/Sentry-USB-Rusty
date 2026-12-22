@@ -63,6 +63,48 @@ export function momentPosition(ms: number, segmentStamps: string[], segmentSecon
   return next >= 0 ? { segment: next, offset: 0 } : null
 }
 
+export interface ClockPosition {
+  /** Seconds from the start of the whole clip. */
+  global: number
+  /** The clock time that is there. */
+  ms: number
+  /** False when nothing was recorded in the asked minute, and this is the nearest that was. */
+  exact: boolean
+}
+
+/**
+ * Where a clock time (`14:35`) is in a clip, or the nearest recorded moment.
+ * A minute that was recorded only in part starts at the part there is.
+ */
+export function clockPosition(time: string, segmentStamps: string[], segmentSeconds: number[]): ClockPosition | null {
+  const match = /^(\d{2}):(\d{2})/.exec(time)
+  if (!match) return null
+  const intoDay = (Number(match[1]) * 60 + Number(match[2])) * 60_000
+  let best: ClockPosition | null = null
+  let bestAway = Infinity
+  let before = 0
+  for (let i = 0; i < segmentStamps.length; i++) {
+    const start = parseClipStamp(segmentStamps[i])
+    const length = segmentSeconds[i] ?? 0
+    if (start !== null) {
+      const midnight = Math.floor(start / 86_400_000) * 86_400_000
+      // A minute can run past midnight, so the next day's time counts too.
+      for (const asked of [midnight + intoDay, midnight + 86_400_000 + intoDay]) {
+        const end = start + length * 1000
+        // The nearest minute is shown from its start, never its very end.
+        const at = asked < start || asked >= end ? start : asked
+        const away = asked < start ? Math.max(0, start - asked - 59_999) : Math.max(0, asked - end + 1)
+        if (away < bestAway) {
+          bestAway = away
+          best = { global: before + (at - start) / 1000, ms: at, exact: away === 0 }
+        }
+      }
+    }
+    before += length
+  }
+  return best
+}
+
 // The event can be stamped a moment after the last file closes.
 const END_SLACK_SECONDS = 5
 

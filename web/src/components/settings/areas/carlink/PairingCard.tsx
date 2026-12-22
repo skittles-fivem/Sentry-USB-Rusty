@@ -1,3 +1,4 @@
+import { copyText } from "@/lib/copyText"
 import { useEffect, useState, type ReactNode } from "react"
 import { Link } from "react-router-dom"
 import { RowInput } from "@/components/settings/rows/RowControls"
@@ -6,7 +7,7 @@ import { useAppDialog } from "@/components/ui/useAppDialog"
 import { settingsHref } from "@/lib/settings/areas"
 import { serviceAdvice, timeWarning, useTimeSync } from "@/lib/timeSync"
 import {
-  ago, carFromUser, carlink, copyText, groupFingerprint, parsePreview, parseView, piTime, vinOffText, type KeyPreview, type View,
+  ago, carFromUser, carlink, groupFingerprint, parsePreview, parseView, piTime, vinOffText, type KeyPreview, type View,
 } from "./api"
 import type { Change } from "./useChanges"
 

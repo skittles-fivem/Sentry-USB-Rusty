@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react"
-import { ChevronLeftIcon, DeleteIcon, MovieIcon, ProgressActivityIcon, VideocamIcon } from "@/components/icons"
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
+import { ChevronLeftIcon, ChevronRightIcon, DeleteIcon, MovieIcon, ProgressActivityIcon, VideocamIcon } from "@/components/icons"
 import { formatAgo, type Freshness } from "@/hooks/useClipsRefresh"
 import type { ClipEntry, ClipGroup } from "@/lib/api"
 import { eventCamera } from "@/lib/clipEvent"
-import { formatClipClock, formatClipListLabel, parseEventTime } from "@/lib/clipTime"
+import { formatClipClock, formatClipListLabel, formatClipSpan, parseEventTime } from "@/lib/clipTime"
 import { cn } from "@/lib/utils"
 import { CAMERA_LABELS, CATEGORIES, formatEventReason } from "./clipEvents"
 
@@ -34,6 +34,10 @@ interface ClipsPanelProps {
   freshReadAt: number
   freshNote: string | null
   onGetNewest: () => void
+  /** Where each category's list was scrolled to. The panel itself goes away when folded, or with a new clip. */
+  placesRef: RefObject<Record<string, number>>
+  /** Step to the clip after (-1) or before (1) the one that plays; absent when there is none. */
+  onStep?: (by: -1 | 1) => void
 }
 
 const linkButton = "shrink-0 rounded-md bg-white/5 px-2 py-1 text-[11px] font-medium text-blue-300 transition-colors hover:bg-white/10 disabled:text-slate-500"
@@ -74,24 +78,54 @@ function FreshLine({ fresh, readAt, note, onGetNewest }: { fresh: Freshness | nu
 // of the screen whether or not it is in use.
 export default function ClipsPanel({
   open, onOpenChange, groups, category, onCategory, loading, loadingMore, onLoadMore, selected, onSelect, onDelete, deleteError,
-  loadError = null, onRetry, fresh, freshReadAt, freshNote, onGetNewest,
+  loadError = null, onRetry, fresh, freshReadAt, freshNote, onGetNewest, placesRef, onStep,
 }: ClipsPanelProps) {
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null)
   const group = groups.find((g) => g.name === category)
   const counts = Object.fromEntries(groups.map((g) => [g.name, g.clips.length]))
   const event = selected?.event
 
+  // Open where the list was left, with the clip that plays in view.
+  const list = useRef<HTMLDivElement>(null)
+  const listed = !loading && (group?.clips.length ?? 0) > 0
+  const selectedDate = selected?.date
+  useLayoutEffect(() => {
+    const el = list.current
+    if (!open || !listed || !el) return
+    el.scrollTop = placesRef.current[category] ?? 0
+    const row = el.querySelector<HTMLElement>('[data-selected="true"]')
+    if (!row) return
+    const above = row.offsetTop - el.scrollTop
+    if (above < 0 || above + row.offsetHeight > el.clientHeight) el.scrollTop = row.offsetTop - (el.clientHeight - row.offsetHeight) / 2
+  }, [open, listed, category, selectedDate, placesRef])
+
   if (!open) {
+    const at = selected ? group?.clips.findIndex((c) => c.date === selected.date) ?? -1 : -1
+    const count = group?.clips.length ?? 0
+    const step = "rounded-md p-1.5 text-slate-200 transition-colors hover:bg-white/10 disabled:text-slate-600"
     return (
+      <div className="absolute left-2 top-2 z-30 flex items-center gap-1.5">
       <button
         onClick={() => onOpenChange(true)}
-        className="absolute left-2 top-2 z-30 flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/60 px-2.5 py-1.5 text-xs font-medium text-slate-200 backdrop-blur-md transition-colors hover:bg-black/75"
+        className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/60 px-2.5 py-1.5 text-xs font-medium text-slate-200 backdrop-blur-md transition-colors hover:bg-black/75"
         title="Show clips"
         aria-expanded={false}
       >
         <MovieIcon className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
         Clips
       </button>
+      {onStep && at >= 0 && category !== "RecentClips" && (count > 1 || group?.hasMore) && (
+        <div className="flex items-center rounded-lg border border-white/10 bg-black/60 text-xs text-slate-300 backdrop-blur-md">
+          <button className={step} disabled={at === 0} onClick={() => onStep(-1)} title="Newer clip" aria-label="Newer clip">
+            <ChevronLeftIcon className="h-4 w-4" />
+          </button>
+          <span className="whitespace-nowrap tabular-nums">{at + 1} of {count}{group?.hasMore ? "+" : ""}</span>
+          <button className={step} disabled={loadingMore || (at === count - 1 && !group?.hasMore)} onClick={() => onStep(1)} title="Older clip" aria-label="Older clip">
+            {loadingMore ? <ProgressActivityIcon className="h-4 w-4 animate-spin" /> : <ChevronRightIcon className="h-4 w-4" />}
+          </button>
+        </div>
+      )}
+      </div>
     )
   }
 
@@ -141,7 +175,11 @@ export default function ClipsPanel({
 
       {deleteError && <p role="alert" className="border-t border-white/5 px-2.5 py-1.5 text-[11px] text-red-300">{deleteError}</p>}
 
-      <div className="min-h-0 flex-1 overflow-y-auto border-t border-white/5 p-1.5">
+      <div
+        ref={list}
+        onScroll={(e) => { placesRef.current[category] = e.currentTarget.scrollTop }}
+        className="relative min-h-0 flex-1 overflow-y-auto border-t border-white/5 p-1.5"
+      >
         {loading ? (
           <div className="flex items-center justify-center p-8">
             <ProgressActivityIcon className="h-5 w-5 animate-spin text-slate-500" />
@@ -151,18 +189,19 @@ export default function ClipsPanel({
             const isSelected = selected?.date === clip.date
             const reason = clip.event?.reason ? formatEventReason(clip.event.reason).label : ""
             return (
-              <div key={clip.date} className="group relative">
+              <div key={clip.date} data-selected={isSelected} className="group relative">
                 <button
                   onClick={() => onSelect(clip)}
                   aria-current={isSelected}
                   className={cn(
                     "w-full rounded-lg px-2.5 py-1.5 text-left transition-colors",
+                    category !== "RecentClips" && "[@media(hover:none)]:pr-11",
                     isSelected ? "bg-blue-500/15 text-blue-400" : "text-slate-300 hover:bg-white/5 hover:text-slate-100",
                   )}
                 >
                   <div className="text-xs font-medium">{formatClipListLabel(clip.date)}</div>
                   <div className="mt-0.5 flex items-center gap-1.5">
-                    <span className="text-[10px] text-slate-500">{clip.files.length} files</span>
+                    <span className="text-[10px] text-slate-500">{formatClipSpan(clip.files, category === "RecentClips")}</span>
                     {clip.usb_away && (
                       <span className="rounded bg-blue-400/15 px-1 py-0.5 text-[9px] font-medium text-blue-300" title="It plays again once the USB drive is back.">
                         On USB drive (away)
@@ -185,7 +224,7 @@ export default function ClipsPanel({
                   <>
                     <button
                       onClick={() => setDeleteConfirm(clip.date)}
-                      className="absolute right-1 top-1 rounded p-1 text-slate-500 opacity-0 transition hover:bg-red-500/15 hover:text-red-400 focus-visible:opacity-100 group-hover:opacity-100"
+                      className="absolute right-1 top-1 rounded p-1 text-slate-500 opacity-0 transition hover:bg-red-500/15 hover:text-red-400 focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:right-0.5 [@media(hover:none)]:top-0.5 [@media(hover:none)]:p-3 [@media(hover:none)]:opacity-100"
                       title="Remove clip"
                       aria-label={`Remove the clip from ${formatClipListLabel(clip.date)}`}
                     >

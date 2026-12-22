@@ -4,6 +4,7 @@ import { useSearchParams } from "react-router-dom"
 import {
   ArrowDownwardIcon,
   CachedIcon,
+  ContentCopyIcon,
   DownloadIcon,
   ExpandLessIcon,
   PauseIcon,
@@ -14,6 +15,7 @@ import {
 import { boundLogWindow, type LogWindow } from "@/components/logs/logBuffer"
 import { TabBar } from "@/components/ui/TabBar"
 import { PAGE_ACTION_BUTTON } from "@/components/ui/PageHeader"
+import { copyText } from "@/lib/copyText"
 import { cn } from "@/lib/utils"
 
 const logTabs = [
@@ -27,6 +29,9 @@ const logTabs = [
   // api/src/ble_debug.rs.
   { id: "bluetooth", label: "Bluetooth", url: "/api/logs/bluetooth" },
 ]
+
+// Enough to show what happened, short enough to paste into a message.
+const COPY_LINES = 200
 
 const SCROLL_THRESHOLD = 60
 
@@ -563,6 +568,18 @@ export default function Logs() {
     } catch (e) { setError(e instanceof Error ? e.message : "Could not download log") }
   }
 
+  // The lines shown now, newest last, as the Pi wrote them.
+  const [copied, setCopied] = useState<string | null>(null)
+  async function handleCopy() {
+    const lines = visibleContent.split("\n").filter((line) => line.trim()).slice(-COPY_LINES)
+    const ok = await copyText(lines.join("\n"))
+    setCopied(ok ? `Copied ${lines.length} ${lines.length === 1 ? "line" : "lines"}` : "Could not copy. Use Download instead.")
+    clearTimeout(copiedTimer.current)
+    copiedTimer.current = setTimeout(() => setCopied(null), 4000)
+  }
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(copiedTimer.current), [])
+
   async function handleCaptureDiagnostics() {
     setCapturingDiagnostics(true); setError(null)
     // A pending read of the cached report must not replace this fresh capture.
@@ -628,6 +645,12 @@ export default function Logs() {
               Refresh
             </button>
           )}
+          {activeTab !== "diagnostics" && (
+            <button onClick={() => void handleCopy()} disabled={!visibleContent.trim()} title={`Copies the newest ${COPY_LINES} of the lines shown below`} className={PAGE_ACTION_BUTTON}>
+              <ContentCopyIcon className="h-4 w-4" />
+              Copy
+            </button>
+          )}
           <button
             onClick={handleDownload}
             disabled={capturingDiagnostics || (activeTab === "diagnostics" && loading)}
@@ -677,7 +700,7 @@ export default function Logs() {
         </button>}
       </div>
       {error && <p role="alert" className="text-sm text-amber-300">{error}</p>}
-      <p className="text-xs text-slate-400">{live && activeTab !== "diagnostics" ? "Live" : "Paused"}<span className="hidden sm:inline"> · Up to 2,000 loaded lines · Download includes the unfiltered log tail</span></p>
+      <p className="text-xs text-slate-400">{live && activeTab !== "diagnostics" ? "Live" : "Paused"}<span className="hidden sm:inline"> · Up to 2,000 loaded lines · Download includes the unfiltered log tail</span>{copied && <span role="status" className="text-slate-200"> · {copied}</span>}</p>
       {/* Log output */}
       <div className="glass-card relative min-h-0 flex-1 overflow-hidden">
         {filteredOut ? (

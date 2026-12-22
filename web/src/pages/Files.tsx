@@ -305,9 +305,9 @@ export default function Files() {
 
   async function switchUsb(connect: boolean) {
     if (!connect && !(await dialogs.confirm({
-      title: "Disconnect USB?",
+      title: "Disconnect from car?",
       message: "The car can't record or play from the USB drive until you connect it again. Do this only while parked.",
-      confirmLabel: "Disconnect USB",
+      confirmLabel: "Disconnect from car",
       danger: true,
     }))) return
     if (!connect) setDisconnected(true)
@@ -573,11 +573,11 @@ export default function Files() {
         <div role="note" className={cn(NOTE, "flex flex-wrap items-center gap-3")}>
           <span className="min-w-48 flex-1">
             {usb.connected
-              ? "The car is using this drive. To add or delete files, disconnect USB, make the changes, then connect it again."
-              : "USB is disconnected, so the car isn't recording. Connect it when you are done; the car then sees your changes."}
+              ? "The car is using this drive. To add or delete files, disconnect it from the car, make the changes, then connect it again."
+              : "The drive is disconnected, so the car isn't recording. Connect it when you are done; the car then sees your changes."}
           </span>
           <button className={buttonClass} disabled={usb.switching || uploading || busy} onClick={() => void switchUsb(!usb.connected)}>
-            {usb.switching ? "Please wait…" : usb.connected ? "Disconnect USB" : "Connect USB"}
+            {usb.switching ? "Please wait…" : usb.connected ? "Disconnect from car" : "Connect to car"}
           </button>
           {usb.error && <span role="alert" className="w-full text-red-300">{usb.error}</span>}
         </div>

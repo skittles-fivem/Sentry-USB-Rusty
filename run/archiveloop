@@ -1811,12 +1811,13 @@ if not version and (custom or "prerelease" in sys.argv[1]):
 if isinstance(version,str) and re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?",version): print(version)
 ' "$channel") || return 0
   [ -n "$version" ] || return 0
-  marker="/tmp/sentryusb-update-notified-$version"
-  [ ! -e "$marker" ] || return 0
+  # One line: the last version announced. The server uses the same file.
+  marker="/mutable/sentryusb-update-announced"
+  [ "$(cat "$marker" 2>/dev/null)" != "$version" ] || return 0
   if /root/bin/send-push-message "${NOTIFICATION_TITLE:-SentryUSB}:" \
       "Update available: $version. Open Settings to install." info update \
       "Update available: $version. Open Settings to install."; then
-    touch "$marker"
+    echo "$version" > "$marker" || log "Could not note that update $version was announced"
   fi
 }
 

@@ -156,27 +156,15 @@ export default function CommunityWraps({ adminPasscode, onAdminPasscodeChange }:
   )
 }
 
-// Detect the actual number of CSS grid columns and trim items to fill complete rows
-function useFullRows<T>(items: T[], gridRef: React.RefObject<HTMLDivElement | null>): T[] {
-  const [cols, setCols] = useState(0)
-
-  useEffect(() => {
-    const el = gridRef.current
-    if (!el) return
-    const detect = () => {
-      const style = getComputedStyle(el)
-      const c = style.gridTemplateColumns.split(" ").length
-      setCols(c)
-    }
-    detect()
-    const ro = new ResizeObserver(detect)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [gridRef])
-
-  if (cols === 0 || items.length === 0) return items
-  const fullRowCount = Math.floor(items.length / cols) * cols
-  return fullRowCount > 0 ? items.slice(0, fullRowCount) : items
+// The owner's car: the model picked last, on this device.
+const MODEL_KEY = "wraps-model"
+function savedModel(): string | null {
+  try {
+    const saved = localStorage.getItem(MODEL_KEY)
+    return saved && TESLA_MODELS.includes(saved) ? saved : null
+  } catch {
+    return null
+  }
 }
 
 function BrowseTab({ adminPasscode, onAdminExit }: { adminPasscode: string | null; onAdminExit: () => void }) {
@@ -186,15 +174,18 @@ function BrowseTab({ adminPasscode, onAdminExit }: { adminPasscode: string | nul
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState("")
-  const [model, setModel] = useState("All")
+  const [model, setModel] = useState(() => savedModel() ?? "All")
+  function chooseModel(value: string) {
+    setModel(value)
+    setPage(1)
+    try { localStorage.setItem(MODEL_KEY, value) } catch { /* for this visit only */ }
+  }
   const [sort, setSort] = useState<SortOption>("newest")
   const [selectedWrap, setSelectedWrap] = useState<CommunityWrap | null>(null)
   const [downloading, setDownloading] = useState<string | null>(null)
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null)
   const [editingWrap, setEditingWrap] = useState<CommunityWrap | null>(null)
   const [deletingWrap, setDeletingWrap] = useState<CommunityWrap | null>(null)
-  const gridRef = useRef<HTMLDivElement>(null)
-  const visibleWraps = useFullRows(wraps, gridRef)
   const limit = 24
 
   const fetchWraps = useCallback(async () => {
@@ -331,7 +322,7 @@ function BrowseTab({ adminPasscode, onAdminExit }: { adminPasscode: string | nul
             className="w-full rounded-lg border border-white/10 bg-white/[0.03] py-2 pl-10 pr-4 text-sm text-slate-200 placeholder:text-slate-600 focus:border-blue-500/50 focus:outline-none"
           />
         </div>
-        <SelectMenu label="Filter wraps by Tesla model" value={model} onChange={value => { setModel(value); setPage(1) }}
+        <SelectMenu label="Filter wraps by Tesla model" value={model} onChange={chooseModel}
           options={FILTER_MODELS.map((value) => ({ value, label: value }))} />
         <SelectMenu label="Sort wraps" value={sort} onChange={(value) => { setSort(value as SortOption); setPage(1) }} align="end"
           options={[{ value: "newest", label: "Newest" }, { value: "oldest", label: "Oldest" }, { value: "popular", label: "Most Popular" }, { value: "name", label: "Name (A-Z)" }]} />
@@ -351,13 +342,18 @@ function BrowseTab({ adminPasscode, onAdminExit }: { adminPasscode: string | nul
       ) : wraps.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-20 text-slate-500">
           <BrushIcon className="mb-2 h-8 w-8" />
-          <p className="text-sm">No wraps found</p>
+          <p className="px-4 text-center text-sm">
+            No wraps found{search.trim() && ` for “${search.trim()}”`}{model !== "All" && ` for ${model}`}
+          </p>
+          {model !== "All" && (
+            <button type="button" onClick={() => chooseModel("All")} className="mt-3 text-sm font-medium text-blue-400 hover:text-blue-300">Show all models</button>
+          )}
         </div>
       ) : (
         <>
           {/* Grid */}
-          <div ref={gridRef} className="grid grid-cols-3 gap-3 sm:grid-cols-4 xl:grid-cols-6">
-            {visibleWraps.map((wrap) => (
+          <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 xl:grid-cols-6">
+            {wraps.map((wrap) => (
               <div
                 key={wrap.code}
                 className="group relative overflow-hidden rounded-lg border border-white/5 bg-white/[0.02] transition-colors hover:border-white/10 hover:bg-white/[0.04]"
@@ -654,7 +650,7 @@ function WrapPreview({ file }: { file: File }) {
 }
 
 function UploadTab({ godotReadyRef, godotRef, adminPasscode }: UploadTabProps) {
-  const [defaultModel, setDefaultModel] = useState("")
+  const [defaultModel, setDefaultModel] = useState(() => savedModel() ?? "")
 
   const waitForGodotReady = useCallback((timeoutMs: number): Promise<boolean> => {
     return new Promise((resolve) => {

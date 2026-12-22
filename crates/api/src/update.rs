@@ -39,10 +39,13 @@ pub(crate) async fn acquire_update() -> anyhow::Result<UpdateGuard> {
     let result = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
         std::path::Path::new("/tmp/sentryusb-update.lock"), std::time::Duration::ZERO)).await;
     match result {
-        Ok(Ok(lock)) => Ok(UpdateGuard {
+        Ok(Ok(lock)) => {
+            crate::update_log::forget_status();
+            Ok(UpdateGuard {
             _lock: lock,
             _hold: sentryusb_config::health_hold::take("update", std::time::Duration::from_secs(30 * 60)),
-        }),
+            })
+        }
         _ => { UPDATE_RUNNING.store(false, Ordering::SeqCst); anyhow::bail!("Update already in progress or lock unavailable") }
     }
 }
@@ -1538,7 +1541,7 @@ fn find_latest_releases(releases: &[ReleaseInfo]) -> (Option<&ReleaseInfo>, Opti
 
 /// Returns the last cached update check; live progress uses the WebSocket channel.
 pub async fn get_update_status() -> ([(HeaderName, &'static str); 1], Json<serde_json::Value>) {
-    let found = match std::fs::read_to_string(UPDATE_CHECK_CACHE) {
+    let mut found = match std::fs::read_to_string(UPDATE_CHECK_CACHE) {
         Ok(s) => serde_json::from_str::<serde_json::Value>(&s)
             .unwrap_or_else(|_| serde_json::json!({"update_available": false})),
         Err(_) => serde_json::json!({
@@ -1546,7 +1549,20 @@ pub async fn get_update_status() -> ([(HeaderName, &'static str); 1], Json<serde
             "checked_at": "",
         }),
     };
+    add_running(&mut found, update_running(), crate::update_log::latest_status());
     ([(CACHE_CONTROL, "no-store")], Json(found))
+}
+
+/// An update under way now, and what it last said, so a page opened meanwhile
+/// can follow it. Automatic updates hold the same lock while they only look
+/// for a release: that has no progress and is not told.
+fn add_running(found: &mut serde_json::Value, running: bool, progress: Option<serde_json::Value>) {
+    let Some(found) = found.as_object_mut() else { return };
+    let progress = progress.filter(|_| running);
+    found.insert("running".into(), progress.is_some().into());
+    if let Some(progress) = progress {
+        found.insert("progress".into(), progress);
+    }
 }
 
 /// What the last update check found, without checking again.
@@ -2141,5 +2157,21 @@ mod install_from_file_tests {
         std::fs::remove_file(pi.staged_zip()).unwrap();
         let error = install(&sentryusb_ws::Hub::new(), &origin, BOARD, &pi.layout).await.unwrap_err().to_string();
         assert_eq!(error, "Couldn't read the update file. The uploaded update file is no longer on the Pi. Upload the file again. Your installed version wasn't changed.");
+    }
+
+    #[test]
+    fn only_an_update_with_progress_is_told_as_running() {
+        let told = |running, progress| {
+            let mut v = serde_json::json!({"update_available": true});
+            super::add_running(&mut v, running, progress);
+            v
+        };
+        let progress = serde_json::json!({"status": "downloading", "percent": 40});
+        assert_eq!(told(true, Some(progress.clone()))["progress"]["percent"], 40);
+        assert_eq!(told(true, Some(progress.clone()))["running"], true);
+        // An archive's check for updates holds the lock too, and says nothing.
+        assert_eq!(told(true, None)["running"], false);
+        // What an ended one said is not shown again.
+        assert_eq!(told(false, Some(progress)), serde_json::json!({"update_available": true, "running": false}));
     }
 }

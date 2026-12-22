@@ -155,3 +155,23 @@ test('the 24-hour recording option is offered on a large data drive and sets the
     assert.deepEqual(writes, [['CAM_SIZE', '40G']], 'unchecking restores the size from before')
   } finally { await dom.cleanup() }
 })
+
+test('a failed setup says where it stopped, without a spinner, and reads the log once', async () => {
+  const dom = await setup()
+  const { MemoryRouter } = await import('react-router-dom')
+  const { SetupProgress } = await import('./SetupProgress.tsx')
+  let logReads = 0
+  globalThis.fetch = async (input) => {
+    const url = String(input)
+    if (url.includes('phases')) return Response.json({ phases: [{ id: 'a', label: 'Checking settings' }, { id: 'c', label: 'Configuring archive' }] })
+    if (url.includes('log')) { logReads += 1; return new Response('one\ntwo') }
+    return Response.json({})
+  }
+  try {
+    await act(async () => dom.root.render(createElement(MemoryRouter, {}, createElement(SetupProgress, { phase: 'error' }))))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 3500)) })
+    assert.match(dom.container.textContent, /Stopped at: Configuring archive/)
+    assert.equal(dom.container.querySelector('.animate-spin'), null)
+    assert.ok(logReads <= 1, `read ${logReads} times`)
+  } finally { await dom.cleanup() }
+})

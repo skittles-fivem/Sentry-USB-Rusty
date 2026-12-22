@@ -72,8 +72,10 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
     /** What the restart would interrupt, while it waits for the second press. */
     restartNote: confirmRestart ? restartNote({ archiving, cameraWroteSecs: status?.cam_last_write_secs }) : null,
     restart,
-    usbLabel: confirmDisconnect ? "Confirm disconnect" : usbConnected === null ? "USB drives" : usbConnected ? "Disconnect USB" : "Connect USB",
+    usbLabel: confirmDisconnect ? "Stop recording and disconnect" : usbConnected === null ? "USB drives" : usbConnected ? "Disconnect from car" : "Connect to car",
     usbReady: usbConnected !== null,
+    /** The car has no drive now, by the Pi's own word. */
+    carWithoutDrive: usbConnected === false && !toggling,
     confirmDisconnect,
     toggling,
     toggleUsb,

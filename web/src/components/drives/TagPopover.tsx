@@ -1,6 +1,7 @@
 import { DROPDOWN_SURFACE } from "@/components/ui/dropdownStyles"
 import { useEffect, useRef, useState } from "react"
 import { AddIcon, CloseIcon, SellIcon } from "@/components/icons"
+import { usePopoverPlace } from "@/hooks/usePopoverPlace"
 import { cn } from "@/lib/utils"
 import { fetchAllTagNames } from "@/api/tags"
 
@@ -16,6 +17,7 @@ export function TagPopover({ tags, onChange }: TagPopoverProps) {
   const [error, setError] = useState<string | null>(null)
   const [suggestions, setSuggestions] = useState<string[]>([])
   const wrapRef = useRef<HTMLDivElement>(null)
+  const place = usePopoverPlace(open, wrapRef, { width: 256, height: 260, align: "end" })
 
   useEffect(() => {
     if (!open) return
@@ -133,7 +135,8 @@ export function TagPopover({ tags, onChange }: TagPopoverProps) {
       {open && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className={`absolute right-0 top-full z-50 mt-2 w-64 p-3 ${DROPDOWN_SURFACE}`}
+          style={{ left: place.left }}
+          className={cn(DROPDOWN_SURFACE, "absolute z-50 w-64 max-w-[calc(100vw-2rem)] p-3", place.up ? "bottom-full mb-2" : "top-full mt-2")}
         >
           {error && <p role="alert" className="mb-2 text-xs text-rose-200">{error}</p>}
           {hasTags && (

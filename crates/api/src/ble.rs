@@ -615,6 +615,58 @@ fn wake_controls_gate_at(sampler_ts: Option<i64>, now_ts: i64) -> WakeGate {
     )
 }
 
+/// Which rejection of the Pi's key the owner was told of (its `since_ts`), on
+/// the card so that a restart does not tell it again.
+fn key_notice_path() -> std::path::PathBuf {
+    std::path::Path::new(sentryusb_config::mutable_dir()).join("sentryusb-ble-key-notice")
+}
+
+/// The `since_ts` to tell the owner about, if any. Forgets the last one once
+/// the car accepts the key again.
+fn key_rejection_to_tell(record: Option<HealthRecord>, told: &std::path::Path) -> Option<i64> {
+    let Some(record) = record.filter(|r| r.fault == FaultKind::RepairRequired) else {
+        if told.exists() {
+            let _ = std::fs::remove_file(told);
+        }
+        return None;
+    };
+    let known = std::fs::read_to_string(told).ok().and_then(|t| t.trim().parse::<i64>().ok());
+    (known != Some(record.since_ts)).then_some(record.since_ts)
+}
+
+/// One push per rejection of the Pi's key: car data, schedules, battery heat
+/// and keep-awake all stop with it. Reads files only; the car is not contacted.
+pub(crate) async fn tell_when_key_rejected() {
+    // What was told while the card can't be written, and when a push that no
+    // provider took goes out again.
+    static TOLD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    static RETRY_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    if !is_ble_enabled() {
+        return;
+    }
+    // Unreadable says nothing about the key.
+    let Ok(record) = read_at(std::path::Path::new(DEFAULT_HEALTH_PATH)) else { return };
+    let told = key_notice_path();
+    let Some(since) = key_rejection_to_tell(record, &told) else { return };
+    let waiting = RETRY_AT.lock().ok().and_then(|at| *at).is_some_and(|at| std::time::Instant::now() < at);
+    if waiting || TOLD.load(Ordering::Relaxed) == since {
+        return;
+    }
+    let text = "The car no longer accepts the Pi's Bluetooth key. Pair it again in Settings, Car, with your key card.";
+    let out = crate::notifications::dispatch_and_record(
+        &crate::notifications::push_title(), text, Some("car_key"), Some("warning"), None, Some(text)).await;
+    if out.is_some_and(|out| !out.announced()) {
+        if let Ok(mut at) = RETRY_AT.lock() {
+            *at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        }
+        return;
+    }
+    TOLD.store(since, Ordering::Relaxed);
+    if let Err(e) = std::fs::write(&told, format!("{since}\n")) {
+        tracing::warn!("Could not note that the rejected Bluetooth key was reported: {e}");
+    }
+}
+
 pub async fn ble_connected(
     State(s): State<AppState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
@@ -1667,4 +1719,19 @@ mod tests {
         assert_eq!(gate_gear_from(&parse_gate_status("shift_state=D\nupdated=200\n"), 110), None);
     }
 
+
+    #[test]
+    fn a_rejected_key_is_told_once_until_the_car_accepts_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = dir.path().join("notice");
+        let rejected = |since_ts| Some(HealthRecord { fault: FaultKind::RepairRequired, since_ts });
+        assert_eq!(super::key_rejection_to_tell(None, &told), None);
+        assert_eq!(super::key_rejection_to_tell(rejected(100), &told), Some(100));
+        std::fs::write(&told, "100\n").unwrap();
+        assert_eq!(super::key_rejection_to_tell(rejected(100), &told), None);
+        // Another fault is not the key's.
+        assert_eq!(super::key_rejection_to_tell(Some(HealthRecord { fault: FaultKind::TransportError, since_ts: 120 }), &told), None);
+        assert!(!told.exists());
+        assert_eq!(super::key_rejection_to_tell(rejected(200), &told), Some(200));
+    }
 }

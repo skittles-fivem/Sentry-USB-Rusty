@@ -68,7 +68,7 @@ test("the metadata table says how each setting is saved and what changing it cos
     "community_chimes_enabled", "auto_install_stable_updates", "auto_update_check", "update_channel", "analytics_opt_in",
     "backup_location", "notify_archive_start", "notify_music_sync", "holiday_theme", "new_year_theme",
   ]
-  assert.equal(Object.keys(SETTINGS_META).filter((key) => key.startsWith("notify_")).length, 15)
+  assert.equal(Object.keys(SETTINGS_META).filter((key) => key.startsWith("notify_")).length, 17)
   assert.equal(SETTINGS_META.notify_rtc_battery.label, "Clock battery low")
   assert.equal(SETTINGS_META.BLE_ENABLED.area, "car")
   for (const key of prefs) assert.deepEqual([SETTINGS_META[key]?.kind, SETTINGS_META[key]?.pref], ["live", true], key)
@@ -494,7 +494,7 @@ test("each area's one-line summary is made from what the page already knows", ()
     footage: "NFS 4.1 · 95% full",
     car: "Keep awake: Bluetooth",
     network: "Wi-Fi 5 GHz, -62 dBm",
-    notifications: "Mobile push, Discord · 13 of 15 events",
+    notifications: "Mobile push, Discord · 15 of 17 events",
     integrations: "Home Assistant on",
     "sentry-mate-control": "",
     display: "°C · km · psi",

@@ -213,10 +213,17 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, startAt
   // Fullscreen
   const rootRef = useRef<HTMLDivElement>(null)
   const [fullscreen, setFullscreen] = useState(false)
+  // Safari on an iPhone has no fullscreen for a page; there the player covers
+  // the whole window instead.
+  const [fullWindow, setFullWindow] = useState(false)
   const toggleFullscreen = useCallback(() => {
-    if (document.fullscreenElement) void document.exitFullscreen()
-    else void rootRef.current?.requestFullscreen?.()
-  }, [])
+    if (document.fullscreenElement) { void document.exitFullscreen(); return }
+    if (fullWindow) { setFullWindow(false); return }
+    const root = rootRef.current
+    if (!root) return
+    if (!root.requestFullscreen) { setFullWindow(true); return }
+    Promise.resolve(root.requestFullscreen()).catch(() => setFullWindow(true))
+  }, [fullWindow])
   useEffect(() => {
     const onChange = () => setFullscreen(!!document.fullscreenElement)
     document.addEventListener("fullscreenchange", onChange)
@@ -253,12 +260,13 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, startAt
           break
         case "Escape":
           if (focused) { e.preventDefault(); setFocused(null) }
+          else if (fullWindow) { e.preventDefault(); setFullWindow(false) }
           break
       }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [togglePlay, skip, toggleFullscreen, focused, setFocused, eventGlobal, jumpToEvent])
+  }, [togglePlay, skip, toggleFullscreen, fullWindow, focused, setFocused, eventGlobal, jumpToEvent])
 
   const setAllCameras = player.setAllCameras
   const chooseCameras = useCallback((all: boolean) => {
@@ -277,7 +285,15 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, startAt
   const controls = { ...player, setAllCameras: chooseCameras, togglePlay }
 
   return (
-    <div ref={rootRef} className={cn("flex h-full min-h-0 flex-col gap-1.5", fullscreen && "bg-slate-950 p-2")}>
+    <div
+      ref={rootRef}
+      className={cn(
+        "flex h-full min-h-0 flex-col gap-1.5",
+        fullscreen && "bg-slate-950 p-2",
+        // Over the app's header, under its dialogs and menus.
+        fullWindow && "fixed inset-0 z-[800] h-dvh bg-slate-950 pb-[max(0.5rem,env(safe-area-inset-bottom))] pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] pt-[max(0.5rem,env(safe-area-inset-top))]",
+      )}
+    >
       {/* A size container, so the telemetry card can scale to the space. */}
       <div ref={stageRef} className="@container relative min-h-0 flex-1 overflow-hidden rounded-lg">
         <CameraGrid
@@ -287,6 +303,7 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, startAt
           fit={fit}
           gap={GAP}
           triggeredCamera={triggeredCamera}
+          usbAway={clip.usb_away}
         />
         <TelemetryCards
           clock={clock}
@@ -332,7 +349,7 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, startAt
         eventTitle={eventTitle}
         onJumpToEvent={jumpToEvent}
         downloads={downloads}
-        fullscreen={fullscreen}
+        fullscreen={fullscreen || fullWindow}
         onFullscreen={toggleFullscreen}
       />
     </div>

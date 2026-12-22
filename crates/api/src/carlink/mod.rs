@@ -73,6 +73,12 @@ const REOPEN_MS: u64 = 60_000;
 /// (monotonic) for the clock to be synced before it is dropped.
 const RESUME_SYNC_WAIT_MS: u64 = 15 * 60_000;
 
+/// The Sentry hold for the Dashboard: Some while it is set, with its start
+/// when known. A look at one file.
+pub(crate) fn sentry_hold() -> Option<Option<u64>> {
+    sidefx::hold_state(&state_root())
+}
+
 pub(crate) fn state_root() -> PathBuf {
     PathBuf::from(format!("{}/{DIR_NAME}", sentryusb_config::mutable_dir()))
 }
@@ -131,6 +137,9 @@ pub(crate) struct Service {
     /// published when it is queued (the real link marks it once written).
     #[cfg(test)]
     hold_publish: std::sync::atomic::AtomicBool,
+    /// The pushes [`Self::tell_not_locked`] sent.
+    #[cfg(test)]
+    pub(crate) told: Mutex<Vec<String>>,
     /// Piece 4: the schedule store and its publishing.
     pub(crate) sched: Arc<sched::SchedStore>,
     sched_pub: Mutex<SchedPub>,
@@ -305,6 +314,8 @@ impl Service {
             keep_awake_flag: PathBuf::from(sentryusb_tesla_ble::command::SENTRY_HOLD_FLAG),
             #[cfg(test)]
             hold_publish: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            told: Mutex::default(),
             sched: store,
             sched_pub: Mutex::new(SchedPub::default()),
             warm_since: warmup::Since::default(),
@@ -584,6 +595,9 @@ impl Service {
                     if !c.watch_ended(id, &stop) {
                         return Ok(Vec::new());
                     }
+                    if let Some((ResStatus::Failed, code, _)) = r {
+                        me.tell_not_locked(kind, code);
+                    }
                     match r {
                         Some((status, code, attempts)) => c.relock_log(id, kind.why(), status, code, attempts, e),
                         None => Ok(Vec::new()),
@@ -655,9 +669,23 @@ impl Service {
             rec.id
         );
         sidefx::remove_watch_record(&self.root, kind, &rec.id);
+        // With control off the owner turned it off on the page, which warned.
+        if self.with_core(|c, _| Ok(c.master_on())).unwrap_or(true) {
+            self.tell_not_locked(kind, "restart");
+        }
         if let Ok(outs) = self.with_core(|c, e| c.relock_dropped_at_restart(id, kind.why(), e)) {
             self.changed(outs);
         }
+    }
+
+    /// One push for a watch that ended without locking the car. On its own
+    /// task; the car is not contacted. Dropped by master off or an unpair,
+    /// nothing is sent: those dialogs warn the owner.
+    fn tell_not_locked(&self, kind: WatchKind, why: &str) {
+        let text = sidefx::relock_notice(kind, why);
+        #[cfg(test)]
+        lock(&self.told).push(text.clone());
+        crate::notifications::push_soon("car_unlocked", text);
     }
 
     fn stop_watches(&self, pick: impl Fn(&WatchHandle) -> bool) {

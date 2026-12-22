@@ -3,7 +3,9 @@ import { ProgressActivityIcon } from "@/components/icons"
 import { Callout, RowButton, RowError, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
 import { configDraft, pendingChanges, useConfigDraft, usePref } from "@/lib/settings/configDraft"
+import { responseError } from "@/lib/file-upload"
 import { importedSettings, parseConfFile } from "@/lib/setup/confFile"
+import { cn } from "@/lib/utils"
 import { downloadConfFile } from "./confFile"
 import { SubItem } from "./parts"
 
@@ -71,6 +73,8 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
   const [backupState, setBackupState] = useState<"idle" | "loading" | "success" | "error">("idle")
   const [restoreState, setRestoreState] = useState<"idle" | "confirm" | "restoring" | "success" | "error">("idle")
   const [source, setSource] = useState<RestoreSource | null>(null)
+  /** The Pi's own words; stays until dismissed. */
+  const [restoreError, setRestoreError] = useState<string | null>(null)
   const [restoreResult, setRestoreResult] = useState<{ date: string; hostname: string; failed: string[] } | null>(null)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [imported, setImported] = useState<{ fileName: string; count: number } | null>(null)
@@ -119,6 +123,7 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
 
   function clearRestore() {
     setRestoreState("idle")
+    setRestoreError(null)
     setSource(null)
     setRestoreResult(null)
   }
@@ -127,6 +132,7 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
     setUploadError(null)
     setImported(null)
     setSource(next)
+    setRestoreError(null)
     setRestoreState("confirm")
   }
 
@@ -137,26 +143,25 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
       let body: string
       if (source.kind === "list") {
         const backupRes = await fetch(`/api/system/backup/${source.backup.date}?location=${source.backup.location}`)
-        if (!backupRes.ok) throw new Error("Failed to fetch backup")
+        if (!backupRes.ok) throw new Error(await responseError(backupRes, "The backup could not be read"))
         body = JSON.stringify(await backupRes.json())
       } else {
         body = source.text
       }
       const restoreRes = await fetch("/api/system/restore", { method: "POST", headers: { "Content-Type": "application/json" }, body })
-      if (!restoreRes.ok) throw new Error("Restore failed")
+      if (!restoreRes.ok) throw new Error(await responseError(restoreRes, "Restore failed"))
       const result = await restoreRes.json()
       setRestoreResult({ date: result.date || (source.kind === "file" ? source.date : source.backup.date), hostname: result.hostname, failed: Array.isArray(result.failed) ? result.failed : [] })
       setRestoreState("success")
       // The Pi's settings and preferences are now the backup's.
       void configDraft.load()
-    } catch {
-      if (source.kind === "file") {
-        setUploadError("Failed to restore from uploaded backup")
-        clearRestore()
-        return
-      }
+    } catch (error) {
+      // A TypeError is the browser's: no answer, so the restore may have happened.
+      setRestoreError(error instanceof TypeError ? "The Pi did not answer, so the restore may not have finished. Check the settings, or try again."
+        : (error instanceof Error && error.message) || "Restore failed. Try again.")
       setRestoreState("error")
-      setTimeout(clearRestore, 3000)
+      // It can fail after the settings were written.
+      void configDraft.load()
     }
   }
 
@@ -220,6 +225,13 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
   const confirmDate = source?.kind === "list" ? longDate(source.backup.timestamp)
     : source?.timestamp ? longDate(source.timestamp) : source?.date
 
+  // Asked for at the end of a long list, the answer must not open off screen.
+  const feedbackBox = useRef<HTMLDivElement>(null)
+  const sourceDate = source?.kind === "list" ? source.backup.date : source?.date
+  useEffect(() => {
+    if (restoreState !== "idle") feedbackBox.current?.scrollIntoView?.({ block: "nearest" })
+  }, [restoreState, sourceDate])
+
   const restoreFeedback = restoreState === "confirm" && source ? (
     <Callout tone="amber" title="Confirm Restore">
       This will overwrite your current configuration with the backup from{" "}
@@ -243,39 +255,48 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
       </div>
     </Callout>
   ) : restoreState === "error" ? (
-    <RowError>Restore failed. Please try again.</RowError>
-  ) : restoring && source?.kind === "file" ? (
+    <div className="flex items-start justify-between gap-2">
+      <RowError>{restoreError}</RowError>
+      <RowButton onClick={clearRestore}>Dismiss</RowButton>
+    </div>
+  ) : restoring ? (
     <p role="status" className="flex items-center gap-1.5 text-xs text-slate-400">
       <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> Restoring…
     </p>
   ) : null
 
+  const feedback = restoreFeedback && <div ref={feedbackBox} className="scroll-my-4">{restoreFeedback}</div>
+
   return (
     <SettingsGroup title="Backup & restore">
-      <SettingRow settingKey="backup_location" label="Keep backups on">
+      <SettingRow settingKey="backup_location" label="Keep backups on"
+        hint={location.value === "ssd" ? "Lost if the Pi's card or drive fails" : undefined}>
         <RowSegmented label="Keep backups on" value={location.value === "ssd" ? "ssd" : "archive"} disabled={!location.ready}
           onChange={(next) => { void location.set(next) }}
-          options={[{ value: "archive", label: "Archive server" }, { value: "ssd", label: "Local SSD" }]} />
+          options={[{ value: "archive", label: "Archive server" }, { value: "ssd", label: "This Pi" }]} />
       </SettingRow>
 
-      <SettingRow id="backups" below={restoreFeedback}>
+      <SettingRow id="backups">
         {loaded && backups.length === 0 && server !== "unreachable" ? (
           <p className="py-1 text-center text-xs text-slate-500">
             {server === "asking" ? "Looking on the archive server…" : "No backups yet. Backups are created automatically after each archive."}
           </p>
         ) : (
-          <div className="flex w-full flex-col gap-1.5">
+          <div className={cn("flex w-full flex-col gap-1.5", showAll && "max-h-72 overflow-y-auto")}>
             {visible.map((backup) => (
-              <SubItem key={backup.date} title={longDate(backup.timestamp)}
+              <div key={backup.date} className="flex flex-col gap-1.5">
+              <SubItem title={longDate(backup.timestamp)}
                 detail={<>
                   {new Date(backup.timestamp).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
-                  {" · "}{backup.location === "archive" ? "Archive server" : "Local SSD"}
+                  {" · "}{backup.location === "archive" ? "Archive server" : "This Pi"}
                   {" · "}{(backup.size / 1024).toFixed(1)} KB
                 </>}>
                 {restoring && source?.kind === "list" && source.backup.date === backup.date
                   ? <ProgressActivityIcon className="h-4 w-4 animate-spin text-blue-400" />
                   : <RowButton disabled={restoring} onClick={() => askRestore({ kind: "list", backup })}>Restore</RowButton>}
               </SubItem>
+              {source?.kind === "list" && source.backup.date === backup.date && feedback}
+              </div>
             ))}
             {server === "unreachable" && (
               <p className="t-xs">Backups on the archive server can’t be listed right now. A backup file can be restored with Restore from file.</p>
@@ -285,8 +306,9 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
       </SettingRow>
 
       <SettingRow id="backup-actions"
-        below={(imported || uploadError || exportError || backupError) && (
+        below={(imported || uploadError || exportError || backupError || source?.kind === "file") && (
           <div className="flex flex-col gap-2">
+            {source?.kind === "file" && feedback}
             {backupError && (
               <div className="flex items-start justify-between gap-2">
                 <RowError>{backupError}</RowError>

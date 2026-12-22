@@ -51,7 +51,7 @@ export const rows: SearchRow[] = [
   { id: "USE_EXFAT", label: "Use ExFAT filesystem", group: DRIVES },
 
   { id: "usb-drive", label: "Removable USB drive", hint: "Record on a USB drive you can unplug, and on the SD card while it is away", group: USB, keywords: "ssd unplug remove failover fallback erase prepare external" },
-  { id: "usb-drive-state", label: "The car records on", group: USB, keywords: "switch to sd now switch back safe to unplug usb ssd active" },
+  { id: "usb-drive-state", label: "The car records on", group: USB, keywords: "switch to sd now switch back safe to unplug usb ssd active disconnect eject safely remove" },
   { id: "usb-drive-history", label: "USB drive history", group: USB, keywords: "dropout reset disconnect temperature log" },
 
   { id: "storage-space", label: "Space", group: STORAGE, keywords: "free used full disk" },

@@ -582,17 +582,30 @@ struct Progress {
     step: String,
     error: Option<String>,
     done: bool,
+    /// Seconds since it started.
+    elapsed_s: u64,
+    /// When it ended (unix time).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished: Option<i64>,
+    #[serde(skip)]
+    started: Option<std::time::Instant>,
 }
 
 static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
 
 fn progress() -> Option<Progress> {
-    PROGRESS.lock().ok().and_then(|p| p.clone())
+    let mut p = PROGRESS.lock().ok().and_then(|p| p.clone())?;
+    if let Some(started) = p.started.filter(|_| p.running) {
+        p.elapsed_s = started.elapsed().as_secs();
+    }
+    Some(p)
 }
 
 fn set_progress(p: Progress) {
     if let Ok(mut g) = PROGRESS.lock() {
-        *g = Some(p);
+        // The steps of one run share its start.
+        let started = g.as_ref().filter(|old| old.running).and_then(|old| old.started);
+        *g = Some(Progress { started: started.or_else(|| Some(std::time::Instant::now())), ..p });
     }
 }
 
@@ -648,6 +661,8 @@ pub async fn prepare(Json(req): Json<PrepareRequest>) -> (StatusCode, Json<Value
             step: String::new(),
             error: result.as_ref().err().map(|e| format!("{e:#}")),
             done: result.is_ok(),
+            finished: Some(chrono::Utc::now().timestamp()),
+            ..Default::default()
         });
     });
     (StatusCode::ACCEPTED, Json(json!({"status": "started"})))

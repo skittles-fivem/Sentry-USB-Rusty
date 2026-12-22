@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom"
 import { ErrorIcon } from "@/components/icons"
 import { DialogLayer } from "@/components/ui/Modal"
 import type { SetupPhase } from "@/lib/setup/useSetupMonitor"
@@ -82,7 +83,8 @@ export function SetupRunScreen({ phase, message, deviceIp, onClose, onBack, onRe
               <p className="mt-2 text-sm text-red-400">{message}</p>
             </div>
             <SetupProgress phase="error" />
-            <div className="flex justify-center gap-3">
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <Link to="/logs?tab=setup" className="px-2 py-2.5 text-sm text-blue-400 hover:text-blue-300">Open setup log</Link>
               <button
                 onClick={onBack}
                 className="rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm font-medium text-slate-300 transition-colors hover:bg-white/10"

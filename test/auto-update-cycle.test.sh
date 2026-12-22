@@ -112,7 +112,7 @@ from pathlib import Path
 s=Path(sys.argv[1]).read_text()
 m=re.search(r'^function legacy_available_update_notification[^\n]*\n.*?^}',s,re.M|re.S)
 assert m, 'missing mixed-version notification fallback'
-Path(sys.argv[2],'legacy-notify').write_text(m[0].replace('/root/bin/send-push-message','send_notice').replace('/tmp/sentryusb-update-notified-',sys.argv[2]+'/notified-'))
+Path(sys.argv[2],'legacy-notify').write_text(m[0].replace('/root/bin/send-push-message','send_notice').replace('/mutable/sentryusb-update-announced',sys.argv[2]+'/announced'))
 PYTEST
 source "$work/legacy-notify"
 notices=0

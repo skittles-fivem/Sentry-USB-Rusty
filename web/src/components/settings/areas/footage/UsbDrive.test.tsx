@@ -145,3 +145,20 @@ test("a data-drive Pi is told why it can't", async () => withDrive({ ...BASE, un
   assert.ok(page.doc.body.textContent?.includes("Everything is on your data drive."))
   assert.equal(page.doc.querySelectorAll("button").length, 0)
 }))
+
+test("setting up a drive shows its steps, then that it is ready until the car has moved", async () => {
+  const state = { state: "waiting", reason: "", since: 1, dropouts_1h: 0, dropouts_24h: 0, temp_c: null, switching: false, switch_back_in_s: null, parked: false, present: true, mounted: true, safe_to_unplug: false }
+  const on = { ...BASE, removable_mode: true, prepared: true, active: "sd", state }
+  const prepare = { running: true, step: "Formatting the drive", error: null, done: false, elapsed_s: 65, finished: null }
+  await withDrive({ ...on, prepare }, [], async (page) => {
+    const text = page.doc.body.textContent ?? ""
+    assert.match(text, /Erase the drive.*Format it.*Turn it on/)
+    assert.match(text, /The car keeps recording on the SD card\. You can leave this page\./)
+    assert.doesNotMatch(text, /The USB drive is ready/)
+  })
+  const done = { ...prepare, running: false, done: true, finished: 1000 }
+  await withDrive({ ...on, prepare: done }, [], async (page) => assert.match(page.doc.body.textContent ?? "", /The USB drive is readyThe car moves to it at a quiet moment\./))
+  for (const moved of [{ active: "usb" }, { events: [{ time: 1100, event: "returned", reason: "", ssd_temp_c: null }] }]) {
+    await withDrive({ ...on, prepare: done, ...moved }, [], async (page) => assert.doesNotMatch(page.doc.body.textContent ?? "", /The USB drive is ready/))
+  }
+})

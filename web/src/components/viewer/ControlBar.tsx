@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import {
   BoltIcon,
+  ExpandMoreIcon,
   FullscreenExitIcon,
   FullscreenIcon,
   PauseIcon,
@@ -11,8 +12,10 @@ import {
   SkipPreviousIcon,
   VideocamIcon,
 } from "@/components/icons"
+import { DROPDOWN_SURFACE } from "@/components/ui/dropdownStyles"
 import type { ClipPlayer } from "@/hooks/useClipPlayer"
-import { clipMomentIso, clipMomentMs, formatClipClock, formatClipDay, formatElapsed } from "@/lib/clipTime"
+import { clockPosition } from "@/lib/clipEvent"
+import { clipMomentIso, clipMomentMs, formatClipClock, formatClipDay, formatClipMinute, formatElapsed } from "@/lib/clipTime"
 import { useClockValue, type PlaybackClock } from "@/lib/playbackClock"
 import { createSeekQueue } from "@/lib/seekQueue"
 import { cn } from "@/lib/utils"
@@ -21,6 +24,9 @@ import DownloadMenu, { type DownloadChoice } from "./DownloadMenu"
 const SPEEDS = [0.5, 1, 1.5, 2, 4]
 // A day of Recent clips is hundreds of minutes; that many ticks is just noise.
 const MAX_SEGMENT_TICKS = 40
+// Clips longer than this can be sent to a clock time; on a phone, one pixel of
+// a day's timeline is more than a minute.
+const JUMP_FROM_SECONDS = 15 * 60
 
 // While the timeline is dragged, how often to check whether the cameras have
 // caught up with the last place they were sent.
@@ -66,6 +72,99 @@ function ClipClock({ clock, stamp, scrub, className }: ClipClockProps) {
       <span className="text-slate-400">{formatClipDay(moment)}</span>
       <span className="font-medium tabular-nums text-slate-100">{formatClipClock(moment)}</span>
     </time>
+  )
+}
+
+interface JumpClockProps extends ClipClockProps {
+  /** Start time of every minute, and how long each is. */
+  stamps: string[]
+  durations: number[]
+  onSeek: (seconds: number) => void
+}
+
+// The clip time as a button: type a clock time and the player goes there.
+function JumpClock({ stamps, durations, onSeek, className, ...clip }: JumpClockProps) {
+  const [open, setOpen] = useState(false)
+  const [time, setTime] = useState("")
+  const [note, setNote] = useState<string | null>(null)
+  const root = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const outside = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false)
+    }
+    document.addEventListener("pointerdown", outside)
+    return () => document.removeEventListener("pointerdown", outside)
+  }, [open])
+
+  const first = clipMomentMs(stamps[0] ?? "", 0)
+  const last = clipMomentMs(stamps[stamps.length - 1] ?? "", 0)
+  const minuteOf = (ms: number | null) => (ms === null ? undefined : clipMomentIso(ms).slice(11, 16))
+  // Past midnight the end is earlier in the day than the start; no limits then.
+  const sameDay = first !== null && last !== null && clipMomentIso(first).slice(0, 10) === clipMomentIso(last).slice(0, 10)
+
+  const show = () => {
+    setTime(minuteOf(clipMomentMs(clip.stamp, clip.clock.get())) ?? "")
+    setNote(null)
+    setOpen(true)
+  }
+  const go = () => {
+    const place = clockPosition(time, stamps, durations)
+    if (!place) { setNote("Enter a time first."); return }
+    onSeek(place.global)
+    if (place.exact) { setOpen(false); trigger.current?.focus() }
+    else setNote(`Nothing was recorded then. This is the nearest, ${formatClipMinute(place.ms)}.`)
+  }
+
+  return (
+    <div ref={root} className={cn("relative w-fit", className)}>
+      <button
+        ref={trigger}
+        type="button"
+        onClick={() => (open ? setOpen(false) : show())}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title="Go to a clock time"
+        className="flex items-center gap-1 rounded-lg px-1.5 py-1 transition-colors hover:bg-white/10"
+      >
+        <ClipClock {...clip} />
+        <ExpandMoreIcon className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+      </button>
+      {open && (
+        <form
+          role="dialog"
+          aria-label="Go to a clock time"
+          className={cn(DROPDOWN_SURFACE, "absolute bottom-full left-0 z-50 mb-2 w-64 max-w-[calc(100vw-2rem)] p-3")}
+          onSubmit={(event) => { event.preventDefault(); go() }}
+          onKeyDown={(event) => {
+            event.stopPropagation()
+            if (event.key === "Escape") { event.preventDefault(); setOpen(false); trigger.current?.focus() }
+          }}
+          noValidate
+        >
+          <label className="block text-xs text-slate-400">
+            Go to
+            <div className="mt-1.5 flex gap-2">
+              <input
+                type="time"
+                autoFocus
+                value={time}
+                min={sameDay ? minuteOf(first) : undefined}
+                max={sameDay ? minuteOf(last) : undefined}
+                onChange={(event) => { setTime(event.target.value); setNote(null) }}
+                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-2 text-base text-slate-100 outline-none [color-scheme:dark] focus-visible:border-blue-400 sm:text-sm"
+              />
+              <button type="submit" className="rounded-lg bg-blue-500 px-4 text-sm font-medium text-white transition-colors hover:bg-blue-600">Go</button>
+            </div>
+          </label>
+          {first !== null && last !== null && (
+            <p className="mt-2 text-[11px] text-slate-500">Recorded between {formatClipMinute(first)} and {formatClipMinute(last)}</p>
+          )}
+          {note && <p role="status" className="mt-1.5 text-[11px] text-amber-300">{note}</p>}
+        </form>
+      )}
+    </div>
   )
 }
 
@@ -217,10 +316,14 @@ export default function ControlBar({
     />
   )
 
+  const clipClock = (plain: string, button: string) => (total > JUMP_FROM_SECONDS
+    ? <JumpClock clock={clock} stamp={stamp} scrub={scrubMoment} stamps={stamps} durations={durations} onSeek={player.seekToGlobal} className={button} />
+    : <ClipClock clock={clock} stamp={stamp} scrub={scrubMoment} className={plain} />)
+
   return (
     <div className="glass-card @container relative z-20 shrink-0 px-2 py-1">
       {seekBar("@3xl:hidden")}
-      <ClipClock clock={clock} stamp={stamp} scrub={scrubMoment} className="mb-1 @3xl:hidden" />
+      {clipClock("mb-1 @3xl:hidden", "-ml-1.5 mb-0.5 @3xl:hidden")}
 
       <div className="flex items-center gap-1 @sm:gap-1.5">
         <button
@@ -249,7 +352,7 @@ export default function ControlBar({
         </button>
 
         <Elapsed clock={clock} before={before} total={total} scrub={scrub} />
-        <ClipClock clock={clock} stamp={stamp} scrub={scrubMoment} className="ml-1 hidden @3xl:flex" />
+        {clipClock("ml-1 hidden @3xl:flex", "hidden @3xl:block")}
 
         {seekBar("mx-2 hidden min-w-0 flex-1 @3xl:flex")}
         <div className="flex-1 @3xl:hidden" />

@@ -1,10 +1,18 @@
 import { useEffect, useRef, useState } from "react"
 import { ProgressActivityIcon, SpeedIcon } from "@/components/icons"
 import { Modal } from "@/components/ui/Modal"
+import { speedMeaning } from "@/lib/speedMeaning"
 
-async function measureOnce(signal: AbortSignal, onProgress: (mbps: string) => void) {
+// Long enough for a steady number, short enough not to keep the Pi and its Wi-Fi busy.
+const TEST_MS = 10_000
+
+/** Bytes so far and how long they took, over every download of one test. */
+interface Tally { bytes: number; ms: number }
+const mbpsOf = ({ bytes, ms }: Tally) => (bytes * 8) / (ms / 1000) / 1_000_000
+
+async function measureOnce(signal: AbortSignal, before: Tally, onProgress: (tally: Tally) => void): Promise<Tally> {
   const response = await fetch("/api/system/speedtest", { signal })
-  if (signal.aborted) { await response.body?.cancel(); return }
+  if (signal.aborted) { await response.body?.cancel(); return before }
   if (!response.ok || !response.body) throw new Error("Speed test failed")
   const reader = response.body.getReader()
   const cancel = () => { void reader.cancel().catch(() => {}) }
@@ -12,6 +20,7 @@ async function measureOnce(signal: AbortSignal, onProgress: (mbps: string) => vo
   const started = Date.now()
   let bytes = 0
   let lastUpdate = started
+  const tally = () => ({ bytes: before.bytes + bytes, ms: before.ms + Math.max(1, Date.now() - started) })
   try {
     while (!signal.aborted) {
       const { done, value } = await reader.read()
@@ -19,12 +28,13 @@ async function measureOnce(signal: AbortSignal, onProgress: (mbps: string) => vo
       bytes += value.length
       const now = Date.now()
       if (now - lastUpdate >= 250) {
-        onProgress(((bytes * 8) / ((now - started) / 1000) / 1_000_000).toFixed(1))
+        onProgress(tally())
         lastUpdate = now
       }
+      if (before.ms + (now - started) >= TEST_MS) { cancel(); break }
     }
-    const elapsed = (Date.now() - started) / 1000
-    if (!signal.aborted && elapsed > 0 && bytes > 0) onProgress(((bytes * 8) / elapsed / 1_000_000).toFixed(1))
+    if (!signal.aborted && bytes > 0) onProgress(tally())
+    return tally()
   } finally {
     signal.removeEventListener("abort", cancel)
     reader.releaseLock()
@@ -34,7 +44,8 @@ async function measureOnce(signal: AbortSignal, onProgress: (mbps: string) => vo
 export function SpeedTestModal({ onClose }: { onClose: () => void }) {
   const [running, setRunning] = useState(true)
   const [runId, setRunId] = useState(0)
-  const [mbps, setMbps] = useState<string | null>(null)
+  const [mbps, setMbps] = useState<number | null>(null)
+  const [stopped, setStopped] = useState(false)
   const [error, setError] = useState(false)
   const controllerRef = useRef<AbortController | null>(null)
 
@@ -42,9 +53,12 @@ export function SpeedTestModal({ onClose }: { onClose: () => void }) {
     const controller = new AbortController()
     controllerRef.current = controller
     async function measure() {
-      while (!controller.signal.aborted) {
-        await measureOnce(controller.signal, value => {
-          if (!controller.signal.aborted) setMbps(value)
+      let tally: Tally = { bytes: 0, ms: 0 }
+      // Also by the clock: on a fast link much of the time is between the downloads.
+      const until = Date.now() + TEST_MS
+      while (!controller.signal.aborted && tally.ms < TEST_MS && Date.now() < until) {
+        tally = await measureOnce(controller.signal, tally, next => {
+          if (!controller.signal.aborted) setMbps(mbpsOf(next))
         })
       }
     }
@@ -57,11 +71,13 @@ export function SpeedTestModal({ onClose }: { onClose: () => void }) {
   function startTest() {
     setRunning(true)
     setMbps(null)
+    setStopped(false)
     setError(false)
     setRunId(value => value + 1)
   }
   function stopTest() {
     controllerRef.current?.abort()
+    setStopped(true)
     setRunning(false)
   }
 
@@ -90,18 +106,21 @@ export function SpeedTestModal({ onClose }: { onClose: () => void }) {
       }
     >
       <div className="flex flex-col items-center justify-center gap-3 py-6">
-        {running && !mbps ? (
+        {running && mbps === null ? (
           <>
             <ProgressActivityIcon className="h-8 w-8 animate-spin text-blue-400" />
             <p className="text-xs text-slate-500">Measuring throughput…</p>
           </>
-        ) : mbps ? (
+        ) : mbps !== null ? (
           <>
             <p className="text-4xl font-bold text-blue-400">
-              {mbps} <span className="text-base font-normal text-slate-500">Mbps</span>
+              {mbps.toFixed(1)} <span className="text-base font-normal text-slate-500">Mbps</span>
             </p>
-            <p className="text-xs text-slate-500">
-              {running ? "Continuously measuring…" : "Test complete"}
+            <p role="status" className="text-center text-xs text-slate-400">
+              {running ? "Measuring for about 10 seconds…" : error ? "The connection dropped during the test." : stopped ? "Stopped early." : speedMeaning(mbps)}
+            </p>
+            <p className="text-center text-xs text-slate-500">
+              Between this device and the Pi. Not your internet or NAS speed.
             </p>
           </>
         ) : error ? (

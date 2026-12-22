@@ -20,7 +20,7 @@ async function mount(run: (container: HTMLElement, win: Window) => Promise<void>
     win.close()
   }
 }
-const settings = Object.fromEntries(['archive_start','archive_complete','archive_error','temperature','keep_awake_failure','update','drives','rtc_battery','music_sync','keep_accessory','storage_repair','battery_heat','usb_drive','car_usb','footage_risk'].map(key => [key, false]))
+const settings = Object.fromEntries(['archive_start','archive_complete','archive_error','temperature','keep_awake_failure','update','drives','rtc_battery','music_sync','keep_accessory','storage_repair','battery_heat','usb_drive','car_usb','footage_risk','car_unlocked','car_key'].map(key => [key, false]))
 
 test('a failed preference read never presents invented switches; retry preserves unrelated choices', async () => {
   const originalFetch = globalThis.fetch
@@ -50,7 +50,9 @@ test('one request per filter change and stale history cannot replace the selecte
   let resolveOld: (value: Response) => void = () => {}
   const requests: string[] = []
   globalThis.fetch = async input => {
-    const url = String(input); requests.push(url)
+    const url = String(input)
+    if (!url.startsWith('/api/notifications/history')) return Response.json({}, { status: 404 })
+    requests.push(url)
     if (url.includes('type=archive_error')) return Response.json({ events: [{ id: 'new', ts: 1, type: 'archive_error', title: 'New', message: 'Filtered result', providers: [] }], total: 1 })
     return new Promise<Response>(resolve => { resolveOld = resolve })
   }
@@ -84,4 +86,35 @@ test('a filter covers every type of its group, and an event links to the page th
     await act(async () => container.ownerDocument.querySelector<HTMLElement>('[role="option"][data-value="car_usb"]')!.click())
     assert.equal(new URL(requests.at(-1)!, 'http://localhost').searchParams.get('type'), 'drive_absent,gadget_stall')
   }) } finally { globalThis.fetch = originalFetch }
+})
+
+test('with no provider and no paired phone the page says alerts reach nobody; what cannot be read says nothing', async () => {
+  const originalFetch = globalThis.fetch
+  const line = /Alerts are only listed here\. Nothing is sent to your phone yet\./
+  let config: () => Response = () => Response.json({})
+  let phones: unknown[] = []
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url.startsWith('/api/setup/config')) return config()
+    if (url === '/api/notifications/paired-devices') return Response.json({ devices: phones })
+    if (url.startsWith('/api/notifications/history')) return Response.json({ total: 1, events: [{ id: 'a', ts: 1, type: 'car_unlocked', title: 'T', message: 'M', providers: [] }] })
+    return Response.json({})
+  }
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  try {
+    await mount(async (container) => {
+      await settle()
+      assert.match(container.textContent!, line)
+      assert.match(container.textContent!, /No delivery recorded/)
+      assert.ok([...container.querySelectorAll('a')].some(a => a.getAttribute('href')?.includes('carlink-log')))
+      await act(async () => [...container.querySelectorAll('button')].find(b => b.textContent === 'Set up delivery')!.click())
+      assert.doesNotMatch(container.textContent!, line)
+    })
+    config = () => Response.json({ NTFY_ENABLED: { value: 'true', active: true } })
+    await mount(async (container) => { await settle(); assert.doesNotMatch(container.textContent!, line) })
+    config = () => Response.json({}); phones = [{ id: 'p' }]
+    await mount(async (container) => { await settle(); assert.doesNotMatch(container.textContent!, line) })
+    config = () => Response.json({}, { status: 500 }); phones = []
+    await mount(async (container) => { await settle(); assert.doesNotMatch(container.textContent!, line) })
+  } finally { globalThis.fetch = originalFetch }
 })

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { CheckIcon, ErrorIcon, ProgressActivityIcon, Terminal2Icon } from "@/components/icons"
+import { CheckIcon, CloseIcon, ErrorIcon, ProgressActivityIcon, Terminal2Icon } from "@/components/icons"
 import { cn } from "@/lib/utils"
 
 // ── Log line parser ────────────────────────────────────────────────────────
@@ -85,6 +85,8 @@ interface SetupProgressProps {
 }
 
 export function SetupProgress({ complete, phase = "running", deviceIp }: SetupProgressProps) {
+  // A failed run: what happened is read once and nothing is waited for.
+  const failed = phase === "error"
   const [logLines, setLogLines] = useState<string[]>([])
   const [phases, setPhases] = useState<PhaseEntry[]>([])
   const [stale, setStale] = useState(false)
@@ -114,9 +116,10 @@ export function SetupProgress({ complete, phase = "running", deviceIp }: SetupPr
       }
     }
     poll()
+    if (failed) return () => { cancelled = true }
     const id = setInterval(poll, 2000)
     return () => { cancelled = true; clearInterval(id) }
-  }, [complete])
+  }, [complete, failed])
 
   // Seed the phase list from the server's persisted ledger, then subscribe
   // to `setup_phase` WebSocket events for live updates. Polling the ledger
@@ -146,6 +149,7 @@ export function SetupProgress({ complete, phase = "running", deviceIp }: SetupPr
     }
 
     fetchPhases()
+    if (failed) return () => { cancelled = true }
     const pollId = setInterval(fetchPhases, 4000)
 
     let ws: WebSocket | null = null
@@ -201,7 +205,7 @@ export function SetupProgress({ complete, phase = "running", deviceIp }: SetupPr
       if (reconnectTimer) clearTimeout(reconnectTimer)
       ws?.close()
     }
-  }, [complete])
+  }, [complete, failed])
 
   // Auto-scroll log + stale detection
   useEffect(() => {
@@ -215,14 +219,14 @@ export function SetupProgress({ complete, phase = "running", deviceIp }: SetupPr
   }, [logLines])
 
   useEffect(() => {
-    if (complete) return
+    if (complete || failed) return
     const id = setInterval(() => {
       if (logLines.length > 0 && Date.now() - lastChangeRef.current > STALE_THRESHOLD_MS) {
         setStale(true)
       }
     }, 15000)
     return () => clearInterval(id)
-  }, [complete, logLines.length])
+  }, [complete, failed, logLines.length])
 
   const parsedLines = useMemo(() => logLines.map(parseLine), [logLines])
   const visibleLines = parsedLines.slice(-200)
@@ -233,6 +237,8 @@ export function SetupProgress({ complete, phase = "running", deviceIp }: SetupPr
   const activeIdx = isDone ? phases.length : Math.max(0, phases.length - 1)
   const headerLabel = isDone
     ? "Setup complete"
+    : failed
+      ? phases.length === 0 ? "Setup stopped" : `Stopped at: ${phases[phases.length - 1].label}`
     : phase === "rebooting"
       ? "Rebooting to continue setup..."
       : phases.length === 0
@@ -247,11 +253,13 @@ export function SetupProgress({ complete, phase = "running", deviceIp }: SetupPr
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-500/20">
             <CheckIcon className="h-3.5 w-3.5 text-emerald-400" />
           </div>
+        ) : failed ? (
+          <ErrorIcon className="h-5 w-5 shrink-0 text-red-400" />
         ) : (
           <ProgressActivityIcon className="h-5 w-5 shrink-0 animate-spin text-blue-400" />
         )}
         <div className="min-w-0">
-          <div className="text-sm font-medium text-slate-200 truncate">
+          <div className={cn("text-sm font-medium text-slate-200", !failed && "truncate")}>
             {headerLabel}
           </div>
           {!isDone && phases.length > 0 && (
@@ -263,7 +271,7 @@ export function SetupProgress({ complete, phase = "running", deviceIp }: SetupPr
       </div>
 
       {/* Stale warning — full width above both columns */}
-      {stale && !isDone && (
+      {stale && !isDone && !failed && (
         <div className="flex items-start gap-2 rounded-xl border border-yellow-500/20 bg-yellow-500/5 px-3 py-2.5">
           <ErrorIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-yellow-400" />
           <p className="text-xs text-yellow-300/80">
@@ -310,11 +318,13 @@ export function SetupProgress({ complete, phase = "running", deviceIp }: SetupPr
                       done
                         ? "bg-emerald-500/20"
                         : active
-                          ? "bg-blue-500/20"
+                          ? failed ? "bg-red-500/20" : "bg-blue-500/20"
                           : "bg-white/5"
                     )}>
                       {done ? (
                         <CheckIcon className="h-3 w-3 text-emerald-400" />
+                      ) : active && failed ? (
+                        <CloseIcon className="h-3 w-3 text-red-400" aria-label="Failed" />
                       ) : active ? (
                         <ProgressActivityIcon className="h-3 w-3 animate-spin text-blue-400" />
                       ) : (
@@ -349,7 +359,9 @@ export function SetupProgress({ complete, phase = "running", deviceIp }: SetupPr
             ref={scrollRef}
             className="max-h-[28rem] overflow-y-auto p-3 font-mono text-[11px] leading-relaxed lg:max-h-[34rem]"
           >
-            {logLines.length === 0 ? (
+            {logLines.length === 0 && failed ? (
+              <p className="text-slate-500">The setup log could not be read.</p>
+            ) : logLines.length === 0 ? (
               <div className="flex items-center gap-2 text-slate-600">
                 <ProgressActivityIcon className="h-3 w-3 animate-spin" />
                 Waiting for setup log...

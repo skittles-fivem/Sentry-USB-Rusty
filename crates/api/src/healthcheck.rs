@@ -15,6 +15,56 @@ struct HealthItem {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    /// One line on what to do about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advice: Option<&'static str>,
+    /// The page to do it on, as a path of the web app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<&'static str>,
+    /// The Pi's own names and values behind the plain words, for support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw: Option<String>,
+}
+
+impl HealthItem {
+    fn advise(mut self, advice: &'static str, link: Option<&'static str>) -> Self {
+        // Nothing to do about what is fine.
+        if matches!(self.status, "warn" | "fail" | "unknown") {
+            self.advice = Some(advice);
+            self.link = link;
+        }
+        self
+    }
+
+    fn raw(mut self, raw: impl Into<String>) -> Self {
+        self.raw = Some(raw.into());
+        self
+    }
+}
+
+const ARCHIVE_LOG: Option<&str> = Some("/logs?tab=archiveloop");
+const REPAIR_ROW: Option<&str> = Some("/settings?area=footage&row=repair-storage");
+const USB_DRIVE_ROW: Option<&str> = Some("/settings?area=footage&row=usb-drive-state");
+const CAR_PAIRING_ROW: Option<&str> = Some("/settings?area=car&row=car-ble-pairing");
+const NETWORK_AREA: Option<&str> = Some("/settings?area=network");
+const PI_TOOLS_ROW: Option<&str> = Some("/settings?area=system&row=pi-tools");
+const WARM: &str = "Give the Pi more air, or move it out of the sun.";
+
+/// `vcgencmd get_throttled` in words. Bits 0 to 2 are now, 16 to 18 since the
+/// Pi started: low voltage, frequency capped, throttled.
+fn power_item(raw: &str) -> HealthItem {
+    const SUPPLY: &str = "Use the 5 V 3 A supply and a short cable.";
+    let bits = u64::from_str_radix(raw.trim_start_matches("0x"), 16).unwrap_or(0);
+    let words = |b: u64, when: &str| (b & 1 != 0)
+        .then(|| (format!("Low voltage {when}"), SUPPLY))
+        .or_else(|| (b & 6 != 0).then(|| (format!("Slowed down {when} because of heat"), WARM)));
+    let of = |status, (detail, advice): (String, &'static str)| item("Power and speed", status, Some(detail)).advise(advice, None);
+    match (words(bits, "now"), words(bits >> 16, "earlier")) {
+        (Some(now), _) => of("fail", now),
+        (None, Some(past)) => of("warn", past),
+        (None, None) => item("Power and speed", "pass", None),
+    }
+    .raw(format!("get_throttled {raw}"))
 }
 
 #[derive(Serialize)]
@@ -30,7 +80,7 @@ struct HealthReport {
 }
 
 fn item(name: &str, status: &'static str, detail: Option<String>) -> HealthItem {
-    HealthItem { name: name.to_string(), status, detail }
+    HealthItem { name: name.to_string(), status, detail, advice: None, link: None, raw: None }
 }
 
 fn system_temperature_is_fahrenheit(config: &sentryusb_config::SetupConfig) -> bool {
@@ -77,9 +127,9 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
     }
     match cpu_temp_val {
         Some(t) if t >= 80.0 => hw.push(item("CPU temperature", "fail",
-            Some(format!("{} (>{})", fmt_temp(t), fmt_threshold(80.0))))),
+            Some(format!("{} (>{})", fmt_temp(t), fmt_threshold(80.0)))).advise(WARM, None)),
         Some(t) if t >= 70.0 => hw.push(item("CPU temperature", "warn",
-            Some(fmt_temp(t)))),
+            Some(fmt_temp(t))).advise(WARM, None)),
         Some(t) => hw.push(item("CPU temperature", "pass",
             Some(fmt_temp(t)))),
         None => hw.push(item("CPU temperature", "warn",
@@ -94,17 +144,7 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
         hw.push(item("GPU temperature", "pass", Some(detail)));
     }
     if let Ok(out) = sentryusb_shell::run("vcgencmd", &["get_throttled"]).await {
-        let raw = out.trim().trim_start_matches("throttled=").to_string();
-        let val = u64::from_str_radix(raw.trim_start_matches("0x"), 16).unwrap_or(0);
-        let now = val & 0x7;
-        let past = (val >> 16) & 0x7;
-        if now != 0 {
-            hw.push(item("Power/throttling", "fail", Some(format!("active: {}", raw))));
-        } else if past != 0 {
-            hw.push(item("Power/throttling", "warn", Some(format!("past event: {}", raw))));
-        } else {
-            hw.push(item("Power/throttling", "pass", None));
-        }
+        hw.push(power_item(out.trim().trim_start_matches("throttled=")));
     }
     // The service writes its selected CPU-specific binary variant at startup.
     match std::fs::read_to_string("/opt/sentryusb/active-variant") {
@@ -132,7 +172,8 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
     let storage_status = match storage.state {
         "healthy" => "pass", "recovering" => "recovering", "fail" => "fail", "warn" => "warn", _ => "unknown",
     };
-    st.push(item("Recording storage", storage_status, Some(storage.message.clone())));
+    st.push(item("Recording storage", storage_status, Some(storage.message.clone()))
+        .advise("Check the drive, and repair it if needed, in Repair Storage.", REPAIR_ROW));
     // Clip-index inode headroom on /mutable. The 2026-08-19 field
     // failure was inode exhaustion here: every clip symlink and state
     // write ENOSPC'd for a day while byte space looked fine, so drive
@@ -162,7 +203,7 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
             "Clip index capacity",
             "fail",
             Some("/mutable is not mounted — clips cannot be indexed, mapped, or archived".to_string()),
-        )),
+        ).advise("Restart the Pi. If it stays, look at the archive log.", ARCHIVE_LOG)),
         (Some(true), Some(false)) => st.push(item(
             "Clip index capacity",
             "fail",
@@ -227,7 +268,7 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
         "unknown" => "No recent cleanup heartbeat. Check that the archive service is running.",
         "recovering" => "Releasing old snapshots to restore headroom.",
         _ => "Recording headroom is monitored automatically.",
-    }.into())));
+    }.into())).advise("The archive log says what failed.", ARCHIVE_LOG));
     // Check optional disk images only when configured.
     let user_wants = |size_key: &str| -> bool {
         // Empty or a zero numeric prefix disables the image.
@@ -269,8 +310,10 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
         st.push(match crate::status::mount_writable(&mounts, sentryusb_config::stores::USB_ROOT) {
             Some(true) => item("USB drive", "pass", Some("mounted".to_string())),
-            Some(false) => item("USB drive", "warn", Some("mounted read-only".to_string())),
-            None => item("USB drive", "warn", Some("away: the car records on the SD card".to_string())),
+            Some(false) => item("USB drive", "warn", Some("mounted read-only".to_string()))
+                .advise("Repair it in Repair Storage, or replace it if this comes back.", REPAIR_ROW),
+            None => item("USB drive", "warn", Some("away: the car records on the SD card".to_string()))
+                .advise("Meant to be plugged in? Check the plug and the cable.", USB_DRIVE_ROW),
         });
         if !std::path::Path::new(sentryusb_config::stores::cam_image(sentryusb_config::stores::Store::Sd)).exists() {
             st.push(item("SD fallback drive", "fail", Some("missing".to_string())));
@@ -380,7 +423,7 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
                 "lun.0 backing file",
                 "fail",
                 Some("gadget is bound but exposes no LUN.0 — car will see the drive but nothing on it".to_string()),
-            )),
+            ).advise("The car can't record. Restart the Pi while parked.", PI_TOOLS_ROW)),
         }
         // Configfs binding can persist after the physical UDC link dies.
         let udc_state = crate::status::read_udc_state();
@@ -399,10 +442,11 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
         gad.push(item(
             "Gadget UDC bound",
             "warn",
-            Some("configfs dir exists but UDC is empty — toggle drives to re-bind".to_string()),
-        ));
+            Some("configfs dir exists but UDC is empty".to_string()),
+        ).advise("The car can't record: its drive is disconnected. Use Connect to car.", PI_TOOLS_ROW));
     } else {
-        gad.push(item("Gadget UDC bound", "warn", Some("gadget disabled".to_string())));
+        gad.push(item("Gadget UDC bound", "warn", Some("gadget disabled".to_string()))
+            .advise("The car can't record: its drive is disconnected. Use Connect to car.", PI_TOOLS_ROW));
     }
     categories.push(HealthCategory { name: "USB Gadget".to_string(), items: gad });
 
@@ -430,7 +474,7 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
                         .to_string(),
                 )
             },
-        ));
+        ).advise("Restart the Pi. If it stays, look at the Bluetooth settings.", CAR_PAIRING_ROW));
     }
 
     // This peripheral serves the phone app, not the vehicle.
@@ -481,19 +525,24 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
 
     // Services; the archive loop is critical because it preserves footage.
     let mut svcs = Vec::new();
-    for (svc, critical) in &[
-        ("sentryusb", true),
-        ("sentryusb-archive", true),
-        ("avahi-daemon", false),
-        ("bluetooth", false),
+    for (svc, name, critical, link) in &[
+        ("sentryusb", "Web server", true, None),
+        ("sentryusb-archive", "Archive service", true, ARCHIVE_LOG),
+        ("avahi-daemon", "Finding the Pi by its .local name", false, NETWORK_AREA),
+        ("bluetooth", "Bluetooth service", false, CAR_PAIRING_ROW),
     ] {
         if *svc == "bluetooth" && !ble_enabled { continue; }
         let active = sentryusb_shell::run(
             "systemctl", &["is-active", "--quiet", svc],
         ).await.is_ok();
         let status = if active { "pass" } else if *critical { "fail" } else { "warn" };
-        let detail = if active { None } else { Some("inactive".to_string()) };
-        svcs.push(item(svc, status, detail));
+        let detail = if active { None } else { Some("not running".to_string()) };
+        let advice = if *svc == "sentryusb-archive" {
+            "New footage is not archived. Look at its log, then restart the Pi."
+        } else {
+            "Restart the Pi to start it again."
+        };
+        svcs.push(item(name, status, detail).advise(advice, *link).raw(format!("{svc}.service")));
     }
     categories.push(HealthCategory { name: "Services".to_string(), items: svcs });
 
@@ -506,7 +555,7 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
         "Network connectivity",
         if has_ip { "pass" } else { "fail" },
         if has_ip { None } else { Some("no IPv4 address".to_string()) },
-    ));
+    ).advise("Check the Wi-Fi name and password, and that the router is in range.", NETWORK_AREA));
     let dns_ok = sentryusb_shell::run_with_timeout(
         std::time::Duration::from_secs(5),
         "getent", &["hosts", "tesla.com"],
@@ -515,7 +564,7 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
         "DNS resolution",
         if dns_ok { "pass" } else { "warn" },
         if dns_ok { None } else { Some("tesla.com lookup failed".to_string()) },
-    ));
+    ).advise("The Pi may have no internet. Check the router.", NETWORK_AREA));
     categories.push(HealthCategory { name: "Network".to_string(), items: net });
 
     // System
@@ -939,6 +988,21 @@ mod tests {
         assert!(disposition.ends_with("-UTC.txt\""));
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], b"fresh USB capture\nconfigured");
+    }
+
+    #[test]
+    fn throttling_is_told_in_words_with_the_raw_value_kept() {
+        let told = |raw| {
+            let i = super::power_item(raw);
+            (i.status, i.detail.unwrap_or_default(), i.advice.is_some(), i.raw.unwrap())
+        };
+        assert_eq!(told("0x0"), ("pass", String::new(), false, "get_throttled 0x0".into()));
+        assert_eq!(told("0x50005"), ("fail", "Low voltage now".into(), true, "get_throttled 0x50005".into()));
+        assert_eq!(told("0x4").1, "Slowed down now because of heat");
+        assert_eq!(told("0x50000").0, "warn");
+        assert_eq!(told("0x50000").1, "Low voltage earlier");
+        assert_eq!(told("0x60000").1, "Slowed down earlier because of heat");
+        assert_eq!(told("0x80008").0, "pass");
     }
 
     #[test]

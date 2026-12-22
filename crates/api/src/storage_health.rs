@@ -517,6 +517,8 @@ pub fn is_dead_fs_error(e: &std::io::Error) -> bool {
 async fn probe_loop() {
     loop {
         tokio::time::sleep(PROBE_EVERY).await;
+        // Two small files, once a round: not worth a loop of its own.
+        crate::ble::tell_when_key_rejected().await;
         let mounted = std::fs::read_to_string("/proc/mounts")
             .map(|m| {
                 m.lines()

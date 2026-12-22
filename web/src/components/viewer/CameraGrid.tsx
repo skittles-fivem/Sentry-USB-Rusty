@@ -111,10 +111,12 @@ interface CameraGridProps {
   gap: number
   /** The camera that triggered the event, if any. */
   triggeredCamera: string | null
+  /** The clip is on the USB drive, which is away. */
+  usbAway?: boolean
 }
 
-export default function CameraGrid({ player, clipSets, cameras, fit, gap, triggeredCamera }: CameraGridProps) {
-  const { segment, slots, front, active, focused, waiting } = player
+export default function CameraGrid({ player, clipSets, cameras, fit, gap, triggeredCamera, usbAway = false }: CameraGridProps) {
+  const { segment, slots, front, active, focused, waiting, failed } = player
   const measured = fit.width > 0
 
   return (
@@ -181,6 +183,12 @@ export default function CameraGrid({ player, clipSets, cameras, fit, gap, trigge
             {!hasFile && (
               <div className="absolute inset-0 flex items-center justify-center bg-black">
                 <VideocamIcon className="h-6 w-6 text-slate-600" />
+              </div>
+            )}
+            {isActive && hasFile && failed.has(cam) && (
+              <div role="status" className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-slate-900/80 px-3 text-center">
+                <VideocamIcon className="h-5 w-5 text-slate-500" />
+                <span className="text-xs text-slate-300">{usbAway ? "On the USB drive, which is away" : "Can't play this video"}</span>
               </div>
             )}
             {/* Waiting for data: shown only after a moment, so quick seeks do not flash it. */}

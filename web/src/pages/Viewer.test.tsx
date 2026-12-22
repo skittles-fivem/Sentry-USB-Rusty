@@ -375,3 +375,33 @@ test('the download menu saves the minute on screen, and the whole event only whe
     assert.equal(items().length, 0)
   }) } finally { globalThis.fetch = oldFetch }
 })
+
+test('a front video that cannot play is named and playback goes on; several in a row stop it', async () => {
+  const oldFetch = globalThis.fetch
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url.startsWith('/api/clips?')) return Response.json([{ name: 'RecentClips', clips: [clip('first', 9)] }])
+    if (url.includes('telemetry')) return Response.json({ frames: [] })
+    return Response.json({})
+  }
+  try { await mount(async container => {
+    const minute = () => [...container.querySelectorAll('[data-camera="front"] video')].map(v => v.getAttribute('src') ?? '').join(' ')
+    const button = (label: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)
+    const failFront = async () => {
+      const shown = [...container.querySelectorAll<HTMLVideoElement>('[data-camera="front"] video')].find(v => !/opacity-0|invisible/.test(v.className))!
+      Object.defineProperty(shown, 'error', { configurable: true, value: { code: 4 } })
+      await act(async () => { shown.dispatchEvent(new window.Event('error')) })
+    }
+    await act(async () => [...container.querySelectorAll('button')].find(b => b.textContent?.includes('first'))!.click())
+    if (button('Play')) await act(async () => button('Play')!.click())
+    assert.ok(button('Pause'))
+    const first = minute()
+    await failFront()
+    assert.notEqual(minute(), first, 'the next minute')
+    assert.ok(button('Pause'), 'still playing')
+    for (let i = 0; i < 8 && button('Pause'); i++) await failFront()
+    assert.ok(button('Play'), 'stopped')
+    assert.match(container.textContent!, /Can't play this video/)
+    assert.doesNotMatch(minute(), /first_0[678]/, 'not every file is asked for')
+  }) } finally { globalThis.fetch = oldFetch }
+})

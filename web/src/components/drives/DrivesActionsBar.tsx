@@ -36,9 +36,12 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
   const [importing, setImporting] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
+  // Phones: Export, Import and Delete all are behind More.
+  const [moreOpen, setMoreOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const menuRef = useRef<HTMLDivElement>(null)
+  const moreRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   // Keep inline parent callbacks from restarting the status subscription.
@@ -105,13 +108,14 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
   }, [])
 
   useEffect(() => {
-    if (!processMenuOpen) return
+    if (!processMenuOpen && !moreOpen) return
     const onDoc = (e: MouseEvent) => {
       if (!menuRef.current?.contains(e.target as Node)) setProcessMenuOpen(false)
+      if (!moreRef.current?.contains(e.target as Node)) setMoreOpen(false)
     }
     document.addEventListener("mousedown", onDoc)
     return () => document.removeEventListener("mousedown", onDoc)
-  }, [processMenuOpen])
+  }, [processMenuOpen, moreOpen])
 
   const runProcess = async (mode: "new" | "all" | "summon") => {
     setProcessMenuOpen(false)
@@ -183,7 +187,7 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
             )}
           </button>
           {processMenuOpen && !(processing || backendProcessing) && (
-            <div className={`absolute left-0 z-50 mt-1 w-60 p-1.5 sm:left-auto sm:right-0 ${DROPDOWN_SURFACE}`}>
+            <div className={`absolute right-0 z-50 mt-1 w-60 p-1.5 ${DROPDOWN_SURFACE}`}>
               <MenuItem
                 icon={<PlayArrowIcon className="h-3.5 w-3.5 text-emerald-400" />}
                 title="Process new drives"
@@ -208,7 +212,7 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
 
         <a
           href="/api/drives/data/download"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06]"
+          className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06]"
         >
           <DownloadIcon className="h-3.5 w-3.5" /> Export
         </a>
@@ -217,7 +221,7 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
           type="button"
           disabled={importing}
           onClick={() => fileInputRef.current?.click()}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06] disabled:opacity-50"
+          className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06] disabled:opacity-50"
         >
           {importing ? (
             <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" />
@@ -241,10 +245,31 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
           type="button"
           disabled={processing || importing || deleting}
           onClick={() => setConfirmingDelete(true)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
+          className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-rose-400/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
         >
           <DeleteIcon className="h-3.5 w-3.5" /> Delete all
         </button>
+
+        <div ref={moreRef} className="relative sm:hidden" onKeyDown={event => { if (event.key === "Escape" && moreOpen) { event.stopPropagation(); setMoreOpen(false); event.currentTarget.querySelector("button")?.focus() } }}>
+          <button type="button" aria-expanded={moreOpen} aria-label="More drive actions" onClick={() => setMoreOpen((o) => !o)} className={DROPDOWN_TRIGGER}>
+            {importing ? <><ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> Importing…</> : <>More <ExpandMoreIcon className="h-3 w-3" /></>}
+          </button>
+          {moreOpen && (
+            <div className={`absolute right-0 z-50 mt-1 w-60 p-1.5 ${DROPDOWN_SURFACE}`}>
+              <a href="/api/drives/data/download" onClick={() => setMoreOpen(false)} className={`${DROPDOWN_OPTION} w-full`}>
+                <DownloadIcon className="h-3.5 w-3.5" /> Export drive data
+              </a>
+              <button type="button" disabled={importing} onClick={() => { setMoreOpen(false); fileInputRef.current?.click() }} className={`${DROPDOWN_OPTION} w-full`}>
+                <UploadIcon className="h-3.5 w-3.5" /> Import drive data
+              </button>
+              <div className="mt-1.5 border-t border-white/10 pt-1.5">
+                <button type="button" disabled={processing || importing || deleting} onClick={() => { setMoreOpen(false); setConfirmingDelete(true) }} className={`${DROPDOWN_OPTION} w-full text-rose-200`}>
+                  <DeleteIcon className="h-3.5 w-3.5" /> Delete all drives
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {(error || result || (backendProcessing && progress)) && (

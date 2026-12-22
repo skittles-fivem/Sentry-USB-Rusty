@@ -35,10 +35,27 @@ const PRELOAD_REGARDLESS_SECONDS = 3
 // A camera with no picture for this long, while the lead camera plays on, is
 // started again rather than left on its loading mark.
 const STUCK_MS = 4000
+// This many minutes in a row that will not play mean the footage is gone or
+// the Pi is: playback stops instead of asking for one file after another.
+const MAX_FAILED_MINUTES = 3
+// The speed is kept for this visit only, so the player never opens at 4x
+// days later for no visible reason.
+const SPEED_KEY = "viewer-speed"
+
+function rememberedSpeed(): number {
+  try {
+    const saved = Number(sessionStorage.getItem(SPEED_KEY))
+    if (saved > 0 && saved <= 4) return saved
+  } catch { /* not remembered */ }
+  return 1
+}
 
 // Whether a video has a file to play at all (a camera can be missing from a
 // minute, or its file can fail to load).
 const hasFile = (el: HTMLVideoElement) => el.hasAttribute("src") && !el.error
+// Whether it has a file that will not play. Letting go of a file, or changing
+// it, also ends a load, but leaves no error behind.
+const hasFailed = (el: HTMLVideoElement) => el.hasAttribute("src") && !!el.error
 // Whether it has a picture and enough data to carry on from where it is.
 const isReady = (el: HTMLVideoElement) => el.readyState >= 3 && !el.seeking
 
@@ -79,11 +96,14 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
   }, [clipSets, cameras])
 
   const [core, setCore] = useState<Core>({ segment: first.segment, slots: [first.segment, null], front: 0, playing: false })
-  const [speed, setSpeed] = useState(1)
+  const [speed, setSpeedValue] = useState(rememberedSpeed)
   const [durations, setDurations] = useState<number[]>(() => estimateSegmentSeconds(clipSets.map((set) => set.timestamp)))
   const [active, setActive] = useState<ReadonlySet<string>>(() => new Set(startWithAll ? cameras : [leadCamera]))
   const [focused, setFocused] = useState<string | null>(null)
   const [waiting, setWaiting] = useState<ReadonlySet<string>>(() => new Set())
+  // Cameras whose file for the minute on screen will not play.
+  const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set())
+  const failedInARow = useRef(0)
   // True once the viewer has dropped cameras because the connection lagged.
   const [reduced, setReduced] = useState(false)
   const [aspect, setAspect] = useState<number | null>(null)
@@ -121,6 +141,11 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
     return found
   }, [])
   const lead = useCallback(() => videos.current.get(`${leadCamera}:${latest.current.front}`), [leadCamera])
+
+  const setSpeed = useCallback((next: number) => {
+    try { sessionStorage.setItem(SPEED_KEY, String(next)) } catch { /* not remembered */ }
+    setSpeedValue(next)
+  }, [])
 
   const recordDuration = useCallback((index: number, seconds: number) => {
     if (!Number.isFinite(seconds) || seconds <= 0) return
@@ -185,12 +210,17 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
     clock.set(offset)
   }, [clock, slotVideos])
 
-  /** Show another minute, starting `offset` seconds into it. */
-  const goToSegment = useCallback((index: number, offset: number) => {
+  /**
+   * Show another minute, starting `offset` seconds into it. True when the lead
+   * camera's file was loaded ahead of time and is already known not to play.
+   */
+  const goToSegment = useCallback((index: number, offset: number): boolean => {
     const { slots, front, playing, speed: rate } = latest.current
     const back = other(front)
     clock.set(offset)
     stuck.current.clear()
+    stallStart.current = null
+    setFailed((prev) => (prev.size === 0 ? prev : new Set()))
     if (slots[back] === index) {
       // The spare buffers already hold that minute: swap them in.
       pendingSeek.current = null
@@ -200,16 +230,24 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
         if (playing) el.play().catch(noop)
       }
       for (const el of slotVideos(front)) el.pause()
+      // A file that would not load ahead of time told us before it was on screen.
+      const broken = [...latest.current.active].filter((cam) => {
+        const el = videos.current.get(`${cam}:${back}`)
+        return !!el && hasFailed(el)
+      })
+      if (broken.length > 0) setFailed(new Set(broken))
       const freed: Core["slots"] = front === 0 ? [null, index] : [index, null]
       apply({ segment: index, front: back, slots: freed })
+      return broken.includes(leadCamera)
     } else {
       // Load it into the buffers on screen; they keep their place and state.
       ignoreStallsUntil.current = performance.now() + SEEK_GRACE_MS
       pendingSeek.current = offset
       const reloaded: Core["slots"] = front === 0 ? [index, null] : [null, index]
       apply({ segment: index, slots: reloaded })
+      return false
     }
-  }, [apply, clock, slotVideos])
+  }, [apply, clock, leadCamera, slotVideos])
 
   const globalTime = useCallback(() => {
     const { durations: lengths, segment } = latest.current
@@ -231,23 +269,48 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
     return { index: last, offset: Math.min(remaining, lengths[last] ?? 0) }
   }, [])
 
+  /**
+   * The lead camera's minute will not play. While playing, carry on with the
+   * next one, unless this is the last or too many failed in a row.
+   */
+  const leadFailed = useCallback(() => {
+    if (!latest.current.playing) return
+    let next = latest.current.segment
+    for (;;) {
+      failedInARow.current += 1
+      next += 1
+      if (next >= clipSets.length || failedInARow.current >= MAX_FAILED_MINUTES) {
+        for (const el of slotVideos(latest.current.front)) el.pause()
+        apply({ playing: false })
+        return
+      }
+      if (!goToSegment(next, 0)) return
+    }
+  }, [apply, clipSets.length, goToSegment, slotVideos])
+
   /** Move to a moment on the whole clip's timeline. */
   const seekToGlobal = useCallback((seconds: number) => {
+    failedInARow.current = 0
     const { index, offset } = locate(seconds)
     if (index === latest.current.segment) seekInSegment(offset)
-    else goToSegment(index, offset)
-  }, [goToSegment, locate, seekInSegment])
+    else if (goToSegment(index, offset)) leadFailed()
+  }, [goToSegment, leadFailed, locate, seekInSegment])
 
   const skip = useCallback((seconds: number) => seekToGlobal(globalTime() + seconds), [globalTime, seekToGlobal])
 
   const togglePlay = useCallback(() => {
     const playing = !latest.current.playing
+    failedInARow.current = 0
+    const leader = lead()
+    if (playing && leader && hasFailed(leader)) pendingSeek.current = clock.get()
     for (const el of slotVideos(latest.current.front)) {
+      // Play on a video that failed tries it again.
+      if (playing && hasFailed(el)) el.load()
       if (playing) el.play().catch(noop)
       else el.pause()
     }
     apply({ playing })
-  }, [apply, slotVideos])
+  }, [apply, clock, lead, slotVideos])
 
   const onVideoEvent = useCallback((cam: string, slot: Slot, type: VideoEvent, el: HTMLVideoElement) => {
     const { front, playing, slots, speed: rate } = latest.current
@@ -269,6 +332,7 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
         // A camera switched on mid-clip joins the others where they are.
         const leader = lead()
         if (leader && leader !== el && leader.currentTime > 0.1) el.currentTime = leader.currentTime
+        else if (leader && hasFailed(leader) && clock.get() > 0.1) el.currentTime = clock.get()
       }
       if (playing) el.play().catch(noop)
       return
@@ -279,12 +343,18 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
     if (type === "ended") {
       if (!isLead) return
       const next = latest.current.segment + 1
-      if (next < clipSets.length) goToSegment(next, 0)
-      else apply({ playing: false })
+      if (next >= clipSets.length) apply({ playing: false })
+      else if (goToSegment(next, 0)) leadFailed()
       return
     }
 
     if (type === "loadstart" || type === "waiting") {
+      setFailed((prev) => {
+        if (type !== "loadstart" || !prev.has(cam)) return prev
+        const next = new Set(prev)
+        next.delete(cam)
+        return next
+      })
       setWaiting((prev) => (prev.has(cam) ? prev : new Set(prev).add(cam)))
       // The others hold still while the lead camera waits for data, so the
       // cameras stay in step instead of running ahead of it.
@@ -302,6 +372,17 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
       next.delete(cam)
       return next
     })
+    if (type === "error") {
+      if (!hasFailed(el)) return
+      setFailed((prev) => (prev.has(cam) ? prev : new Set(prev).add(cam)))
+      if (isLead) {
+        stallStart.current = null
+        pendingSeek.current = null
+        leadFailed()
+      }
+      return
+    }
+    if (isLead && type === "playing") failedInARow.current = 0
     if (isLead && type === "canplay") probeLastMinute()
     if (isLead && stallStart.current !== null && (type === "playing" || type === "canplay")) {
       const now = performance.now()
@@ -316,7 +397,7 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
       }
       if (needsFewerCameras(stalls.current, now)) dropToLeadCamera()
     }
-  }, [apply, clipSets.length, dropToLeadCamera, goToSegment, lead, leadCamera, probeLastMinute, recordDuration, slotVideos])
+  }, [apply, clipSets.length, clock, dropToLeadCamera, goToSegment, lead, leadCamera, leadFailed, probeLastMinute, recordDuration, slotVideos])
 
   // While playing: tell the clock the time, and start the next minute loading
   // a few seconds before this one ends.
@@ -433,6 +514,7 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, o
     focused,
     setFocused,
     waiting,
+    failed,
     aspect,
     togglePlay,
     skip,

@@ -10,7 +10,9 @@ import {
   HardDriveIcon,
   LanIcon,
   PhotoCameraIcon,
+  ProgressActivityIcon,
   ScheduleIcon,
+  ShieldIcon,
   TimerIcon,
   SpeedIcon,
   VitalSignsIcon,
@@ -20,7 +22,10 @@ import {
 } from "@/components/icons"
 import { settingsHref } from "@/lib/settings/areas"
 import { DROPDOWN_OPTION, DROPDOWN_SURFACE, DROPDOWN_TRIGGER } from "@/components/ui/dropdownStyles"
+import { useAppDialog } from "@/components/ui/useAppDialog"
 import { api } from "@/lib/api"
+import { responseError } from "@/lib/file-upload"
+import { clockOrDay } from "@/lib/when"
 import { CancelArchiveButton } from "@/components/dashboard/CancelArchiveButton"
 import { ArchiveNowButton } from "@/components/settings/areas/footage/ArchiveNowButton"
 import { archiveStateLines, type ArchiveStateLine } from "@/lib/archiveState"
@@ -155,9 +160,37 @@ function progressEstimate(progress: ProcessProgress): string {
   return `About ${(seconds / 3600).toFixed(1)} h remaining`
 }
 
+// The Pi gave no status since this page opened: why that can be, and that the
+// page goes on asking (every 2 seconds) by itself.
+function NoAnswer({ answered, at }: { answered: boolean; at: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  return (
+    <div role="status" className="glass-card flex flex-col items-center gap-2 px-5 py-10 text-center">
+      <WifiOffIcon className="mb-1 h-10 w-10 text-slate-500" />
+      <p className="text-base font-medium text-slate-200">{answered ? "The Pi answered with an error" : "Can't reach the Pi"}</p>
+      <p className="max-w-sm text-sm text-slate-400">
+        {answered
+          ? <>It is on, but could not say how it is doing. <Link to="/logs" className="text-blue-400 hover:text-blue-300">Open Logs</Link></>
+          : "It may be starting (this can take a few minutes), out of Wi-Fi range or without power. Check that this device is on the same network."}
+      </p>
+      <p className="mt-2 flex items-center gap-1.5 text-xs tabular-nums text-slate-500" aria-live="off">
+        <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" />
+        Trying again by itself, last try {Math.max(0, Math.round((now - at) / 1000))} s ago
+      </p>
+    </div>
+  )
+}
+
 export default function Dashboard() {
   const [status, setStatus] = useState<PiStatus | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<{ answered: boolean; at: number } | null>(null)
+  const [holdError, setHoldError] = useState<string | null>(null)
+  const [releasing, setReleasing] = useState(false)
+  const { dialog: holdDialog, confirm: confirmHold } = useAppDialog()
   const [lastUpdated, setLastUpdated] = useState<number | null>(null)
   const [uptime, setUptime] = useState(0)
   const [driveStats, setDriveStats] = useState<DriveStats | null>(null)
@@ -224,8 +257,9 @@ export default function Dashboard() {
         setLastUpdated(Date.now())
         setUptime(parseFloat(data.uptime))
         setError(null)
-      } catch {
-        if (mounted) setError("Unable to connect to Sentry USB")
+      } catch (e) {
+        // `request` in lib/api names an error the Pi answered with; anything else is no answer.
+        if (mounted) setError({ answered: e instanceof Error && e.message.startsWith("API error"), at: Date.now() })
       } finally { pending.delete("status") }
     }
 
@@ -445,14 +479,31 @@ export default function Dashboard() {
     }
   }, [])
 
+  async function releaseSentryHold() {
+    if (!await confirmHold({
+      title: "Release the Sentry hold?",
+      message: "Sentry Mode is not turned on right away. Keep-awake turns it back on the next time it starts, not during one already running.",
+      confirmLabel: "Release",
+    })) return
+    setReleasing(true)
+    setHoldError(null)
+    try {
+      const response = await fetch("/api/carlink/sentry-hold/release", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true }),
+      })
+      if (!response.ok) throw new Error(await responseError(response, "Could not release it"))
+      setStatus((old) => (old ? { ...old, sentry_hold: undefined } : old))
+    } catch (e) {
+      setHoldError(e instanceof Error ? e.message : "Could not reach the Pi. Try again.")
+    }
+    setReleasing(false)
+  }
+
   if (error && !status) {
     return (
-      <div className="flex flex-col items-center justify-center py-20">
-        <VitalSignsIcon className="mb-4 h-12 w-12 text-slate-600" />
-        <p className="text-lg font-medium text-slate-400">{error}</p>
-        <p className="mt-1 text-sm text-slate-600">
-          Make sure the Sentry USB API server is running
-        </p>
+      <div className="space-y-4">
+        <h1 className="text-2xl font-bold text-slate-100">Dashboard</h1>
+        <NoAnswer answered={error.answered} at={error.at} />
       </div>
     )
   }
@@ -502,6 +553,26 @@ export default function Dashboard() {
             Dismiss
           </button>
         </div>
+      ),
+    })
+  }
+  if (status.sentry_hold) {
+    const since = status.sentry_hold.since_ms
+    banners.push({
+      id: "sentry-hold",
+      kind: "info",
+      icon: <ShieldIcon className="h-4 w-4" />,
+      title: `Sentry Mode is held off by Sentry Mate${since ? ` since ${clockOrDay(since)}` : ""}`,
+      sub: (
+        <>
+          It stays off until Sentry Mate turns it on, the car leaves Park, or you release it.
+          {holdError && <span role="alert" className="block text-red-300">{holdError}</span>}
+        </>
+      ),
+      action: (
+        <button onClick={() => void releaseSentryHold()} disabled={releasing} className="action-chip shrink-0">
+          {releasing ? "Releasing…" : "Release"}
+        </button>
       ),
     })
   }
@@ -605,6 +676,7 @@ export default function Dashboard() {
         </div>
       )}
       <BannerStack banners={banners} />
+      {holdDialog}
 
       {wifiFwOpen && wifiFirmware.status && (
         <WifiFirmwareModal

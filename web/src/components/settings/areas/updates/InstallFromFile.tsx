@@ -32,7 +32,7 @@ function Mono({ children, title }: { children: string; title?: string }) {
 }
 
 /** "Install from a file": uploading an update .zip, then installing it. */
-export function InstallFromFile() {
+export function InstallFromFile({ updating = false }: { /** Another update is under way. */ updating?: boolean }) {
   const [staged, setStaged] = useState<StagedFile | null>(null)
   const [upload, setUpload] = useState<{ loaded: number; total: number } | null>(null)
   useHoldReload(upload !== null)
@@ -140,8 +140,8 @@ export function InstallFromFile() {
               {!staged.newer_than_installed && <Callout tone="amber">Not newer than the installed version.</Callout>}
               <div className="flex flex-wrap items-center justify-end gap-2">
                 <span className="t-xs mr-auto text-[11.5px]">Only install builds from someone you trust. Installing restarts the Pi; the car’s drive disconnects briefly.</span>
-                <RowButton disabled={busy || fileInstall.installing} onClick={() => { void discard() }}>Discard</RowButton>
-                <RowButton kind="solid" disabled={busy || fileInstall.installing}
+                <RowButton disabled={busy || updating || fileInstall.installing} onClick={() => { void discard() }}>Discard</RowButton>
+                <RowButton kind="solid" disabled={busy || updating || fileInstall.installing}
                   onClick={() => { setError(null); void fileInstall.install(staged.version, staged.installed_version) }}>
                   Install
                 </RowButton>

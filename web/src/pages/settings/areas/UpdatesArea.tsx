@@ -221,7 +221,7 @@ export default function UpdatesArea() {
       </SettingsGroup>
 
       <SettingsGroup title="Install from a file">
-        <InstallFromFile />
+        <InstallFromFile updating={updates.installing} />
       </SettingsGroup>
 
       <SystemPackages />
