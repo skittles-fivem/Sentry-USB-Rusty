@@ -1718,10 +1718,13 @@ function archive_state_note () {
 }
 
 # The result of the cycle that just ended. $1: ARCHIVE_LAST_END before it; the
-# same afterwards means it failed before it got to the clips.
+# same afterwards means it failed before it got to the clips. A failed one has
+# a reason the Dashboard puts into words (web/src/lib/archiveState.ts):
+# connect_failed, prepare_failed, copy_failed, full, link_lost (the server went
+# out of reach, as when the car drives off) or link_switch (Wi-Fi changed).
 function archive_state_result () {
   [ "${ARCHIVE_SYSTEM:-none}" != none ] || return 0
-  local result=nothing_new archived=0 left=null
+  local result=nothing_new archived=0 left=null reason=""
   if [ "${ARCHIVE_LAST_END:-}" != "$1" ]; then
     result=${ARCHIVE_LAST_RESULT:-nothing_new}
     archived=${ARCHIVE_LAST_ARCHIVED:-0} left=${ARCHIVE_LAST_LEFT:-0}
@@ -1729,7 +1732,16 @@ function archive_state_result () {
     result=failed
   fi
   [ "${ARCHIVE_CYCLE_CANCELLED:-0}" != 1 ] || result=cancelled
-  ARCHIVE_STATE_LAST="{\"result\":\"$result\",\"finished_unix\":$(date +%s),\"files_archived\":$archived,\"files_left\":$left}"
+  if [ "$result" = failed ]; then
+    if [ "${ARCHIVE_DEST_FULL:-0}" = 1 ]; then reason=full
+    elif [ "${ARCHIVE_LINK_SWITCH_FAILED:-0}" = 1 ]; then reason=link_switch
+    elif [ -n "${ARCHIVE_FAIL_REASON:-}" ]; then reason=$ARCHIVE_FAIL_REASON
+    elif [ "$left" = null ]; then reason=prepare_failed
+    else reason=copy_failed
+    fi
+    reason=",\"reason\":\"$reason\""
+  fi
+  ARCHIVE_STATE_LAST="{\"result\":\"$result\"$reason,\"finished_unix\":$(date +%s),\"files_archived\":$archived,\"files_left\":$left}"
   { printf '%s\n' "$ARCHIVE_STATE_LAST" > "$ARCHIVE_STATE_LAST_FILE.tmp" &&
       mv -f "$ARCHIVE_STATE_LAST_FILE.tmp" "$ARCHIVE_STATE_LAST_FILE"; } 2>/dev/null || true
   # The next note has a new result to show, also for the same wait.
@@ -1761,6 +1773,8 @@ function run_archive_cycle () {
   ARCHIVE_HOME_RETRY_PENDING=0
   ARCHIVE_CYCLE_FAILED=0
   ARCHIVE_DEST_FULL=0
+  # Set by archive_clips where it knows more than "the copy failed".
+  ARCHIVE_FAIL_REASON=""
   # Set by archive_teslacam_clips when the rsync backend reports exit 75.
   ARCHIVE_RSYNC_TIMEOUT=0
   if archive_cancel_requested; then
@@ -7086,6 +7100,8 @@ function archive_clips () {
     if [ "${ARCHIVE_SYSTEM:-}" = "cifs" ]; then
       log "  ARCHIVE_MOUNT=${ARCHIVE_MOUNT:-unset} SHARE_NAME=${SHARE_NAME:-unset}"
     fi
+    ARCHIVE_FAIL_REASON=connect_failed
+    archive_is_reachable || ARCHIVE_FAIL_REASON=link_lost
     /root/bin/disconnect-archive.sh 2>> "$LOG_FILE" || true
     return 1
   fi
@@ -7113,6 +7129,7 @@ function archive_clips () {
   # parked at home again.
   if ! archive_is_reachable; then
     log "Archive became unreachable during clip archiving (user likely drove away); skipping music sync and post-archive processing to keep USB drive stable for the car"
+    ARCHIVE_FAIL_REASON=link_lost
     # A cleanup before a music sync leaves the drive off for the sync.
     if ! usb_gadget_is_active; then
       ensure_usb_drives_connected || log "ERROR: failed to restore USB gadget after the archive became unreachable"

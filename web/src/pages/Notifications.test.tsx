@@ -93,10 +93,11 @@ test('with no provider and no paired phone the page says alerts reach nobody; wh
   const line = /Alerts are only listed here\. Nothing is sent to your phone yet\./
   let config: () => Response = () => Response.json({})
   let phones: unknown[] = []
+  let askedPhones = 0
   globalThis.fetch = async input => {
     const url = String(input)
     if (url.startsWith('/api/setup/config')) return config()
-    if (url === '/api/notifications/paired-devices') return Response.json({ devices: phones })
+    if (url === '/api/notifications/paired-devices') { askedPhones++; return Response.json({ devices: phones }) }
     if (url.startsWith('/api/notifications/history')) return Response.json({ total: 1, events: [{ id: 'a', ts: 1, type: 'car_unlocked', title: 'T', message: 'M', providers: [] }] })
     return Response.json({})
   }
@@ -112,7 +113,12 @@ test('with no provider and no paired phone the page says alerts reach nobody; wh
     })
     config = () => Response.json({ NTFY_ENABLED: { value: 'true', active: true } })
     await mount(async (container) => { await settle(); assert.doesNotMatch(container.textContent!, line) })
-    config = () => Response.json({}); phones = [{ id: 'p' }]
+    // A paired phone gets nothing while the app's switch is off, and that needs no question to the outside server.
+    config = () => Response.json({}); phones = [{ id: 'p' }]; askedPhones = 0
+    await mount(async (container) => { await settle(); assert.match(container.textContent!, line); assert.equal(askedPhones, 0) })
+    config = () => Response.json({ MOBILE_PUSH_ENABLED: { value: 'true', active: true } }); phones = []
+    await mount(async (container) => { await settle(); assert.match(container.textContent!, line) })
+    phones = [{ id: 'p' }]
     await mount(async (container) => { await settle(); assert.doesNotMatch(container.textContent!, line) })
     config = () => Response.json({}, { status: 500 }); phones = []
     await mount(async (container) => { await settle(); assert.doesNotMatch(container.textContent!, line) })

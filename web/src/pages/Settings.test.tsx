@@ -23,6 +23,8 @@ interface Page {
   status: Record<string, unknown>
   /** What the Pi answers the free-space check with. */
   preflight: { ok: boolean; error?: string; erases?: unknown[] }
+  /** Other answers of the Pi, by address. */
+  answers: Record<string, unknown>
   /** The bodies of the setup runs asked for. */
   runs: string[]
   render: (node: ReactNode) => Promise<void>
@@ -52,10 +54,11 @@ async function page(width: number, run: (page: Page) => Promise<void>) {
   const descriptors = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
   const oldFetch = globalThis.fetch
-  const state: Pick<Page, "writes" | "preflight" | "runs" | "status"> = { status: {}, writes: [], preflight: { ok: true }, runs: [] }
+  const state: Pick<Page, "writes" | "preflight" | "runs" | "status" | "answers"> = { answers: {}, status: {}, writes: [], preflight: { ok: true }, runs: [] }
   globalThis.fetch = async (input, init) => {
     const url = String(input)
     if (init?.method && init.method !== "GET") state.writes.push(`${init.method} ${url}`)
+    if (url in state.answers) return Response.json(state.answers[url])
     if (url === "/api/setup/config") return Response.json(Object.fromEntries(Object.entries(FILE).map(([key, value]) => [key, { value, active: true }])))
     if (url === "/api/setup/status") return Response.json(state.status)
     if (url === "/api/setup/run") state.runs.push(String(init?.body ?? ""))
@@ -88,6 +91,7 @@ async function page(width: number, run: (page: Page) => Promise<void>) {
     await run({
       container, document: win.document as unknown as Document,
       get writes() { return state.writes },
+      get answers() { return state.answers },
       get runs() { return state.runs },
       get status() { return state.status },
       set status(value) { state.status = value },
@@ -445,3 +449,19 @@ test("skipping a drive the Pi would recreate keeps its real size", async () => p
   assert.equal(configDraft.getState().draft.CAM_SIZE, "64G")
   assert.deepEqual(dom.runs, [])
 }))
+
+for (const [active, note] of [["usb", /To unplug the USB drive, use Switch to SD now instead/], ["sd", /The USB drive is not in use: you can unplug it without this/]] as const) {
+  test(`disconnecting names Switch to SD only where that button is: car on ${active}`, async () => page(1400, async (dom) => {
+    dom.answers["/api/status"] = { drives_active: "yes" }
+    dom.answers["/api/storage/drives"] = {
+      removable_mode: true, prepared: true, unsupported: null, active, usb_cam_size: "", stores: [], prepare: null, waiting_files: 0, events: [],
+      state: { state: active === "usb" ? "ok" : "away", reason: "", since: 1, dropouts_1h: 0, dropouts_24h: 0, temp_c: null, switching: false,
+        switch_back_in_s: null, parked: true, present: false, mounted: false, safe_to_unplug: active === "sd" },
+    }
+    await dom.render(settings("/settings?area=system"))
+    await dom.click("Disconnect from car")
+    assert.match(dom.text(), note)
+    assert.equal(!!dom.container.querySelector("a[href*='row=usb-drive-state']") && dom.text().includes("Switch to SD now"), active === "usb")
+    assert.deepEqual(dom.writes, [], "the first tap only asks")
+  }))
+}

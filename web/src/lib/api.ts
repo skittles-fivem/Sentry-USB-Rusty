@@ -200,7 +200,7 @@ export interface ArchiveState {
   since: number
   /** When it goes on by itself (unix seconds), for a retry or in Travel Mode. */
   until: number | null
-  last: { result: string; finished_unix: number; files_archived: number; files_left: number | null } | null
+  last: { result: string; reason?: string; finished_unix: number; files_archived: number; files_left: number | null } | null
 }
 
 export interface DriveStatus {

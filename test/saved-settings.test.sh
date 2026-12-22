@@ -83,7 +83,7 @@ kill -0 "$monitor"
 [[ ! -e $work/pushes ]]
 printf 'export TEMPERATURE_WARNING=68000\n' > "$work/sentryusb.conf"
 for _ in $(seq 1 50); do [[ -e $work/pushes ]] && break; sleep 0.1; done
-grep -q 'WARNING threshold exceeded' "$work/pushes"
+grep -q 'The Pi is very hot' "$work/pushes"
 kill "$monitor"
 
 echo "saved settings: ok"

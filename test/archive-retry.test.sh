@@ -291,18 +291,54 @@ wait_for_archive_to_be_reachable
 fake_result=failed fake_left=5 during_sleep=''
 run_archive_cycle
 wait_after_archive_cycle
-[[ $(state) == "retry True failed T 312 5" ]] || { state; exit 1; }
+[[ $(state) == "retry True failed copy_failed T 312 5" ]] || { state; exit 1; }
 # Failing before it got to the clips does not repeat the old numbers.
 archive_clips() { return 1; }
 run_archive_cycle
-[[ $(cat "$work/last.json") == '{"result":"failed","finished_unix":'*',"files_archived":0,"files_left":null}' ]]
+[[ $(cat "$work/last.json") == '{"result":"failed","reason":"prepare_failed","finished_unix":'*',"files_archived":0,"files_left":null}' ]]
 ARCHIVE_DEST_FULL=1 during_sleep=manual
 wait_after_archive_cycle
-[[ $(state) == "full False failed T 0 None" ]] || { state; exit 1; }
+[[ $(state) == "full False failed prepare_failed T 0 None" ]] || { state; exit 1; }
+# Why it failed. The real pipeline: the share does not open, or the server went
+# out of reach, at the start or during the copy.
+reason() { sed -nE 's/.*"reason":"([a-z_]+)".*/\1/p' "$work/last.json"; }
+eval "$pipeline_source"
+reset
+archive_run_command() { return 1; }
+run_archive_cycle
+[[ $(reason) == connect_failed ]] || { reason; exit 1; }
+reachable=0
+run_archive_cycle
+[[ $(reason) == link_lost ]] || { reason; exit 1; }
+archive_run_command() { return 0; }
+write_device_status() { :; }
+has_cam_disk() { :; }
+usb_gadget_is_active() { :; }
+clear_archive_status() { :; }
+printf '#!/bin/bash\n' > "$work/bin/send-live-activity"
+chmod +x "$work/bin/send-live-activity"
+archive_teslacam_clips() { ARCHIVE_LAST_END=$((${ARCHIVE_LAST_END:-0} + 1)) ARCHIVE_LAST_RESULT=$copy_result ARCHIVE_DEST_FULL=$copy_full; [[ $copy_result == ok ]]; }
+copy_result=failed copy_full=0
+run_archive_cycle
+[[ $(reason) == link_lost ]] || { reason; exit 1; }
+copy_full=1
+run_archive_cycle
+[[ $(reason) == full ]] || { reason; exit 1; }
+# Everything was copied before the car left: that archive went well.
+copy_result=ok copy_full=0
+run_archive_cycle
+[[ $(cat "$work/last.json") == '{"result":"ok","finished_unix":'* ]] || { cat "$work/last.json"; exit 1; }
+# A cut by a Wi-Fi switch, and the reason of an earlier cycle is not kept.
+archive_clips() { ARCHIVE_LINK_SWITCH_FAILED=1; return 1; }
+run_archive_cycle
+[[ $(reason) == link_switch ]] || { reason; exit 1; }
+archive_clips() { return 1; }
+run_archive_cycle
+[[ $(reason) == prepare_failed ]] || { reason; exit 1; }
 # After a restart the last result comes from storage; a broken file is no result.
 ARCHIVE_STATE_LAST="" ARCHIVE_STATE_NOW=""
 archive_state_note starting
-[[ $(state) == "starting False failed T 0 None" ]]
+[[ $(state) == "starting False failed prepare_failed T 0 None" ]]
 echo '{"result":' > "$work/last.json"
 ARCHIVE_STATE_LAST="" ARCHIVE_STATE_NOW=""
 archive_state_note starting

@@ -73,11 +73,12 @@ export default function SystemArea() {
           : tools.confirmDisconnect ? (
             <p className="text-[11.5px] text-amber-300" role="status">
               The car can&apos;t record until you connect it again.
-              {drives?.removable_mode && (
+              {drives?.removable_mode && drives.active === "usb" && (
                 <> To unplug the USB drive, use{" "}
                   <Link to={settingsHref({ area: "footage", row: "usb-drive-state" })} className="text-blue-400 underline">Switch to SD now</Link> instead.
                 </>
               )}
+              {drives?.removable_mode && drives.active === "sd" && drives.state?.safe_to_unplug && " The USB drive is not in use: you can unplug it without this."}
             </p>
           ) : tools.carWithoutDrive && <p className="text-[11.5px] text-amber-300" role="status">The car can&apos;t record: its drive is disconnected.</p>}>
           <div className="flex flex-wrap gap-2">

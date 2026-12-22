@@ -1124,7 +1124,16 @@ function ArchiveStateBlock({ lines }: { lines: ArchiveStateLine[] }) {
   return (
     <div className="mt-4 flex flex-wrap items-start justify-between gap-3">
       <div role="status" className="min-w-0 flex-1 basis-52 space-y-1">
-        {lines.map((line) => <p key={line.text} className={`text-sm ${STATE_TONE[line.tone]}`}>{line.text}</p>)}
+        {lines.map((line) => (
+          <div key={line.text}>
+            <p className={`text-sm ${STATE_TONE[line.tone]}`}>{line.text}</p>
+            {line.links && (
+              <p className="flex flex-wrap gap-x-4 text-sm">
+                {line.links.map((link) => <Link key={link.to} to={link.to} className="py-1 text-blue-400 hover:text-blue-300">{link.label}</Link>)}
+              </p>
+            )}
+          </div>
+        ))}
       </div>
       <div className="flex max-w-full flex-col items-start gap-1.5"><ArchiveNowButton running={false} /></div>
     </div>
@@ -1148,7 +1157,8 @@ function ActivityTile({ driveStats, archiveCycle, archiveProgress, processProgre
   // A long task (verifying, pre-hashing, waiting for Manager) shows when
   // there's no upload or processing progress to show.
   const showWork = !progress && work !== null
-  const stateLines = active ? [] : archiveStateLines(archiveState)
+  const wifi = status.wifi_adapters ? status.wifi_adapters.find(adapter => adapter.connected)?.ssid : status.wifi_ssid
+  const stateLines = active ? [] : archiveStateLines(archiveState, new Date(), wifi)
   const title = archiveProgress ? "Archiving footage" : processing ? "Processing clips" : showWork ? work!.label : archiveCycle ? "Archive in progress" : stateLines.length > 0 ? "Archive and library" : "Your library"
   const wifiRates = status.wifi_adapters
     ? status.wifi_adapters.filter(adapter => adapter.connected).map(adapter => ({ bps: adapter.tx_bps, state: adapter.rate_state }))
