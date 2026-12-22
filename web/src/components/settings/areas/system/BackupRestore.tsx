@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { ProgressActivityIcon } from "@/components/icons"
 import { Callout, RowButton, RowError, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
-import { configDraft, useConfigDraft, usePref } from "@/lib/settings/configDraft"
+import { configDraft, pendingChanges, useConfigDraft, usePref } from "@/lib/settings/configDraft"
 import { importedSettings, parseConfFile } from "@/lib/setup/confFile"
 import { downloadConfFile } from "./confFile"
 import { SubItem } from "./parts"
@@ -30,6 +30,27 @@ function longDate(timestamp: string): string {
   return new Date(timestamp).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" })
 }
 
+async function readList(): Promise<BackupEntry[]> {
+  const list: unknown = await fetch("/api/system/backups").then((reply) => reply.json())
+  return Array.isArray(list) ? list : []
+}
+
+/** Asks the archive server itself, which can take a while. */
+async function readServerList(): Promise<{ backups: BackupEntry[]; reached: boolean }> {
+  try {
+    const reply = await fetch("/api/system/backups?server=1").then((response) => response.json())
+    return { backups: Array.isArray(reply?.backups) ? reply.backups : [], reached: reply?.server !== "unreachable" }
+  } catch {
+    return { backups: [], reached: false }
+  }
+}
+
+/** Both lists, newest first; a day on both is the archive server's. */
+function mergeBackups(local: BackupEntry[], server: BackupEntry[]): BackupEntry[] {
+  const byDate = new Map([...local, ...server].map((backup) => [backup.date, backup]))
+  return [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date))
+}
+
 export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false }: {
   version: string | null
   hostname: string | null
@@ -38,47 +59,62 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
   setupBusy?: boolean
 }) {
   const location = usePref("backup_location")
-  const { status: storeStatus, stageMany, original } = useConfigDraft()
+  const { status: storeStatus, stageMany, original, draft } = useConfigDraft()
   const ready = storeStatus === "ready"
   const [backups, setBackups] = useState<BackupEntry[]>([])
   const [loaded, setLoaded] = useState(false)
+  /** What the archive server said about its backups. */
+  const [server, setServer] = useState<"asking" | "ok" | "unreachable">("asking")
+  /** Why the archive server's copy of the last backup is missing. */
+  const [backupError, setBackupError] = useState<string | null>(null)
   const [showAll, setShowAll] = useState(false)
   const [backupState, setBackupState] = useState<"idle" | "loading" | "success" | "error">("idle")
   const [restoreState, setRestoreState] = useState<"idle" | "confirm" | "restoring" | "success" | "error">("idle")
   const [source, setSource] = useState<RestoreSource | null>(null)
-  const [restoreResult, setRestoreResult] = useState<{ date: string; hostname: string } | null>(null)
+  const [restoreResult, setRestoreResult] = useState<{ date: string; hostname: string; failed: string[] } | null>(null)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [imported, setImported] = useState<{ fileName: string; count: number } | null>(null)
   const [exportError, setExportError] = useState<string | null>(null)
   const confInput = useRef<HTMLInputElement>(null)
   const backupInput = useRef<HTMLInputElement>(null)
+  const idleTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(idleTimer.current), [])
 
   useEffect(() => {
     let active = true
-    fetch("/api/system/backups")
-      .then((response) => response.json())
-      .then((data: unknown) => { if (active) setBackups(Array.isArray(data) ? data : []) })
+    readList()
+      .then((list) => { if (active) setBackups((old) => mergeBackups(list, old)) })
       .catch(() => {})
       .finally(() => { if (active) setLoaded(true) })
+    void readServerList().then(({ backups: found, reached }) => {
+      if (!active) return
+      setBackups((old) => mergeBackups(old, found))
+      setServer(reached ? "ok" : "unreachable")
+    })
     return () => { active = false }
   }, [])
 
   async function backupNow() {
     setBackupState("loading")
+    setBackupError(null)
     try {
       const response = await fetch("/api/system/backup?force=1", { method: "POST" })
-      if (!response.ok) throw new Error("Backup failed")
-      try {
-        const list: unknown = await fetch("/api/system/backups").then((reply) => reply.json())
-        setBackups(Array.isArray(list) ? list : [])
-      } catch {
-        /* ignore */
+      const reply = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(reply?.error || "Backup failed")
+      if (reply?.partial) setBackupError(`Saved on the Pi, but not on the archive server: ${reply.error}`)
+      setBackupState(reply?.partial ? "error" : "success")
+      const list = await readList().catch(() => [])
+      setBackups((old) => mergeBackups(old, list))
+      if (!reply?.partial) {
+        const { backups: found, reached } = await readServerList()
+        setBackups((old) => mergeBackups(old, found))
+        setServer(reached ? "ok" : "unreachable")
       }
-      setBackupState("success")
-    } catch {
+    } catch (error) {
+      setBackupError((error instanceof Error && error.message) || "Backup failed")
       setBackupState("error")
     }
-    setTimeout(() => setBackupState("idle"), 3000)
+    idleTimer.current = setTimeout(() => setBackupState("idle"), 3000)
   }
 
   function clearRestore() {
@@ -100,7 +136,7 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
     try {
       let body: string
       if (source.kind === "list") {
-        const backupRes = await fetch(`/api/system/backup/${source.backup.date}`)
+        const backupRes = await fetch(`/api/system/backup/${source.backup.date}?location=${source.backup.location}`)
         if (!backupRes.ok) throw new Error("Failed to fetch backup")
         body = JSON.stringify(await backupRes.json())
       } else {
@@ -109,7 +145,7 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
       const restoreRes = await fetch("/api/system/restore", { method: "POST", headers: { "Content-Type": "application/json" }, body })
       if (!restoreRes.ok) throw new Error("Restore failed")
       const result = await restoreRes.json()
-      setRestoreResult({ date: result.date || (source.kind === "file" ? source.date : source.backup.date), hostname: result.hostname })
+      setRestoreResult({ date: result.date || (source.kind === "file" ? source.date : source.backup.date), hostname: result.hostname, failed: Array.isArray(result.failed) ? result.failed : [] })
       setRestoreState("success")
       // The Pi's settings and preferences are now the backup's.
       void configDraft.load()
@@ -150,17 +186,21 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
 
   function pickConfFile(file: File) {
     if (confInput.current) confInput.current.value = ""
-    if (!file.name.endsWith(".conf")) return
+    if (!file.name.endsWith(".conf")) {
+      setImported(null)
+      setUploadError("Please select a .conf file")
+      return
+    }
     const reader = new FileReader()
     reader.onload = (event) => {
       const text = event.target?.result as string
       if (!text) return
-      const parsed = parseConfFile(text)
+      const settings = importedSettings(parseConfFile(text), original)
       // Staged, not saved: the changes wait in the pending bar for review.
-      stageMany(importedSettings(parsed, original))
+      stageMany(settings)
       setUploadError(null)
       clearRestore()
-      setImported({ fileName: file.name, count: Object.keys(parsed).length })
+      setImported({ fileName: file.name, count: pendingChanges(original, { ...draft, ...settings }).length })
     }
     reader.readAsText(file)
   }
@@ -191,7 +231,8 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
       </div>
     </Callout>
   ) : restoreState === "success" && restoreResult ? (
-    <Callout tone="green" title="Config Restored">
+    <Callout tone={restoreResult.failed.length ? "amber" : "green"} title={restoreResult.failed.length ? "Config partly restored" : "Config Restored"}>
+      {restoreResult.failed.length > 0 && <>Could not restore: {restoreResult.failed.join(", ")}. </>}
       Backup from {restoreResult.date} has been restored{restoreResult.hostname ? ` (${restoreResult.hostname})` : ""}.
       Run setup to apply the restored configuration.
       <div className="mt-2.5 flex gap-2">
@@ -218,8 +259,10 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
       </SettingRow>
 
       <SettingRow id="backups" below={restoreFeedback}>
-        {loaded && backups.length === 0 ? (
-          <p className="py-1 text-center text-xs text-slate-500">No backups yet. Backups are created automatically after each archive.</p>
+        {loaded && backups.length === 0 && server !== "unreachable" ? (
+          <p className="py-1 text-center text-xs text-slate-500">
+            {server === "asking" ? "Looking on the archive server…" : "No backups yet. Backups are created automatically after each archive."}
+          </p>
         ) : (
           <div className="flex w-full flex-col gap-1.5">
             {visible.map((backup) => (
@@ -234,16 +277,26 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
                   : <RowButton disabled={restoring} onClick={() => askRestore({ kind: "list", backup })}>Restore</RowButton>}
               </SubItem>
             ))}
+            {server === "unreachable" && (
+              <p className="t-xs">Backups on the archive server can’t be listed right now. A backup file can be restored with Restore from file.</p>
+            )}
           </div>
         )}
       </SettingRow>
 
       <SettingRow id="backup-actions"
-        below={(imported || uploadError || exportError) && (
+        below={(imported || uploadError || exportError || backupError) && (
           <div className="flex flex-col gap-2">
+            {backupError && (
+              <div className="flex items-start justify-between gap-2">
+                <RowError>{backupError}</RowError>
+                <RowButton onClick={() => setBackupError(null)}>Dismiss</RowButton>
+              </div>
+            )}
             {imported && (
-              <Callout tone="green" title="Config imported">
-                {imported.fileName} — {imported.count} setting{imported.count !== 1 ? "s" : ""} loaded
+              <Callout tone={imported.count ? "amber" : "green"} title={imported.fileName}>
+                {imported.count === 0 ? "No changes: the Pi already has these settings."
+                  : `${imported.count} change${imported.count !== 1 ? "s" : ""} ready. Review & apply to save ${imported.count !== 1 ? "them" : "it"}.`}
               </Callout>
             )}
             {uploadError && <RowError>{uploadError}</RowError>}

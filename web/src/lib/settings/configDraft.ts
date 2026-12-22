@@ -2,7 +2,7 @@ import { useSyncExternalStore, type ChangeEvent, type KeyboardEvent } from "reac
 import { holdReloadWhile } from "@/lib/holdReload"
 import { HOLIDAY_THEME_EVENT, THEME_PREFS } from "@/lib/holiday"
 import { preferencesChanged, readAllPreferences } from "@/lib/preferences"
-import { detectDestructiveChanges, destructiveKeys, type DestructiveChange } from "@/lib/setup/destructive"
+import { detectDestructiveChanges, destructiveKeys, keepDrives, type DestructiveChange } from "@/lib/setup/destructive"
 import { requiredByProvider } from "@/lib/setup/notificationFields"
 import { SIZE_FIELDS, THRESHOLD_FIELDS, thresholdForFile } from "@/lib/setup/requestBody"
 import type { SetupFormData } from "@/lib/setup/types"
@@ -34,6 +34,8 @@ export interface ConfigDraftState {
   prefs: Record<string, PrefValue>
   /** Why the last live save failed, until dismissed or the next save works. */
   error: string | null
+  /** Why the Pi has not taken a hostname it saved. */
+  hostnameError: string | null
 }
 
 export interface PendingChange {
@@ -61,7 +63,7 @@ export type ReviewView =
   | { kind: "destructive"; changes: DestructiveChange[]; others: number }
   | { kind: "changes"; pending: PendingChange[]; safe: boolean }
 
-const EMPTY: ConfigDraftState = { status: "idle", loadError: null, original: {}, draft: {}, prefs: {}, error: null }
+const EMPTY: ConfigDraftState = { status: "idle", loadError: null, original: {}, draft: {}, prefs: {}, error: null, hostnameError: null }
 
 let state: ConfigDraftState = EMPTY
 const listeners = new Set<() => void>()
@@ -215,6 +217,15 @@ export function reviewDraft(original: SetupFormData, draft: SetupFormData): Draf
 }
 
 /**
+ * The review with what the Pi says it would erase. It looks at its real
+ * drives, so its list replaces the one made from the settings, which can
+ * differ from the drives after a restore or an edit of the file.
+ */
+export function withErases(review: DraftReview, erases: DestructiveChange[] | null): DraftReview {
+  return erases ? { ...review, destructive: erases } : review
+}
+
+/**
  * Which screen the review dialog shows: validation errors first, then the
  * Pi's free-space rejection, then the data-loss confirmation, else the
  * plain list of changes. `safe` is false when a change touches a drive
@@ -318,6 +329,10 @@ function saveConfig(updates: SetupFormData): Promise<boolean> {
         body: JSON.stringify(liveSaveBody(await readConfig(), updates)),
       })
       if (!response.ok) throw new Error("config save failed")
+      if ("SENTRYUSB_HOSTNAME" in updates) {
+        const reply: { hostname_error?: string } | null = await response.json().catch(() => null)
+        set({ hostnameError: reply?.hostname_error ?? null })
+      }
       // A reload that was already under way read the file before this save.
       const stale = keys.filter((key) => state.original[key] !== updates[key])
       if (stale.length) {
@@ -431,9 +446,13 @@ function discard() {
   set({ draft: { ...state.original } })
 }
 
-/** "Skip Data-Affecting Changes": un-stages whatever would recreate a drive. */
-function skipDestructive() {
-  set({ draft: withoutDestructive(state.original, state.draft) })
+/**
+ * "Skip Data-Affecting Changes": un-stages whatever would recreate a drive.
+ * Where the Pi's own settings would, those of the real drives are staged.
+ */
+function skipDestructive(erases: DestructiveChange[] | null = null) {
+  const draft = withoutDestructive(state.original, state.draft)
+  set({ draft: { ...draft, ...keepDrives(draft, erases ?? []) } })
 }
 
 function pending(): PendingChange[] {

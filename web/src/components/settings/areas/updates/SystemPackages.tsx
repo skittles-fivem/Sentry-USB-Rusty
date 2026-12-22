@@ -138,7 +138,7 @@ export function SystemPackages() {
                   void packages.install(includeBoot)
                 }}>
                 {installing ? <><ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> Installing</>
-                  : confirming ? `Install ${chosen} and restart?` : `Install ${chosen}`}
+                  : confirming ? `Install ${chosen}? Restart afterwards` : `Install ${chosen}`}
               </RowButton>
             )}
           </>

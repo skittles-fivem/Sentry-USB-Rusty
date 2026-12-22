@@ -137,6 +137,8 @@ export function WelcomeStep({ data: _data, onChange: _onChange, onBatchChange }:
   const [restoringUpload, setRestoringUpload] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [restoreSource, setRestoreSource] = useState<string | null>(null)
+  /** Parts of the backup the Pi could not put back. */
+  const [notRestored, setNotRestored] = useState<string[]>([])
 
   const handleFile = useCallback(
     (file: File) => {
@@ -149,6 +151,7 @@ export function WelcomeStep({ data: _data, onChange: _onChange, onBatchChange }:
         setImported(parsed)
         setFileName(file.name)
         setRestoreSource(null)
+        setNotRestored([])
         onBatchChange(parsed)
         // Expand all groups that have keys
         const groups = new Set<string>()
@@ -178,6 +181,7 @@ export function WelcomeStep({ data: _data, onChange: _onChange, onBatchChange }:
     setImported(null)
     setFileName(null)
     setRestoreSource(null)
+    setNotRestored([])
     if (fileInputRef.current) fileInputRef.current.value = ""
   }, [])
 
@@ -225,13 +229,12 @@ export function WelcomeStep({ data: _data, onChange: _onChange, onBatchChange }:
 
       // Parse the config to populate wizard fields
       const parsed = result.config as Record<string, string>
+      setNotRestored(Array.isArray(result.failed) ? result.failed : [])
       setImported(parsed)
       setFileName(null)
       setRestoreSource(backup.date)
       setShowRestore(false)
-      // Signal to SetupWizard that this is a restore — update the destructive
-      // change baseline so drive size comparisons use the backup values.
-      onBatchChange({ ...parsed, _restore_baseline: "true" })
+      onBatchChange(parsed)
 
       // Expand all groups that have keys
       const groups = new Set<string>()
@@ -286,11 +289,12 @@ export function WelcomeStep({ data: _data, onChange: _onChange, onBatchChange }:
       const result = await restoreRes.json()
 
       const parsed = result.config as Record<string, string>
+      setNotRestored(Array.isArray(result.failed) ? result.failed : [])
       setImported(parsed)
       setFileName(null)
       setRestoreSource((backupData.date as string) || "uploaded file")
       setShowRestore(false)
-      onBatchChange({ ...parsed, _restore_baseline: "true" })
+      onBatchChange(parsed)
 
       const groups = new Set<string>()
       for (const [groupId, group] of Object.entries(CONFIG_GROUPS)) {
@@ -536,6 +540,9 @@ export function WelcomeStep({ data: _data, onChange: _onChange, onBatchChange }:
                       </>
                     )}
                   </p>
+                  {notRestored.length > 0 && (
+                    <p role="alert" className="text-xs text-amber-300">Could not restore: {notRestored.join(", ")}.</p>
+                  )}
                 </div>
               </div>
               <button

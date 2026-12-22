@@ -5,7 +5,7 @@ import { RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { Pill } from "@/components/ui/Pill"
 import { Row } from "@/components/ui/StatusTile"
 import type { ArchiveLinksStatus, PiStatus, WifiPreferenceStatus } from "@/lib/api"
-import { useSetting } from "@/lib/settings/configDraft"
+import { useConfigDraft, useSetting } from "@/lib/settings/configDraft"
 import { fieldClass } from "./fieldStyles"
 
 type Adapter = NonNullable<PiStatus["wifi_adapters"]>[number]
@@ -226,6 +226,7 @@ function validHostname(name: string): boolean {
  */
 export function HostnameRow() {
   const hostname = useSetting("SENTRYUSB_HOSTNAME")
+  const { hostnameError } = useConfigDraft()
   const [typing, setTyping] = useState<string | null>(null)
   /** The name this page just gave the Pi. */
   const [renamed, setRenamed] = useState<string | null>(null)
@@ -245,11 +246,12 @@ export function HostnameRow() {
   return (
     <SettingRow id="hostname" settingKey="SENTRYUSB_HOSTNAME" label="Device hostname"
       below={bad ? <RowError>Letters, numbers and hyphens only.</RowError>
-        : renamed && renamed === hostname.saved && (
+        : renamed && renamed === hostname.saved && (hostnameError
+          ? <RowError>Saved, but the Pi couldn’t take the name yet ({hostnameError}). Run setup to apply it.</RowError>
+          :
           <p className="t-sm text-slate-600">
             Now at <a className="text-blue-400 hover:text-blue-300" href={`http://${renamed}.local`}>{renamed}.local</a>
-          </p>
-        )}>
+          </p>)}>
       <span className="flex items-center gap-1.5 max-sm:w-full">
         <input type="text" aria-label="Device hostname" value={shown} placeholder="sentryusb" disabled={!hostname.ready}
           autoComplete="off" spellCheck={false} aria-invalid={bad || undefined}

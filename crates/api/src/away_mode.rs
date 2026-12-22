@@ -225,6 +225,8 @@ struct Inner {
     mode: &'static str, // "manual" | "auto"
     state: &'static str, // "idle" | "active" (manual timer only)
     has_rtc: bool,
+    /// The manual timer's end. In automatic mode, that of the timer it took
+    /// over, until the first clear home or away reading.
     expires_at: Option<SystemTime>,
     enabled_at: Option<SystemTime>,
     /// Last committed geofence decision; `None` means undecided.
@@ -308,6 +310,13 @@ fn write_flag_file(inner: &Inner) {
             let _ = std::fs::rename(&tmp, FLAG_FILE);
         }
     }
+}
+
+/// When a manual timer's flag says it ends; automatic's own names no end. Without a clock battery only the
+/// time that was left counts.
+fn flag_expiry(flag: &FlagData, has_rtc: bool) -> Option<SystemTime> {
+    let ends = from_rfc3339(&flag.expires_at)?;
+    Some(if has_rtc { ends } else { SystemTime::now() + Duration::from_secs(flag.remaining_sec.max(0) as u64) })
 }
 
 fn remove_flag_file() {
@@ -659,6 +668,15 @@ async fn auto_eval_tick(my_epoch: u64, looked: bool) -> bool {
     let decision = fold_geofence(candidate, last, &mut pending, &mut count);
     inner.pending_is_home = pending;
     inner.pending_count = count;
+    // Clear also when it only confirms what a restart had restored.
+    let clear = decision.or(candidate.filter(|c| last == Some(*c)));
+    if auto_timer_over(&mut inner, clear, SystemTime::now()) {
+        inner.last_is_home = None;
+        remove_flag_file();
+        request_ap_stop(&mut inner);
+        away_mode_log("Automatic: no location before the manual timer ended — stopping AP");
+        info!("[away-mode] auto: timer ended without a location → AP off");
+    }
     if let Some(is_home) = decision {
         inner.last_is_home = Some(is_home);
         if is_home {
@@ -679,6 +697,38 @@ async fn auto_eval_tick(my_epoch: u64, looked: bool) -> bool {
         request_ap_start(&mut inner);
     }
     candidate.is_none() && inner.last_is_home == Some(false) && inner.ap_phase == ApPhase::On
+}
+
+/// Whether a hotspot taken over from the manual timer is due to go off: its
+/// time is up and nothing has said home or away yet. A clear reading ends the
+/// timer.
+fn auto_timer_over(inner: &mut Inner, clear: Option<bool>, now: SystemTime) -> bool {
+    let Some(expires) = inner.expires_at else { return false };
+    if clear.is_none() && now < expires {
+        return false;
+    }
+    inner.expires_at = None;
+    clear.is_none()
+}
+
+/// How long a hotspot that automatic mode had on stays on in manual mode.
+const MANUAL_TAKEOVER: Duration = Duration::from_secs(60 * 60);
+
+/// Leaves automatic mode. A hotspot that is on stays on with a timer: the
+/// page may be open through it. Returns whether that timer now runs.
+fn switch_to_manual(inner: &mut Inner, now: SystemTime) -> bool {
+    inner.stop.notify_waiters();
+    let keep = inner.ap_phase != ApPhase::Off;
+    inner.mode = "manual";
+    inner.state = if keep { "active" } else { "idle" };
+    inner.enabled_at = keep.then_some(now);
+    inner.expires_at = keep.then_some(now + MANUAL_TAKEOVER);
+    inner.last_is_home = None;
+    inner.pending_is_home = None;
+    inner.pending_count = 0;
+    inner.stop = std::sync::Arc::new(Notify::new());
+    inner.epoch += 1;
+    keep
 }
 
 /// Polls the geofence until mode or watcher generation changes.
@@ -1237,7 +1287,11 @@ pub fn restore_from_file() {
             let mut inner = mgr().lock().unwrap();
             inner.mode = "auto";
             inner.state = "idle"; // auto doesn't use the timer state
-            inner.expires_at = None;
+            // The flag of a manual timer still names its end.
+            inner.expires_at = std::fs::read_to_string(FLAG_FILE)
+                .ok()
+                .and_then(|data| serde_json::from_str(&data).ok())
+                .and_then(|flag| flag_expiry(&flag, inner.has_rtc));
             inner.enabled_at = None;
             // Match memory to the AP state restored by the dispatcher.
             inner.last_is_home = auto_seed_decision(flag_exists);
@@ -1515,9 +1569,12 @@ pub async fn set_mode(
             let mut inner = mgr().lock().unwrap();
             // Cancel the previous watcher generation.
             inner.stop.notify_waiters();
+            // A running manual timer still ends the hotspot if no location comes.
+            if inner.mode == "manual" && inner.ap_phase != ApPhase::On {
+                inner.expires_at = None;
+            }
             inner.mode = "auto";
             inner.state = "idle";
-            inner.expires_at = None;
             inner.enabled_at = None;
             inner.last_is_home = None;
             inner.pending_is_home = None;
@@ -1534,23 +1591,28 @@ pub async fn set_mode(
         info!("[away-mode] mode → auto");
         spawn_auto_watcher(notify, epoch);
     } else {
-        {
+        let timer = {
             let mut inner = mgr().lock().unwrap();
-            // Leave manual mode idle with no watcher.
-            inner.stop.notify_waiters();
-            inner.mode = "manual";
-            inner.state = "idle";
-            inner.expires_at = None;
-            inner.enabled_at = None;
-            inner.last_is_home = None;
-            inner.pending_is_home = None;
-            inner.pending_count = 0;
-            inner.epoch += 1;
-            remove_flag_file();
-            request_ap_stop(&mut inner);
-        }
-        away_mode_log("Switched to Manual mode — AP stopped");
+            if inner.mode == "manual" {
+                None // already manual: a running timer goes on
+            } else if switch_to_manual(&mut inner, SystemTime::now()) {
+                write_flag_file(&inner);
+                Some((inner.stop.clone(), inner.epoch))
+            } else {
+                remove_flag_file();
+                request_ap_stop(&mut inner);
+                None
+            }
+        };
+        away_mode_log(if timer.is_some() {
+            "Switched to Manual mode — the hotspot stays on for 1 hour"
+        } else {
+            "Switched to Manual mode"
+        });
         info!("[away-mode] mode → manual");
+        if let Some((notify, epoch)) = timer {
+            spawn_watcher(notify, epoch);
+        }
     }
 
     let snap = {
@@ -1643,6 +1705,42 @@ mod tests {
             ap_phase: ApPhase::Starting, ap_generation: 7, ap_start_error: None, retry_at: None,
             last_failure_logged: None,
         }
+    }
+
+    #[test]
+    fn leaving_automatic_keeps_a_running_hotspot_on_a_timer() {
+        let now = SystemTime::now();
+        let mut inner = starting_session("auto");
+        inner.ap_phase = ApPhase::On;
+        assert!(switch_to_manual(&mut inner, now));
+        assert_eq!((inner.mode, inner.state, inner.ap_phase), ("manual", "active", ApPhase::On));
+        assert_eq!(inner.expires_at, Some(now + Duration::from_secs(3600)));
+
+        let mut inner = starting_session("auto");
+        inner.ap_phase = ApPhase::Off;
+        assert!(!switch_to_manual(&mut inner, now));
+        assert_eq!((inner.mode, inner.state, inner.expires_at), ("manual", "idle", None));
+    }
+
+    #[test]
+    fn a_timer_taken_over_by_automatic_ends_the_hotspot_unless_a_location_comes() {
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(3600);
+        let mut inner = starting_session("auto");
+        assert!(!auto_timer_over(&mut inner, None, now));
+        assert!(auto_timer_over(&mut inner, None, later));
+        assert!(!auto_timer_over(&mut inner, None, later), "only once");
+
+        let mut inner = starting_session("auto");
+        assert!(!auto_timer_over(&mut inner, Some(false), now));
+        assert!(!auto_timer_over(&mut inner, None, later), "away was read: automatic decides");
+
+        // After a restart: automatic's own flag has no end, a manual one has.
+        let own: FlagData = serde_json::from_str(r#"{"mode":"auto","enabled_at":"2026-12-01T10:00:00Z"}"#).unwrap();
+        assert_eq!((flag_expiry(&own, true), flag_expiry(&own, false)), (None, None));
+        let manual: FlagData = serde_json::from_str(r#"{"expires_at":"2026-12-01T10:00:00Z","remaining_sec":600}"#).unwrap();
+        assert_eq!(flag_expiry(&manual, true), from_rfc3339("2026-12-01T10:00:00Z"));
+        assert!(flag_expiry(&manual, false).unwrap() > now + Duration::from_secs(500));
     }
 
     #[test]

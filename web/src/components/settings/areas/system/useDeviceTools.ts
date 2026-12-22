@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import type { PiStatus } from "@/lib/api"
+import { useRestart } from "@/lib/update/useRestart"
 
 /**
  * The Pi's tools, as the old device strip had them: health check, speed
@@ -10,7 +11,7 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
   const [healthOpen, setHealthOpen] = useState(false)
   const [speedOpen, setSpeedOpen] = useState(false)
   const [confirmRestart, setConfirmRestart] = useState(false)
-  const [restarting, setRestarting] = useState(false)
+  const reboot = useRestart(() => { void refreshStatus().catch(() => { /* the next poll shows it */ }) })
   const [toggling, setToggling] = useState(false)
   const [confirmDisconnect, setConfirmDisconnect] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -23,6 +24,7 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
 
   async function restart() {
     setError(null)
+    reboot.clearError()
     if (!confirmRestart) {
       setConfirmRestart(true)
       confirmTimer.current = setTimeout(() => setConfirmRestart(false), 10000)
@@ -30,13 +32,7 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
     }
     if (confirmTimer.current) clearTimeout(confirmTimer.current)
     setConfirmRestart(false)
-    try {
-      const response = await fetch("/api/system/reboot", { method: "POST" })
-      if (!response.ok) throw new Error()
-      setRestarting(true)
-    } catch {
-      setError("Reboot failed")
-    }
+    await reboot.restart()
   }
 
   async function toggleUsb() {
@@ -66,9 +62,9 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
 
   const usbConnected = status ? status.drives_active === "yes" : null
   return {
-    error,
-    restartLabel: restarting ? "Rebooting…" : confirmRestart ? "Confirm Restart" : "Restart Pi",
-    restarting,
+    error: error ?? reboot.error,
+    restartLabel: reboot.restarting ? "Rebooting…" : confirmRestart ? "Confirm Restart" : "Restart Pi",
+    restarting: reboot.restarting,
     restart,
     usbLabel: confirmDisconnect ? "Confirm disconnect" : usbConnected === null ? "USB drives" : usbConnected ? "Disconnect USB" : "Connect USB",
     usbReady: usbConnected !== null,

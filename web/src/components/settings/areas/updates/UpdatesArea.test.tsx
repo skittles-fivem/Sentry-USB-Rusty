@@ -3,6 +3,7 @@ import test, { mock } from 'node:test'
 import { act, createElement, StrictMode } from 'react'
 import { Window } from 'happy-dom'
 import { resetConfigDraftForTests } from '../../../../lib/settings/configDraft.ts'
+import { AreaScopeContext } from '../../rows/rowContext.ts'
 
 // Carried over from the old Software Updates card's test.
 test('update installation starts only on explicit action and a failed preflight closes progress while keeping the error visible', async () => {
@@ -21,16 +22,19 @@ test('update installation starts only on explicit action and a failed preflight 
     if (url === '/api/system/update-status') return new Promise(resolve => reads.push({ signal: init?.signal as AbortSignal, resolve }))
     if (url === '/api/system/check-internet') return new Promise(resolve => { resolveInternet = resolve })
     if (url === '/api/system/version') return Promise.resolve(Response.json({ version: 'v3.22.7', boot_id: 'boot-before-update' }))
+    if (url === '/api/system/check-update') return Promise.resolve(Response.json({ stable: { available: true, version: 'v3.23.0', release_url: '', release_notes: '' } }))
     return Promise.resolve(Response.json({}))
   }
   resetConfigDraftForTests()
   const { createRoot } = await import('react-dom/client')
   const { default: UpdatesArea } = await import('../../../../pages/settings/areas/UpdatesArea.tsx')
   const container = win.document.createElement('div')
-  win.document.body.append(container)
+  const actions = win.document.createElement('div')
+  win.document.body.append(actions, container)
   const root = createRoot(container)
   try {
-    await act(async () => root.render(createElement(StrictMode, {}, createElement(UpdatesArea))))
+    await act(async () => root.render(createElement(StrictMode, {},
+      createElement(AreaScopeContext.Provider, { value: { area: 'updates', filter: null, actionsSlot: actions as unknown as HTMLElement } }, createElement(UpdatesArea)))))
     assert.equal(reads.length, 2)
     assert.equal(reads[0].signal.aborted, true)
     await act(async () => reads[1].resolve(Response.json({ stable: { available: true, version: 'v3.23.0', release_url: '', release_notes: '' } })))
@@ -40,11 +44,20 @@ test('update installation starts only on explicit action and a failed preflight 
     assert.deepEqual(writes, [])
     const install = [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install')!
     await act(async () => install.click())
+    assert.match(container.textContent, /The Pi restarts, and the car’s drive disconnects/)
+    assert.equal(win.document.querySelector('[role="dialog"]'), null, 'the first press only asks')
+    await act(async () => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install and restart')!.click())
     assert.match(win.document.querySelector('[role="dialog"]')!.textContent, /Installing Update/)
     await act(async () => resolveInternet(Response.json({ connected: false })))
     assert.equal(win.document.querySelector('[role="dialog"]'), null)
     assert.match(container.textContent, /No internet connection/)
     assert.deepEqual(writes, [], 'a failed preflight must not POST the update')
+    // Checking again after the failure offers the update again.
+    const named = (label: string) => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === label)
+    assert.equal(named('Install'), undefined)
+    await act(async () => actions.querySelector('button')!.click())
+    assert.ok(named('Install'), 'the offer is back')
+    assert.doesNotMatch(container.textContent, /Update failed/)
   } finally {
     const { wsClient } = await import('../../../../lib/ws.ts')
     wsClient.disconnect()
@@ -91,6 +104,7 @@ test('a version that automatic updates gave up on can be installed again', async
       assert.equal(container.textContent.includes('Install its file again'), developer)
       if (button) {
         await act(async () => button.click())
+        await act(async () => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install and restart')!.click())
         await settle()
       }
       await act(async () => root.unmount())
@@ -114,9 +128,11 @@ test('a developer build offers the way back to the latest pre-release as well as
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
   const oldFetch = globalThis.fetch
   let status: Record<string, unknown> = {}
+  let check: Record<string, unknown> = {}
   globalThis.fetch = (input) => {
     const url = String(input)
     if (url === '/api/system/update-status') return Promise.resolve(Response.json(status))
+    if (url === '/api/system/check-update') return Promise.resolve(Response.json(check))
     if (url === '/api/system/version') return Promise.resolve(Response.json({ version: '2026.50.7d', developer_build: true, device_mark: '3878', boot_id: 'boot' }))
     return Promise.resolve(Response.json({}))
   }
@@ -147,6 +163,14 @@ test('a developer build offers the way back to the latest pre-release as well as
     assert.ok(buttons(one.container).includes('Return to official release'))
     assert.equal(buttons(one.container).some(label => label?.startsWith('Return to pre-release')), false)
     await act(async () => one.root.unmount())
+
+    // Nothing loaded yet: one press checks and goes on to the question.
+    check = { revert_stable: official }
+    const none = await render({})
+    await act(async () => [...none.container.querySelectorAll('button')].find(item => item.textContent?.trim() === 'Return to official release')!.click())
+    await settle()
+    assert.match(none.container.textContent!, /Return to v2026\.49\.4\?/)
+    await act(async () => none.root.unmount())
   } finally {
     const { wsClient } = await import('../../../../lib/ws.ts')
     wsClient.disconnect()
@@ -195,6 +219,7 @@ test('a release install shows why it was refused, and a Pi that did not restart'
       await act(async () => root.render(createElement(UpdatesArea)))
       await settle()
       await act(async () => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install')!.click())
+      await act(async () => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install and restart')!.click())
       await settle()
       if (!refuse) {
         await statusMessage({ status: 'restarting' })

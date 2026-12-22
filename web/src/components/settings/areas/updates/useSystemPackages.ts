@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react"
+import { useRestart } from "@/lib/update/useRestart"
 import { wsClient } from "@/lib/ws"
 
 export interface PendingPackage {
@@ -43,7 +44,6 @@ async function post(url: string, body?: unknown): Promise<void> {
 export function useSystemPackages(): SystemPackages {
   const [status, setStatus] = useState<PackagesStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [restarting, setRestarting] = useState(false)
 
   const refresh = useCallback(() => {
     fetch("/api/system/packages")
@@ -51,6 +51,8 @@ export function useSystemPackages(): SystemPackages {
       .then((data: PackagesStatus | null) => { if (data) setStatus(data) })
       .catch(() => { /* the next poll or message tries again */ })
   }, [])
+
+  const reboot = useRestart(refresh)
 
   useEffect(() => {
     refresh()
@@ -81,10 +83,10 @@ export function useSystemPackages(): SystemPackages {
   return {
     status,
     busy,
-    error,
-    restarting,
+    error: error ?? reboot.error,
+    restarting: reboot.restarting,
     check: () => run(() => post("/api/system/packages/check")),
     install: (includeBoot) => run(() => post("/api/system/packages/install", { include_boot: includeBoot })),
-    restart: () => run(async () => { await post("/api/system/reboot"); setRestarting(true) }),
+    restart: async () => { setError(null); await reboot.restart() },
   }
 }

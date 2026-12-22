@@ -1,5 +1,6 @@
 import { buildConfigBody } from "./requestBody"
 import { preferencesChanged } from "@/lib/preferences"
+import type { DestructiveChange } from "./destructive"
 import type { SetupFormData } from "./types"
 
 export type ApplyOutcome =
@@ -9,6 +10,8 @@ export type ApplyOutcome =
   | { status: "pending" }
   /** The proposed drive sizes do not fit; nothing was saved. `message` is the server's text. */
   | { status: "space"; message: string }
+  /** Drives would be erased that were not confirmed; nothing was started. */
+  | { status: "confirm"; changes: DestructiveChange[] }
   | { status: "error"; message: string }
 
 function putPreference(key: string, value: string): Promise<unknown> {
@@ -19,27 +22,41 @@ function putPreference(key: string, value: string): Promise<unknown> {
   }).then(() => preferencesChanged()).catch(() => {}) // best-effort
 }
 
+export interface Preflight {
+  /** Why the drive sizes do not fit. */
+  rejection: string | null
+  /** What a run would erase, as the Pi sees its drives; `null` when it could not be asked. */
+  erases: DestructiveChange[] | null
+}
+
+/** The `erases` of a reply, or `null` when it has none. */
+function erasesOf(reply: unknown): DestructiveChange[] | null {
+  const list = (reply as { erases?: unknown } | null)?.erases
+  return Array.isArray(list) ? list as DestructiveChange[] : null
+}
+
 /**
- * Asks the Pi whether the proposed drive sizes fit on the backingfiles
+ * Asks the Pi what a run would erase, and whether the proposed drive sizes
+ * fit on the backingfiles
  * partition (after a 10% safety reserve capped at 2-10 GB, matching
- * disk_images::available_space_kb). Resolves to the server's rejection
+ * disk_images::available_space_kb). The rejection is the server's
  * text, or `null` when they fit or it could not be checked: on a fresh
  * install where /backingfiles isn't mounted yet the server returns
  * checked=false, and a network blip is left for the real apply to surface.
  * `configData` is the body `buildConfigBody` makes.
  */
-export async function preflightSetup(configData: Record<string, string>): Promise<string | null> {
+export async function preflightSetup(configData: Record<string, string>): Promise<Preflight> {
   try {
     const pfRes = await fetch("/api/setup/preflight", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(configData),
     })
-    if (!pfRes.ok) return null
+    if (!pfRes.ok) return { rejection: null, erases: null }
     const pf = await pfRes.json()
-    return pf?.ok === false && pf?.error ? String(pf.error) : null
+    return { rejection: pf?.ok === false && pf?.error ? String(pf.error) : null, erases: erasesOf(pf) }
   } catch {
-    return null
+    return { rejection: null, erases: null }
   }
 }
 
@@ -50,15 +67,19 @@ export async function preflightSetup(configData: Record<string, string>): Promis
  * config save, the preference saves, then the run itself. `onConfigSaved`
  * fires once the config is on the Pi and the run is about to start.
  * With `when` "restart" the run is left for the next time the Pi starts.
+ * `confirmed` holds the ids of the erasures the owner agreed to. Any other is
+ * sent back as "confirm"; the Pi checks the same again before it starts.
  */
 export async function applySetup(
   dataToSave: SetupFormData, onConfigSaved?: () => void, when: "now" | "restart" = "now",
+  confirmed: string[] = [],
 ): Promise<ApplyOutcome> {
   try {
     const configData = buildConfigBody(dataToSave)
 
-    const rejection = await preflightSetup(configData)
+    const { rejection, erases } = await preflightSetup(configData)
     if (rejection) return { status: "space", message: rejection }
+    if (erases?.some((change) => !confirmed.includes(change.id ?? ""))) return { status: "confirm", changes: erases }
 
     const res = await fetch("/api/setup/config", {
       method: "PUT",
@@ -89,6 +110,8 @@ export async function applySetup(
       const laterRes = await fetch("/api/setup/run-on-restart", { method: "POST" })
       if (!laterRes.ok) {
         const err = await laterRes.json().catch(() => ({}))
+        const changes = erasesOf(err)
+        if (changes) return { status: "confirm", changes }
         throw new Error(err.error || "Failed to save the pending restart")
       }
       return { status: "pending" }
@@ -96,9 +119,13 @@ export async function applySetup(
 
     onConfigSaved?.()
 
-    const runRes = await fetch("/api/setup/run", { method: "POST" })
+    const runRes = await fetch("/api/setup/run", confirmed.length
+      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm_erase: confirmed }) }
+      : { method: "POST" })
     if (!runRes.ok) {
       const err = await runRes.json()
+      const changes = erasesOf(err)
+      if (changes) return { status: "confirm", changes }
       throw new Error(err.error || "Failed to start setup")
     }
     return { status: "started" }

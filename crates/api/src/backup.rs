@@ -188,27 +188,28 @@ fn write_backup_to_dir(dir: &str, data: &BackupData) -> Result<(), String> {
     Ok(())
 }
 
-/// Run `write` against `/mnt/archive` under the shared mount lock.
+/// Run `write` (or a read) against `/mnt/archive` under the shared mount lock.
 ///
 /// If the share wasn't mounted, mounts it from fstab and unmounts it
 /// again before releasing the lock. Pre-existing mounts remain owned by their
 /// caller. Cleanup runs after write failure without masking the write result.
 ///
 /// A detached task finishes cleanup even if the HTTP request is cancelled.
-async fn with_archive_mounted<F, Fut>(write: F) -> Result<(), String>
+async fn with_archive_mounted<T, F, Fut>(write: F) -> Result<T, String>
 where
+    T: Send + 'static,
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
 {
     tokio::spawn(archive_mount_transaction(write))
         .await
         .map_err(|e| format!("archive write task: {}", e))?
 }
 
-async fn archive_mount_transaction<F, Fut>(write: F) -> Result<(), String>
+async fn archive_mount_transaction<T, F, Fut>(write: F) -> Result<T, String>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    Fut: std::future::Future<Output = Result<T, String>>,
 {
     async fn is_mounted() -> bool {
         sentryusb_shell::run("findmnt", &["--mountpoint", "/mnt/archive"])
@@ -366,6 +367,159 @@ fn list_backups_in_dir(dir: &str, location: &str) -> Vec<BackupEntry> {
     out
 }
 
+/// The date in a backup's file name, for our own config backups only.
+fn backup_date(filename: &str) -> Option<&str> {
+    let date = filename.strip_prefix("sentryusb-backup-")?.strip_suffix(".json")?;
+    valid_backup_date(date).then_some(date)
+}
+
+fn valid_backup_date(date: &str) -> bool {
+    !date.is_empty() && date.chars().all(|c| c.is_ascii_digit() || c == '-')
+}
+
+fn remote_entry(filename: &str, size: u64, timestamp: String) -> Option<BackupEntry> {
+    Some(BackupEntry {
+        date: backup_date(filename)?.to_string(),
+        timestamp,
+        location: "archive".into(),
+        size,
+        filename: filename.to_string(),
+    })
+}
+
+/// The backups in an `rsync --list-only` listing:
+/// `-rw-r--r--  12,345 2026/12/01 22:10:05 name`, in this Pi's time.
+fn parse_rsync_listing(listing: &str) -> Vec<BackupEntry> {
+    use chrono::TimeZone;
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next()?;
+            let size = fields.next()?.replace(',', "").parse().ok()?;
+            let at = format!("{} {}", fields.next()?, fields.next()?);
+            let at = chrono::NaiveDateTime::parse_from_str(&at, "%Y/%m/%d %H:%M:%S").ok()?;
+            let at = chrono::Local.from_local_datetime(&at).earliest()?;
+            remote_entry(fields.next()?, size, at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        })
+        .collect()
+}
+
+/// The backups in an `rclone lsjson` listing.
+fn parse_rclone_listing(listing: &str) -> Vec<BackupEntry> {
+    let files: Vec<serde_json::Value> = serde_json::from_str(listing).unwrap_or_default();
+    files
+        .iter()
+        .filter_map(|file| {
+            remote_entry(file["Name"].as_str()?, file["Size"].as_u64().unwrap_or(0), file["ModTime"].as_str()?.to_string())
+        })
+        .collect()
+}
+
+/// Where the configured archive server keeps its backups.
+enum BackupServer {
+    None,
+    /// SMB or NFS, mounted at /mnt/archive when needed.
+    Mount,
+    Rsync { dir: String, port: sentryusb_shell::SshPort },
+    Rclone { dir: String },
+}
+
+fn backup_server() -> BackupServer {
+    let Ok((active, _)) = sentryusb_config::parse_file(sentryusb_config::find_config_path()) else { return BackupServer::None };
+    let get = |key: &str| active.get(key).cloned().unwrap_or_default();
+    match get("ARCHIVE_SYSTEM").as_str() {
+        "cifs" | "nfs" => BackupServer::Mount,
+        "rsync" if !get("RSYNC_SERVER").is_empty() && !get("RSYNC_USER").is_empty() => BackupServer::Rsync {
+            dir: format!("{}@{}:{}/backups/", get("RSYNC_USER"), get("RSYNC_SERVER"), get("RSYNC_PATH")),
+            port: sentryusb_shell::SshPort::new(sentryusb_config::rsync_ssh_port(&active)),
+        },
+        "rclone" if !get("RCLONE_DRIVE").is_empty() => {
+            BackupServer::Rclone { dir: format!("{}:{}/backups/", get("RCLONE_DRIVE"), get("RCLONE_PATH")) }
+        }
+        _ => BackupServer::None,
+    }
+}
+
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// The backups on the archive server, asked now.
+async fn list_server_backups(server: BackupServer) -> Result<Vec<BackupEntry>, String> {
+    match server {
+        BackupServer::None => Ok(Vec::new()),
+        BackupServer::Mount => {
+            with_archive_mounted(|| async {
+                tokio::task::spawn_blocking(|| list_backups_in_dir(ARCHIVE_BACKUP_DIR, "archive"))
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await
+        }
+        BackupServer::Rsync { dir, port } => {
+            let mut args = vec!["--list-only", "--no-human-readable", "--timeout=30"];
+            args.extend(port.rsync_args());
+            args.push(&dir);
+            sentryusb_shell::run_with_timeout(REMOTE_TIMEOUT, "rsync", &args)
+                .await
+                .map(|out| parse_rsync_listing(&out))
+                .map_err(|e| e.to_string())
+        }
+        BackupServer::Rclone { dir } => sentryusb_shell::run_with_timeout(
+            REMOTE_TIMEOUT, "rclone", &["--config", RCLONE_CONFIG, "lsjson", "--files-only", &dir],
+        )
+        .await
+        .map(|out| parse_rclone_listing(&out))
+        .map_err(|e| e.to_string()),
+    }
+}
+
+/// One backup file from the archive server.
+async fn read_server_backup(server: BackupServer, filename: String) -> Result<Vec<u8>, String> {
+    match server {
+        BackupServer::None => Err("no archive server set up".into()),
+        BackupServer::Mount => {
+            with_archive_mounted(move || async move {
+                tokio::fs::read(format!("{ARCHIVE_BACKUP_DIR}/{filename}")).await.map_err(|e| e.to_string())
+            })
+            .await
+        }
+        BackupServer::Rsync { dir, port } => {
+            // It holds keys: a private directory, gone with its guard.
+            let tmp = tempfile_dir()?;
+            let dest = format!("{}/{filename}", tmp.0);
+            let source = format!("{dir}{filename}");
+            let mut args = vec!["--no-perms", "--timeout=30"];
+            args.extend(port.rsync_args());
+            args.extend_from_slice(&[&source, &dest]);
+            sentryusb_shell::run_with_timeout(REMOTE_TIMEOUT, "rsync", &args).await.map_err(|e| e.to_string())?;
+            tokio::fs::read(&dest).await.map_err(|e| e.to_string())
+        }
+        BackupServer::Rclone { dir } => sentryusb_shell::run_with_timeout(
+            REMOTE_TIMEOUT, "rclone", &["--config", RCLONE_CONFIG, "cat", &format!("{dir}{filename}")],
+        )
+        .await
+        .map(String::into_bytes)
+        .map_err(|e| e.to_string()),
+    }
+}
+
+struct PrivateDir(String);
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tempfile_dir() -> Result<PrivateDir, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = format!("/tmp/sentryusb-backup-read-{}-{n}", std::process::id());
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+    Ok(PrivateDir(dir))
+}
+
 /// Drive-DB scratch space on the large backing partition.
 const DB_EXPORT_TMP: &str = "/backingfiles/.backup-drive-data.db";
 const DRIVE_DB_PATH: &str = "/backingfiles/drive-data.db";
@@ -386,13 +540,16 @@ static DB_BACKUP_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 pub static DB_BACKUP_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+fn drive_data_shipped_on(date: &str) -> bool {
+    std::fs::read_to_string(DB_BACKUP_STAMP).unwrap_or_default().split_whitespace().next() == Some(date)
+}
+
 /// Daily-gated drive-DB snapshot. Returns whether a dated DB companion
 /// exists for `date` (shipped now, or earlier today on a skip).
 async fn ship_drive_data_gated(
     s: &AppState,
     location: &str,
     date: &str,
-    force: bool,
 ) -> bool {
     use std::sync::atomic::Ordering;
 
@@ -403,8 +560,7 @@ async fn ship_drive_data_gated(
         info!("[backup] drive_db_snapshot_skipped reason=ssd_location");
         return false;
     }
-    let stamp = std::fs::read_to_string(DB_BACKUP_STAMP).unwrap_or_default();
-    if !force && stamp.split_whitespace().next() == Some(date) {
+    if drive_data_shipped_on(date) {
         info!(
             "[backup] drive_db_snapshot_skipped reason=already_today date={}",
             date
@@ -556,7 +712,10 @@ pub struct BackupQuery {
 
 /// POST /api/system/backup
 ///
-/// Query: `force=1` to bypass change detection. Always writes a local copy
+/// Query: `force=1` ("Back up now") bypasses change detection and saves the
+/// settings first; the drive database follows in the background, at most once
+/// a day. After an archive it is sent first, while the server is at hand.
+/// Always writes a local copy
 /// as a safety net even when the primary destination is an archive server,
 /// so a flaky network can't leave you with no backup at all.
 pub async fn create_backup(
@@ -583,9 +742,13 @@ pub async fn create_backup(
     let force = q.force.as_deref() == Some("1");
 
     // Database data changes independently of config, so ship it even when the
-    // config hash is unchanged. Automatic exports are daily; forced exports
-    // bypass the gate. Failure does not block the config backup.
-    data.drive_data_included = ship_drive_data_gated(&s, &location, &data.date, force).await;
+    // config hash is unchanged. Exports are daily. Failure does not block the
+    // config backup.
+    data.drive_data_included = if force {
+        location != "ssd" && drive_data_shipped_on(&data.date)
+    } else {
+        ship_drive_data_gated(&s, &location, &data.date).await
+    };
     let current_hash = compute_backup_hash(&data);
     if !force && current_hash == read_last_hash() && !current_hash.is_empty() {
         let short = &current_hash[..12.min(current_hash.len())];
@@ -597,6 +760,17 @@ pub async fn create_backup(
             "drive_data_refreshed": data.drive_data_included,
             "date": data.date,
         })));
+    }
+
+    // Retain a local safety copy for remote destinations, before anything
+    // that can take long or fail.
+    let mut saved_here = false;
+    if location != "ssd" {
+        match write_backup_to_dir(LOCAL_BACKUP_DIR, &data) {
+            Ok(()) => saved_here = true,
+            Err(e) => warn!("[backup] Warning: failed to write local backup copy: {}", e),
+        }
+        invalidate_backup_list();
     }
 
     let primary: Result<(), String> = if location == "ssd" {
@@ -625,14 +799,17 @@ pub async fn create_backup(
         }
     };
 
-    // Retain a local safety copy for remote destinations.
-    if location != "ssd" {
-        if let Err(e) = write_backup_to_dir(LOCAL_BACKUP_DIR, &data) {
-            warn!("[backup] Warning: failed to write local backup copy: {}", e);
-        }
-    }
-
     if let Err(e) = primary {
+        warn!("[backup] Backup to {} failed: {}", location, e);
+        if force && saved_here {
+            return (StatusCode::OK, Json(serde_json::json!({
+                "success": true,
+                "partial": true,
+                "error": e,
+                "date": data.date,
+                "location": "ssd",
+            })));
+        }
         return crate::json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("Backup failed: {}", e),
@@ -641,6 +818,10 @@ pub async fn create_backup(
 
     write_last_hash(&current_hash);
     invalidate_backup_list();
+    if force {
+        let (location, date) = (location.clone(), data.date.clone());
+        tokio::spawn(async move { ship_drive_data_gated(&s, &location, &date).await });
+    }
     (StatusCode::OK, Json(serde_json::json!({
         "success": true,
         "date": data.date,
@@ -667,8 +848,25 @@ pub(crate) fn invalidate_backup_list() {
 /// GET /api/system/backups
 ///
 /// Merges local and archive listings, deduping by date (archive wins over
-/// local when both exist).
-pub async fn list_backups(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+/// local when both exist). The archive's are those on a share that is
+/// mounted now. With `?server=1` the archive server itself is asked, which
+/// can take a while: `{"server": "none"|"ok"|"unreachable", "backups": [...]}`,
+/// its backups only.
+pub async fn list_backups(
+    State(_s): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if q.get("server").map(String::as_str) == Some("1") {
+        let server = backup_server();
+        let configured = !matches!(server, BackupServer::None);
+        return (StatusCode::OK, Json(match list_server_backups(server).await {
+            Ok(backups) => serde_json::json!({ "server": if configured { "ok" } else { "none" }, "backups": backups }),
+            Err(e) => {
+                info!("[backup] The archive server's backups could not be listed: {}", e);
+                serde_json::json!({ "server": "unreachable", "backups": [] })
+            }
+        }));
+    }
     // An older listing is shown at once and brought up to date behind it:
     // reading the archive's backup folder takes 4-6 s over a network link the
     // archive itself is filling, and the page opening should not wait for
@@ -742,28 +940,43 @@ fn list_backups_blocking() -> (StatusCode, Json<serde_json::Value>) {
 /// GET /api/system/backup/{date}
 ///
 /// Tries the archive dir first (newer / offsite copy), then the local SSD
-/// fallback. Returns the raw JSON with an `attachment` Content-Disposition.
+/// fallback, then the archive server; with `?location=archive` the server
+/// comes before the local copy. Returns the raw JSON with an `attachment` Content-Disposition.
 pub async fn get_backup(
     State(_s): State<AppState>,
     AxPath(date): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if date.is_empty() || date.contains("..") || date.contains('/') || date.contains('\\') {
+    if !valid_backup_date(&date) {
         return crate::json_error(StatusCode::BAD_REQUEST, "invalid date").into_response();
     }
     let filename = backup_filename(&date);
-    for dir in [ARCHIVE_BACKUP_DIR, LOCAL_BACKUP_DIR] {
-        let path = format!("{}/{}", dir.trim_end_matches('/'), filename);
-        if let Ok(data) = std::fs::read(&path) {
-            let mut r = axum::response::Response::new(axum::body::Body::from(data));
-            r.headers_mut()
-                .insert("content-type", "application/json".parse().unwrap());
-            r.headers_mut().insert(
-                "content-disposition",
-                format!("attachment; filename={}", filename).parse().unwrap(),
-            );
-            return r;
+    let local = || std::fs::read(format!("{LOCAL_BACKUP_DIR}/{filename}")).ok();
+    let from_server = || async {
+        read_server_backup(backup_server(), filename.clone())
+            .await
+            .map_err(|e| info!("[backup] {} could not be read from the archive server: {}", filename, e))
+            .ok()
+    };
+    let mut found = std::fs::read(format!("{ARCHIVE_BACKUP_DIR}/{filename}")).ok();
+    if found.is_none() && q.get("location").map(String::as_str) == Some("archive") {
+        found = from_server().await.or_else(local);
+    } else if found.is_none() {
+        found = local();
+        if found.is_none() {
+            found = from_server().await;
         }
+    }
+    if let Some(data) = found {
+        let mut r = axum::response::Response::new(axum::body::Body::from(data));
+        r.headers_mut()
+            .insert("content-type", "application/json".parse().unwrap());
+        r.headers_mut().insert(
+            "content-disposition",
+            format!("attachment; filename={}", filename).parse().unwrap(),
+        );
+        return r;
     }
     crate::json_error(StatusCode::NOT_FOUND, &format!("backup not found for date: {}", date)).into_response()
 }
@@ -850,6 +1063,9 @@ pub async fn restore_backup(
         info!("[backup] Restored {} preferences", backup.preferences.len());
     }
 
+    // What could not be put back, for the page to say so.
+    let mut failed: Vec<&str> = Vec::new();
+
     if !backup.ssh_private_key.is_empty() {
         let _ = std::fs::create_dir_all("/root/.ssh");
         #[cfg(unix)]
@@ -870,11 +1086,15 @@ pub async fn restore_backup(
         };
         match write_with_mode(priv_path, &backup.ssh_private_key, 0o600) {
             Ok(()) => info!("[backup] Restored SSH private key to {}", priv_path),
-            Err(e) => warn!("[backup] Failed to restore SSH private key: {}", e),
+            Err(e) => {
+                warn!("[backup] Failed to restore SSH private key: {}", e);
+                failed.push("SSH key");
+            }
         }
         if !backup.ssh_public_key.is_empty() {
             if let Err(e) = write_with_mode(pub_path, &backup.ssh_public_key, 0o644) {
                 warn!("[backup] Failed to restore SSH public key: {}", e);
+                failed.push("SSH public key");
             }
         }
     }
@@ -888,7 +1108,10 @@ pub async fn restore_backup(
         let _ = std::fs::create_dir_all("/root/.config/rclone");
         match write_with_mode(RCLONE_CONFIG, &backup.rclone_config, 0o600) {
             Ok(()) => info!("[backup] Restored rclone config"),
-            Err(e) => warn!("[backup] Failed to restore rclone config: {}", e),
+            Err(e) => {
+                warn!("[backup] Failed to restore rclone config: {}", e);
+                failed.push("rclone settings");
+            }
         }
     }
 
@@ -906,12 +1129,18 @@ pub async fn restore_backup(
             Ok(()) => {
                 info!("[backup] Restored BLE private key");
                 if !backup.ble_public_key.is_empty() {
-                    let _ = write_with_mode(BLE_PUBLIC_KEY, &backup.ble_public_key, 0o644);
+                    if let Err(e) = write_with_mode(BLE_PUBLIC_KEY, &backup.ble_public_key, 0o644) {
+                        warn!("[backup] Failed to restore BLE public key: {}", e);
+                        failed.push("Bluetooth public key");
+                    }
                 }
                 // Preserve pairing state with the restored key.
                 let _ = std::fs::write("/root/.ble/paired", "1");
             }
-            Err(e) => warn!("[backup] Failed to restore BLE private key: {}", e),
+            Err(e) => {
+                warn!("[backup] Failed to restore BLE private key: {}", e);
+                failed.push("Bluetooth key");
+            }
         }
     }
 
@@ -919,7 +1148,10 @@ pub async fn restore_backup(
         let _ = std::fs::create_dir_all("/root/.sentryusb");
         match write_with_mode(NOTIFICATION_CREDS, &backup.notification_credentials, 0o600) {
             Ok(()) => info!("[backup] Restored notification credentials"),
-            Err(e) => warn!("[backup] Failed to restore notification credentials: {}", e),
+            Err(e) => {
+                warn!("[backup] Failed to restore notification credentials: {}", e);
+                failed.push("Notification credentials");
+            }
         }
     }
 
@@ -932,6 +1164,7 @@ pub async fn restore_backup(
         "date": backup.date,
         "hostname": backup.hostname,
         "config": active,
+        "failed": failed,
     })))
 }
 
@@ -939,6 +1172,29 @@ pub async fn restore_backup(
 mod restored_preference_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn backups_on_the_archive_server_are_read_from_its_listing() {
+        let listing = "drwxr-xr-x          4,096 2026/12/02 08:00:00 .\n\
+            -rw-r--r--         12,345 2026/12/01 22:10:05 sentryusb-backup-2026-12-01.json\n\
+            -rw-r--r--    987,654,321 2026/12/01 22:12:00 sentryusb-backup-2026-12-01.drive-data.db.gz\n\
+            -rw-r--r--            900 2026/12/01 22:12:00 sentryusb-backup-$(x).json\n";
+        let found = parse_rsync_listing(listing);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].date.as_str(), found[0].size, found[0].location.as_str()), ("2026-12-01", 12345, "archive"));
+        assert!(chrono::DateTime::parse_from_rfc3339(&found[0].timestamp).is_ok());
+
+        let listing = r#"[{"Path":"a","Name":"sentryusb-backup-2026-11-30.json","Size":77,"ModTime":"2026-11-30T21:00:00Z","IsDir":false},
+            {"Path":"b","Name":"notes.json","Size":5,"ModTime":"2026-11-30T21:00:00Z","IsDir":false}]"#;
+        let found = parse_rclone_listing(listing);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].date.as_str(), found[0].size, found[0].timestamp.as_str()), ("2026-11-30", 77, "2026-11-30T21:00:00Z"));
+        assert!(parse_rclone_listing("").is_empty());
+
+        assert!(valid_backup_date("2026-12-01"));
+        for bad in ["", "../x", "2026;reboot", "a b"] {
+            assert!(!valid_backup_date(bad), "{bad}");
+        }
+    }
     #[test]
     fn legacy_rate_plan_json_is_restored_as_an_object_without_guessing_other_text_types() {
         let plans=json!({"Home":{"rate":0.12,"offPeakRate":0.07,"start":"22:00","end":"06:00"},"Work":{"rate":0.2}});

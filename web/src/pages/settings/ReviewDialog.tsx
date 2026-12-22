@@ -3,6 +3,7 @@ import { Link } from "react-router-dom"
 import { ProgressActivityIcon } from "@/components/icons"
 import { Callout, RowButton } from "@/components/settings/rows/SettingsRows"
 import { Modal } from "@/components/ui/Modal"
+import { canSkip } from "@/lib/setup/destructive"
 import type { PendingChange, ReviewView } from "@/lib/settings/configDraft"
 import { cn } from "@/lib/utils"
 
@@ -74,7 +75,7 @@ export function ReviewDialog({ view, busy, error, onClose, onSkipDestructive, on
         </p>
         <ul className={LIST}>
           {view.changes.map((change) => (
-            <li key={change.key} className={cn(ITEM, ITEM_DANGER)}>
+            <li key={change.id ?? change.key} className={cn(ITEM, ITEM_DANGER)}>
               <b className="font-semibold text-slate-100">{change.label}</b>
               <span className="mt-0.5 block text-[11.5px] text-red-200">{change.reason}</span>
             </li>
@@ -86,7 +87,7 @@ export function ReviewDialog({ view, busy, error, onClose, onSkipDestructive, on
     actions = (
       <>
         <RowButton onClick={onClose} disabled={busy}>Cancel</RowButton>
-        <RowButton onClick={onSkipDestructive} disabled={busy}>Skip Data-Affecting Changes</RowButton>
+        {canSkip(view.changes) && <RowButton onClick={onSkipDestructive} disabled={busy}>Skip Data-Affecting Changes</RowButton>}
         <RowButton kind="destructive" onClick={onApply} disabled={busy}>{spinner}Delete Data &amp; Apply All</RowButton>
       </>
     )

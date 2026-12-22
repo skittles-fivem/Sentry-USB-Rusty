@@ -62,6 +62,21 @@ fn partition_prefix(device: &str) -> &'static str {
     }
 }
 
+/// The partition of `drive` that holds the drive images.
+pub(crate) fn backingfiles_partition(drive: &str) -> String {
+    format!("{}{}2", drive, partition_prefix(drive))
+}
+
+/// Whether `drive` holds our partitions, so [`setup_data_drive`] keeps it.
+pub(crate) async fn is_our_data_drive(drive: &str) -> bool {
+    let p1 = format!("{}{}1", drive, partition_prefix(drive));
+    let p2 = backingfiles_partition(drive);
+    check_label_matches(&p2, "backingfiles").await
+        && check_label_matches(&p1, "mutable").await
+        && check_fstype(&p2, "xfs").await
+        && check_fstype(&p1, "ext4").await
+}
+
 /// Create partitions on an external DATA_DRIVE. Returns true if any work was performed.
 /// Without `may_erase` a drive that is not ours already is refused, unchanged.
 pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter, may_erase: bool) -> Result<bool> {
@@ -94,6 +109,7 @@ pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter, may_erase:
     let bf_xfs = check_fstype(&p2, "xfs").await;
     let mut_ext4 = check_fstype(&p1, "ext4").await;
 
+    // `is_our_data_drive` asks the same for the confirmation beforehand.
     let already_partitioned = bf_ok && mut_ok && bf_xfs && mut_ext4;
 
     // Idempotency: if the partitions already have the right labels and

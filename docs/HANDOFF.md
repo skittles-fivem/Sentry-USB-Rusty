@@ -492,6 +492,17 @@ airtime); unplug the USB adapter during an archive and watch
   re-pairing. Sentry Connect 2.0.3 (139) crashes on iOS 27.3 in
   BLEManager.swift:654 (`-[CBService properties]`): an app bug.
 
+## Setup never erases a drive without a confirmation (not run on a Pi yet)
+
+`crates/setup/src/erase_check.rs` lists what a run with a given config would
+erase, from the real drive images and data drive (so also after a restore or an
+edit of the file). `POST /api/setup/preflight` returns it as `erases`.
+`POST /api/setup/run` takes `{"confirm_erase": [ids]}` and answers 409 with
+`erases` when one is missing; `run-on-restart` refuses any erasure. The
+confirmed ids are kept on the boot partition (`SENTRYUSB_SETUP_CONFIRMED`) so a
+run that continues after a restart checks them again. A run started without
+that file (an older release, or outside the web app) continues as before.
+
 ## Car control: no limits unless the owner sets one
 After test.61 (owner's decision, 2026-12-14): the Pi's fixed caps on commands are
 gone. Settings > Sentry Mate control has a part "Limits" with three optional ones.

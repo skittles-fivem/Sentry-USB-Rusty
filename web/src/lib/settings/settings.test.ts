@@ -297,7 +297,7 @@ test("the store loads the config and preferences once it has a listener", async 
   assert.equal(configDraft.getState().status, "loading")
   assert.equal(await configDraft.load(), true)
   assert.deepEqual(configDraft.getState(), {
-    status: "ready", loadError: null, error: null,
+    status: "ready", loadError: null, error: null, hostnameError: null,
     original: { CAM_SIZE: "128G", ARCHIVE_SYSTEM: "none" }, draft: { CAM_SIZE: "128G", ARCHIVE_SYSTEM: "none" },
     prefs: { analytics_opt_in: true },
   })

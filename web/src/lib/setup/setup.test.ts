@@ -227,6 +227,20 @@ test("applying checks free space, saves the config and preferences, then starts 
   assert.deepEqual(await applySetup({ CAM_SIZE: "40" }), { status: "error", message: "Setup is already running" })
   assert.deepEqual(calls.map(call => call.url), ["/api/setup/preflight", "/api/setup/config", "/api/setup/run"],
     "an unreachable preflight does not block the apply; no preference is written when none was chosen")
+
+  // The Pi would recreate a drive: nothing is saved until that was confirmed.
+  const erases = [{ id: "cam", key: "CAM_SIZE", label: "Dashcam", reason: "Recreated" }]
+  calls = []
+  replies = { "/api/setup/preflight": () => Response.json({ ok: true, erases }) }
+  assert.deepEqual(await applySetup({ CAM_SIZE: "40" }), { status: "confirm", changes: erases })
+  assert.deepEqual(await applySetup({ CAM_SIZE: "40" }, undefined, "now", ["music"]), { status: "confirm", changes: erases })
+  assert.deepEqual(calls.map(call => call.url), ["/api/setup/preflight", "/api/setup/preflight"])
+  calls = []
+  assert.deepEqual(await applySetup({ CAM_SIZE: "40" }, undefined, "now", ["cam"]), { status: "started" })
+  assert.deepEqual(calls.at(-1), { url: "/api/setup/run", method: "POST", body: { confirm_erase: ["cam"] } })
+  // The preflight could not be asked: the run itself refuses.
+  replies = { "/api/setup/preflight": () => { throw new Error("offline") }, "/api/setup/run": () => Response.json({ error: "Confirm", erases }, { status: 409 }) }
+  assert.deepEqual(await applySetup({ CAM_SIZE: "40" }), { status: "confirm", changes: erases })
 })
 
 test("drive sizes read T, decimals and lowercase as setup does", async () => {

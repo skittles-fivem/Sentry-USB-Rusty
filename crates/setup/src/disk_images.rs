@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use crate::env::SetupEnv;
 use crate::SetupEmitter;
 
-const BACKINGFILES: &str = "/backingfiles";
+pub(crate) const BACKINGFILES: &str = "/backingfiles";
 
 /// Disk image spec.
 struct DriveSpec {
@@ -216,7 +216,7 @@ fn keep_existing_cam_size(images: &mut [RequestedImage], removable: bool) -> Opt
 }
 
 /// `kb` as a size setting the web can show (whole GB, else MB).
-fn size_setting(kb: u64) -> String {
+pub(crate) fn size_setting(kb: u64) -> String {
     if kb >= GIB_KB && kb.is_multiple_of(GIB_KB) { format!("{}G", kb / GIB_KB) } else { format!("{}M", kb / 1024) }
 }
 
@@ -478,6 +478,15 @@ async fn exfat_kernel_support() -> bool {
     ).await.is_ok()
 }
 
+/// The filesystem setup would give every drive with this `USE_EXFAT`; `None`
+/// while the setting is not being changed.
+async fn wanted_filesystem(requested_exfat: &str) -> Option<FsType> {
+    if !filesystem_change_after_save_at(Path::new(FILESYSTEM_CHANGE_MARKER), saved_exfat_setting(), requested_exfat) {
+        return None;
+    }
+    Some(FsType::from_use_exfat(exfat_setting(Some(requested_exfat)) && exfat_kernel_support().await))
+}
+
 /// Whether setup will leave the disk images alone: every requested image
 /// already exists at its requested size (and filesystem, if `USE_EXFAT` changes), and
 /// no legacy wraps disk is waiting to be removed. `create_disk_images` skips
@@ -485,14 +494,7 @@ async fn exfat_kernel_support() -> bool {
 /// images need no free space. `requested` returns the value of a setting
 /// (`*_SIZE`, `USE_EXFAT`), empty when unset.
 pub async fn images_already_match(requested: impl Fn(&str) -> String) -> bool {
-    let requested_exfat = requested("USE_EXFAT");
-    let use_exfat_cfg = exfat_setting(Some(requested_exfat.as_str()));
-    let marker = Path::new(FILESYSTEM_CHANGE_MARKER);
-    let wanted = if filesystem_change_after_save_at(marker, saved_exfat_setting(), &requested_exfat) {
-        Some(FsType::from_use_exfat(use_exfat_cfg && exfat_kernel_support().await))
-    } else {
-        None
-    };
+    let wanted = wanted_filesystem(&requested("USE_EXFAT")).await;
     images_already_match_in(Path::new(BACKINGFILES), requested, wanted)
 }
 
@@ -510,14 +512,7 @@ pub struct PreflightImages {
 /// The wizard pre-flight's view of the requested images. Errors when a
 /// size can't be read, naming the setting.
 pub async fn preflight_images(requested: impl Fn(&str) -> String) -> Result<PreflightImages> {
-    let requested_exfat = requested("USE_EXFAT");
-    let use_exfat_cfg = exfat_setting(Some(requested_exfat.as_str()));
-    let marker = Path::new(FILESYSTEM_CHANGE_MARKER);
-    let wanted = if filesystem_change_after_save_at(marker, saved_exfat_setting(), &requested_exfat) {
-        Some(FsType::from_use_exfat(use_exfat_cfg && exfat_kernel_support().await))
-    } else {
-        None
-    };
+    let wanted = wanted_filesystem(&requested("USE_EXFAT")).await;
     let images = requested_images(Path::new(BACKINGFILES), requested)?;
     let (named, new_kb) = split_new_images(&images, wanted);
     let existing_cam_kb = existing_image_kb(&Path::new(BACKINGFILES).join("cam_disk.bin"));
@@ -532,6 +527,39 @@ fn split_new_images(images: &[RequestedImage], wanted: Option<FsType>) -> (Vec<(
         .map(|(_, _, kb, _)| kb)
         .sum();
     (named, new_kb)
+}
+
+/// A drive image setup would delete or make anew, with what is on it.
+pub(crate) struct ImageLoss {
+    /// The setting for its size.
+    pub key: &'static str,
+    pub from_kb: u64,
+    /// 0 when the drive is removed.
+    pub to_kb: u64,
+    /// The filesystem it has and the one it gets, when only that differs.
+    pub filesystem: Option<(&'static str, &'static str)>,
+}
+
+/// The images in `dir` that [`create_disk_images`] would lose with these
+/// settings, by the same tests it makes itself.
+pub(crate) async fn images_lost(dir: &Path, requested: impl Fn(&str) -> String, removable: bool) -> Result<Vec<ImageLoss>> {
+    let wanted = wanted_filesystem(&requested("USE_EXFAT")).await;
+    let mut images = requested_images(dir, &requested)?;
+    keep_existing_cam_size(&mut images, removable);
+    Ok(images
+        .iter()
+        .zip(DRIVE_SPECS)
+        .filter(|((_, _, kb, file), _)| file.exists() && !image_matches(file, *kb, wanted))
+        .map(|((_, _, to_kb, file), spec)| ImageLoss {
+            key: spec.config_key,
+            from_kb: std::fs::metadata(file).map_or(0, |m| m.len() / 1024),
+            to_kb: *to_kb,
+            filesystem: wanted
+                .filter(|_| image_matches(file, *to_kb, None))
+                .zip(image_fs_type(file))
+                .map(|(wanted, found)| (found.name(), wanted.name())),
+        })
+        .collect())
 }
 
 fn images_already_match_in(dir: &Path, requested: impl Fn(&str) -> String, wanted: Option<FsType>) -> bool {

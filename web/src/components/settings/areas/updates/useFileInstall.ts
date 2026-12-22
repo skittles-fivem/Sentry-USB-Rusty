@@ -178,7 +178,7 @@ export function useFileInstall() {
   const progress: Updates = {
     version: previousVersion, developerBuild: false, installAgain: false, updateStatus, updateError, updateMessage, installedVersion,
     checking: false, stable: null, prerelease: null, revert: null, revertPrerelease: null, showModal, downloadPercent, installing,
-    check: async () => {}, install: async () => {}, closeModal: () => setShowModal(false),
+    check: async () => null, install: async () => {}, closeModal: () => setShowModal(false),
   }
 
   return { progress, install, installing, updateStatus, updateError, clearError: () => setUpdateError(null) }

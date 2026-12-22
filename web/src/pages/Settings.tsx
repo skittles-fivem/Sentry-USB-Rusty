@@ -9,7 +9,7 @@ import { useUpdateAvailable } from "@/hooks/useUpdateAvailable"
 import { useVersion } from "@/hooks/useVersion"
 import { api, type PiStatus } from "@/lib/api"
 import { AREA_NAMES, DEFAULT_AREA, areaFromParams, wizardStepTarget, type AreaId } from "@/lib/settings/areas"
-import { draftNeedsRestart, pendingChanges, reviewDraft, reviewView, useConfigDraft } from "@/lib/settings/configDraft"
+import { draftNeedsRestart, pendingChanges, reviewDraft, reviewView, useConfigDraft, withErases } from "@/lib/settings/configDraft"
 import { searchRows, type AreaMatches } from "@/lib/settings/search"
 import { areaSummaries } from "@/lib/settings/summaries"
 import { useUnits } from "@/lib/units"
@@ -128,6 +128,8 @@ export default function Settings() {
     return counts
   }, [pending])
 
+  const review = useMemo(() => withErases(reviewDraft(store.original, store.draft), flow.erases), [store.original, store.draft, flow.erases])
+
   const matches = useMemo(() => searchRows(AREAS.map((area) => ({ area: area.id, rows: area.rows })), query), [query])
   const searching = query.trim() !== ""
   // A wide screen always has an area open; a narrow one opens it from the list.
@@ -202,8 +204,8 @@ export default function Settings() {
         )}
       </div>
 
-      {flow.open && flow.phase === "idle" && pending.length > 0 && (
-        <ReviewDialog view={reviewView(reviewDraft(store.original, store.draft), flow.spaceRejection)} busy={flow.busy} error={flow.error}
+      {flow.open && flow.phase === "idle" && (pending.length > 0 || review.destructive.length > 0 || review.errors.length > 0) && (
+        <ReviewDialog view={reviewView(review, flow.spaceRejection)} busy={flow.busy} error={flow.error}
           onClose={flow.close} onSkipDestructive={() => { void flow.skipDestructive() }} onApply={() => { void flow.apply() }}
           onApplyLater={() => { void flow.applyLater() }} />
       )}

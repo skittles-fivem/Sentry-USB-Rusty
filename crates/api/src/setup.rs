@@ -10,6 +10,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use tracing::info;
 
+use sentryusb_setup::erase_check::{self, Erasure};
+
 use crate::router::AppState;
 
 static SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -145,18 +147,75 @@ fn clear_setup_failure() {
     let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
 }
 
+/// The erasures the owner confirmed for the run in progress, so that it can
+/// go on by itself after its restarts, and only with those.
+const SETUP_CONFIRMED_ERASURES: &str = "/sentryusb/SENTRYUSB_SETUP_CONFIRMED";
+
+/// `None` for a run started by an earlier release, or outside the web app.
+fn confirmed_erasures(file: &str) -> Option<Vec<String>> {
+    Some(std::fs::read_to_string(file).ok()?.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+/// What a run of the saved config would erase that `confirmed` leaves out.
+async fn unconfirmed_erasures(confirmed: &[String]) -> anyhow::Result<Vec<Erasure>> {
+    let found = erase_check::saved_config_erasures().await?;
+    Ok(erase_check::unconfirmed(&found, confirmed).into_iter().cloned().collect())
+}
+
+/// Start a run by itself after a restart, unless it would erase something
+/// nobody agreed to: the settings can have changed since it was asked for.
+fn spawn_setup_at_boot(hub: sentryusb_ws::Hub, confirmed: Vec<String>) {
+    tokio::spawn(async move {
+        let problem = match unconfirmed_erasures(&confirmed).await {
+            Ok(left) if left.is_empty() => return spawn_setup(hub, confirmed),
+            Ok(left) => {
+                let what: Vec<String> = left.iter().map(|e| format!("{}: {}", e.label, e.reason)).collect();
+                format!("Setup was not started, and nothing was changed: it would erase data. {} Apply the settings again to confirm it.",
+                    what.join(" "))
+            }
+            Err(e) => format!("Setup was not started: the settings could not be read ({e})."),
+        };
+        tracing::warn!("[setup] {problem}");
+        sentryusb_setup::readonly::ensure_boot_rw().await;
+        write_setup_failure(&SetupFailure { kind: "config", message: problem });
+        LAST_RUN_FAILED.store(true, Ordering::SeqCst);
+    });
+}
+
+fn erasures_json(erasures: &[Erasure]) -> serde_json::Value {
+    erasures.iter().map(|e| serde_json::json!({
+        "id": e.id, "key": e.key, "label": e.label, "reason": e.reason, "keep": e.keep,
+    })).collect()
+}
+
+/// The answer to a run that would erase something unconfirmed; `None` when
+/// it may start.
+async fn refuse_unconfirmed(confirmed: &[String]) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    match unconfirmed_erasures(confirmed).await {
+        Ok(left) if left.is_empty() => None,
+        Ok(left) => Some((StatusCode::CONFLICT, Json(serde_json::json!({
+            "error": "This would erase a drive. Confirm it in Settings first.",
+            "erases": erasures_json(&left),
+        })))),
+        Err(e) => Some(crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to read config: {e}"))),
+    }
+}
+
 /// Call at server startup to resume an interrupted setup after reboot.
 pub fn auto_resume_setup(hub: sentryusb_ws::Hub) {
     let finished = is_setup_finished();
     let failure = if failure_applies(false, finished, false) { read_setup_failure() } else { None };
     if should_auto_resume(is_setup_started(), finished, failure.as_ref()) {
         info!("[setup] Detected interrupted setup (STARTED marker present, no FINISHED). Auto-resuming...");
-        spawn_setup(hub);
+        match confirmed_erasures(SETUP_CONFIRMED_ERASURES) {
+            Some(confirmed) => spawn_setup_at_boot(hub, confirmed),
+            None => spawn_setup(hub, Vec::new()),
+        }
     } else if apply_on_restart_pending()
         && should_apply_on_restart(finished, std::fs::remove_file(APPLY_ON_RESTART_MARKER).is_ok())
     {
         info!("[setup] Applying the settings saved for this restart...");
-        spawn_setup(hub);
+        spawn_setup_at_boot(hub, Vec::new());
     } else if let Some(f) = failure.filter(|f| f.kind == "config") {
         // Leave configuration failures visible for an explicit retry.
         info!(
@@ -276,8 +335,10 @@ pub async fn save_setup_config(
             }
             // HOME_ASSISTANT_ENABLED applies as soon as it is saved.
             crate::integration::reload_setting(&s.auth);
-            apply_saved_hostname(hostname).await;
-            crate::json_ok()
+            match apply_saved_hostname(hostname).await {
+                None => crate::json_ok(),
+                Some(e) => (StatusCode::OK, Json(serde_json::json!({ "success": true, "hostname_error": e }))),
+            }
         }
         Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write config: {}", e)),
     }
@@ -313,18 +374,22 @@ fn hostname_to_apply(body: &std::collections::HashMap<String, String>, setup_fin
 
 /// The hostname applies as soon as it is saved: the Pi answers at the new
 /// `<name>.local` without a restart. Nothing happens when it already has
-/// the name.
-async fn apply_saved_hostname(hostname: Option<String>) {
-    let Some(hostname) = hostname else { return };
+/// the name. Returns why the Pi could not take it.
+async fn apply_saved_hostname(hostname: Option<String>) -> Option<String> {
+    let hostname = hostname?;
     if std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim() == hostname {
-        return;
+        return None;
     }
     let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     match sentryusb_setup::system::apply_hostname(&hostname).await {
         Ok(true) => info!("[setup] Hostname is now {hostname}"),
         Ok(false) => {}
-        Err(e) => tracing::warn!("[setup] Could not apply hostname {hostname}: {e:#}"),
+        Err(e) => {
+            tracing::warn!("[setup] Could not apply hostname {hostname}: {e:#}");
+            return Some(format!("{e:#}"));
+        }
     }
+    None
 }
 
 /// Derive an rsync reachability host when ARCHIVE_SERVER is empty.
@@ -355,8 +420,9 @@ fn mirror_archive_server(
     body
 }
 
-/// Shared logic: spawn the setup task in the background.
-fn spawn_setup(hub: sentryusb_ws::Hub) {
+/// Shared logic: spawn the setup task in the background. `confirmed` is kept
+/// for the restarts within the run.
+fn spawn_setup(hub: sentryusb_ws::Hub, confirmed: Vec<String>) {
     if SETUP_RUNNING.swap(true, Ordering::SeqCst) {
         info!("[setup] Setup already running, skipping duplicate spawn");
         return;
@@ -382,11 +448,18 @@ fn spawn_setup(hub: sentryusb_ws::Hub) {
             }));
             return;
         }
+        // The files below are on the boot partition, usually read-only.
+        sentryusb_setup::readonly::ensure_boot_rw().await;
         // A new attempt supersedes the prior failure, and is the run that
         // was left for the next restart.
         LAST_RUN_FAILED.store(false, Ordering::SeqCst);
         clear_setup_failure();
         let _ = std::fs::remove_file(APPLY_ON_RESTART_MARKER);
+        // Older ones must not stay behind when these can't be written.
+        if let Err(e) = std::fs::write(SETUP_CONFIRMED_ERASURES, confirmed.join("\n")) {
+            tracing::warn!("[setup] Could not keep what was confirmed: {e}");
+            let _ = std::fs::remove_file(SETUP_CONFIRMED_ERASURES);
+        }
         hub.broadcast("setup_status", &serde_json::json!({"status": "running"}));
         info!("[setup] Starting native Rust setup");
 
@@ -479,8 +552,24 @@ fn dedup_phases(ledger: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// What a run may erase: the ids of the `erases` the owner was shown.
+#[derive(serde::Deserialize, Default)]
+struct RunRequest {
+    #[serde(default)]
+    confirm_erase: Vec<String>,
+}
+
 /// POST /api/setup/run
-pub async fn run_setup(State(s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+///
+/// Body, optional: `{"confirm_erase": [ids]}`. A run that would erase or
+/// recreate anything else answers 409 with the list, and does not start.
+pub async fn run_setup(State(s): State<AppState>, body: axum::body::Bytes) -> (StatusCode, Json<serde_json::Value>) {
+    let request = if body.is_empty() { RunRequest::default() } else {
+        match serde_json::from_slice::<RunRequest>(&body) {
+            Ok(request) => request,
+            Err(_) => return crate::json_error(StatusCode::BAD_REQUEST, "Invalid request"),
+        }
+    };
     if SETUP_RUNNING.load(Ordering::SeqCst) {
         return crate::json_error(StatusCode::CONFLICT, "Setup is already running");
     }
@@ -488,7 +577,11 @@ pub async fn run_setup(State(s): State<AppState>) -> (StatusCode, Json<serde_jso
         return crate::json_error(StatusCode::CONFLICT, "A USB drive is being prepared. Try again when it is done.");
     }
 
-    spawn_setup(s.hub.clone());
+    if let Some(refused) = refuse_unconfirmed(&request.confirm_erase).await {
+        return refused;
+    }
+
+    spawn_setup(s.hub.clone(), request.confirm_erase);
 
     (StatusCode::OK, Json(serde_json::json!({"status": "started"})))
 }
@@ -501,6 +594,10 @@ pub async fn run_on_restart() -> (StatusCode, Json<serde_json::Value>) {
     }
     if !is_setup_finished() {
         return crate::json_error(StatusCode::CONFLICT, "Finish the first setup before leaving changes for a restart");
+    }
+    // Erasing is confirmed right before it happens, never left for later.
+    if let Some(refused) = refuse_unconfirmed(&[]).await {
+        return refused;
     }
     match std::fs::write(APPLY_ON_RESTART_MARKER, "") {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"status": "pending"}))),
@@ -766,7 +863,9 @@ pub async fn test_archive(
             let res = sentryusb_shell::run_with_timeout(
                 timeout, "mount", &["-t", "cifs", &src, tmp_dir, "-o", &opts],
             ).await;
+            let mut writable = Ok(());
             if res.is_ok() {
+                writable = write_test_in_mount(tmp_dir, &src).await;
                 let _ = sentryusb_shell::run_with_timeout(
                     std::time::Duration::from_secs(5), "umount", &[tmp_dir],
                 ).await;
@@ -780,7 +879,7 @@ pub async fn test_archive(
                 } else {
                     e.to_string()
                 }
-            })
+            }).and(writable)
         }
         "rsync" => {
             let server = params.get("RSYNC_SERVER").cloned().unwrap_or_default();
@@ -802,8 +901,10 @@ pub async fn test_archive(
             ];
             args.extend(port.ssh_args());
             args.extend_from_slice(&[&target, "echo", "ok"]);
-            let res = sentryusb_shell::run_with_timeout(timeout, "ssh", &args).await;
-            res.map(|_| ()).map_err(|e| e.to_string())
+            match sentryusb_shell::run_with_timeout(timeout, "ssh", &args).await {
+                Ok(_) => write_test_rsync(&target, &path, &port).await,
+                Err(e) => Err(e.to_string()),
+            }
         }
         "rclone" => {
             let drive = params.get("RCLONE_DRIVE").cloned().unwrap_or_default();
@@ -818,7 +919,10 @@ pub async fn test_archive(
                 "rclone",
                 &["--config", "/root/.config/rclone/rclone.conf", "lsd", &target],
             ).await;
-            res.map(|_| ()).map_err(|e| e.to_string())
+            match res {
+                Ok(_) => write_test_rclone(&target).await,
+                Err(e) => Err(e.to_string()),
+            }
         }
         "nfs" => {
             let server = params.get("ARCHIVE_SERVER").cloned().unwrap_or_default();
@@ -845,13 +949,15 @@ pub async fn test_archive(
             let res = sentryusb_shell::run_with_timeout(
                 timeout, "mount", &["-t", "nfs", &src, tmp_dir, "-o", opts],
             ).await;
+            let mut writable = Ok(());
             if res.is_ok() {
+                writable = write_test_in_mount(tmp_dir, &src).await;
                 let _ = sentryusb_shell::run_with_timeout(
                     std::time::Duration::from_secs(5), "umount", &[tmp_dir],
                 ).await;
             }
             let _ = std::fs::remove_dir(tmp_dir);
-            res.map(|_| ()).map_err(|e| e.to_string())
+            res.map(|_| ()).map_err(|e| e.to_string()).and(writable)
         }
         other => {
             return crate::json_error(
@@ -878,6 +984,101 @@ pub async fn test_archive(
             })))
         }
     }
+}
+
+const WRITE_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A small file of our own to send to the archive and delete there again: a
+/// server that answers may still have a wrong folder or a read-only share.
+struct WriteTest {
+    dir: std::path::PathBuf,
+    name: String,
+}
+
+impl WriteTest {
+    fn new() -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let name = format!(".sentryusb-write-test-{nanos}");
+        let dir = std::env::temp_dir().join(&name[1..]);
+        std::fs::create_dir(&dir)
+            .and_then(|()| std::fs::write(dir.join(&name), "SentryUSB write test. Safe to delete.\n"))
+            .map_err(|e| format!("Could not make the test file: {e}"))?;
+        Ok(WriteTest { dir, name })
+    }
+
+    fn file(&self) -> String {
+        self.dir.join(&self.name).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for WriteTest {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn cannot_write(place: &str, e: &anyhow::Error) -> String {
+    // The caller cuts everything before this mark; the lead must stay.
+    let detail = e.to_string().replace("stderr: ", "");
+    format!("Connected, but can't write to {place}: {}", detail.trim())
+}
+
+async fn write_test_in_mount(dir: &str, place: &str) -> Result<(), String> {
+    let test = WriteTest::new()?;
+    let dest = format!("{dir}/{}", test.name);
+    let written = sentryusb_shell::run_with_timeout(WRITE_TEST_TIMEOUT, "cp", &["--no-preserve=all", &test.file(), &dest]).await;
+    // Also after a failure: an empty file may have been made.
+    let removed = sentryusb_shell::run_with_timeout(WRITE_TEST_TIMEOUT, "rm", &["-f", &dest]).await;
+    written.map_err(|e| cannot_write(place, &e))?;
+    if let Err(e) = removed {
+        tracing::warn!("[setup] The write test's file {} could not be removed: {e}", test.name);
+    }
+    Ok(())
+}
+
+/// Sends the file as the archive sends clips (rsync makes the last folder).
+async fn write_test_rsync(target: &str, path: &str, port: &sentryusb_shell::SshPort) -> Result<(), String> {
+    let test = WriteTest::new()?;
+    let mut ssh = vec!["-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes"];
+    ssh.extend(port.ssh_args());
+    let shell = format!("ssh {}", ssh.join(" "));
+    let source = format!("{}/", test.dir.display());
+    let dest = format!("{target}:{path}");
+    sentryusb_shell::run_with_timeout(
+        WRITE_TEST_TIMEOUT, "rsync", &["-r", "--no-perms", "--omit-dir-times", "--timeout=20", "-e", &shell, &source, &dest],
+    )
+    .await
+    .map_err(|e| cannot_write(path, &e))?;
+    let remove = format!("rm -f {}", remote_path(&format!("{}/{}", path.trim_end_matches('/'), test.name)));
+    ssh.extend_from_slice(&[target, &remove]);
+    if let Err(e) = sentryusb_shell::run_with_timeout(WRITE_TEST_TIMEOUT, "ssh", &ssh).await {
+        tracing::warn!("[setup] The write test's file {} could not be removed: {e}", test.name);
+    }
+    Ok(())
+}
+
+/// `path` as one word for the server's shell; a leading `~/` still means home.
+fn remote_path(path: &str) -> String {
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    match path.strip_prefix("~/") {
+        Some(rest) => format!("~/{}", quote(rest)),
+        None => quote(path),
+    }
+}
+
+async fn write_test_rclone(target: &str) -> Result<(), String> {
+    const CONFIG: &str = "/root/.config/rclone/rclone.conf";
+    let test = WriteTest::new()?;
+    let dest = format!("{}/{}", target.trim_end_matches('/'), test.name);
+    sentryusb_shell::run_with_timeout(
+        WRITE_TEST_TIMEOUT, "rclone", &["--config", CONFIG, "--retries", "1", "copyto", &test.file(), &dest],
+    )
+    .await
+    .map_err(|e| cannot_write(target, &e))?;
+    if let Err(e) = sentryusb_shell::run_with_timeout(WRITE_TEST_TIMEOUT, "rclone", &["--config", CONFIG, "deletefile", &dest]).await {
+        tracing::warn!("[setup] The write test's file {} could not be removed: {e}", test.name);
+    }
+    Ok(())
 }
 
 /// The NFS mount helper from `nfs-common`.
@@ -1411,10 +1612,20 @@ fn fresh_backingfiles_kb(drive_bytes: u64) -> u64 {
 /// On a fresh install where /backingfiles isn't mounted yet, returns
 /// `ok: true` with `checked: false` — the actual check will run at
 /// setup time and bail with the same message if sizes don't fit.
+///
+/// Every answer lists in `erases` what a run with these settings would erase
+/// or recreate, for the owner to confirm.
 pub async fn preflight(
     State(_s): State<AppState>,
-    Json(mut body): Json<std::collections::HashMap<String, String>>,
+    Json(body): Json<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    let erases = erasures_json(&erase_check::erasures(&body).await);
+    let (code, Json(mut answer)) = preflight_space(body).await;
+    answer["erases"] = erases;
+    (code, Json(answer))
+}
+
+async fn preflight_space(mut body: std::collections::HashMap<String, String>) -> (StatusCode, Json<serde_json::Value>) {
     // Removable-drive mode: setup keeps an existing SD car drive at the size
     // it has, whatever CAM_SIZE says.
     let removable = sentryusb_config::stores::removable_mode(&body);
@@ -1713,6 +1924,38 @@ mod fresh_drive_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_archive_test_writes_a_file_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_in_mount(dir.path().to_str().unwrap(), "//nas/cam").await.unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let gone = dir.path().join("missing");
+        let e = write_test_in_mount(gone.to_str().unwrap(), "//nas/cam").await.unwrap_err();
+        assert!(e.starts_with("Connected, but can't write to //nas/cam: "), "{e}");
+
+        assert_eq!(remote_path("/a b/it's"), r"'/a b/it'\''s'");
+        assert_eq!(remote_path("~/cam"), "~/'cam'");
+    }
+
+    #[test]
+    fn a_run_is_asked_for_with_the_erasures_it_was_shown() {
+        let request: RunRequest = serde_json::from_str("{}").unwrap();
+        assert!(request.confirm_erase.is_empty());
+        let request: RunRequest = serde_json::from_str(r#"{"confirm_erase":["CAM_SIZE:1->2"]}"#).unwrap();
+        assert_eq!(request.confirm_erase, ["CAM_SIZE:1->2"]);
+
+        // Kept for the restarts within the run; an empty list is not the
+        // same as none kept.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("confirmed");
+        let file = file.to_str().unwrap();
+        assert_eq!(confirmed_erasures(file), None);
+        std::fs::write(file, "").unwrap();
+        assert_eq!(confirmed_erasures(file), Some(vec![]));
+        std::fs::write(file, "CAM_SIZE:1->2\ndrive:/dev/sda").unwrap();
+        assert_eq!(confirmed_erasures(file).unwrap(), ["CAM_SIZE:1->2", "drive:/dev/sda"]);
+    }
 
     #[test]
     fn finished_or_running_setup_hides_an_old_failure() {

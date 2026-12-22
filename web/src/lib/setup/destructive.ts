@@ -20,6 +20,27 @@ export interface DestructiveChange {
   key: string
   label: string
   reason: string
+  /** Set when the Pi listed it, from the drives it really has: what a confirmation names. */
+  id?: string
+  /** The value of `key` that keeps the data, when the Pi knows one. */
+  keep?: string | null
+}
+
+/** Whether "Skip Data-Affecting Changes" can keep every listed drive. */
+export function canSkip(changes: DestructiveChange[]): boolean {
+  return changes.every((change) => change.id === undefined || change.keep != null)
+}
+
+/** The settings that keep the drives the Pi listed, where `data` asks for something else. */
+export function keepDrives(data: SetupFormData, changes: DestructiveChange[]): SetupFormData {
+  const updates: SetupFormData = {}
+  for (const { key, keep } of changes) {
+    if (keep == null) continue
+    const same = key in DESTRUCTIVE_SIZE_KEYS ? sameSize(data[key] || "0", keep || "0")
+      : (data[key] || (key === "USE_EXFAT" ? "false" : "")) === keep
+    if (!same) updates[key] = keep
+  }
+  return updates
 }
 
 /** Whether a drive size changed: "1T" and "1024G" are the same, as are "40" and "40G". */

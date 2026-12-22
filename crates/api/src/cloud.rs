@@ -78,7 +78,9 @@ pub async fn unpair(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 pub async fn upload_now(State(state): State<AppState>) -> impl IntoResponse {
-    state.cloud.uploader.nudge();
+    if !state.cloud.uploader.nudge() {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "An archive is stopping. Try again shortly." })));
+    }
     (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
 }
 

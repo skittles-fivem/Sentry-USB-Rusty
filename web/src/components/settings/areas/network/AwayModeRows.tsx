@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Link } from "react-router-dom"
 import { LocationOnIcon, ProgressActivityIcon, ScheduleIcon } from "@/components/icons"
-import { Callout, RowButton, SettingRow } from "@/components/settings/rows/SettingsRows"
+import { Callout, RowButton, RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { LiveDot, Pill } from "@/components/ui/Pill"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
 import { useAwayMode, type AwayModeKind } from "@/hooks/useAwayMode"
@@ -48,6 +48,7 @@ export function AwayModeRows() {
   const [enabling, setEnabling] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [enablingBle, setEnablingBle] = useState(false)
+  const [bleError, setBleError] = useState<string | null>(null)
 
   const isActive = status.state === "active"
   // The AP is up during a manual timer or an automatic away decision.
@@ -97,14 +98,17 @@ export function AwayModeRows() {
 
   async function enableBle() {
     setEnablingBle(true)
+    setBleError(null)
     try {
-      await fetch("/api/system/ble-enabled", {
+      const response = await fetch("/api/system/ble-enabled", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: true }),
       })
-    } catch {
-      /* leave the warning up; user can retry */
+      if (!response.ok) throw new Error((await response.json().catch(() => null))?.error)
+      await refresh()
+    } catch (error) {
+      setBleError((error instanceof Error && error.message) || "Couldn’t turn on BLE telemetry. Try again.")
     } finally {
       setEnablingBle(false)
     }
@@ -135,6 +139,7 @@ export function AwayModeRows() {
                   {enablingBle && <ProgressActivityIcon className="h-3 w-3 animate-spin" />}
                   Turn on BLE telemetry
                 </RowButton>
+                {bleError && <RowError>{bleError}</RowError>}
               </Callout>
             )}
             {status.geofence_configured !== false && <AutoStatus />}

@@ -20,7 +20,9 @@ interface Page {
   /** Requests that changed something, as "METHOD url". */
   writes: string[]
   /** What the Pi answers the free-space check with. */
-  preflight: { ok: boolean; error?: string }
+  preflight: { ok: boolean; error?: string; erases?: unknown[] }
+  /** The bodies of the setup runs asked for. */
+  runs: string[]
   render: (node: ReactNode) => Promise<void>
   /** Waits for lazy modules and fetches to settle. */
   settle: () => Promise<void>
@@ -48,11 +50,12 @@ async function page(width: number, run: (page: Page) => Promise<void>) {
   const descriptors = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
   const oldFetch = globalThis.fetch
-  const state: Pick<Page, "writes" | "preflight"> = { writes: [], preflight: { ok: true } }
+  const state: Pick<Page, "writes" | "preflight" | "runs"> = { writes: [], preflight: { ok: true }, runs: [] }
   globalThis.fetch = async (input, init) => {
     const url = String(input)
     if (init?.method && init.method !== "GET") state.writes.push(`${init.method} ${url}`)
     if (url === "/api/setup/config") return Response.json(Object.fromEntries(Object.entries(FILE).map(([key, value]) => [key, { value, active: true }])))
+    if (url === "/api/setup/run") state.runs.push(String(init?.body ?? ""))
     if (url === "/api/setup/preflight") return Response.json(state.preflight)
     if (url === "/api/system/version") return Response.json({ version: "2026.49.4" })
     return Response.json({})
@@ -82,6 +85,7 @@ async function page(width: number, run: (page: Page) => Promise<void>) {
     await run({
       container, document: win.document as unknown as Document,
       get writes() { return state.writes },
+      get runs() { return state.runs },
       get preflight() { return state.preflight },
       set preflight(value) { state.preflight = value },
       render: async (node) => { await act(async () => root.render(node)); await settle(); await settle() },
@@ -395,4 +399,31 @@ test("the hostname is checked when its box is left, then saved from the bar", as
   assert.equal(configDraft.getState().original.SENTRYUSB_HOSTNAME, "garage-pi")
   assert.equal(dom.container.querySelector("[aria-label='Changes to apply']"), null, "no restart is needed")
   assert.equal(dom.container.querySelector("a[href='http://garage-pi.local']")?.textContent, "garage-pi.local")
+}))
+
+test("a drive that would be recreated is confirmed also when no setting says so", async () => page(1400, async (dom) => {
+  // After a restore the saved size differs from the real drive's: only the Pi knows.
+  dom.preflight = { ok: true, erases: [{ id: "cam:64", key: "CAM_SIZE", label: "Dashcam drive", reason: "Will be recreated", keep: "64G" }] }
+  await dom.render(settings("/settings?area=display"))
+  await act(async () => configDraft.stage("TIME_ZONE", "auto"))
+  await dom.settle()
+  const dialog = () => dom.document.querySelector("[role=dialog]")
+  await dom.click("Review & apply")
+  assert.equal(dialog()?.querySelector("h2")?.textContent, "Data Will Be Deleted")
+  assert.deepEqual(dom.runs, [])
+  await dom.click("Delete Data & Apply All")
+  await dom.settle()
+  assert.deepEqual(dom.runs, ['{"confirm_erase":["cam:64"]}'])
+}))
+
+test("skipping a drive the Pi would recreate keeps its real size", async () => page(1400, async (dom) => {
+  dom.preflight = { ok: true, erases: [{ id: "cam:64", key: "CAM_SIZE", label: "Dashcam drive", reason: "Will be recreated", keep: "64G" }] }
+  await dom.render(settings("/settings?area=display"))
+  await act(async () => configDraft.stage("TIME_ZONE", "auto"))
+  await dom.settle()
+  await dom.click("Review & apply")
+  dom.preflight = { ok: true, erases: [] }
+  await dom.click("Skip Data-Affecting Changes")
+  assert.equal(configDraft.getState().draft.CAM_SIZE, "64G")
+  assert.deepEqual(dom.runs, [])
 }))

@@ -7,9 +7,10 @@ import {
   WarningIcon,
 } from "@/components/icons"
 import { cn } from "@/lib/utils"
-import { applySetup } from "@/lib/setup/apply"
+import { applySetup, preflightSetup, type Preflight } from "@/lib/setup/apply"
 import { wizardStart } from "@/lib/setup/defaults"
-import { detectDestructiveChanges, revertDestructiveChanges, type DestructiveChange } from "@/lib/setup/destructive"
+import { canSkip, detectDestructiveChanges, keepDrives, revertDestructiveChanges, type DestructiveChange } from "@/lib/setup/destructive"
+import { buildConfigBody } from "@/lib/setup/requestBody"
 import type { SetupFormData } from "@/lib/setup/types"
 import { useSetupMonitor } from "@/lib/setup/useSetupMonitor"
 import { getStepError } from "@/lib/setup/validation"
@@ -84,8 +85,8 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
   // Snapshot of the config as it was when the wizard opened (for detecting destructive changes)
   const originalDataRef = useRef<SetupFormData | undefined>(initialData)
   const [destructiveWarning, setDestructiveWarning] = useState<DestructiveChange[] | null>(null)
-  // Tracks whether the user restored from a backup (affects warning dialog wording)
-  const [isRestoreFlow, setIsRestoreFlow] = useState(false)
+  // What the Pi said about the settings on the last step: `data` is what it was asked about.
+  const [checked, setChecked] = useState<{ data: SetupFormData; result: Preflight } | null>(null)
   // True when SENTRYUSB_SETUP_FINISHED exists on disk — i.e. the user is
   // re-running the wizard against an already-set-up system. Used to
   // (a) show a green "data preserved" banner when no destructive change
@@ -125,15 +126,6 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
 
   const handleBatchChange = useCallback((updates: Record<string, string>) => {
     setFormData((prev) => ({ ...prev, ...updates }))
-    // When restoring from a backup, update the baseline so destructive change
-    // detection compares against the backup values (not the fresh SD card defaults).
-    // The WelcomeStep sets _restore_baseline when a backup restore completes.
-    if (updates._restore_baseline === "true") {
-      const baseline = { ...updates }
-      delete baseline._restore_baseline
-      originalDataRef.current = { ...(originalDataRef.current ?? {}), ...baseline }
-      setIsRestoreFlow(true)
-    }
   }, [])
 
   // Detect whether the user is re-running the wizard against an already-
@@ -197,15 +189,16 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
   const currentStepError = getStepError(currentStep, formData, setupAlreadyFinished, setupStatusKnown)
 
   // Core apply logic — sends the given data to the server and triggers setup.
-  async function doApply(dataToSave: SetupFormData) {
+  async function doApply(dataToSave: SetupFormData, confirmed: DestructiveChange[] = []) {
     setSaving(true)
     setSaveError(null)
     setSpaceRejection(null)
-    const outcome = await applySetup(dataToSave, markApplying)
+    const outcome = await applySetup(dataToSave, markApplying, "now", confirmed.flatMap((change) => change.id ?? []))
     if (outcome.status === "started") {
       markRunning()
     } else {
-      if (outcome.status === "space") setSpaceRejection(outcome.message)
+      if (outcome.status === "confirm") setDestructiveWarning(outcome.changes)
+      else if (outcome.status === "space") setSpaceRejection(outcome.message)
       else if (outcome.status === "error") setSaveError(outcome.message)
       reset()
     }
@@ -235,7 +228,14 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
       return
     }
 
-    const changes = detectDestructiveChanges(data, originalDataRef.current)
+    // The Pi knows what its drives really hold, also after a restore. The
+    // settings alone are compared only when it can't be asked.
+    setSaving(true)
+    const { rejection, erases } = await preflightSetup(buildConfigBody(data))
+    setSaving(false)
+    setSpaceRejection(rejection)
+    if (rejection) { reset(); return }
+    const changes = erases ?? detectDestructiveChanges(data, originalDataRef.current)
     if (changes.length > 0) {
       setDestructiveWarning(changes)
       return
@@ -246,20 +246,32 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
 
   // User confirmed: apply everything including destructive changes.
   function handleApplyAll() {
+    const confirmed = destructiveWarning ?? []
     setDestructiveWarning(null)
-    doApply(formData)
+    doApply(formData, confirmed)
   }
 
-  // User chose to skip destructive changes: revert those fields to original values.
+  // User chose to skip destructive changes: the real drives' settings where the
+  // Pi listed them, else the original values.
   function handleSkipDestructive() {
-    if (!destructiveWarning || !originalDataRef.current) return
-    const safeData = revertDestructiveChanges(formData, originalDataRef.current, destructiveWarning)
+    if (!destructiveWarning) return
+    const listed = destructiveWarning.some((change) => change.id !== undefined)
+    if (!listed && !originalDataRef.current) return
+    const safeData = listed ? { ...formData, ...keepDrives(formData, destructiveWarning) }
+      : revertDestructiveChanges(formData, originalDataRef.current ?? {}, destructiveWarning)
+    setFormData(safeData)
     setDestructiveWarning(null)
     doApply(safeData)
   }
 
   const isLast = currentStep === steps.length - 1
   const isFirst = currentStep === 0
+  useEffect(() => {
+    if (!isLast || !setupAlreadyFinished) return
+    let cancelled = false
+    void preflightSetup(buildConfigBody(formData)).then((result) => { if (!cancelled) setChecked({ data: formData, result }) })
+    return () => { cancelled = true }
+  }, [isLast, setupAlreadyFinished, formData])
   async function selectStep(index: number) {
     if (navigationPending.current) return
     if (index <= currentStep) { setCurrentStep(index); return }
@@ -298,12 +310,10 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
             </div>
             <div>
               <h2 className="text-lg font-semibold text-slate-100">
-                {isRestoreFlow ? "Drive Sizes Changed From Backup" : "Data Will Be Deleted"}
+                Data Will Be Deleted
               </h2>
               <p className="mt-1 text-sm text-slate-400">
-                {isRestoreFlow
-                  ? "You changed drive sizes from what was in your backup. This will cause the SSD to be reformatted, which will erase all existing footage and data on the affected drives."
-                  : "The following changes require drive images to be recreated. All data on the affected drives will be permanently lost."}
+                These settings erase or recreate drives. All data on the affected drives will be permanently lost.
               </p>
             </div>
           </div>
@@ -311,7 +321,7 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
           <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-4">
             <ul className="space-y-3">
               {destructiveWarning.map((change) => (
-                <li key={change.key} className="flex flex-col gap-0.5">
+                <li key={change.id ?? change.key} className="flex flex-col gap-0.5">
                   <span className="text-sm font-medium text-slate-200">{change.label}</span>
                   <span className="text-xs text-slate-400">{change.reason}</span>
                 </li>
@@ -326,17 +336,19 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
             >
               Cancel
             </button>
-            <button
-              onClick={handleSkipDestructive}
-              className="rounded-lg border border-blue-500/30 bg-blue-500/10 px-4 py-2 text-sm font-medium text-blue-400 transition-colors hover:bg-blue-500/20"
-            >
-              {isRestoreFlow ? "Restore Backup Sizes" : "Skip Data-Affecting Changes"}
-            </button>
+            {canSkip(destructiveWarning) && (
+              <button
+                onClick={handleSkipDestructive}
+                className="rounded-lg border border-blue-500/30 bg-blue-500/10 px-4 py-2 text-sm font-medium text-blue-400 transition-colors hover:bg-blue-500/20"
+              >
+                Skip Data-Affecting Changes
+              </button>
+            )}
             <button
               onClick={handleApplyAll}
               className="rounded-lg bg-red-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-600"
             >
-              {isRestoreFlow ? "Continue & Reformat" : "Delete Data & Apply All"}
+              Delete Data & Apply All
             </button>
           </div>
         </div>
@@ -437,7 +449,7 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
           {/*
             Re-run-aware "data preserved" banner. Only shown on the
             final step of an already-completed setup, when no
-            destructive change is staged. Communicates clearly that
+            drive would be erased. Communicates clearly that
             hitting Apply will not touch the partition or drive
             images — the user is just updating a config value. This
             removes the surprise factor that drove the original
@@ -446,11 +458,8 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
           */}
           {isLast
             && setupAlreadyFinished
-            // originalDataRef must stay a ref (apply handlers read it at event
-            // time); every write is paired with a setFormData, so this render
-            // read is never stale.
-            // eslint-disable-next-line react-hooks/refs
-            && detectDestructiveChanges(formData, originalDataRef.current).length === 0
+            // Only once the Pi has said so about these very settings.
+            && checked?.data === formData && checked.result.erases?.length === 0
             && !saveError
             && !currentStepError
             && !spaceRejection && (

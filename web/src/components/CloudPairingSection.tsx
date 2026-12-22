@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   CloudIcon,
   CloudOffIcon,
@@ -46,7 +46,14 @@ export default function CloudPairingSection({ compact = false, bare = false }: P
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [confirmUnpair, setConfirmUnpair] = useState(false)
-  const [retrying, setRetrying] = useState(false)
+  // The button stays busy until the status is no longer the one it was pressed at.
+  const uploadState = JSON.stringify([
+    status?.pendingRouteCount, status?.lastUploadAt, status?.lastUploadError, status?.mutableSync?.running, status?.mutableSync?.lastAttemptAt,
+  ])
+  const [retriedAt, setRetriedAt] = useState<string | null>(null)
+  const retrying = retriedAt === uploadState
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => { if (retryTimer.current) clearTimeout(retryTimer.current) }, [])
 
   // Baseline used by the rendered session progress bar.
   const [sessionStart, setSessionStart] = useState<{ pending: number; uploaded: number } | null>(null)
@@ -157,16 +164,17 @@ export default function CloudPairingSection({ compact = false, bare = false }: P
   // Uploads normally retry after an archive; nudge retries a transient failure now.
   async function retryUpload() {
     if (retrying) return
-    setRetrying(true)
+    setRetriedAt(uploadState)
     setError(null)
+    if (retryTimer.current) clearTimeout(retryTimer.current)
     try {
       const res = await fetch("/api/cloud/upload-now", { method: "POST" })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || `HTTP ${res.status}`)
+      // Not for ever when nothing changes.
+      retryTimer.current = setTimeout(() => setRetriedAt(null), 15000)
     } catch (err) {
+      setRetriedAt(null)
       setError(err instanceof Error ? err.message : "retry failed")
-    } finally {
-      // Completion arrives asynchronously through the cloud_upload event.
-      setTimeout(() => setRetrying(false), 800)
     }
   }
 

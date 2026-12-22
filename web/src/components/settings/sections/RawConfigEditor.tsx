@@ -1,11 +1,8 @@
 import { useState } from "react"
 import { cn } from "@/lib/utils"
 import { Modal } from "@/components/ui/Modal"
-
-export interface RawConfigEntry {
-  value: string
-  active: boolean
-}
+import { configDraft } from "@/lib/settings/configDraft"
+import { rawConfigEdits, type RawConfigEntry } from "@/lib/settings/rawConfig"
 
 interface Props {
   config: Record<string, RawConfigEntry>
@@ -19,33 +16,33 @@ export function RawConfigEditor({ config, onClose }: Props) {
     return e
   })
   const [saving, setSaving] = useState(false)
-  const [saveMsg, setSaveMsg] = useState<string | null>(null)
+  /** What this editor last read or saved. */
+  const [saved, setSaved] = useState(entries)
+  const [saveMsg, setSaveMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [newKey, setNewKey] = useState("")
   const [newVal, setNewVal] = useState("")
 
   const sortedKeys = Object.keys(entries).sort()
 
   async function handleSave() {
+    const { save, stage } = rawConfigEdits(saved, entries)
+    const staged = Object.keys(stage).length
+    if (!staged && !Object.keys(save).length) {
+      setSaveMsg({ ok: true, text: "Nothing changed" })
+      return
+    }
     setSaving(true)
     setSaveMsg(null)
-    try {
-      const configData: Record<string, string> = {}
-      for (const [k, v] of Object.entries(entries)) {
-        if (v.active) configData[k] = v.value
-      }
-      const res = await fetch("/api/setup/config", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(configData),
-      })
-      if (!res.ok) throw new Error("Failed to save")
-      setSaveMsg("Saved successfully")
-      setTimeout(() => setSaveMsg(null), 3000)
-    } catch (err) {
-      setSaveMsg(err instanceof Error ? err.message : "Save failed")
-    } finally {
-      setSaving(false)
+    // Only what was edited: the rest may have changed since this opened.
+    const ok = !Object.keys(save).length || await configDraft.setLiveMany(save)
+    if (ok) {
+      if (staged) configDraft.stageMany(stage)
+      setSaved(entries)
     }
+    setSaving(false)
+    setSaveMsg(!ok ? { ok, text: "Save failed" }
+      : staged ? { ok, text: `${staged} change${staged === 1 ? " needs" : "s need"} a setup run. Close this and press Review & apply.` }
+        : { ok, text: "Saved" })
   }
 
   function addEntry() {
@@ -69,10 +66,10 @@ export function RawConfigEditor({ config, onClose }: Props) {
             <span
               className={cn(
                 "text-xs",
-                saveMsg.includes("success") ? "text-emerald-400" : "text-red-400"
+                saveMsg.ok ? "text-emerald-400" : "text-red-400"
               )}
             >
-              {saveMsg}
+              {saveMsg.text}
             </span>
           )}
           <button

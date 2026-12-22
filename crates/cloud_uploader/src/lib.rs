@@ -99,11 +99,14 @@ impl CloudUploader {
         self.inner.unpair().await
     }
 
-    pub fn nudge(&self) {
-        if sentryusb_drives::archive_control::ArchiveControl::default().cancelled() { return; }
+    /// Asks for an upload now. False when it was not taken: an archive the
+    /// owner cancelled is still stopping.
+    pub fn nudge(&self) -> bool {
+        if sentryusb_drives::archive_control::ArchiveControl::default().cancelled() { return false; }
         self.inner.archive_cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
         self.inner.hub.broadcast("cloud_sync_changed",serde_json::json!({}));
         self.inner.notify.notify_one();
+        true
     }
 
     /// Stop this sweep at its next durable batch boundary. The next ordinary

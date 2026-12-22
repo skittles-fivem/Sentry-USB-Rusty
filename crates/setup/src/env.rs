@@ -230,7 +230,7 @@ pub fn cmdline_lock() -> std::sync::MutexGuard<'static, ()> {
 /// Copy legacy config keys to their current names, matching the table in
 /// bash `envsetup.sh:62-94`. New-name wins: if the user has already set
 /// the new key, we don't overwrite it from the old one.
-fn migrate_legacy_config_keys(config: &mut std::collections::HashMap<String, String>) {
+pub(crate) fn migrate_legacy_config_keys(config: &mut std::collections::HashMap<String, String>) {
     const LEGACY_MAP: &[(&str, &str)] = &[
         ("archiveserver", "ARCHIVE_SERVER"),
         ("camsize", "CAM_SIZE"),

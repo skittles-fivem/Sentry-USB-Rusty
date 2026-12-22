@@ -8,6 +8,7 @@ import { HotspotRows } from "./HotspotRows.tsx"
 import { WifiPreferenceRow } from "./ConnectionRows.tsx"
 import type { PiStatus } from "../../../../lib/api.ts"
 import { TravelModeRows } from "./TravelModeRows.tsx"
+import { BackupRestore } from "../system/BackupRestore.tsx"
 import IntegrationsArea from "../../../../pages/settings/areas/IntegrationsArea.tsx"
 
 interface Harness {
@@ -342,3 +343,45 @@ test("a hand-saved alias of Both selects Both", async () => harness(
     assert.equal(pressed?.textContent, "Both")
   },
 ))
+
+test("quick retry waits for Travel Mode", async () => harness({}, {}, (url) => url.endsWith("/travel-mode/status")
+  ? { enabled: false, half_snapshots: false, fast_retry: false, snapshot_interval_sec: 3480 } : {}, async (h) => {
+  await h.render(createElement(TravelModeRows))
+  assert.equal(h.switchFor("Travel Mode").disabled, false)
+  assert.equal(h.switchFor("Retry quickly after failures").disabled, true)
+  assert.ok(h.text().includes("Only in Travel Mode"))
+}))
+
+const DAY = { timestamp: "2026-12-01T22:10:00Z", size: 2048 }
+
+test("backups list the archive server's, say when it can't be reached, and what a backup or restore left out", async () => {
+  let server: unknown = { server: "ok", backups: [{ ...DAY, date: "2026-12-01", location: "archive", filename: "b" }] }
+  await harness({}, {}, (url) => {
+    if (url === "/api/system/backups") return []
+    if (url === "/api/system/backups?server=1") return server
+    if (url.startsWith("/api/system/backup?")) return { success: true, partial: true, error: "no route to host", location: "ssd" }
+    if (url === "/api/system/restore") return { success: true, date: "2026-12-01", hostname: "", failed: ["SSH key"] }
+    return {}
+  }, async (h) => {
+    const press = async (label: string) => {
+      const button = [...h.container.querySelectorAll("button")].find((item) => item.textContent?.trim() === label)
+      assert.ok(button, `expected ${label}`)
+      await act(async () => button.click())
+      await h.settle()
+    }
+    await h.render(createElement(BackupRestore, { version: null, hostname: null }))
+    assert.ok(h.text().includes("Archive server · 2.0 KB"))
+    await press("Restore")
+    await press("Restore Config")
+    assert.ok(h.text().includes("Config partly restored"))
+    assert.ok(h.text().includes("Could not restore: SSH key."))
+    await press("Back up now")
+    assert.ok(h.text().includes("Saved on the Pi, but not on the archive server: no route to host"))
+  })
+  server = { server: "unreachable", backups: [] }
+  await harness({}, {}, (url) => url === "/api/system/backups" ? [] : url === "/api/system/backups?server=1" ? server : {}, async (h) => {
+    await h.render(createElement(BackupRestore, { version: null, hostname: null }))
+    assert.ok(h.text().includes("can’t be listed right now"))
+    assert.ok(!h.text().includes("No backups yet"))
+  })
+})

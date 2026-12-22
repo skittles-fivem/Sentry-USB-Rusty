@@ -120,7 +120,8 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     return () => controller.abort()
   }, [])
 
-  async function check() {
+  /** Looks for updates. Resolves to the offers, or null when that failed. */
+  async function check(): Promise<ReturnType<typeof offers> | null> {
     initialRequest.current?.abort()
     setChecking(true)
     setStable(null)
@@ -128,6 +129,8 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     setRevert(null)
     setRevertPrerelease(null)
     setUpdateError(null)
+    // The offers show only when idle: a failed install must not hide them.
+    setUpdateStatus((now) => now === "error" ? "idle" : now)
     try {
       const url = "/api/system/check-update" + (includePrerelease ? "?include_prerelease=true" : "")
       const response = await fetch(url, { method: "POST" })
@@ -135,7 +138,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
       const data: UpdateReply = await response.json()
       if (data.error) {
         setUpdateError(data.error)
-        return
+        return null
       }
       const found = offers(data)
       setStable(found.stable)
@@ -151,8 +154,10 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
           setUpdateMessage(null)
         }, 4000)
       }
+      return found
     } catch (error) {
       setUpdateError(error instanceof Error ? error.message : "Failed to check for updates")
+      return null
     } finally {
       setChecking(false)
     }

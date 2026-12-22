@@ -1,8 +1,8 @@
-import { useRef, type ReactNode } from "react"
+import { useRef, useState, type ReactNode } from "react"
 import { ProgressActivityIcon } from "@/components/icons"
 import { useAreaScope } from "@/components/settings/rows/rowContext"
 import {
-  AreaActions, RowButton, RowError, RowSwitch, SettingRow, SettingsBlock, SettingsGroup,
+  AreaActions, Callout, RowButton, RowError, RowSwitch, SettingRow, SettingsBlock, SettingsGroup,
 } from "@/components/settings/rows/SettingsRows"
 import { LinkButton } from "@/components/settings/areas/system/parts"
 import { InstallFromFile } from "@/components/settings/areas/updates/InstallFromFile"
@@ -10,6 +10,7 @@ import { UpdateSourceControl } from "@/components/settings/sections/UpdateSource
 import { SystemPackages } from "@/components/settings/areas/updates/SystemPackages"
 import { UpdateProgressModal } from "@/components/settings/areas/updates/UpdateProgressModal"
 import { useUpdates, type ReleaseInfo, type Updates } from "@/components/settings/areas/updates/useUpdates"
+import { api } from "@/lib/api"
 import { InfoButton } from "@/components/ui/InfoButton"
 import { usePref } from "@/lib/settings/configDraft"
 import { cn } from "@/lib/utils"
@@ -31,19 +32,27 @@ function CheckButton({ updates, kind = "default" }: { updates: Updates; kind?: "
   )
 }
 
-/** An update on offer: its version, the release notes and the button that installs it. */
-function OfferRow({ label, hint, release, action, kind, updates }: {
+/** What an install was asked for, before it is confirmed. */
+interface Asked {
+  version: string
+  /** What its button said. */
+  action: string
+}
+
+/** An update on offer: its version, the release notes and the button that asks to install it. */
+function OfferRow({ label, hint, release, action, kind, updates, onAsk }: {
   label: string
   hint: string
   release: ReleaseInfo
   action: string
   kind: "solid" | "primary" | "default"
   updates: Updates
+  onAsk: (asked: Asked) => void
 }) {
   return (
     <SettingRow id="installed" label={`${label}: ${release.version}`} hint={hint}>
       {release.release_url && <LinkButton href={release.release_url}>Notes</LinkButton>}
-      <RowButton kind={kind} disabled={updates.installing} onClick={() => { void updates.install(release.version) }}>{action}</RowButton>
+      <RowButton kind={kind} disabled={updates.installing} onClick={() => onAsk({ version: release.version, action })}>{action}</RowButton>
     </SettingRow>
   )
 }
@@ -52,6 +61,17 @@ function ThisVersion({ updates }: { updates: Updates }) {
   const { filter } = useAreaScope()
   const { version, developerBuild, installAgain, updateStatus, updateError, updateMessage, stable, prerelease, revert, revertPrerelease } = updates
   const idle = updateStatus === "idle"
+  const [asked, setAsked] = useState<Asked | null>(null)
+  const [archiving, setArchiving] = useState(false)
+  function ask(next: Asked) {
+    setAsked(next)
+    setArchiving(false)
+    api.getDriveStatus().then((status) => setArchiving(status.archiving === true)).catch(() => { /* the warning covers it */ })
+  }
+  async function returnToOfficial() {
+    const official = revert ?? (await updates.check())?.revert
+    if (official) ask({ version: official.version, action: "Return to" })
+  }
   const note = developerBuild ? "developer build"
     : updateStatus === "done" ? updateMessage ?? undefined
       : updates.installing ? updateMessage ?? "Installing…"
@@ -71,12 +91,12 @@ function ThisVersion({ updates }: { updates: Updates }) {
             {/* The pre-release the build was made on is older than the build, so it is no update. */}
             {revertPrerelease && (
               <RowButton kind="solid" disabled={updates.installing || updates.checking}
-                onClick={() => { void updates.install(revertPrerelease.version) }}>
+                onClick={() => ask({ version: revertPrerelease.version, action: "Return to" })}>
                 Return to pre-release {revertPrerelease.version}
               </RowButton>
             )}
             <RowButton kind={revertPrerelease ? "default" : "solid"} disabled={updates.installing || updates.checking}
-              onClick={() => { void (revert ? updates.install(revert.version) : updates.check()) }}>
+              onClick={() => { void returnToOfficial() }}>
               Return to official release
             </RowButton>
           </div>
@@ -87,16 +107,30 @@ function ThisVersion({ updates }: { updates: Updates }) {
         ? <SettingRow id="installed" label={`Not finished: ${version}`}
             hint="Its startup steps could not be completed. Install its file again below." />
         : <OfferRow label="Not finished" hint="Its startup steps could not be completed. It is not installed again automatically."
-            release={{ version, release_url: "", release_notes: "" }} action="Install again" kind="primary" updates={updates} />
+            release={{ version, release_url: "", release_notes: "" }} action="Install again" kind="primary" updates={updates} onAsk={ask} />
       )}
       {idle && stable && (
-        <OfferRow label="Stable" hint="Updates server, scripts & BLE daemon." release={stable} action="Install" kind="solid" updates={updates} />
+        <OfferRow label="Stable" hint="Restarts the Pi; the car’s drive disconnects briefly." release={stable} action="Install" kind="solid" updates={updates} onAsk={ask} />
       )}
       {idle && prerelease && (
-        <OfferRow label="Pre-release" hint="Test build — may contain bugs." release={prerelease} action="Install" kind="default" updates={updates} />
+        <OfferRow label="Pre-release" hint="Test build — may contain bugs. Restarts the Pi." release={prerelease} action="Install" kind="default" updates={updates} onAsk={ask} />
       )}
       {idle && revert && !developerBuild && (
-        <OfferRow label="Revert to Stable" hint="Downgrade from pre-release to latest stable." release={revert} action="Revert" kind="primary" updates={updates} />
+        <OfferRow label="Revert to Stable" hint="Downgrade from pre-release to latest stable. Restarts the Pi." release={revert} action="Revert" kind="primary" updates={updates} onAsk={ask} />
+      )}
+      {asked && !updates.installing && (
+        <SettingRow id="installed">
+          <Callout tone="amber" title={`${asked.action} ${asked.version}?`}>
+            <p>
+              The Pi restarts, and the car’s drive disconnects for a few minutes. Do this while parked, with Sentry Mode off.
+              {archiving && " An archive is running and will be cut off."}
+            </p>
+            <div className="mt-2 flex gap-2">
+              <RowButton onClick={() => { setAsked(null); void updates.install(asked.version) }}>Install and restart</RowButton>
+              <RowButton onClick={() => setAsked(null)}>Cancel</RowButton>
+            </div>
+          </Callout>
+        </SettingRow>
       )}
     </SettingsGroup>
   )

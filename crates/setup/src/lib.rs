@@ -8,6 +8,7 @@
 pub mod apt;
 pub mod emitter;
 pub mod env;
+pub mod erase_check;
 pub mod error;
 mod markers;
 pub mod partition;
