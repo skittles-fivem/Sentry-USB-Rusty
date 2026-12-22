@@ -5,6 +5,9 @@ import { RowButton, RowError } from "@/components/settings/rows/SettingsRows"
 
 type PairedDevice = { id: string; device_name: string; platform: string; paired_at: string }
 
+/** Shown when the alert server does not know this Pi: never paired, or forgotten. */
+const PAIR_AGAIN = "Phone alerts are not getting through: the alert server does not know this Pi. Pair this Pi in the Sentry Connect app. If the app still lists it, remove it there first."
+
 const DEVICE_LOAD_TIMEOUT_MS = 12_000
 
 function pairedDeviceList(value: unknown): PairedDevice[] {
@@ -53,6 +56,10 @@ export function PairedPhones() {
     }, DEVICE_LOAD_TIMEOUT_MS)
     try {
       const response = await fetch("/api/notifications/paired-devices", { signal: mine.controller.signal })
+      if (response.status === 401 || response.status === 403) {
+        const body = await response.json().catch(() => null) as { unknown_device?: unknown } | null
+        if (body?.unknown_device === true) throw new Error(PAIR_AGAIN)
+      }
       if (!response.ok) throw new Error("Could not load paired devices. Check the Pi’s internet connection and retry.")
       if (!/application\/json|\+json/i.test(response.headers.get("content-type") ?? "")) {
         throw new Error("The device returned a web page instead of paired-device data.")
@@ -62,7 +69,9 @@ export function PairedPhones() {
       setDevices(list)
       setLoaded(true)
     } catch (reason) {
-      if (current()) setLoadError(reason instanceof Error ? reason.message : "Could not load paired devices.")
+      if (!current()) return
+      if (reason instanceof Error && reason.message === PAIR_AGAIN) setDevices([])
+      setLoadError(reason instanceof Error ? reason.message : "Could not load paired devices.")
     } finally {
       if (mine.deadline) clearTimeout(mine.deadline)
       if (current()) {

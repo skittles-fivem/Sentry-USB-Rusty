@@ -27,6 +27,8 @@ test("event switches read the notify_* preferences, on unless set to false", () 
 
 interface Write { method: string; url: string; body: unknown }
 
+let phones = () => Response.json({ devices: [] })
+
 async function render(config: Record<string, string>, prefs: Record<string, unknown>, run: (dom: {
   container: HTMLElement; slot: HTMLElement; writes: Write[]; win: Window; settle: () => Promise<void>
 }) => Promise<void>) {
@@ -47,7 +49,7 @@ async function render(config: Record<string, string>, prefs: Record<string, unkn
     }
     if (url === "/api/setup/config") return Response.json(Object.fromEntries(Object.entries(file).map(([key, value]) => [key, { value, active: true }])))
     if (url === "/api/config/preference") return Response.json(prefs)
-    if (url === "/api/notifications/paired-devices") return Response.json({ devices: [] })
+    if (url === "/api/notifications/paired-devices") return phones()
     return Response.json({})
   }
   resetConfigDraftForTests()
@@ -125,6 +127,21 @@ test("event switches save their notify_* preference; the paired phones row sends
     assert.equal(send.textContent, "Test sent")
   },
 ))
+
+test("a Pi the alert server does not know says to pair again; another refusal does not", async () => {
+  const usual = phones
+  try {
+    phones = () => Response.json({ error: "Invalid device secret", unknown_device: true }, { status: 403 })
+    await render({ MOBILE_PUSH_ENABLED: "true" }, {}, async ({ container }) => {
+      assert.match(container.textContent ?? "", /does not know this Pi\. Pair this Pi in the Sentry Connect app/)
+      assert.doesNotMatch(container.textContent ?? "", /No mobile devices paired yet/)
+    })
+    phones = () => Response.json({ error: "blocked" }, { status: 403 })
+    await render({ MOBILE_PUSH_ENABLED: "true" }, {}, async ({ container }) => {
+      assert.match(container.textContent ?? "", /Could not load paired devices/)
+    })
+  } finally { phones = usual }
+})
 
 test("every row the area draws is listed for search", async () => render({}, {}, async ({ container }) => {
   const labels = [...container.querySelectorAll('[role="group"] .t-md')].map((label) => label.textContent)

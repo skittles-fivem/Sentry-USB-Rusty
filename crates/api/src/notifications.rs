@@ -20,7 +20,7 @@
 //! per-device state.
 
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -71,32 +71,24 @@ struct NotificationCredentials {
     device_secret: String,
 }
 
-static CACHED_CREDS: OnceLock<NotificationCredentials> = OnceLock::new();
+/// Held while the identity is created or replaced, so two requests never
+/// make one each.
+static IDENTITY_LOCK: Mutex<()> = Mutex::new(());
 
-/// Load or generate credentials, caching the immutable pair for this process.
-fn get_or_create_credentials() -> Option<&'static NotificationCredentials> {
-    if let Some(existing) = CACHED_CREDS.get() {
-        return Some(existing);
-    }
+/// The identity in the file. Always read from there: a restored backup
+/// replaces it, and alerts are sent with what the file holds.
+fn read_identity(path: &str) -> Option<NotificationCredentials> {
+    let data = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<NotificationCredentials>(&data)
+        .ok()
+        .filter(|c| !c.device_id.is_empty() && !c.device_secret.is_empty())
+}
 
-    if let Ok(data) = std::fs::read_to_string(CREDENTIALS_PATH) {
-        if let Ok(c) = serde_json::from_str::<NotificationCredentials>(&data) {
-            if !c.device_id.is_empty() && !c.device_secret.is_empty() {
-                let _ = CACHED_CREDS.set(c);
-                return CACHED_CREDS.get();
-            }
-        }
-    }
-
+/// Makes a new identity and saves it. None when it could not be saved.
+fn create_identity(path: &str) -> Option<NotificationCredentials> {
     // 32 bytes yields a 64-character ID; 64 bytes yields a 128-character secret.
-    let device_id = random_hex(32);
-    let device_secret = random_hex(64);
-    let new = NotificationCredentials { device_id, device_secret };
-
-    // Persist credentials on the normally read-only root filesystem.
-    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
-
-    if let Some(dir) = Path::new(CREDENTIALS_PATH).parent() {
+    let new = NotificationCredentials { device_id: random_hex(32), device_secret: random_hex(64) };
+    if let Some(dir) = Path::new(path).parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
             warn!("[notifications] failed to mkdir {}: {}", dir.display(), e);
         }
@@ -107,23 +99,48 @@ fn get_or_create_credentials() -> Option<&'static NotificationCredentials> {
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
     }
+    let data = serde_json::to_vec_pretty(&new)
+        .map_err(|e| warn!("[notifications] failed to serialize new credentials: {}", e))
+        .ok()?;
+    if let Err(e) = write_private(path, &data) {
+        warn!("[notifications] failed to save credentials: {}", e);
+        return None;
+    }
+    info!("[notifications] Generated new device credentials: {}", &new.device_id[..8]);
+    Some(new)
+}
 
-    match serde_json::to_vec_pretty(&new) {
-        Ok(data) => {
-            if let Err(e) = write_private(CREDENTIALS_PATH, &data) {
-                warn!("[notifications] failed to save credentials: {}", e);
-                return None;
-            }
-            let short = new.device_id.chars().take(8).collect::<String>();
-            info!("[notifications] Generated new device credentials: {}", short);
-            let _ = CACHED_CREDS.set(new);
-            CACHED_CREDS.get()
+/// Replaces an identity the server refuses, keeping it in `<path>.old`.
+/// When the file already holds another one, that one is returned instead.
+fn replace_identity(path: &str, refused: &NotificationCredentials) -> Option<NotificationCredentials> {
+    if let Some(now) = read_identity(path) {
+        if now.device_id != refused.device_id || now.device_secret != refused.device_secret {
+            return Some(now);
         }
-        Err(e) => {
-            warn!("[notifications] failed to serialize new credentials: {}", e);
-            None
+        let old = serde_json::to_vec_pretty(&now).ok()?;
+        if let Err(e) = write_private(&format!("{path}.old"), &old) {
+            warn!("[notifications] could not keep the old credentials: {}", e);
+            return None;
         }
     }
+    create_identity(path)
+}
+
+/// Load the credentials, or generate them the first time.
+fn get_or_create_credentials() -> Option<NotificationCredentials> {
+    let _one = IDENTITY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = read_identity(CREDENTIALS_PATH) {
+        return Some(existing);
+    }
+    // Persist credentials on the normally read-only root filesystem.
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    create_identity(CREDENTIALS_PATH)
+}
+
+/// The server's answer to a Pi it does not know, and to one whose secret does
+/// not match. Any other 401 or 403 (a firewall, say) is not this.
+fn identity_refused(status: u16, body: &str) -> bool {
+    matches!(status, 401 | 403) && body.to_ascii_lowercase().contains("invalid device secret")
 }
 
 /// Write file at `path` with 0600 permissions via tmp + rename.
@@ -232,7 +249,25 @@ pub async fn generate_pairing_code(
         (code, expires_at)
     };
 
-    match register_code_with_backend(creds, &code).await {
+    let mut registered = register_code_with_backend(&creds, &code).await;
+    if matches!(&registered, Err(e) if e.refused) {
+        // Registering is how the server gets to know a Pi. If it refuses even
+        // that, nothing works with this identity any more, so take a new one.
+        warn!("[notifications] The server refused this Pi's identity; pairing with a new one");
+        let fresh = tokio::task::spawn_blocking(move || {
+            let _one = IDENTITY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+            replace_identity(CREDENTIALS_PATH, &creds)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(fresh) = fresh {
+            registered = register_code_with_backend(&fresh, &code).await;
+        }
+    }
+
+    match registered {
         Ok(()) => {
             info!(
                 "[notifications] Generated pairing code {} (expires {})",
@@ -252,19 +287,29 @@ pub async fn generate_pairing_code(
             // Failed registrations must not consume an active-code slot.
             let mut codes = ACTIVE_CODES.lock().unwrap_or_else(|p| p.into_inner());
             codes.retain(|c| c.code != code);
-            warn!("[notifications] Failed to register code {} with backend: {}", code, e);
+            warn!("[notifications] Failed to register code {} with backend: {}", code, e.text);
             crate::json_error(
                 StatusCode::BAD_GATEWAY,
-                "Failed to register pairing code with notification server. Check internet connection.",
+                if e.refused {
+                    "The notification server refused this Pi. Please try again later."
+                } else {
+                    "Failed to register pairing code with notification server. Check internet connection."
+                },
             )
         }
     }
 }
 
+struct RegisterError {
+    text: String,
+    /// The server does not accept this Pi's identity.
+    refused: bool,
+}
+
 async fn register_code_with_backend(
     creds: &NotificationCredentials,
     code: &str,
-) -> Result<(), String> {
+) -> Result<(), RegisterError> {
     let hostname = tokio::process::Command::new("hostname")
         .output()
         .await
@@ -290,12 +335,15 @@ async fn register_code_with_backend(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("failed to reach notification server: {}", e))?;
+        .map_err(|e| RegisterError { text: format!("failed to reach notification server: {}", e), refused: false })?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("backend returned {}: {}", status, body));
+        return Err(RegisterError {
+            refused: identity_refused(status.as_u16(), &body),
+            text: format!("backend returned {}: {}", status, body),
+        });
     }
 
     info!("[notifications] Code {} registered with backend successfully", code);
@@ -341,7 +389,12 @@ pub async fn list_paired_devices(
         }
     };
 
-    proxy_response(resp).await
+    let (status, Json(mut body)) = proxy_response(resp).await;
+    // Lets the page tell "pair again" from any other failure.
+    if identity_refused(status.as_u16(), &body.to_string()) {
+        body["unknown_device"] = true.into();
+    }
+    (status, Json(body))
 }
 
 /// DELETE /api/notifications/paired-devices/{id}
@@ -841,6 +894,50 @@ mod tests {
         for n in [0, 1, 16, 32, 64] {
             assert_eq!(random_hex(n).len(), n * 2);
         }
+    }
+
+    #[test]
+    fn the_identity_is_read_from_the_file_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/creds.json");
+        let path = path.to_str().unwrap();
+        assert!(read_identity(path).is_none());
+        let first = create_identity(path).unwrap();
+        assert_eq!(read_identity(path).unwrap().device_id, first.device_id);
+        // A restored backup.
+        std::fs::write(path, r#"{"device_id":"restored","device_secret":"s"}"#).unwrap();
+        assert_eq!(read_identity(path).unwrap().device_id, "restored");
+        std::fs::write(path, r#"{"device_id":"","device_secret":"s"}"#).unwrap();
+        assert!(read_identity(path).is_none());
+    }
+
+    #[test]
+    fn a_refused_identity_is_replaced_once_and_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds.json");
+        let path = path.to_str().unwrap();
+        let refused = create_identity(path).unwrap();
+        let fresh = replace_identity(path, &refused).unwrap();
+        assert_ne!(fresh.device_id, refused.device_id);
+        assert_eq!(read_identity(path).unwrap().device_id, fresh.device_id);
+        assert_eq!(read_identity(&format!("{path}.old")).unwrap().device_id, refused.device_id);
+        // A second request that was refused with the same old one.
+        assert_eq!(replace_identity(path, &refused).unwrap().device_id, fresh.device_id);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [path.to_string(), format!("{path}.old")] {
+                assert_eq!(std::fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_servers_own_refusal_counts() {
+        assert!(identity_refused(403, r#"{"error":"Invalid device secret"}"#));
+        assert!(identity_refused(401, "invalid device secret"));
+        assert!(!identity_refused(403, "<html>Access denied</html>"));
+        assert!(!identity_refused(500, "Invalid device secret"));
     }
 
     #[test]
