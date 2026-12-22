@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from "react"
-import { CachedIcon, CheckCircleIcon, ErrorIcon, ProgressActivityIcon } from "@/components/icons"
-import { RowButton } from "@/components/settings/rows/SettingsRows"
+import { CachedIcon, ProgressActivityIcon } from "@/components/icons"
+import { RowButton, RowError } from "@/components/settings/rows/SettingsRows"
 import { useArchiving } from "@/hooks/useArchiving"
 
-type State = "idle" | "loading" | "success" | "error"
-
-/** Starts an archive run now, as the old actions rail's Archive Sync did. */
+/** Starts an archive run now, and says what the Pi answered. */
 export function ArchiveNowButton() {
-  const [state, setState] = useState<State>("idle")
+  const [loading, setLoading] = useState(false)
+  const [reply, setReply] = useState<{ text: string; failed: boolean } | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // An archive that is already running cannot be started again.
   const { archiving } = useArchiving()
@@ -15,21 +14,31 @@ export function ArchiveNowButton() {
 
   async function run() {
     if (timer.current) clearTimeout(timer.current)
-    setState("loading")
-    let ok = false
+    setLoading(true)
+    setReply(null)
     try {
-      ok = (await fetch("/api/system/trigger-sync", { method: "POST" })).ok
-    } catch { /* shown below */ }
-    setState(ok ? "success" : "error")
-    timer.current = setTimeout(() => setState("idle"), 3000)
+      const response = await fetch("/api/system/trigger-sync", { method: "POST" })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(data?.error)
+      setReply({ text: data?.message ?? "Archiving requested.", failed: false })
+    } catch (e) {
+      setReply({ text: (e instanceof Error && e.message) || "Could not start an archive. Try again.", failed: true })
+    }
+    setLoading(false)
+    timer.current = setTimeout(() => setReply(null), 10000)
   }
 
-  const busy = state === "loading" || (archiving && state === "idle")
-  const Icon = busy ? ProgressActivityIcon : state === "success" ? CheckCircleIcon : state === "error" ? ErrorIcon : CachedIcon
+  const busy = loading || archiving
+  const Icon = busy ? ProgressActivityIcon : CachedIcon
   return (
-    <RowButton kind="primary" disabled={busy || archiving} onClick={() => void run()} aria-live="polite">
-      <Icon className={busy ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
-      {state === "success" ? "Triggered" : state === "error" ? "Sync failed" : archiving ? "Archiving" : "Archive now"}
-    </RowButton>
+    <>
+      <RowButton kind="primary" disabled={busy} onClick={() => void run()}>
+        <Icon className={busy ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
+        {archiving ? "Archiving" : "Archive now"}
+      </RowButton>
+      {reply && (reply.failed
+        ? <RowError>{reply.text}</RowError>
+        : <p className="t-xs text-[11.5px]" role="status">{reply.text}</p>)}
+    </>
   )
 }

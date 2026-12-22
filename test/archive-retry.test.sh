@@ -30,6 +30,7 @@ pipeline_source=$(declare -f archive_clips)
 log() { printf '%s\n' "$*" >> "$work/log"; }
 archive_is_reachable() { [[ $reachable == 1 ]]; }
 verify_now_if_requested() { :; }
+verify_now_pace() { :; }
 travel_mode_active() { [[ $travel == 1 ]]; }
 travel_mode_fast_retry_active() { [[ $fast == 1 ]]; }
 travel_mode_pace() { travel_waits=$((travel_waits + 1)); }

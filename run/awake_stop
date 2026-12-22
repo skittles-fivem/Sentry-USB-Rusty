@@ -147,6 +147,18 @@ travel_mode_active() {
   return 1
 }
 
+# A session the web server started (KEEP_AWAKE_WEB=1: the web app, drive
+# processing) can end anywhere. Sentry Mode is only turned off at home, i.e.
+# where the archive server answers; an archive has already established that.
+at_home() {
+  local server="${ARCHIVE_SERVER:-}"
+  if [ -z "$server" ]; then server="${RSYNC_SERVER:-}"; fi
+  [ -n "$server" ] || return 1
+  # A cloud archive answers wherever there is internet.
+  [ "${ARCHIVE_SYSTEM:-}" != rclone ] || return 1
+  timeout 15 /root/bin/archive-is-reachable.sh "$server" > /dev/null 2>&1
+}
+
 ble_restore_gatt_daemon() {
   local have_lock=0
   # Only count the lock as ours if keep_awake wrote it. On the multi-role
@@ -266,6 +278,9 @@ case "${SENTRY_CASE}" in
     # sentry-off below. Must match SENTRY_HOLD_FLAG in awake_start and
     # crates/tesla_telemetry/src/lock.rs.
     rm -f /tmp/keep_awake_sentry_hold
+    sentry_was_on=0
+    if [ "${KEEP_AWAKE_WEB:-0}" = 1 ] && [ "$(cat /tmp/keep_awake_sentry_before 2>/dev/null || true)" = on ]; then sentry_was_on=1; fi
+    rm -f /tmp/keep_awake_sentry_before
     if [ -e /tmp/keep_awake_nudge_pid ]; then
       # The loop AND its running sentryusb-ble-action (killing only the
       # loop's subshell would leave a sentry-ensure running that could turn
@@ -279,6 +294,12 @@ case "${SENTRY_CASE}" in
       # road. Fall through to the BLE restore below so a session that began
       # before Travel Mode was enabled still releases the radio cleanly.
       log "Travel Mode: skipping Sentry Mode OFF command."
+    elif [ "$sentry_was_on" = 1 ]
+    then
+      log "Sentry Mode was on before this keep-awake session; leaving it on."
+    elif [ "${KEEP_AWAKE_WEB:-0}" = 1 ] && ! at_home
+    then
+      log "Not at home (the archive server can't be reached); leaving Sentry Mode on."
     elif [[ ( -n "${TESLAFI_API_TOKEN:+x}" ) ]]
     # Use TeslaFi API to disable Sentry Mode
     then
@@ -435,7 +456,7 @@ case "${SENTRY_CASE}" in
       if webhook_pin=$(keep_awake_webhook_pin "$KEEP_AWAKE_WEBHOOK_URL"); then
         webhook_resolve=()
         [[ -n "$webhook_pin" ]] && webhook_resolve=(--resolve "$webhook_pin")
-        http_response=$(curl -s --connect-timeout 10 --max-time 30 -w "%{http_code}" "${webhook_resolve[@]}" POST \
+        http_response=$(curl -s --connect-timeout 10 --max-time 30 -w "%{http_code}" "${webhook_resolve[@]}" \
         -d "{\"awake_command\":\"stop\"}" \
         -H "Content-Type: application/json" \
         "$KEEP_AWAKE_WEBHOOK_URL") || http_response=000

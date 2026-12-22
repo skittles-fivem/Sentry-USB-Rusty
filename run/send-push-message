@@ -33,6 +33,20 @@ type="${3:-}"
 notification_type="${4:-}"
 summary="${5:-}"
 
+# Long-running callers pass the title they started with. Use the saved one, so
+# a new title applies to the next message. (No saved title: the host name, as
+# in envsetup.sh.)
+SETTINGS_SH="${SETTINGS_SH:-/root/bin/system-temperature.sh}"
+if [ -n "${NOTIFICATION_TITLE:-}" ] && [ "$title" = "$NOTIFICATION_TITLE:" ] && [ -r "$SETTINGS_SH" ]; then
+  # shellcheck source=run/system-temperature.sh
+  source "$SETTINGS_SH"
+  if declare -F refresh_saved_settings > /dev/null; then
+    refresh_saved_settings NOTIFICATION_TITLE
+    [ -n "${NOTIFICATION_TITLE:-}" ] || NOTIFICATION_TITLE="${SENTRYUSB_HOSTNAME:-${title%:}}"
+    title="$NOTIFICATION_TITLE:"
+  fi
+fi
+
 LOG_FILE="${LOG_FILE:-/mutable/archiveloop.log}"
 log() {
   echo "$(date): $*" >> "$LOG_FILE" 2>/dev/null || true

@@ -61,11 +61,12 @@ export default function SystemArea() {
         <SettingRow id="this-pi">
           <PiFacts status={status} hostname={hostname} version={version} systemTempF={systemTempF} />
         </SettingRow>
-        <SettingRow id="pi-tools" below={tools.error && <RowError>{tools.error}</RowError>}>
+        <SettingRow id="pi-tools" below={tools.error ? <RowError>{tools.error}</RowError>
+          : tools.confirmDisconnect && <p className="t-xs text-[11.5px]" role="status">The car can't record until you connect it again.</p>}>
           <div className="flex flex-wrap gap-2">
             {/* Health check and Restart Pi are at the top of the page. */}
             <RowButton onClick={tools.openSpeed}>Speed test</RowButton>
-            <RowButton disabled={tools.toggling} onClick={() => { void tools.toggleUsb() }}>{tools.usbLabel}</RowButton>
+            <RowButton disabled={tools.toggling || !tools.usbReady} onClick={() => { void tools.toggleUsb() }}>{tools.usbLabel}</RowButton>
           </div>
         </SettingRow>
         {/* Brings back the Wi-Fi firmware offer after "Don't ask again"

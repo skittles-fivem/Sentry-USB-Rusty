@@ -158,6 +158,10 @@ declare -F log > /dev/null 2>&1 || {
 export KEEP_AWAKE_PID_FILE=/tmp/keep_awake_nudge_pid
 "#;
 
+/// Marks a session the server started, not an archive: it can end away from
+/// home, where `awake_stop` must not turn Sentry Mode off.
+const AWAKE_WEB: &str = "export KEEP_AWAKE_WEB=1\n";
+
 pub(crate) fn shell_quote(s: &str) -> String {
     let escaped = s.replace('\'', r#"'\''"#);
     format!("'{}'", escaped)
@@ -165,7 +169,7 @@ pub(crate) fn shell_quote(s: &str) -> String {
 
 /// Launches `awake_start` with optional expiry metadata.
 pub(crate) fn start_keep_awake_with(reason: &str, expires_at_unix: Option<i64>) {
-    let mut script = AWAKE_PREAMBLE.to_string();
+    let mut script = format!("{AWAKE_PREAMBLE}{AWAKE_WEB}");
     script.push_str(&format!("export KEEP_AWAKE_REASON={}\n", shell_quote(reason)));
     if let Some(ts) = expires_at_unix {
         script.push_str(&format!("export KEEP_AWAKE_EXPIRES_AT={}\n", ts));
@@ -179,7 +183,7 @@ pub(crate) fn start_keep_awake_with(reason: &str, expires_at_unix: Option<i64>) 
 }
 
 pub(crate) fn stop_keep_awake_bg() {
-    let script = format!("{}/root/bin/awake_stop", AWAKE_PREAMBLE);
+    let script = format!("{AWAKE_PREAMBLE}{AWAKE_WEB}/root/bin/awake_stop");
     tokio::spawn(async move {
         if let Err(e) = sentryusb_shell::run("/bin/bash", &["-c", &script]).await {
             tracing::warn!("[drives] awake_stop failed: {}", e);

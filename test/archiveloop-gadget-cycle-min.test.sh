@@ -57,7 +57,8 @@ connect_usb_drives_to_host_locked() {
   usb_active=true
   record_cam_media_sync_success
 }
-with_gadget_lock() { "$@"; }
+with_gadget_lock() { local GADGET_LOCK_HELD=1; "$@"; }
+drive_down_work() { "$@"; }
 
 reset() {
   connect_calls=0

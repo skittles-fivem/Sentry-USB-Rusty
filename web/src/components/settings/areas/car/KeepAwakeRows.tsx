@@ -83,8 +83,12 @@ const WEB_APP_OPTIONS = [
 /** Keeping the car awake while this web app is open: the app's own preference. */
 export function WebAppKeepAwakeRow() {
   const { mode, updateMode, pending, error, reloadPreferences } = useKeepAwake()
+  const sentryCase = useSetting("SENTRY_CASE")
+  // With Sentry Mode "On, except at home", keeping the car awake turns it on.
+  const usesSentry = sentryCase.value === "1" || sentryCase.value === "2"
   return (
     <SettingRow id="car-web-keep-awake" label="While using this web app"
+      hint={usesSentry && mode ? "Turns Sentry Mode on. It goes off again only at home, unless it was already on." : undefined}
       below={error && (
         <div className="flex items-center gap-2">
           <RowError>{error}</RowError>

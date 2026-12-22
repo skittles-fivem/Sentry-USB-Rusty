@@ -46,5 +46,8 @@ no 'file:///etc/passwd'
 no 'http://unknown.example/x'
 no 'http://ha.lan:99999999/x'
 
+# curl reads a bare "POST" as one more address, which got the payload too.
+grep -nE 'webhook_resolve\[@\]\}" +POST' "$repo/run/awake_start" "$repo/run/awake_stop" && { echo "FAIL: the webhook also goes to a host named POST"; fail=1; }
+
 [ "$fail" -eq 0 ] && echo "keep-awake webhook pin: ok"
 exit "$fail"

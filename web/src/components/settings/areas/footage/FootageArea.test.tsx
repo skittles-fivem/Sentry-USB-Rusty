@@ -47,6 +47,7 @@ async function withArea(config: Record<string, string>, run: (area: Area) => Pro
       { device: "sda", roles: ["footage"], kind: "ssd", transport: "usb", model: "Fixture SSD", available: true, health_percent: 93, source: "ata-attr-231", level: "ok", smart_passed: true, power_on_hours: 10, warnings: [], reason: null, checked_at: 1 },
       { device: "mmcblk0", roles: ["system"], kind: "sd", transport: "mmc", model: null, available: false, health_percent: null, source: null, level: "unknown", smart_passed: null, power_on_hours: null, warnings: [], reason: "Not available for SD cards", checked_at: 1 },
     ] } })
+    if (url === "/api/system/trigger-sync") return Response.json({ success: true, started: false, message: "The archive server can't be reached. Archiving starts when it can." })
     if (url === "/api/setup/test-archive") return Response.json({ success: true })
     if (url === "/api/setup/find-shares") return Response.json({ shares: [{ path: "/volume1/cam", clients: "*", allowed: true }], pi_address: null })
     return Response.json({})
@@ -138,7 +139,7 @@ test("Archive now starts a sync", async () => withArea(NFS, async (area) => {
   await act(async () => button.click())
   await area.settle()
   assert.ok(area.requests.some((request) => request.method === "POST" && request.url === "/api/system/trigger-sync"))
-  assert.equal(button.textContent, "Triggered")
+  assert.ok(slot.textContent?.includes("The archive server can't be reached"), "shows the Pi's answer")
   await act(async () => root.unmount())
 }))
 

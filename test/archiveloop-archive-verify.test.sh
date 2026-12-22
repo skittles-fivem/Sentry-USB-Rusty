@@ -45,6 +45,7 @@ logs=""
 log() { logs+="$*"$'\n'; echo "$*" >> "$workdir/log"; }
 archive_cancel_requested() { return 1; }
 archive_is_reachable() { return 0; }
+archive_start_requested() { [ -e "$workdir/start-requested" ]; }
 ionice() { while [ "${1:-}" != "${1#-}" ]; do shift; done; "$@"; }
 nice() { while [ "${1:-}" != "${1#-}" ]; do shift; done; "$@"; }
 CLOCK=1000
@@ -865,13 +866,17 @@ grep -q "^$vn"$'\t' "$ARCHIVE_VERIFY_QUEUE" || fail "Verify now should queue the
 rm -f "$ARCHIVE_VERIFY_QUEUE"
 : > "$ARCHIVE_VERIFY_NOW_FLAG"
 logs=""
+# Inside an archive the request stays, for both checks at home afterwards.
 verify_archived_clips || true
-[ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "the Verify now request should be used up by one cycle"
+[ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "an archive used up the Verify now request"
+! grep -q "Verify now: checking" <<< "$logs" || fail "Verify now ran inside an archive"
+verify_archived_clips home || true
+[ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "the Verify now request should be used up by the check at home"
 grep -q "Verify now: checking" <<< "$logs" || fail "Verify now not logged: $logs"
 echo 'export ARCHIVE_AUTO_DELETE_VERIFIED=false' > "$workdir/sentryusb.conf"
 : > "$ARCHIVE_VERIFY_NOW_FLAG"
 logs=""
-verify_archived_clips || true
+verify_archived_clips home || true
 [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "a Verify now request with auto-delete off should still be cleared"
 ! grep -q "Verify now: checking" <<< "$logs" || fail "Verify now must do nothing with auto-delete off"
 

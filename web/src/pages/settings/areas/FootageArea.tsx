@@ -61,7 +61,7 @@ export default function FootageArea() {
       </SettingsGroup>
 
       <AdvancedGroup>
-        <InputRow settingKey="SNAPSHOT_INTERVAL" label="Snapshot interval" placeholder="480" small suffix="s"
+        <InputRow settingKey="SNAPSHOT_INTERVAL" label="Snapshot interval" placeholder="3480" small suffix="s"
           hint="About 2 min shorter than the car's Recent Clips retention" />
         <InputRow settingKey="ARCHIVE_DELAY" label="Archive delay" placeholder="20" small suffix="s" />
         <SwitchRow settingKey="DRIVE_MAP_ENABLED" label="Map drives after archive" fallback="true" />

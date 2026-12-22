@@ -88,6 +88,25 @@ test("Files starts at TeslaCam and ignores a late response after location change
   }
 })
 
+test("Music says that a music share's sync deletes what is added here", async () => {
+  const previous = globalThis.fetch
+  try {
+    for (const synced of ["yes", "no"]) {
+      globalThis.fetch = async (input) =>
+        String(input) === "/api/config" ? Response.json({ has_music: "yes", music_synced: synced }) : Response.json({ entries: [] })
+      await mount(async (container) => {
+        assert.ok(!container.textContent!.includes("music share"), "only on Music")
+        await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="File location"]')!.click())
+        await act(async () => container.ownerDocument.querySelector<HTMLElement>('[role="option"][data-value="Music"]')!.click())
+        await act(async () => new Promise((resolve) => setTimeout(resolve, 20)))
+        assert.equal(container.textContent!.includes("deleted at the next music sync"), synced === "yes")
+      })
+    }
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
 test("failed deletion keeps the item selected and explains the failure", async () => {
   const previous = globalThis.fetch
   globalThis.fetch = async (input, init) => {

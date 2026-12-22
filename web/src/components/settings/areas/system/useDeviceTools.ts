@@ -3,8 +3,8 @@ import type { PiStatus } from "@/lib/api"
 
 /**
  * The Pi's tools, as the old device strip had them: health check, speed
- * test, connecting the USB drives to the car, and restarting (pressed
- * twice: the first press asks, the second restarts).
+ * test, connecting the USB drives to the car, and restarting. Restarting
+ * and disconnecting the drives are pressed twice: the first press asks.
  */
 export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Promise<void>) {
   const [healthOpen, setHealthOpen] = useState(false)
@@ -12,9 +12,14 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
   const [confirmRestart, setConfirmRestart] = useState(false)
   const [restarting, setRestarting] = useState(false)
   const [toggling, setToggling] = useState(false)
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const confirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  useEffect(() => () => { if (confirmTimer.current) clearTimeout(confirmTimer.current) }, [])
+  const disconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => {
+    if (confirmTimer.current) clearTimeout(confirmTimer.current)
+    if (disconnectTimer.current) clearTimeout(disconnectTimer.current)
+  }, [])
 
   async function restart() {
     setError(null)
@@ -35,17 +40,28 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
   }
 
   async function toggleUsb() {
+    if (usbConnected === null) return
     setError(null)
+    if (disconnectTimer.current) clearTimeout(disconnectTimer.current)
+    // What the button said when it was pressed, whatever the drives do meanwhile.
+    const connected = !(usbConnected || confirmDisconnect)
+    if (!connected && !confirmDisconnect) {
+      setConfirmDisconnect(true)
+      disconnectTimer.current = setTimeout(() => setConfirmDisconnect(false), 10000)
+      return
+    }
+    setConfirmDisconnect(false)
     setToggling(true)
     try {
-      const response = await fetch("/api/system/toggle-drives", { method: "POST" })
-      if (!response.ok) throw new Error()
-      await refreshStatus()
-    } catch {
-      setError("Toggle failed")
-    } finally {
-      setToggling(false)
+      const response = await fetch("/api/system/toggle-drives", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ connected }),
+      })
+      if (!response.ok) throw new Error((await response.json().catch(() => null))?.error)
+    } catch (e) {
+      setError((e instanceof Error && e.message) || `Could not ${connected ? "connect" : "disconnect"} the USB drives`)
     }
+    try { await refreshStatus() } catch { /* the next poll shows it */ }
+    setToggling(false)
   }
 
   const usbConnected = status ? status.drives_active === "yes" : null
@@ -54,7 +70,9 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
     restartLabel: restarting ? "Rebooting…" : confirmRestart ? "Confirm Restart" : "Restart Pi",
     restarting,
     restart,
-    usbLabel: usbConnected === null ? "Toggle USB" : usbConnected ? "Disconnect USB" : "Connect USB",
+    usbLabel: confirmDisconnect ? "Confirm disconnect" : usbConnected === null ? "USB drives" : usbConnected ? "Disconnect USB" : "Connect USB",
+    usbReady: usbConnected !== null,
+    confirmDisconnect,
     toggling,
     toggleUsb,
     openHealth: () => setHealthOpen(true),

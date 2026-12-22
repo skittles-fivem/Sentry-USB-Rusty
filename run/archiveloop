@@ -878,10 +878,10 @@ function with_gadget_lock () {
   ) 209>"$GADGET_CYCLE_LOCK"
 }
 
-# Removable USB drive mode: work on a drive image with the car's drive down
-# (mount, clean or copy, unmount) holds the gadget lock from the disconnect to
-# the unmount, so a drive switch can't give the car an image the Pi still has
-# mounted. The lock runs it in a subshell: a failed stage goes through
+# Work on a drive image with the car's drive down (mount, clean or copy,
+# unmount) holds the gadget lock from the disconnect to the unmount, so
+# neither "Connect USB" in the web UI nor a drive switch can give the car an
+# image the Pi still has mounted. The lock runs it in a subshell: a failed stage goes through
 # ARCHIVE_STAGE_FAILURE_FILE, which decides like ARCHIVE_ALL_STAGES_OK does.
 function drive_down_work () {
   local rc=0
@@ -1917,6 +1917,8 @@ function home_archive_retry_pace () {
     fi
     if archive_is_reachable; then
       unreachable=0
+      # Never past the retry: archiving goes first.
+      verify_now_if_requested "$deadline"
     else
       unreachable=$((unreachable + 1))
       if [ "$unreachable" -ge 3 ]; then
@@ -1947,18 +1949,28 @@ function home_archive_retry_pace () {
 #
 # A "Verify now" request runs the same way, even with nothing queued: it only
 # checks, it never takes a snapshot or archives. Clips it checks for the first
-# time get their second check straight after, in one more pass.
+# time get their second check straight after, in one more pass. The request
+# goes back on disk when the check is cut short before that (the car left, the
+# server can't be read, an archive goes first), but not when it is cancelled.
+#
+# A request to start an archive ends the check, also the wait for Sentry
+# Manager. Travel Mode ends it too: reading clips back costs mobile data.
+# Optional $1: stop when $SECONDS gets there, and don't wait for Manager.
 function home_verify_backlog () {
   archive_verify_enabled || return 0
-  local requested second_pass=0 verify_now_again=0
+  local stop_at=${1:-} requested asked=0 now=0 again=0 matched=0 checked waited
   while [ -s "$ARCHIVE_VERIFY_QUEUE" ] || [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ]
   do
-    archive_is_reachable || return 0
-    [ ! -e /tmp/archive_is_unreachable ] || return 0
+    if ! archive_is_reachable || archive_start_requested || travel_mode_active ||
+       { [ -n "$stop_at" ] && [ "$SECONDS" -ge "$stop_at" ]; }
+    then
+      verify_now_keep "$asked"
+      return 0
+    fi
     requested=0
     if [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ]
     then
-      requested=1
+      requested=1 asked=1 now=1
       log "Verify now: checking archived clips only, without archiving"
     else
       log "Parked at home: checking more of the archive backlog ($(wc -l < "$ARCHIVE_VERIFY_QUEUE") file(s) queued)"
@@ -1967,17 +1979,17 @@ function home_verify_backlog () {
     [ "$requested" = 0 ] || archive_work_progress verifying "Verifying archived clips" 0 0
     ARCHIVE_VERIFY_RAN=0 ARCHIVE_VERIFY_STOPPED="" ARCHIVE_VERIFY_MATCHED=0
     ARCHIVE_VERIFY_RESEND=0 ARCHIVE_VERIFY_NOSOURCE=0 ARCHIVE_VERIFY_LEFT=0 ARCHIVE_VERIFY_CONVERTED=0
-    ARCHIVE_VERIFY_WAITING=0
+    ARCHIVE_VERIFY_WAITING=0 ARCHIVE_VERIFY_AWAY=0
     if ! ARCHIVE_MOUNT_REFRESH=1 archive_run_command /root/bin/connect-archive.sh
     then
       log "Couldn't connect to the archive to check the backlog; trying again next cycle"
       archive_work_done verifying
       # Cancelled: forget a "Verify now" request too. Otherwise it stays.
-      archive_cycle_end || rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
+      if archive_cycle_end; then verify_now_keep "$asked"; else rm -f "$ARCHIVE_VERIFY_NOW_FLAG"; fi
       return 0
     fi
     write_device_status || log "WARNING: could not write $SHARE_STATUS_DIR/$DEVICE_STATUS_NAME to the archive"
-    verify_archived_clips || true
+    verify_archived_clips home "$stop_at" || true
     archive_work_done verifying
     if archive_is_reachable
     then
@@ -1988,54 +2000,87 @@ function home_verify_backlog () {
     /root/bin/disconnect-archive.sh 2>> "$LOG_FILE" || true
     if ! archive_cycle_end
     then
+      rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
       log "Backlog check stopped by user; it continues at the next archive cycle"
       return 0
     fi
-    [ "$requested" = 0 ] || second_pass=1
-    if [ "$second_pass" = 1 ] && [ ! -s "$ARCHIVE_VERIFY_QUEUE" ] && [ -z "$ARCHIVE_VERIFY_STOPPED" ]
+    checked=$((ARCHIVE_VERIFY_MATCHED + ARCHIVE_VERIFY_CONVERTED + ARCHIVE_VERIFY_RESEND + ARCHIVE_VERIFY_NOSOURCE))
+    matched=$((matched + ARCHIVE_VERIFY_MATCHED + ARCHIVE_VERIFY_CONVERTED))
+    # Everything that can be checked now has been: what is left waits for
+    # Sentry Manager's checksum or for the USB drive.
+    if [ "$asked" = 1 ] && [ -z "$ARCHIVE_VERIFY_STOPPED" ] &&
+       { [ ! -s "$ARCHIVE_VERIFY_QUEUE" ] ||
+         [ "${ARCHIVE_VERIFY_LEFT:-0}" -eq $((${ARCHIVE_VERIFY_WAITING:-0} + ${ARCHIVE_VERIFY_AWAY:-0})) ]; }
     then
-      second_pass=0
-      if [ $((ARCHIVE_VERIFY_MATCHED + ARCHIVE_VERIFY_CONVERTED)) -gt 0 ] && [ "$verify_now_again" = 0 ]
+      if [ "$matched" -gt 0 ] && [ "$again" = 0 ]
       then
-        verify_now_again=1
-        date +%s > "$ARCHIVE_VERIFY_NOW_FLAG" || true
+        again=1 matched=0
+        verify_now_keep 1
         continue
       fi
-      log "Verify now: finished"
-      return 0
+      asked=0
+      if [ ! -s "$ARCHIVE_VERIFY_QUEUE" ]
+      then
+        log "Verify now: finished"
+        return 0
+      fi
+      log "Verify now: checked what could be checked; $(wc -l < "$ARCHIVE_VERIFY_QUEUE") file(s) still wait for Sentry Manager's checksum or the USB drive"
     fi
-    if [ $((ARCHIVE_VERIFY_MATCHED + ARCHIVE_VERIFY_CONVERTED + ARCHIVE_VERIFY_RESEND + ARCHIVE_VERIFY_NOSOURCE)) -eq 0 ]
+    if archive_start_requested; then continue; fi
+    if [ "$checked" -eq 0 ]
     then
       if [ -z "$ARCHIVE_VERIFY_STOPPED" ] && [ "${ARCHIVE_VERIFY_WAITING:-0}" -gt 0 ]
       then
+        [ -z "$stop_at" ] || return 0
         # Everything left is waiting for Sentry Manager to convert it and
         # record its checksum. Check back in a while rather than giving up
         # until the next trip home; stop if the car leaves.
         log "Waiting for Sentry Manager's checksums for ${ARCHIVE_VERIFY_WAITING} file(s); checking again in ${ARCHIVE_VERIFY_MANAGER_POLL_SECONDS:-900}s"
         archive_work_progress waiting_manager "Waiting for Sentry Manager's checksums" 0 "$ARCHIVE_VERIFY_WAITING" "" \
           "$(( $(date +%s) + ${ARCHIVE_VERIFY_MANAGER_POLL_SECONDS:-900} ))"
-        local waited=0
+        waited=0
         while [ "$waited" -lt "${ARCHIVE_VERIFY_MANAGER_POLL_SECONDS:-900}" ] && [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ]
         do
-          sleep 30
-          waited=$((waited + 30))
-          if ! archive_is_reachable || [ -e /tmp/archive_is_unreachable ]
+          sleep 1
+          waited=$((waited + 1))
+          if archive_start_requested || { [ $((waited % 30)) = 0 ] && { travel_mode_active || ! archive_is_reachable; }; }
           then
             archive_work_done waiting_manager
             return 0
           fi
         done
         archive_work_done waiting_manager
+        # Clips that got their checksum meanwhile are checked twice as well.
+        [ "$now" = 0 ] || asked=1 again=0 matched=0
         continue
       fi
       log "Backlog check made no progress${ARCHIVE_VERIFY_STOPPED:+ ($ARCHIVE_VERIFY_STOPPED)}; trying again next cycle"
+      case "$ARCHIVE_VERIFY_STOPPED" in
+        ''|"time limit"*) ;;
+        *) verify_now_keep "$asked" ;;
+      esac
       return 0
     fi
   done
 }
 
+# Put a "Verify now" request back on disk when its checks ($1 = 1) are still
+# owed.
+function verify_now_keep () {
+  [ "$1" = 1 ] || return 0
+  date +%s > "$ARCHIVE_VERIFY_NOW_FLAG" || true
+}
+
+# "Archive now" in the web UI (archive_is_reachable), or force_sync.sh
+# (archive_is_unreachable), asked for an archive. The wait that acts on it
+# removes the file.
+function archive_start_requested () {
+  [ -e /tmp/archive_is_reachable ] || [ -e /tmp/archive_is_unreachable ]
+}
+
 # Called every second while waiting at home: run a "Verify now" request.
-# One that couldn't connect stays, and is tried again a minute later.
+# One that is still owed afterwards is tried again a minute later. Not in
+# Travel Mode; it waits until that is off. Args: home_verify_backlog's.
 function verify_now_if_requested () {
   [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || return 0
   [ "$SECONDS" -ge "${ARCHIVE_VERIFY_NOW_RETRY_AT:-0}" ] || return 0
@@ -2044,7 +2089,12 @@ function verify_now_if_requested () {
     rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
     return 0
   fi
-  home_verify_backlog || log "WARNING: Verify now stopped unexpectedly"
+  ! travel_mode_active || return 0
+  home_verify_backlog "$@" || log "WARNING: Verify now stopped unexpectedly"
+  verify_now_pace
+}
+
+function verify_now_pace () {
   ARCHIVE_VERIFY_NOW_RETRY_AT=0
   [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || ARCHIVE_VERIFY_NOW_RETRY_AT=$((SECONDS + 60))
 }
@@ -2071,6 +2121,7 @@ function wait_after_archive_cycle () {
     ARCHIVE_HOME_RETRY_DELAY=0
     ARCHIVE_HOME_RETRY_PENDING=0
     home_verify_backlog || log "WARNING: backlog check stopped unexpectedly"
+    verify_now_pace
     wait_for_archive_to_be_unreachable
   fi
 }
@@ -2362,6 +2413,11 @@ function wait_for_archive_to_be_unreachable () {
       then
         log "Simulating archive being unreachable."
         rm /tmp/archive_is_unreachable
+        break
+      fi
+      if [ -e /tmp/archive_is_reachable ] && rm -f -- /tmp/archive_is_reachable
+      then
+        log "Manual sync requested; starting an archive"
         break
       fi
       verify_now_if_requested
@@ -4489,10 +4545,15 @@ function archive_verify_hold_away_store () {
 # Verify queued archived clips against the archive server, then (if turned
 # on) release snapshots verified twice. Runs with the archive connected and
 # the car's USB drive already back online.
+# Args: "home" from home_verify_backlog, which stops for a request to start
+# an archive, and the $SECONDS to stop at (optional).
 function verify_archived_clips () {
-  # One-shot request from the "Verify now" button, consumed by this cycle.
+  local home=0 stop_at=${2:-}
+  [ "${1:-}" != home ] || home=1
+  # One-shot request from the "Verify now" button. Only the check at home
+  # uses it up: it follows with the second check, an archive cycle doesn't.
   ARCHIVE_VERIFY_NOW=0
-  if [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ]
+  if [ "$home" = 1 ] && [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ]
   then
     rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
     if archive_auto_delete_enabled
@@ -4549,6 +4610,7 @@ function verify_archived_clips () {
   local max
   max=$(archive_conf_value ARCHIVE_VERIFY_MAX_SECONDS)
   [[ "$max" =~ ^[0-9]+$ ]] || max=1800
+  if [ -n "$stop_at" ] && [ $((stop_at - SECONDS)) -lt "$max" ]; then max=$((stop_at > SECONDS ? stop_at - SECONDS : 1)); fi
   local deadline batch stopped=""
   deadline=$(( $(uptime_seconds) + max ))
   # Basic checks are quick, so larger batches (fewer passes over the queue
@@ -4561,6 +4623,7 @@ function verify_archived_clips () {
     [ -e "$batch" ] || continue
     if archive_cancel_requested; then stopped="archive cancelled"; break; fi
     if [ "$(uptime_seconds)" -ge "$deadline" ]; then stopped="time limit of ${max}s reached"; break; fi
+    if [ "$home" = 1 ] && archive_start_requested; then stopped="an archive was requested"; break; fi
     if ! archive_is_reachable; then stopped="archive server unreachable"; break; fi
     if ! verify_archive_batch "$batch"
     then
@@ -4598,6 +4661,7 @@ function verify_archived_clips () {
   [ ! -s "$ARCHIVE_VERIFY_QUEUE" ] || left=$(wc -l < "$ARCHIVE_VERIFY_QUEUE")
   log "Archive verification: $ok matched, $quickok matched by quick check, $basicok matched by size and frames, $converted re-encoded on the server by Sentry Manager, $bad to re-send, $nosource with no Pi copy left to compare, $left still queued ($waiting waiting for Sentry Manager's checksum)${stopped:+ ($stopped)}"
   ARCHIVE_VERIFY_WAITING=$waiting
+  ARCHIVE_VERIFY_AWAY=$(wc -l < "$ARCHIVE_VERIFY_WORK/away")
   archive_verify_progress false "$(archive_verify_gone_through)" "$total" "$stopped"
   archive_work_done verifying
   ARCHIVE_VERIFY_RAN=1
@@ -5273,7 +5337,7 @@ function boot_sync_media_mounted () {
 }
 
 function clean_cam_mount {
-  if removable_mode && [ "${GADGET_LOCK_HELD:-}" != 1 ]
+  if [ "${GADGET_LOCK_HELD:-}" != 1 ]
   then
     local rc=0
     with_gadget_lock drive_down_work clean_cam_mount "$@" || rc=$?
@@ -6132,7 +6196,7 @@ function archive_teslacam_clips () {
 }
 
 function copy_music_files () {
-  if removable_mode && [ "${GADGET_LOCK_HELD:-}" != 1 ]
+  if [ "${GADGET_LOCK_HELD:-}" != 1 ]
   then
     local rc=0
     with_gadget_lock drive_down_work copy_music_files || rc=$?
@@ -7196,26 +7260,33 @@ function snapshotloop {
   # A fixed schedule from each run's start (not "interval after the last run
   # finished, then wait for idle"), so a slow run or a busy drive never lets
   # RecentClips roll out of the car before a snapshot keeps them.
-  local last now late interval next
+  local last now late interval next waited shown
   last=$(uptime_seconds)
   while true
   do
-    # Read where they are used: a saved change needs no restart.
-    refresh_saved_settings SNAPSHOT_INTERVAL DRIVE_MAP_WHILE_AWAY
-    interval=$(saved_whole_number SNAPSHOT_INTERVAL 3480)
-    [ "$interval" -gt 0 ] || interval=3480
-    next=$(( last + interval ))
-    now=$(uptime_seconds)
-    if [ "$now" -lt "$next" ]
-    then
+    waited=0 shown=""
+    while true
+    do
+      # Read where they are used: a saved change needs no restart. Read again
+      # every minute, so a shorter interval doesn't wait for the old one.
+      refresh_saved_settings SNAPSHOT_INTERVAL DRIVE_MAP_WHILE_AWAY
+      interval=$(saved_whole_number SNAPSHOT_INTERVAL 3480)
+      [ "$interval" -gt 0 ] || interval=3480
+      next=$(( last + interval ))
+      now=$(uptime_seconds)
+      [ "$now" -lt "$next" ] || break
       # Tell the web UI when the next scheduled snapshot is due (wall-clock
       # unix time, for the Snapshots page's Live row). Best effort.
-      if echo $(( $(date +%s) + next - now )) > "$NEXT_SNAPSHOT_FILE.new" 2>/dev/null
+      if [ "$shown" != "$next" ] && echo $(( $(date +%s) + next - now )) > "$NEXT_SNAPSHOT_FILE.new" 2>/dev/null
       then
         mv -f "$NEXT_SNAPSHOT_FILE.new" "$NEXT_SNAPSHOT_FILE" 2>/dev/null || true
+        shown=$next
       fi
-      sleep $(( next - now ))
-    else
+      waited=1
+      sleep $(( next - now < 60 ? next - now : 60 ))
+    done
+    if [ "$waited" = 0 ]
+    then
       late=$(( now - next ))
       [ "$late" -lt 60 ] || log "snapshot is ${late}s behind schedule (previous snapshot ran long)"
     fi
@@ -10870,6 +10941,8 @@ then
   # covers the case where Travel Mode was enabled mid-cycle after
   # awake_start already spawned the nudge loop.
   archive_cycle_begin
+  # This is the cycle an "Archive now" pressed up to here asked for.
+  rm -f /tmp/archive_is_reachable /tmp/archive_is_unreachable
   if ! travel_mode_active; then
     /root/bin/awake_start || true
   fi
@@ -10917,6 +10990,8 @@ do
   # Travel Mode: skip keep-awake; awake_stop stays unconditional
   # (see rationale at the first archive above).
   archive_cycle_begin
+  # This is the cycle an "Archive now" pressed up to here asked for.
+  rm -f /tmp/archive_is_reachable /tmp/archive_is_unreachable
   if ! travel_mode_active; then
     /root/bin/awake_start || true
   fi

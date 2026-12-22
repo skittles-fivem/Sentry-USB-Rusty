@@ -306,6 +306,33 @@ else
   # SENTRY_HOLD_FLAG in crates/tesla_telemetry/src/lock.rs and awake_stop.
   SENTRY_HOLD_FLAG="/tmp/keep_awake_sentry_hold"
 
+  # Whether the car had Sentry Mode on ("on"/"off") before this keep-awake
+  # turned it on, so the end of a session the web server started leaves it on
+  # then. Must match awake_stop, which reads and removes it.
+  SENTRY_BEFORE_FILE="/tmp/keep_awake_sentry_before"
+
+  # The car's last Sentry Mode reading, kept by the telemetry daemon; false
+  # when it is off, unknown or old.
+  function car_sentry_is_on {
+    local gate="${1:-/mutable/sentryusb-ble-gate.txt}" updated
+    updated=$(sed -n 's/^updated=\([0-9]\{1,\}\)$/\1/p' "$gate" 2>/dev/null)
+    [ -n "$updated" ] && [ $(($(date +%s) - updated)) -lt 600 ] || return 1
+    ! grep -q '^sentry_mode_stale=true$' "$gate" || return 1
+    grep '^sentry_mode=' "$gate" | grep -qvE '=(Off|unknown)$'
+  }
+
+  # An archive always ends with Sentry off at home, as set. A later start of
+  # the same keep-awake must not take the Sentry it turned on for the owner's.
+  function note_sentry_before {
+    if [ "${KEEP_AWAKE_WEB:-0}" != 1 ]
+    then
+      echo off > "$SENTRY_BEFORE_FILE"
+    elif [ ! -e "$SENTRY_BEFORE_FILE" ]
+    then
+      if car_sentry_is_on; then echo on; else echo off; fi > "$SENTRY_BEFORE_FILE"
+    fi
+  }
+
   # The car's own reason when a sentryusb-ble-action output says the car
   # refused the command (`car refused the command: <reason>`); empty
   # otherwise. Every command's reply is checked by the helper.
@@ -535,7 +562,7 @@ else
         if webhook_pin=$(keep_awake_webhook_pin "$KEEP_AWAKE_WEBHOOK_URL"); then
           webhook_resolve=()
           [[ -n "$webhook_pin" ]] && webhook_resolve=(--resolve "$webhook_pin")
-          http_response=$(curl -s --connect-timeout 10 --max-time 30 -w "%{http_code}" "${webhook_resolve[@]}" POST \
+          http_response=$(curl -s --connect-timeout 10 --max-time 30 -w "%{http_code}" "${webhook_resolve[@]}" \
           -d "{\"awake_command\":\"nudge\"}" \
           -H "Content-Type: application/json" \
           "$KEEP_AWAKE_WEBHOOK_URL") || http_response=000
@@ -596,6 +623,7 @@ else
 
   case "${sentry_case}" in
     1 | 2)
+      note_sentry_before
       if [[ ( -n "${TESLAFI_API_TOKEN:+x}" ) ]]
       # Use TeslaFi API to enable Sentry Mode
       then
@@ -783,7 +811,7 @@ else
         if webhook_pin=$(keep_awake_webhook_pin "$KEEP_AWAKE_WEBHOOK_URL"); then
           webhook_resolve=()
           [[ -n "$webhook_pin" ]] && webhook_resolve=(--resolve "$webhook_pin")
-          http_response=$(curl -s --connect-timeout 10 --max-time 30 -w "%{http_code}" "${webhook_resolve[@]}" POST \
+          http_response=$(curl -s --connect-timeout 10 --max-time 30 -w "%{http_code}" "${webhook_resolve[@]}" \
           -d "{\"awake_command\":\"start\"}" \
           -H "Content-Type: application/json" \
           "$KEEP_AWAKE_WEBHOOK_URL") || http_response=000

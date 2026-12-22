@@ -97,6 +97,7 @@ export default function Files() {
   const [dragging, setDragging] = useState(false)
   const uploadRef = useRef<HTMLInputElement>(null)
   const folderRef = useRef<HTMLInputElement>(null)
+  const [musicSynced, setMusicSynced] = useState(false)
   const uploadMenuRef = useRef<HTMLDetailsElement>(null)
   const dialogs = useAppDialog()
   const request = useRef(0)
@@ -116,6 +117,7 @@ export default function Files() {
         if (!response.ok) throw new Error("Configuration unavailable")
         const config = await response.json()
         available = ALL_DRIVES.filter((d) => !d.config || config[d.config] === "yes")
+        setMusicSynced(config.music_synced === "yes")
       } catch {
         if (abort.signal.aborted) return
       }
@@ -489,6 +491,11 @@ export default function Files() {
         <SelectMenu label="Sort files" value={sort} align="end" onChange={value => setSort(value as SortOption)}
           options={Object.entries(SORT_LABELS).map(([value, label]) => ({ value, label }))} />
       </div>
+      {musicSynced && activeDrive.id === "Music" && (
+        <p role="note" className="rounded-xl border border-amber-400/20 bg-amber-400/10 p-3 text-sm text-amber-300">
+          Music copies your music share. Files added here are deleted at the next music sync; add them to the share instead.
+        </p>
+      )}
       {operationError && (
         <div
           role="alert"

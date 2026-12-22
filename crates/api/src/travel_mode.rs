@@ -74,6 +74,11 @@ fn read_settings() -> TravelSettings {
     read_settings_at(sentryusb_config::find_config_path())
 }
 
+/// Whether Travel Mode is on, read fresh from the config.
+pub(crate) fn is_enabled() -> bool {
+    read_settings().enabled
+}
+
 fn settings_json(s: &TravelSettings) -> serde_json::Value {
     serde_json::json!({
         "enabled": s.enabled,

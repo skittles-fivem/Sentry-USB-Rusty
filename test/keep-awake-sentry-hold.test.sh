@@ -170,5 +170,57 @@ if [ -z "$rel_at" ] || [ -z "$ipc_at" ] || [ "$rel_at" -ge "$ipc_at" ]; then bad
 grep -q 'Path::new(SENTRY_HOLD_FLAG).exists(),' "$repo/crates/tesla_ble/src/command.rs" || bad "sentry-ensure doesn't re-check the hold flag"
 grep -q 'if let Some(stop) = sentry_ensure_stop(' "$repo/crates/tesla_ble/src/command.rs" || bad "sentry-ensure doesn't stop on a hold"
 
+# 9. A session the web server started leaves Sentry on when it was on before,
+#    and away from home; an archive's stop always turns it off.
+{
+  sed -n '/^  function car_sentry_is_on {/,/^  }/p; /^  function note_sentry_before {/,/^  }/p' "$start"
+  sed -n '/^at_home() {/,/^}/p' "$stop" | sed "s|/root/bin/|$tmp/bin/|g"
+} > "$tmp/web.sh"
+# shellcheck disable=SC1091
+source "$tmp/web.sh"
+gate="$tmp/gate"
+gate_is() { printf 'sentry_mode=%s\n%supdated=%s\n' "$1" "${3:-}" "$(($(date +%s) - $2))" > "$gate"; }
+for on in Armed Idle Aware; do gate_is "$on" 10; car_sentry_is_on "$gate" || bad "Sentry $on not seen as on"; done
+gate_is Off 10; car_sentry_is_on "$gate" && bad "Sentry Off seen as on"
+gate_is unknown 10; car_sentry_is_on "$gate" && bad "Sentry unknown seen as on"
+gate_is Armed 700; car_sentry_is_on "$gate" && bad "an old reading was used"
+gate_is Armed 10 $'sentry_mode_stale=true\n'; car_sentry_is_on "$gate" && bad "a stale reading was used"
+rm "$gate"; car_sentry_is_on "$gate" && bad "no reading seen as on"
+SENTRY_BEFORE_FILE="$tmp/before"
+# shellcheck disable=SC2317 # called by note_sentry_before
+car_sentry_is_on() { [ "$car_on" = 1 ]; }
+car_on=1; KEEP_AWAKE_WEB=1 note_sentry_before
+[ "$(cat "$tmp/before")" = on ] || bad "Sentry on before the session not noted"
+car_on=0; rm "$tmp/before"; KEEP_AWAKE_WEB=1 note_sentry_before
+car_on=1; KEEP_AWAKE_WEB=1 note_sentry_before
+[ "$(cat "$tmp/before")" = off ] || bad "keep-awake's own Sentry taken for the owner's"
+echo on > "$tmp/before"; note_sentry_before
+[ "$(cat "$tmp/before")" = off ] || bad "an archive's keep-awake would leave Sentry on"
+# shellcheck disable=SC2016 # expanded when it runs
+printf '#!/bin/bash\n[ "$1" = nas ]\n' > "$tmp/bin/archive-is-reachable.sh"; chmod +x "$tmp/bin/archive-is-reachable.sh"
+ARCHIVE_SERVER=nas at_home || bad "home not recognised"
+ARCHIVE_SERVER='' RSYNC_SERVER=nas at_home || bad "home not recognised (rsync)"
+ARCHIVE_SERVER=gone at_home && bad "an unreachable server counts as home"
+ARCHIVE_SERVER='' RSYNC_SERVER='' at_home && bad "no server counts as home"
+ARCHIVE_SYSTEM=rclone ARCHIVE_SERVER=nas at_home && bad "a cloud archive counts as home"
+# The decision itself, in the real order: note read and removed, then the
+# Sentry-off chain with everything after these checks replaced.
+{
+  sed -n '/^    sentry_was_on=0$/,/^    rm -f \/tmp\/keep_awake_sentry_before$/p' "$stop"
+  sed -n '/^    elif \[ "$sentry_was_on" = 1 \]$/,/^    elif \[\[ .*TESLAFI/p' "$stop" | sed '1s/elif/if/; $d'
+  echo '    else echo sentry-off; fi'
+} | sed "s|/tmp/keep_awake_sentry_before|$tmp/before|g" > "$tmp/decide.sh"
+# shellcheck disable=SC2317,SC1091 # used by the sourced lines
+decide() { ( set +e; log() { :; }; at_home() { [ "$home" = 1 ]; }; source "$tmp/decide.sh" ); }
+echo off > "$tmp/before"
+[ "$(home=1 KEEP_AWAKE_WEB=1 decide)" = sentry-off ] || bad "web session at home: Sentry not turned off"
+[ -e "$tmp/before" ] && bad "the note outlives its session"
+[ -z "$(home=0 KEEP_AWAKE_WEB=1 decide)" ] || bad "web session away: Sentry turned off"
+echo on > "$tmp/before"
+[ -z "$(home=1 KEEP_AWAKE_WEB=1 decide)" ] || bad "Sentry was on before: turned off"
+echo on > "$tmp/before"
+[ "$(home=0 decide)" = sentry-off ] || bad "an archive's stop no longer turns Sentry off"
+grep -q 'export KEEP_AWAKE_WEB=1' "$repo/crates/api/src/drives_handler.rs" || bad "the server doesn't mark its sessions"
+
 [ "$fail" -eq 0 ] && echo "keep-awake sentry hold: ok"
 exit "$fail"

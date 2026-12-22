@@ -253,7 +253,7 @@ fn gate_says_driving(gate: &str) -> bool {
         && !line("shift_state_stale=true")
 }
 
-const ARCHIVE_REACHABILITY_PROBE: &str = "source /root/bin/envsetup.sh && if [ -z \"${ARCHIVE_SERVER:-}\" ]; then if [ -n \"${RSYNC_SERVER:-}\" ]; then ARCHIVE_SERVER=$RSYNC_SERVER; elif [ -n \"${RCLONE_DRIVE:-}\" ]; then ARCHIVE_SERVER=8.8.8.8; fi; fi; test -n \"${ARCHIVE_SERVER:-}\" && /root/bin/archive-is-reachable.sh \"$ARCHIVE_SERVER\"";
+pub(crate) const ARCHIVE_REACHABILITY_PROBE: &str = "source /root/bin/envsetup.sh && if [ -z \"${ARCHIVE_SERVER:-}\" ]; then if [ -n \"${RSYNC_SERVER:-}\" ]; then ARCHIVE_SERVER=$RSYNC_SERVER; elif [ -n \"${RCLONE_DRIVE:-}\" ]; then ARCHIVE_SERVER=8.8.8.8; fi; fi; test -n \"${ARCHIVE_SERVER:-}\" && /root/bin/archive-is-reachable.sh \"$ARCHIVE_SERVER\"";
 
 async fn latest_stable(current: &str) -> Result<Option<String>> {
     let v: serde_json::Value = crate::http_client().get(format!(

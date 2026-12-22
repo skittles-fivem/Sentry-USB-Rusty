@@ -97,6 +97,8 @@ mkdir -p "$CAM_MOUNT/TeslaCam/RecentClips"
 printf 'untransferred footage' > "$CAM_MOUNT/TeslaCam/RecentClips/short.mp4"
 CAM_CLEANUP_PENDING="$work/pending"
 touch "$CAM_CLEANUP_PENDING"
+with_gadget_lock() { "$@"; }
+drive_down_work() { local GADGET_LOCK_HELD=1; "$@"; }
 ensure_cam_file_is_mounted() { echo 'cancelled cleanup mounted cam' >&2; exit 1; }
 clean_cam_mount freespace
 [[ -s "$CAM_MOUNT/TeslaCam/RecentClips/short.mp4" && -f "$CAM_CLEANUP_PENDING" ]]
@@ -110,6 +112,7 @@ clean_cam_mount boot
 [[ -s "$CAM_MOUNT/TeslaCam/RecentClips/short.mp4" && -f "$CAM_CLEANUP_PENDING" ]]
 
 eval "$(awk '/^function wait_after_archive_cycle / {keep=1} /^function wifi_cycle / {exit} keep {print}' "$root/run/archiveloop")"
+verify_now_pace() { :; }
 wait_for_archive_to_be_unreachable() { echo waiting >> "$work/calls"; }
 travel_mode_active() { return 0; }
 travel_mode_pace() { echo retry >> "$work/calls"; }

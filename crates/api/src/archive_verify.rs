@@ -450,7 +450,7 @@ enum VerifyNow {
     AfterCurrentCycle,
 }
 
-fn verify_now_plan(s: &ArchiveSettings, cycle_active: bool) -> VerifyNow {
+fn verify_now_plan(s: &ArchiveSettings, cycle_active: bool, travel_mode: bool) -> VerifyNow {
     if s.archive_system.is_empty() || s.archive_system == "none" {
         return VerifyNow::Refuse("No archive server is set up");
     }
@@ -460,6 +460,9 @@ fn verify_now_plan(s: &ArchiveSettings, cycle_active: bool) -> VerifyNow {
     if !s.auto_delete {
         return VerifyNow::Refuse("Turn on \"Delete snapshots once verified twice\" first");
     }
+    if travel_mode {
+        return VerifyNow::Refuse("Turn off Travel Mode first. Checking reads clips back over the mobile link");
+    }
     if cycle_active { VerifyNow::AfterCurrentCycle } else { VerifyNow::Start }
 }
 
@@ -467,13 +470,15 @@ fn verify_now_plan(s: &ArchiveSettings, cycle_active: bool) -> VerifyNow {
 /// straight away, then release the snapshots that are fully verified twice.
 /// Leaves a one-shot flag that archiveloop's wait at home picks up within a
 /// second or so. It never starts an archive. While a cycle runs, or the server
-/// is out of reach, the flag waits.
+/// is out of reach, the flag waits: only the check at home uses it up, so the
+/// flag being gone is what says that checking started.
 pub async fn verify_now(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     let Ok(Some(settings)) = tokio::task::spawn_blocking(ArchiveSettings::read).await else {
         return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the configuration");
     };
     let active = sentryusb_drives::archive_control::ArchiveControl::default().active_cycle().is_some();
-    let plan = verify_now_plan(&settings, active);
+    let travel_mode = tokio::task::spawn_blocking(crate::travel_mode::is_enabled).await.unwrap_or(false);
+    let plan = verify_now_plan(&settings, active, travel_mode);
     if let VerifyNow::Refuse(why) = plan {
         return crate::json_error(StatusCode::BAD_REQUEST, why);
     }
@@ -485,8 +490,7 @@ pub async fn verify_now(State(_s): State<AppState>) -> (StatusCode, Json<serde_j
     if plan == VerifyNow::Start {
         for _ in 0..12 {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            started = !Path::new(VERIFY_NOW_FLAG).exists()
-                || sentryusb_drives::archive_control::ArchiveControl::default().active_cycle().is_some();
+            started = !Path::new(VERIFY_NOW_FLAG).exists();
             if started {
                 break;
             }
@@ -499,8 +503,10 @@ pub async fn verify_now(State(_s): State<AppState>) -> (StatusCode, Json<serde_j
             "Verifying now, without archiving. Snapshots verified twice are removed from the Pi when it finishes."
         } else if plan == VerifyNow::AfterCurrentCycle {
             "An archive or check is running. Verifying starts when it finishes."
+        } else if sentryusb_drives::archive_control::ArchiveControl::default().active_cycle().is_some() {
+            "Connecting to the archive server. Verifying starts when that works."
         } else {
-            "Saved. Verifying starts as soon as the Pi is free and can reach the archive server."
+            "Saved. Verifying starts when the car is home and the Pi can reach the archive server."
         },
     })))
 }
@@ -641,16 +647,17 @@ mod tests {
     fn verify_now_needs_verify_and_auto_delete() {
         let mut s = settings(false, true);
         s.archive_system = "cifs".into();
-        assert_eq!(verify_now_plan(&s, false), VerifyNow::Start);
-        assert_eq!(verify_now_plan(&s, true), VerifyNow::AfterCurrentCycle);
+        assert_eq!(verify_now_plan(&s, false, false), VerifyNow::Start);
+        assert_eq!(verify_now_plan(&s, true, false), VerifyNow::AfterCurrentCycle);
+        assert!(matches!(verify_now_plan(&s, false, true), VerifyNow::Refuse(why) if why.contains("Travel Mode")));
         s.auto_delete = false;
-        assert!(matches!(verify_now_plan(&s, false), VerifyNow::Refuse(_)));
+        assert!(matches!(verify_now_plan(&s, false, false), VerifyNow::Refuse(_)));
         s.auto_delete = true;
         s.verify = false;
-        assert!(matches!(verify_now_plan(&s, false), VerifyNow::Refuse(_)));
+        assert!(matches!(verify_now_plan(&s, false, false), VerifyNow::Refuse(_)));
         s.verify = true;
         s.archive_system = "none".into();
-        assert!(matches!(verify_now_plan(&s, false), VerifyNow::Refuse(_)));
+        assert!(matches!(verify_now_plan(&s, false, false), VerifyNow::Refuse(_)));
     }
 
     #[test]

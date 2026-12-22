@@ -119,6 +119,56 @@ fn gadget_dir_is_complete(gadget: &Path) -> bool {
     }
 }
 
+/// The loop devices (`loop3`) the Pi has attached to one of `images`.
+fn loops_of(sys_block: &Path, images: &[&str]) -> Vec<String> {
+    let Ok(devices) = fs::read_dir(sys_block) else { return Vec::new() };
+    devices
+        .flatten()
+        .filter(|d| {
+            fs::read_to_string(d.path().join("loop/backing_file"))
+                .is_ok_and(|file| images.contains(&file.trim()))
+        })
+        .filter_map(|d| d.file_name().into_string().ok())
+        .collect()
+}
+
+/// Whether `mounts` has one of `loops`, or a partition of it, mounted
+/// read/write.
+fn loop_mounted_rw(mounts: &str, loops: &[String]) -> bool {
+    mounts.lines().any(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let Some(dev) = fields.first().and_then(|d| d.strip_prefix("/dev/")) else { return false };
+        let of_loop = loops.iter().any(|l| {
+            dev.strip_prefix(l.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('p').is_some_and(|n| n.parse::<u32>().is_ok()))
+        });
+        of_loop && fields.get(3).is_some_and(|options| options.split(',').any(|o| o == "rw"))
+    })
+}
+
+/// Whether the Pi has the drive the car records on mounted read/write: the car
+/// must not get it then (two writers corrupt it).
+pub fn car_drive_mounted_rw() -> bool {
+    let loops = loops_of(Path::new("/sys/block"), &[stores::cam_image(stores::active_store())]);
+    let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    loop_mounted_rw(&mounts, &loops)
+}
+
+/// Wait until the Pi has none of the images the car is about to get attached
+/// (also covers a lazy unmount, which no mount table shows). False when one
+/// still is after `wait`.
+pub fn wait_images_detached(wait: std::time::Duration) -> bool {
+    let images = disk_images(stores::active_store()).map(|(image, _)| image);
+    let deadline = std::time::Instant::now() + wait;
+    while !loops_of(Path::new("/sys/block"), &images).is_empty() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    true
+}
+
 /// Check the real recording mount before publishing any disk. A directory
 /// beneath a failed mount must never be mistaken for available storage.
 pub fn validate_storage() -> Result<()> {
@@ -707,5 +757,22 @@ mod tests {
         fs::create_dir(&new_target).unwrap();
         ensure_symlink(&new_target, &link).unwrap();
         assert_eq!(fs::read_link(&link).unwrap(), new_target);
+    }
+
+    #[test]
+    fn a_drive_image_mounted_on_the_pi_is_seen() {
+        let block = tempfile::tempdir().unwrap();
+        for (name, file) in [("loop1", "/backingfiles/cam_disk.bin\n"), ("loop10", "/other.bin\n")] {
+            std::fs::create_dir_all(block.path().join(name).join("loop")).unwrap();
+            std::fs::write(block.path().join(name).join("loop/backing_file"), file).unwrap();
+        }
+        std::fs::create_dir_all(block.path().join("sda")).unwrap();
+        let loops = super::loops_of(block.path(), &["/backingfiles/cam_disk.bin"]);
+        assert_eq!(loops, ["loop1"]);
+        assert!(super::loop_mounted_rw("/dev/loop1p1 /mnt/cam exfat rw,noatime 0 0\n", &loops));
+        assert!(super::loop_mounted_rw("/dev/loop1 /mnt/cam exfat rw 0 0\n", &loops));
+        assert!(!super::loop_mounted_rw("/dev/loop1p1 /mnt/cam exfat ro,noatime 0 0\n", &loops));
+        assert!(!super::loop_mounted_rw("/dev/loop10p1 /mnt/x exfat rw 0 0\n", &loops));
+        assert!(super::loops_of(block.path(), &["/backingfiles/music_disk.bin"]).is_empty());
     }
 }

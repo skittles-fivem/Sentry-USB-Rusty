@@ -122,7 +122,8 @@ export function ArchiveVerifySection() {
         <InfoButton title="Delete verified snapshots">
           <p>
             A snapshot is deleted from the Pi only when every clip in it has matched the archive server’s
-            copy twice, with the second check at least an hour after the first.
+            copy twice, with the second check at least an hour after the first. “Verify now” does both checks
+            one after the other, without that hour.
           </p>
           <ul className="list-disc space-y-2 pl-5">
             <li>The newest snapshot is always kept.</li>

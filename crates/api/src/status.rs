@@ -822,6 +822,15 @@ pub async fn get_storage_breakdown(
 }
 
 
+/// Whether the Music drive mirrors a share: each music sync then deletes what
+/// is not on that share (run/*_archive/copy-music.sh).
+fn music_is_synced() -> bool {
+    sentryusb_config::parse_file(sentryusb_config::find_config_path()).is_ok_and(|(active, _)| {
+        matches!(active.get("ARCHIVE_SYSTEM").map(String::as_str), Some("cifs" | "nfs" | "rsync"))
+            && active.get("MUSIC_SHARE_NAME").is_some_and(|share| !share.trim().is_empty())
+    })
+}
+
 pub async fn get_config(
     State(_state): State<AppState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
@@ -842,6 +851,7 @@ pub async fn get_config(
     (StatusCode::OK, Json(serde_json::json!({
         "has_cam": has(stores::active_cam_image()),
         "has_music": has("/backingfiles/music_disk.bin"),
+        "music_synced": if music_is_synced() { "yes" } else { "no" },
         "has_lightshow": has("/backingfiles/lightshow_disk.bin"),
         "has_boombox": has("/backingfiles/boombox_disk.bin"),
         "uses_ble": uses_ble,

@@ -41,6 +41,8 @@ ARCHIVE_ALL_STAGES_OK=1
 archive_cancel_requested() { return 1; }
 removable_mode() { return 1; }
 archive_stop_requested() { archive_cancel_requested; }
+# The clean runs with the gadget lock held.
+GADGET_LOCK_HELD=1
 ensure_cam_file_is_mounted() { :; }
 unmount_cam_file() { :; }
 clean_empty_cam_directories() { :; }

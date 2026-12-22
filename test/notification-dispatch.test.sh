@@ -63,4 +63,17 @@ TEST_GATE=false bash -eu "$work/send" SentryUSB "$detail" start archive_start "$
 [[ ! -e "$work/payload" && ! -e "$work/hook" ]]
 TEST_GATE=false bash -eu "$work/send" SentryUSB "$detail" finish archive_complete "$short"
 [[ ! -e "$work/payload" && ! -e "$work/finish-hook" ]]
+# A long-running caller's title is replaced by the saved one; another title is
+# sent as it is.
+sent_title() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["title"])' "$work/payload"; }
+export SETTINGS_SH="$root/run/system-temperature.sh" SAVED_SETTINGS_FILES="$work/sentryusb.conf"
+export NOTIFICATION_TITLE="Old name" SENTRYUSB_HOSTNAME=mycar
+echo "export NOTIFICATION_TITLE='New name'" > "$work/sentryusb.conf"
+bash -eu "$work/send" "Old name:" text; [[ "$(sent_title)" == "New name:" ]]
+bash -eu "$work/send" "Test" text; [[ "$(sent_title)" == "Test" ]]
+echo "# export NOTIFICATION_TITLE='New name'" > "$work/sentryusb.conf"
+bash -eu "$work/send" "Old name:" text; [[ "$(sent_title)" == "mycar:" ]]
+rm "$work/sentryusb.conf"
+bash -eu "$work/send" "Old name:" text; [[ "$(sent_title)" == "Old name:" ]]
+SETTINGS_SH="$work/missing" bash -eu "$work/send" "Old name:" text; [[ "$(sent_title)" == "Old name:" ]]
 echo 'PASS: optional summary, legacy payload, literal text, metadata, hooks and disabled gate'

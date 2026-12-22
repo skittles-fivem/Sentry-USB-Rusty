@@ -336,8 +336,10 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
     all when the owner parked it with Switch to SD now (`sentryusb_usb_drive_parked`, until it is
     seen unplugged) or when it is held after dropouts. archiveloop waits 10 s longer than the
     setting, 20 s at least, for the watcher's word.
-- **One writer per image.** In this mode archiveloop holds the gadget lock from the disconnect to
-  the unmount around its cam cleanup and music copy, so a switch waits for them; a move to SD
+- **One writer per image.** archiveloop holds the gadget lock from the disconnect to the unmount
+  around its cam cleanup and music copy, in every mode, so "Connect USB" (`toggle_drives`) and a
+  switch wait for them. "Connect USB" also refuses while a loop device has one of the images. In
+  removable-drive mode a move to SD
   stops the running command (`DRIVE_MAINTENANCE`, `archive_stop_requested`). Before a check and
   before the bind, `car_image_free` refuses an image that a loop device still has (by inode).
 - **Free-space cleanup is owed per drive** (`pending usb` in `sentryusb_cam_cleanup_pending`): it

@@ -8,6 +8,11 @@ workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
 src=$(awk '$0 ~ "^function home_verify_backlog[ (]" {keep=1} keep {print} keep && /^}/ {exit}' "$script")
 [ -n "$src" ] || { echo "home_verify_backlog not found in $script" >&2; exit 1; }
+for f in archive_start_requested verify_now_keep verify_now_pace; do
+  more=$(awk -v f="$f" '$0 ~ "^function " f " " {keep=1} keep {print} keep && /^}/ {exit}' "$script")
+  [ -n "$more" ] || { echo "$f not found in $script" >&2; exit 1; }
+  src+=$'\n'${more//\/tmp\//$workdir/}
+done
 src=${src//\/root\/bin\/connect-archive.sh/fake_connect}
 src=${src//\/root\/bin\/disconnect-archive.sh/fake_disconnect}
 eval "$src"
@@ -27,6 +32,8 @@ work_shown="" work_cleared=""
 archive_work_progress() { work_shown="$1:$2:$4"; }
 archive_work_done() { work_cleared+="$1 "; }
 archive_is_reachable() { $reachable; }
+travel=false
+travel_mode_active() { $travel; }
 archive_run_command() { "$@"; }
 fake_connect() { $connect_ok; }
 fake_disconnect() { disconnects=$((disconnects + 1)); }
@@ -40,7 +47,9 @@ sleep() { sleeps=$((sleeps + 1)); }
 waiting_slices=0   # this many first slices find only clips waiting for Manager
 verify_archived_clips() {
   slices=$((slices + 1))
+  [ "$1" = home ] || fail "not told that this is the check at home"
   rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
+  [ -z "${stop_with:-}" ] || { ARCHIVE_VERIFY_STOPPED=$stop_with; return 0; }
   ARCHIVE_VERIFY_MATCHED=0
   [ -s "$ARCHIVE_VERIFY_QUEUE" ] || return 0
   if [ "$slices" -le "$waiting_slices" ]; then
@@ -50,7 +59,7 @@ verify_archived_clips() {
   local n
   n=$(wc -l < "$ARCHIVE_VERIFY_QUEUE")
   [ "$n" -le "$per_slice" ] || n=$per_slice
-  ARCHIVE_VERIFY_MATCHED=$n
+  ARCHIVE_VERIFY_MATCHED=$n ARCHIVE_VERIFY_LEFT=$(($(wc -l < "$ARCHIVE_VERIFY_QUEUE") - n))
   sed -i "1,${n}d" "$ARCHIVE_VERIFY_QUEUE"
   [ -s "$ARCHIVE_VERIFY_QUEUE" ] || rm -f "$ARCHIVE_VERIFY_QUEUE"
 }
@@ -95,7 +104,7 @@ waiting_slices=1 sleeps=0
 ARCHIVE_VERIFY_MANAGER_POLL_SECONDS=60
 home_verify_backlog
 [ ! -e "$ARCHIVE_VERIFY_QUEUE" ] || fail "didn't come back for the waiting clips"
-[ "$sleeps" = 2 ] || fail "expected two 30 s waits, got $sleeps"
+[ "$sleeps" = 60 ] || fail "expected a 60 s wait, got $sleeps"
 grep -q "Waiting for Sentry Manager's checksums for 4 file(s)" "$LOG_FILE" || fail "wait not logged: $(cat "$LOG_FILE")"
 [ "$work_shown" = "waiting_manager:Waiting for Sentry Manager's checksums:4" ] || fail "dashboard not told about the wait: $work_shown"
 [[ "$work_cleared" == *waiting_manager* ]] || fail "wait status not cleared after the wait"
@@ -157,6 +166,69 @@ connect_ok=true cancel_after=0
 verify_now_if_requested
 [ "$cycles" = 0 ] && [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request with verification off"
 verify_on=true
+
+# Cut short: the server can't be read, or the car left before the second
+# check. The request stays; a cancel or a finished check uses it up.
+rm -f "$ARCHIVE_VERIFY_QUEUE"; : > "$ARCHIVE_VERIFY_NOW_FLAG"; stop_with="couldn't read checksums from the archive server"
+home_verify_backlog
+[ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request lost when the server can't be read"
+stop_with="" cancel_after=1 slices=1
+home_verify_backlog
+[ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request kept after a cancel"
+cancel_after=0
+reset 5; : > "$ARCHIVE_VERIFY_NOW_FLAG"
+eval "real_$(declare -f archive_cycle_end)"
+archive_cycle_end() { reachable=false; }
+home_verify_backlog
+[ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] && [ "$slices" = 1 ] || fail "request lost when the car left between the checks"
+reachable=true
+
+# Travel Mode: not run, and kept.
+travel=true slices=0 ARCHIVE_VERIFY_NOW_RETRY_AT=0
+verify_now_if_requested
+[ "$slices" = 0 ] && [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "Verify now ran in Travel Mode, or was lost"
+travel=false
+eval "$(declare -f real_archive_cycle_end | sed '1s/real_//')"
+
+# A clip waiting for Sentry Manager doesn't hold up the others' second check.
+reset 3; : > "$ARCHIVE_VERIFY_NOW_FLAG"
+eval "real_$(declare -f verify_archived_clips)"
+nows=0
+verify_archived_clips() {
+  slices=$((slices + 1))
+  [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || nows=$((nows + 1))
+  rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
+  echo waiting > "$ARCHIVE_VERIFY_QUEUE"
+  ARCHIVE_VERIFY_LEFT=1 ARCHIVE_VERIFY_WAITING=1
+  [ "$slices" -gt 2 ] || ARCHIVE_VERIFY_MATCHED=2
+}
+sleep() { : > "$workdir/archive_is_reachable"; }   # Archive now is pressed
+home_verify_backlog
+[ "$nows" = 2 ] || fail "expected both checks at once, got $nows"
+grep -q "still wait for Sentry Manager" "$LOG_FILE" || fail "waiting clips not logged: $(cat "$LOG_FILE")"
+[ -e "$workdir/archive_is_reachable" ] || fail "the check used up the archive request"
+[[ "$work_cleared" == *waiting_manager* ]] || fail "wait left on the dashboard"
+# An archive asked for before a check goes first, and so does a retry's time.
+slices=0; : > "$ARCHIVE_VERIFY_NOW_FLAG"
+home_verify_backlog
+[ "$slices" = 0 ] && [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "a check went before the archive that was asked for"
+rm -f "$workdir/archive_is_reachable"
+home_verify_backlog "$SECONDS"
+[ "$slices" = 0 ] || fail "checked past the retry"
+home_verify_backlog "$((SECONDS + 100))"
+[ ! -e "$workdir/archive_is_reachable" ] || fail "waited for Sentry Manager before a retry"
+eval "$(declare -f real_verify_archived_clips | sed '1s/real_//')"
+sleep() { sleeps=$((sleeps + 1)); }
+
+# The wait for departure starts an archive when one is asked for.
+src=$(awk '/^function wait_for_archive_to_be_unreachable /{keep=1} keep {print} keep && /^}/ {exit}' "$script")
+eval "${src//\/tmp\//$workdir/}"
+retry() { "$@"; }
+rm -f "$ARCHIVE_VERIFY_NOW_FLAG"; : > "$workdir/archive_is_reachable"; : > "$LOG_FILE"
+wait_for_archive_to_be_unreachable
+[ ! -e "$workdir/archive_is_reachable" ] && grep -q "Manual sync requested" "$LOG_FILE" || fail "Archive now ignored while parked"
+# Each archive cycle uses up the requests made before it.
+[ "$(grep -c '^  rm -f /tmp/archive_is_reachable /tmp/archive_is_unreachable$' "$script")" = 2 ] || fail "a cycle leaves its request behind"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)" >&2

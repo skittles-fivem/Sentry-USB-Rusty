@@ -203,8 +203,8 @@ clean_cam_mount || true
 [ -e "$ARCHIVE_STAGE_FAILURE_FILE" ] || fail "a failed stage was lost in the lock's subshell"
 clean_empty_cam_directories() { :; }
 
-# 10. Without the mode: no lock around the work, no extra snapshot, the marker
-#     as it always was.
+# 10. Without the mode: the lock around the work too ("Connect USB" waits for
+#     the unmount), no extra snapshot, the marker as it always was.
 reset
 rm -f "$ACTIVE_STORE_FILE"; REMOVABLE_USB_DRIVE=false
 : > "$SD_FALLBACK_UNSAVED"
@@ -213,12 +213,21 @@ mark_cam_cleanup_pending
 eval "real_$(declare -f with_gadget_lock)"
 with_gadget_lock() { echo "lock" >> "$calls"; real_with_gadget_lock "$@"; }
 clean_cam_mount freespace || fail "the cleanup outside the mode failed"
-[ "$(ops)" = "lock;disconnect;mount $CAM_MOUNT sd;unmount $CAM_MOUNT;" ] || fail "outside the mode: $(ops)"
+[ "$(ops)" = "lock;lock;disconnect;mount $CAM_MOUNT sd;unmount $CAM_MOUNT;" ] || fail "outside the mode: $(ops)"
 [ ! -e "$clip" ] && [ ! -e "$CAM_CLEANUP_PENDING" ] || fail "outside the mode: not cleaned"
+owed_clip() { mkdir -p "${clip%/*}"; head -c 200000 /dev/zero > "$clip"; echo pending > "$CAM_CLEANUP_PENDING"; : > "$calls"; }
+for job in clean music; do
+  owed_clip
+  printf '#!/bin/bash\necho work-start >> "%s"\nsleep 1\n' "$calls" | tee "$slow/find" > "$work/copy-music"
+  ( PATH=$slow:$PATH; if [ "$job" = clean ]; then clean_cam_mount || true; else copy_music_files || true; fi ) & worker=$!
+  for _ in $(seq 50); do grep -q '^work-start' "$calls" && break; sleep 0.1; done
+  flock -n "$GADGET_CYCLE_LOCK" true && fail "outside the mode: the $job let go of the lock with the image mounted"
+  wait "$worker"
+  flock -n "$GADGET_CYCLE_LOCK" true || fail "outside the mode: the $job kept the lock"
+done
 # After a failed cycle snapshot (also over a restart): its own snapshot first,
 # without the option the bash make_snapshot.sh doesn't know.
 rm -f "$DRIVE_SWITCH_DONE"
-owed_clip() { mkdir -p "${clip%/*}"; head -c 200000 /dev/zero > "$clip"; echo pending > "$CAM_CLEANUP_PENDING"; : > "$calls"; }
 owed_clip
 cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit 1)"
 snapshot_stub() { echo "snapshot $*" >> "$calls"; return 1; }

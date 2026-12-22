@@ -53,39 +53,123 @@ fn set_drives_user_off(off: bool) {
     }
 }
 
-/// POST /api/system/toggle-drives
-pub async fn toggle_drives(State(_s): State<AppState>, _body: String) -> (StatusCode, Json<serde_json::Value>) {
+/// What a drives request asks for: `Some(true)` connect, `Some(false)`
+/// disconnect, `None` (no body, an older page) the opposite of what is now.
+fn wanted_drives(body: &str) -> Result<Option<bool>, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct Wanted {
+        connected: bool,
+    }
+    if body.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str::<Wanted>(body).map(|w| Some(w.connected))
+}
+
+const DRIVE_BUSY: &str = "The Pi is working on the drive. It reconnects to the car when it is done.";
+
+/// POST /api/system/toggle-drives — `{"connected": true | false}`. Does nothing
+/// when the drives are that way already.
+pub async fn toggle_drives(State(_s): State<AppState>, body: String) -> (StatusCode, Json<serde_json::Value>) {
+    let Ok(wanted) = wanted_drives(&body) else {
+        return crate::json_error(StatusCode::BAD_REQUEST, "Expected {\"connected\": true} or {\"connected\": false}");
+    };
     // Serialize user toggles with archive and watchdog gadget cycles.
-    let result = tokio::task::spawn_blocking(|| -> Result<(), String> {
-        let _cycle = sentryusb_gadget::cycle_lock::acquire(Duration::from_secs(30))
-            .map_err(|e| format!("USB drives are busy ({}) — try again shortly", e))?;
+    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if wanted == Some(true) {
+            // Whatever happens below, archiveloop's watchdog may reconnect.
+            set_drives_user_off(false);
+        }
+        // archiveloop holds this from taking the drive down until the Pi has
+        // unmounted it again.
+        let _cycle = sentryusb_gadget::cycle_lock::acquire(Duration::from_secs(30)).map_err(|e| {
+            tracing::info!("drives request: {e}");
+            DRIVE_BUSY.to_string()
+        })?;
         // The previous lock holder may have changed state.
         let was_active = sentryusb_gadget::is_active();
-        let r = if was_active {
+        let connect = wanted.unwrap_or(!was_active);
+        if connect == was_active {
+            set_drives_user_off(!connect);
+            return Ok(());
+        }
+        let r = if connect {
+            // As in gadget_enable: not while a repair works on the storage.
+            let _no_repair = crate::storage_repair::try_pause_repairs()
+                .ok_or("A storage repair is running. The USB drive reconnects when it finishes.")?;
+            let _media = MediaHold::take()?;
+            if !sentryusb_gadget::wait_images_detached(Duration::from_secs(5)) {
+                return Err(DRIVE_BUSY.into());
+            }
+            sentryusb_gadget::enable()
+        } else {
             // Marked before disabling, so the watchdog never sees the drive
             // gone without it.
             set_drives_user_off(true);
             sentryusb_gadget::disable()
-        } else {
-            sentryusb_gadget::enable()
         };
         // Turned on, or a turn-off that failed and left the drive presented.
-        if (r.is_ok() && !was_active) || (r.is_err() && was_active && sentryusb_gadget::is_active()) {
+        if (r.is_ok() && connect) || (r.is_err() && !connect && sentryusb_gadget::is_active()) {
             set_drives_user_off(false);
         }
-        r.map_err(|e| {
-            format!("USB gadget {} failed: {}", if was_active { "disable" } else { "enable" }, e)
-        })
+        r.map_err(|e| format!("Could not {} the USB drives: {e}", if connect { "connect" } else { "disconnect" }))
     })
     .await;
     match result {
         Ok(Ok(())) => crate::json_ok(),
-        Ok(Err(msg)) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+        Ok(Err(msg)) => crate::json_error(StatusCode::CONFLICT, &msg),
         Err(e) => crate::json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("USB gadget task panicked: {}", e),
         ),
     }
+}
+
+/// Keeps the web UI's Music, LightShow and Boombox mounts (autofs) away while
+/// the drives go to the car, like archiveloop's release_www_media_mounts.
+/// Only with the gadget cycle lock held.
+struct MediaHold;
+
+impl MediaHold {
+    /// Must match WWW_MEDIA_HOLD in run/archiveloop and run/auto.www.
+    const PATH: &str = "/run/sentryusb-media-held";
+
+    fn take() -> Result<Self, String> {
+        if let Err(e) = std::fs::write(Self::PATH, b"") {
+            tracing::warn!("{}: {e}", Self::PATH);
+        }
+        let hold = MediaHold;
+        for name in ["Music", "LightShow", "Boombox"] {
+            let dir = format!("/var/www/html/fs/{name}");
+            for attempt in 0..5 {
+                let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+                if !mounted_not_autofs(&mounts, &dir) {
+                    break;
+                }
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                let done = std::process::Command::new("umount").arg(&dir).status().is_ok_and(|s| s.success());
+                if !done && attempt == 4 {
+                    return Err(format!("{name} is in use in Files. Close it and try again."));
+                }
+            }
+        }
+        Ok(hold)
+    }
+}
+
+impl Drop for MediaHold {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(Self::PATH);
+    }
+}
+
+fn mounted_not_autofs(mounts: &str, dir: &str) -> bool {
+    mounts.lines().any(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        fields.next() == Some(dir) && fields.next().is_some_and(|fstype| fstype != "autofs")
+    })
 }
 
 /// Idempotently enables the gadget without reacquiring archiveloop's cycle lock.
@@ -100,6 +184,10 @@ pub async fn gadget_enable() -> (StatusCode, Json<serde_json::Value>) {
     };
     match tokio::task::spawn_blocking(|| {
         sentryusb_gadget::validate_storage()?;
+        anyhow::ensure!(
+            sentryusb_gadget::is_active() || !sentryusb_gadget::car_drive_mounted_rw(),
+            "the Pi still has the car's drive mounted"
+        );
         if sentryusb_gadget::is_active() { Ok(()) } else { sentryusb_gadget::enable() }
             .inspect(|()| set_drives_user_off(false))
     }).await {
@@ -134,35 +222,61 @@ pub async fn gadget_disable() -> (StatusCode, Json<serde_json::Value>) {
     }
 }
 
-/// Forces archiveloop through either wait state into an archive cycle.
-/// The unreachable canary advances idle state; the reachable canary starts sync.
-pub async fn trigger_sync(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
-    if sentryusb_drives::archive_control::ArchiveControl::default().active_cycle().is_some() {
-        return crate::json_error(StatusCode::CONFLICT, "archive cycle is still active");
-    }
-    start_archive_cycle();
-    crate::json_ok()
-}
+/// The request archiveloop's waits look for every second or so; the archive
+/// cycle that starts uses it up. Must match run/archiveloop.
+const ARCHIVE_REQUEST: &str = "/tmp/archive_is_reachable";
 
-/// Ask archiveloop to start an archive cycle now (the canary handshake the
-/// "Archive now" button uses). The caller checks no cycle is active.
-pub(crate) fn start_archive_cycle() {
-    tokio::spawn(async {
-        let unreachable = std::path::Path::new("/tmp/archive_is_unreachable");
-        let reachable = std::path::Path::new("/tmp/archive_is_reachable");
-        // Advance a loop waiting for the archive to become unreachable.
-        let _ = std::fs::File::create(unreachable);
-        // Remove an unconsumed canary so it cannot trigger a later cycle.
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if !unreachable.exists() {
+/// POST /api/system/trigger-sync — start an archive as soon as possible: now,
+/// or right after the archive or check that is running (a check at home stops
+/// early for it). `started` is true once a cycle runs because of it.
+pub async fn trigger_sync(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let archive_system = tokio::task::spawn_blocking(|| {
+        sentryusb_config::parse_file(sentryusb_config::find_config_path())
+            .ok()
+            .and_then(|(active, _)| active.get("ARCHIVE_SYSTEM").cloned())
+    })
+    .await
+    .ok()
+    .flatten();
+    if archive_system.as_deref() == Some("none") {
+        return crate::json_error(StatusCode::BAD_REQUEST, "No archive server is set up");
+    }
+    let control = sentryusb_drives::archive_control::ArchiveControl::default;
+    let busy = control().active_cycle().is_some();
+    if let Err(e) = std::fs::write(ARCHIVE_REQUEST, b"") {
+        return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not save the request: {e}"));
+    }
+    let mut started = false;
+    let mut reachable = true;
+    if !busy {
+        // Travel Mode's timeouts: a slow link is not an absent server.
+        let probe = format!("export ARCHIVE_PING_TIMEOUT=4 ARCHIVE_SSH_TIMEOUT=8; {}", crate::auto_update::ARCHIVE_REACHABILITY_PROBE);
+        reachable = sentryusb_shell::run_with_timeout(Duration::from_secs(15), "bash", &["-c", &probe]).await.is_ok();
+        for _ in 0..if reachable { 12 } else { 0 } {
+            started = control().active_cycle().is_some();
+            if started {
                 break;
             }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let _ = std::fs::remove_file(unreachable);
-        // Start sync even when the ordinary reachability probe is failing.
-        let _ = std::fs::File::create(reachable);
-    });
+    }
+    (StatusCode::OK, Json(serde_json::json!({
+        "success": true,
+        "started": started,
+        "message": trigger_sync_message(busy, reachable, started),
+    })))
+}
+
+fn trigger_sync_message(busy: bool, reachable: bool, started: bool) -> &'static str {
+    if busy {
+        "An archive or check is running. The next archive starts when it finishes."
+    } else if !reachable {
+        "The archive server can't be reached. Archiving starts when it can."
+    } else if started {
+        "Archiving started."
+    } else {
+        "Archiving starts in a moment."
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -181,6 +295,8 @@ pub async fn cancel_archive(
     ).await.unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     match result {
         Ok(_guard) => {
+            // Also an archive asked for while this one ran.
+            let _ = std::fs::remove_file(ARCHIVE_REQUEST);
             state.cloud.uploader.cancel_archive_work();
             crate::json_response(StatusCode::ACCEPTED, serde_json::json!({"success": true}))
         }
@@ -765,5 +881,43 @@ mod pairing_role_tests {
         for body in ["null", "true", "{", r#"{"driver_key":"true"}"#, r#"{"role":"driver"}"#] {
             assert!(ble_pair_role(body).is_err(), "accepted {body}");
         }
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn drives_requests_name_the_wanted_state() {
+        assert_eq!(wanted_drives("").unwrap(), None);
+        assert_eq!(wanted_drives(r#"{"connected":true}"#).unwrap(), Some(true));
+        assert_eq!(wanted_drives(r#"{"connected": false}"#).unwrap(), Some(false));
+        for body in ["{}", "true", r#"{"connected":"yes"}"#, "{"] {
+            assert!(wanted_drives(body).is_err(), "accepted {body}");
+        }
+    }
+
+    #[test]
+    fn an_autofs_trigger_is_not_a_media_mount() {
+        let mounts = "auto /var/www/html/fs/Music autofs rw 0 0\n/dev/loop3p1 /var/www/html/fs/Boombox vfat rw 0 0\n";
+        assert!(!mounted_not_autofs(mounts, "/var/www/html/fs/Music"));
+        assert!(mounted_not_autofs(mounts, "/var/www/html/fs/Boombox"));
+        assert!(!mounted_not_autofs(mounts, "/var/www/html/fs/LightShow"));
+    }
+
+    #[test]
+    fn archive_now_says_what_happens() {
+        assert!(trigger_sync_message(true, true, false).contains("when it finishes"));
+        assert!(trigger_sync_message(false, false, false).contains("can't be reached"));
+        assert_eq!(trigger_sync_message(false, true, true), "Archiving started.");
+    }
+
+    /// The two sides of the shared files are in different languages.
+    #[test]
+    fn shell_scripts_use_the_same_files() {
+        let archiveloop = include_str!("../../../run/archiveloop");
+        assert!(archiveloop.contains(&format!("rm -f {ARCHIVE_REQUEST} ")));
+        assert!(archiveloop.contains(&format!("WWW_MEDIA_HOLD:-{}}}", MediaHold::PATH)));
     }
 }
