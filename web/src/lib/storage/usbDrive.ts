@@ -75,6 +75,14 @@ export function drivesOf(data: unknown): Drives | null {
   return d && typeof d.removable_mode === "boolean" && Array.isArray(d.stores) ? (d as Drives) : null
 }
 
+/**
+ * The mode is on, or it was turned off and the Pi still has the drive: the
+ * car first has to move to the SD card, and then the drive is let go.
+ */
+export function driveInUse(d: Drives | null): boolean {
+  return !!d && (d.removable_mode || d.active === "usb" || d.state?.safe_to_unplug === false)
+}
+
 const CHANGED = "usb-drive-changed"
 
 /** Something about the USB drive was changed here: look again at once. */
@@ -83,7 +91,7 @@ export function usbDriveChanged() {
 }
 
 /**
- * The drives, kept current while the mode is on or a drive is being prepared.
+ * The drives, kept current while the drive is in use or being prepared.
  * Without either, asked once: nothing changes by itself then.
  */
 export function useDrives({ query = "", everyMs = 10_000 }: { query?: string; everyMs?: number } = {}) {
@@ -102,7 +110,7 @@ export function useDrives({ query = "", everyMs = 10_000 }: { query?: string; ev
       .catch(() => {})
   }, [query])
   const busy = drives?.prepare?.running || drives?.state?.switching
-  const live = drives?.removable_mode || drives?.prepare?.running
+  const live = driveInUse(drives) || drives?.prepare?.running
   useEffect(() => {
     void load()
     const again = () => void load()
@@ -135,7 +143,12 @@ export interface DriveNotice {
 /** The line at the top of every page, or null when all is as it should be. */
 export function driveNotice(drives: Drives | null): DriveNotice | null {
   const s = drives?.state
-  if (!drives?.removable_mode || !s) return null
+  if (!drives || !s || !driveInUse(drives)) return null
+  if (!drives.removable_mode) {
+    return drives.active === "usb"
+      ? { tone: "blue", title: "Moving the car to the SD card", text: "Wait before you unplug the USB drive." }
+      : { tone: "blue", title: "Letting go of the USB drive", text: "Wait before you unplug it." }
+  }
   const reason = s.reason ? `${s.reason[0].toUpperCase()}${s.reason.slice(1)}. ` : ""
   switch (s.state) {
     case "away":
@@ -178,6 +191,7 @@ const EVENTS: Record<string, string> = {
   needs_attention: "Needs attention",
   switch: "Car switched",
   away: "Not connected",
+  other_drive: "Another USB drive",
 }
 export const eventName = (event: string) => EVENTS[event] ?? event
 

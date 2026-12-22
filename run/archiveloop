@@ -827,6 +827,70 @@ function with_gadget_lock () {
   ) 209>"$GADGET_CYCLE_LOCK"
 }
 
+# Removable USB drive mode: work on a drive image with the car's drive down
+# (mount, clean or copy, unmount) holds the gadget lock from the disconnect to
+# the unmount, so a drive switch can't give the car an image the Pi still has
+# mounted. The lock runs it in a subshell: a failed stage goes through
+# ARCHIVE_STAGE_FAILURE_FILE, which decides like ARCHIVE_ALL_STAGES_OK does.
+function drive_down_work () {
+  local rc=0
+  "$@" || rc=$?
+  if [ "${ARCHIVE_ALL_STAGES_OK:-1}" = 0 ] && [ -n "${ARCHIVE_STAGE_FAILURE_FILE:-}" ]
+  then
+    touch "$ARCHIVE_STAGE_FAILURE_FILE" || true
+  fi
+  return "$rc"
+}
+
+# The USB drive is gone and the car waits for the SD drive: work on a drive
+# image stops (DRIVE_MAINTENANCE, archive_stop_requested).
+function drive_move_to_sd_waiting () {
+  local word=""
+  { read -r word _ < "$DRIVE_SWITCH_REQUEST"; } 2>/dev/null || true
+  [ "$word" = sd ]
+}
+
+# The loop devices attached to the file $1, whatever its path is by now (a
+# lazily unmounted store's files have none). Fails when that can't be told.
+function image_loops () {
+  local dev ino list name back_dev back_ino
+  read -r dev ino < <(stat -c '%d %i' "$1" 2>/dev/null) || return 0
+  dev="$(( (dev >> 8) & 0xfff )):$(( (dev & 0xff) | ((dev >> 12) & 0xfff00) ))"
+  list=$(losetup -l -n -O NAME,BACK-MAJ:MIN,BACK-INO 2>/dev/null) || return 1
+  while read -r name back_dev back_ino
+  do
+    if [ "$back_dev" = "$dev" ] && [ "$back_ino" = "$ino" ]; then echo "$name"; fi
+  done <<< "$list"
+}
+
+# With the gadget lock held: true once nothing on the Pi has the drive image
+# $1 attached. Whoever mounted it held this lock, so a mount still at
+# $CAM_MOUNT is a leftover and is unmounted, never lazily. While a loop
+# stays, the image must not be checked or go to the car: two writers.
+CAR_IMAGE_FREE_WAIT_TENTHS=${CAR_IMAGE_FREE_WAIT_TENTHS:-50}
+function car_image_free () {
+  local loops tries=0 src
+  while true
+  do
+    loops=$(image_loops "$1") || loops=unknown
+    [ -n "$loops" ] || return 0
+    if [ "$tries" = 0 ]
+    then
+      src=$(findmnt -n -o SOURCE --mountpoint "$CAM_MOUNT" 2>/dev/null || true)
+      if [ -n "$src" ] && grep -qxF "${src%p1}" <<< "$loops"
+      then
+        log "Unmounting $CAM_MOUNT left on $1"
+        umount "$CAM_MOUNT" >> "$LOG_FILE" 2>&1 || true
+      fi
+    fi
+    (( tries < CAR_IMAGE_FREE_WAIT_TENTHS )) || break
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  log "ERROR: $1 is still in use on the Pi (${loops//$'\n'/ }); not touching it or giving it to the car"
+  return 1
+}
+
 function connect_usb_drives_to_host() {
   with_gadget_lock connect_usb_drives_to_host_locked
 }
@@ -1104,6 +1168,23 @@ function connect_usb_drives_to_host_locked() {
       log "a web UI media mount appeared after the first check; checking the images again"
       IMAGES_CHECKED_GADGET_DOWN=0
     fi
+    if removable_mode
+    then
+      # The car may have to go to the other drive since the clean's check.
+      load_active_store
+      if [ "${IMAGES_CHECKED_STORE:-$ACTIVE_STORE}" != "$ACTIVE_STORE" ]
+      then
+        IMAGES_CHECKED_GADGET_DOWN=0
+        BOOT_MEDIA_SYNCED=0
+      fi
+      if ! car_image_free "$ACTIVE_CAM_IMAGE"
+      then
+        IMAGES_CHECKED_GADGET_DOWN=0
+        BOOT_MEDIA_SYNCED=0
+        return 1
+      fi
+      [ "$ACTIVE_STORE" != sd ] || keep_sd_fallback_before_reuse
+    fi
     # At boot the clean (run under the same lock hold) has already checked
     # every image with the gadget down, and unmounted the cam drive cleanly
     # since; anything else (a failed umount, an image still attached)
@@ -1163,6 +1244,11 @@ function connect_usb_drives_to_host_locked() {
     log "ERROR: a web UI media mount appeared before the bind; not presenting the drive"
     return 1
   fi
+  if removable_mode
+  then
+    load_active_store
+    car_image_free "$ACTIVE_CAM_IMAGE" || return 1
+  fi
   boot_mark enable_gadget
   if /root/bin/enable_gadget.sh; then
     if ! usb_gadget_is_active; then
@@ -1171,6 +1257,7 @@ function connect_usb_drives_to_host_locked() {
     fi
     boot_mark gadget_bound
     record_gadget_bound
+    ! removable_mode || note_car_store "$ACTIVE_STORE"
   else
     local result=$?
     log "ERROR: enable_gadget.sh failed (exit $result); drive was not presented"
@@ -1283,11 +1370,47 @@ function ensure_usb_drives_connected_locked () {
   fi
 }
 
+# Removable USB drive mode: the marker names the drives whose cleanup is owed
+# ("pending usb"), as freeing space on the other one could delete clips that
+# no snapshot holds yet. Without a name (marked before the mode was on): sd.
+function cam_cleanup_stores () {
+  local word stores=""
+  { read -r word stores < "$CAM_CLEANUP_PENDING"; } 2>/dev/null || true
+  [ -n "${word:-}" ] || return 0
+  echo "${stores:-sd}"
+}
+
+# Whether the drive the car is on (load_active_store) has a cleanup owed.
+function cam_cleanup_owed () {
+  [ -e "$CAM_CLEANUP_PENDING" ] || return 1
+  [[ " $(cam_cleanup_stores) " == *" ${ACTIVE_STORE:-sd} "* ]]
+}
+
+# After an archive of $1 files (removable USB drive mode): the cleanup is owed,
+# but only on the drive the car is not on now.
+function cam_cleanup_is_elsewhere () {
+  removable_mode || return 1
+  load_active_store
+  [ "$1" -eq 0 ] || mark_cam_cleanup_pending || true
+  [ -e "$CAM_CLEANUP_PENDING" ] && ! cam_cleanup_owed
+}
+
+# Args (removable USB drive mode): the drives, default the archive cycle's.
 function mark_cam_cleanup_pending () {
-  local parent tmp
+  local parent tmp mark=pending stores
   parent=${CAM_CLEANUP_PENDING%/*}
   tmp="${CAM_CLEANUP_PENDING}.new"
-  if ! printf 'pending\n' > "$tmp"
+  if removable_mode
+  then
+    stores=${1:-}
+    if [ -z "$stores" ]
+    then
+      stores=$(cam_cleanup_stores)
+      [[ " $stores " == *" $ARCHIVE_CYCLE_STORE "* ]] || stores="${stores:+$stores }$ARCHIVE_CYCLE_STORE"
+    fi
+    mark="pending $stores"
+  fi
+  if ! printf '%s\n' "$mark" > "$tmp"
   then
     log "ERROR: could not write cam-cleanup pending marker"
     return 1
@@ -1301,10 +1424,51 @@ function mark_cam_cleanup_pending () {
   sync -f "$parent" >> "$LOG_FILE" 2>&1 || true
 }
 
+# Arg (removable USB drive mode): the drive that was cleaned.
 function clear_cam_cleanup_pending () {
   [ -e "$CAM_CLEANUP_PENDING" ] || return 0
+  if removable_mode && [ -n "${1:-}" ]
+  then
+    local word left=""
+    for word in $(cam_cleanup_stores)
+    do
+      [ "$word" = "$1" ] || left="${left:+$left }$word"
+    done
+    if [ -n "$left" ]
+    then
+      mark_cam_cleanup_pending "$left"
+      return
+    fi
+  fi
   rm -f "$CAM_CLEANUP_PENDING" || true
   sync -f "${CAM_CLEANUP_PENDING%/*}" >> "$LOG_FILE" 2>&1 || true
+}
+
+# Removable USB drive mode: the drive whose footage this archive cycle's
+# snapshot holds, and the last drive switch before it. Only that drive's
+# cleanup is earned by the cycle.
+ARCHIVE_CYCLE_STORE=sd
+function note_cycle_store () {
+  removable_mode || return 0
+  load_active_store
+  ARCHIVE_CYCLE_STORE=$ACTIVE_STORE
+  ARCHIVE_CYCLE_SWITCH=$(cat "$DRIVE_SWITCH_DONE" 2>/dev/null || true)
+}
+
+# Removable USB drive mode, with the car's drive down and before its cleanup
+# deletes anything: snapshot what the car recorded since the last snapshot,
+# unless this cycle's snapshot is of this drive with no switch since. Always
+# on the SD fallback while it holds footage no snapshot is known to have.
+function snapshot_before_cleanup () {
+  load_active_store
+  if [ -n "${ARCHIVE_CYCLE_SWITCH+x}" ] && [ "$ACTIVE_STORE" = "$ARCHIVE_CYCLE_STORE" ] &&
+     [ "$ARCHIVE_CYCLE_SWITCH" = "$(cat "$DRIVE_SWITCH_DONE" 2>/dev/null || true)" ] &&
+     ! { [ "$ACTIVE_STORE" = sd ] && [ -e "$SD_FALLBACK_UNSAVED" ]; }
+  then
+    return 0
+  fi
+  log "Taking a snapshot of the $ACTIVE_STORE drive before its cleanup"
+  timeout -k 5 120 /root/bin/make_snapshot.sh "--store=$ACTIVE_STORE" nofsck >> "$LOG_FILE" 2>&1 209>&-
 }
 
 function away_mode_active () {
@@ -2007,11 +2171,30 @@ function ensure_mountpoint_is_mounted_with_retry () {
 
 function ensure_cam_file_is_mounted () {
   log "Ensuring cam file is mounted..."
+  local store=""
+  if removable_mode
+  then
+    load_active_store
+    store=$ACTIVE_STORE
+  fi
   disconnect_usb_drives_from_host || return 1
+  if [ "${CAM_SNAPSHOT_FIRST:-0}" = 1 ] && ! snapshot_before_cleanup
+  then
+    CAM_SNAPSHOT_FIRST=failed
+  fi
   boot_mark cam_mount_start
   if ! ensure_mountpoint_is_mounted_with_retry "$CAM_MOUNT"
   then
     IMAGES_CHECKED_GADGET_DOWN=0
+    return 1
+  fi
+  # The car goes to the other drive now: neither the check above nor this
+  # mount can be trusted to be about one drive.
+  if [ -n "$store" ] && [ "$(active_store)" != "$store" ]
+  then
+    log "The car is moving to the other drive; not working on $CAM_MOUNT now"
+    IMAGES_CHECKED_GADGET_DOWN=0
+    unmount_mount_point "$CAM_MOUNT"
     return 1
   fi
   boot_mark cam_mounted
@@ -2261,6 +2444,11 @@ function disconnect_usb_drives_from_host_locked () {
     then
       return 1
     fi
+    if removable_mode
+    then
+      load_active_store
+      car_image_free "$ACTIVE_CAM_IMAGE" || return 1
+    fi
     boot_mark fsck1_start
     health_hold fsck 600 2>/dev/null || true
     if ! fix_errors_in_images
@@ -2276,6 +2464,7 @@ function disconnect_usb_drives_from_host_locked () {
     if [ "${BOOT_SINGLE_CHECK:-0}" = 1 ] && ! drive_images_attached
     then
       IMAGES_CHECKED_GADGET_DOWN=1
+      IMAGES_CHECKED_STORE=${ACTIVE_STORE:-sd}
     fi
   else
     log "ERROR: disable_gadget.sh failed (exit $?), skipping fsck"
@@ -4916,6 +5105,13 @@ function boot_sync_media_mounted () {
 }
 
 function clean_cam_mount {
+  if removable_mode && [ "${GADGET_LOCK_HELD:-}" != 1 ]
+  then
+    local rc=0
+    with_gadget_lock drive_down_work clean_cam_mount "$@" || rc=$?
+    return "$rc"
+  fi
+  local DRIVE_MAINTENANCE=0 CAM_SNAPSHOT_FIRST=0 store=""
   archive_cancel_requested && return 0
   if [ -e "${CAM_CLEANUP_DEFERRED:-/mutable/sentryusb_cam_cleanup_deferred}" ]; then
     log "Skipping cam cleanup until a later archive succeeds after user cancellation"
@@ -4923,6 +5119,22 @@ function clean_cam_mount {
   fi
 
   local mode="${1:-}"
+
+  if removable_mode
+  then
+    DRIVE_MAINTENANCE=1
+    load_active_store
+    store=$ACTIVE_STORE
+    if [ "$mode" = freespace ]
+    then
+      if ! cam_cleanup_owed
+      then
+        log "The cleanup owed is not for the $store drive the car is on now; leaving it for later"
+        return 0
+      fi
+      CAM_SNAPSHOT_FIRST=1
+    fi
+  fi
 
   if [ "$mode" = "freespace" ]
   then
@@ -4942,6 +5154,13 @@ function clean_cam_mount {
 
   log "cleaning cam mount"
   ensure_cam_file_is_mounted || return 1
+  if [ "$CAM_SNAPSHOT_FIRST" = failed ]
+  then
+    # No clip goes without a snapshot of it. The cleanup stays owed.
+    log "ERROR: no snapshot of the $store drive; not deleting anything on it"
+    unmount_cam_file
+    return 1
+  fi
 
   # One traversal deletes both the files that fsck "recovered" (generally
   # files deleted previously by the car or teslausb) and short recordings.
@@ -4954,7 +5173,7 @@ function clean_cam_mount {
     archive_run_command rm -rf -- "${CAM_MOUNT}/LOST+FOUND" || { ARCHIVE_ALL_STAGES_OK=0; [ -z "${ARCHIVE_STAGE_FAILURE_FILE:-}" ] || touch "$ARCHIVE_STAGE_FAILURE_FILE"; }
   fi
 
-  if [ "$mode" = "freespace" ] && ! archive_cancel_requested
+  if [ "$mode" = "freespace" ] && ! archive_stop_requested
   then
     # Remove files, oldest first, until there is at least 20GB of free space
  
@@ -4967,13 +5186,13 @@ function clean_cam_mount {
     local freespace
     while read -r line
     do
-      archive_cancel_requested && break
+      archive_stop_requested && break
       freespace=$(eval "$(stat --file-system --format="echo \$((%f*%S))" "${CAM_MOUNT}/.")")
       if ((freespace > 20000000000))
       then
         break;
       fi
-      archive_cancel_requested && break
+      archive_stop_requested && break
       rm "${CAM_MOUNT}/$line" || ARCHIVE_ALL_STAGES_OK=0
     done < /tmp/rmcandidatesbytime.txt
     # Clean up temp files from RAM-backed /tmp
@@ -4985,7 +5204,7 @@ function clean_cam_mount {
 
   # Boot: the connect's two media syncs, in this same mount (the gadget is
   # down and the lock held until the bind).
-  if [ "${BOOT_SINGLE_CHECK:-0}" = 1 ] && ! archive_cancel_requested
+  if [ "${BOOT_SINGLE_CHECK:-0}" = 1 ] && ! archive_stop_requested
   then
     boot_sync_media_mounted
   fi
@@ -4993,7 +5212,7 @@ function clean_cam_mount {
   # Trim the camera archive to reduce the number of blocks in the snapshot.
   # At boot only once a day (the car is waiting for its drive); trimming
   # never affects data, and archive cycles still trim every time.
-  if archive_cancel_requested
+  if archive_stop_requested
   then
     :
   elif [ "$mode" = boot ] && ! cam_trim_due
@@ -5011,9 +5230,9 @@ function clean_cam_mount {
   fi
 
   log "done cleaning cam mount"
-  if [ "$mode" = "freespace" ] && ! archive_cancel_requested
+  if [ "$mode" = "freespace" ] && ! archive_stop_requested
   then
-    clear_cam_cleanup_pending
+    clear_cam_cleanup_pending "$store"
   fi
 }
 
@@ -5618,6 +5837,8 @@ function archive_teslacam_clips () {
         then
           mark_cam_cleanup_pending || true
         fi
+      elif cam_cleanup_is_elsewhere "$((total_count + ignore_count))"; then
+        log "Cam cleanup is owed on the other drive ($(cam_cleanup_stores)); it waits until the car is on it"
       elif [ -e "$CAM_CLEANUP_PENDING" ]; then
         log "Completing deferred cam cleanup"
         clean_cam_mount freespace || ARCHIVE_ALL_STAGES_OK=0
@@ -5653,6 +5874,14 @@ function archive_teslacam_clips () {
 }
 
 function copy_music_files () {
+  if removable_mode && [ "${GADGET_LOCK_HELD:-}" != 1 ]
+  then
+    local rc=0
+    with_gadget_lock drive_down_work copy_music_files || rc=$?
+    return "$rc"
+  fi
+  local DRIVE_MAINTENANCE=0
+  ! removable_mode || DRIVE_MAINTENANCE=1
   log "Starting music sync..."
 
   ensure_music_file_is_mounted || return 1
@@ -5661,7 +5890,7 @@ function copy_music_files () {
   archive_run_command /root/bin/copy-music.sh || music_result=$?
 
   # Trim the empty space from the music archive.
-  if ! archive_cancel_requested; then trim_free_space "$MUSIC_MOUNT" || ARCHIVE_ALL_STAGES_OK=0; fi
+  if ! archive_stop_requested; then trim_free_space "$MUSIC_MOUNT" || ARCHIVE_ALL_STAGES_OK=0; fi
 
   unmount_music_file
   return "$music_result"
@@ -5742,10 +5971,16 @@ function connect_usb_at_startup () {
 # Without it the car gets the SD drive, and that is written down: the first
 # word stands (hard link, so whoever is second fails), or the watcher could
 # name the USB drive just after the car got the SD one.
-ACTIVE_STORE_WAIT=${ACTIVE_STORE_WAIT:-20}
+# The watcher waits up to USB_DRIVE_BOOT_WAIT for the drive, then mounts it.
 function wait_for_active_store () {
   removable_mode || return 0
   local waited=0
+  if [ -z "${ACTIVE_STORE_WAIT:-}" ]
+  then
+    ACTIVE_STORE_WAIT=$(saved_whole_number USB_DRIVE_BOOT_WAIT 10)
+    ACTIVE_STORE_WAIT=$((10#$ACTIVE_STORE_WAIT > 120 ? 130 : 10#$ACTIVE_STORE_WAIT + 10))
+    [ "$ACTIVE_STORE_WAIT" -ge 20 ] || ACTIVE_STORE_WAIT=20
+  fi
   while [ ! -e "$ACTIVE_STORE_FILE" ] && [ "$waited" -lt $((ACTIVE_STORE_WAIT * 4)) ]
   do
     sleep 0.25
@@ -5832,21 +6067,64 @@ function note_sd_fallback_in_use () {
   [ -e "$SD_FALLBACK_UNSAVED" ] || : > "$SD_FALLBACK_UNSAVED" 2>/dev/null || true
 }
 
+# The car just got the drive of store $1. Footage still to keep on the SD
+# drive is marked "left" once the car records elsewhere.
+function note_car_store () {
+  if [ "$1" = sd ]
+  then
+    note_sd_fallback_in_use
+  elif [ -e "$SD_FALLBACK_UNSAVED" ] && ! grep -qx left "$SD_FALLBACK_UNSAVED" 2>/dev/null
+  then
+    { echo left > "$SD_FALLBACK_UNSAVED"; } 2>/dev/null || true
+  fi
+}
+
+# Last line of defence, right before the car gets the SD drive again while an
+# earlier recording there was never kept: the car would overwrite it. A
+# reflink copy, a few seconds, and never a reason to leave the car without a
+# drive.
+function keep_sd_fallback_before_reuse () {
+  grep -qx left "$SD_FALLBACK_UNSAVED" 2>/dev/null || return 0
+  if timeout -k 5 40 /root/bin/make_snapshot.sh --store=sd --fallback nofsck >> "$LOG_FILE" 2>&1 209>&-
+  then
+    log "Drive switch: kept the earlier recording on the SD drive in a snapshot"
+  else
+    log "ERROR: Drive switch: the earlier recording on the SD drive could not be kept in a snapshot (exit $?); the car needs its drive now"
+  fi
+  { : > "$SD_FALLBACK_UNSAVED"; } 2>/dev/null || true
+}
+
 # The file on LUN 0 when the car has a drive.
 function presented_cam_image () {
   usb_gadget_is_active || return 1
   cat /sys/kernel/config/usb_gadget/sentryusb/configs/c.1/mass_storage.0/lun.0/file 2>/dev/null
 }
 
-# With the car on the USB drive: check the SD drive once, so a dropout has
-# nothing to check before the car gets it. Under the gadget lock: the SD
-# drive must not go to the car meanwhile. Skipped when the car went back.
-function check_sd_fallback_locked () {
-  [ -f "$SD_STORE_ROOT/cam_disk.bin" ] || return 0
+# With the car on the USB drive, under the gadget lock (the SD drive must not
+# go to the car meanwhile): keep what the car recorded on the SD drive in a
+# snapshot, then check that drive once, so a dropout has nothing to check
+# before the car gets it. The snapshot comes first, as the check repairs the
+# only copy, and does not depend on it. Fails while something is left to do.
+function tidy_sd_fallback_locked () {
+  local image="$SD_STORE_ROOT/cam_disk.bin" rc=0
+  [ -f "$image" ] || return 0
   [ "$(presented_cam_image || true)" = "$USB_STORE_ROOT/cam_disk.bin" ] || return 1
+  if [ -e "$SD_FALLBACK_UNSAVED" ]
+  then
+    if /root/bin/make_snapshot.sh --store=sd --fallback nofsck >> "$LOG_FILE" 2>&1 209>&-
+    then
+      log "Drive switch: kept what the car recorded on the SD drive in a snapshot"
+      rm -f "$SD_FALLBACK_UNSAVED"
+    else
+      log "ERROR: Drive switch: the snapshot of the SD drive failed (exit $?); trying again"
+      rc=1
+    fi
+  fi
+  # No repair of the only copy before a snapshot kept it.
+  [ "$rc" = 0 ] || return 1
   image_checked sd && return 0
-  local rc=0
-  fix_errors_in_image "$SD_STORE_ROOT/cam_disk.bin" || rc=$?
+  car_image_free "$image" || return 1
+  fix_errors_in_image "$image" || rc=$?
   # The reclaim stamp is about the image of the current car-less period; the
   # USB drive's own next check must not skip its reclaim for this one.
   rm -f "$EXFAT_RECLAIM_STAMP"
@@ -5854,26 +6132,24 @@ function check_sd_fallback_locked () {
   return "$rc"
 }
 
-# Background, after the car went to the USB drive (or booted with it): make
-# the SD fallback ready again and keep what the car recorded on it. The car
-# is already recording on the USB drive, so none of this costs it anything.
+# Whether the SD fallback still has footage to keep or a check to do while
+# the car is on the USB drive.
+function sd_fallback_untidy () {
+  load_active_store
+  [ "$ACTIVE_STORE" = usb ] && [ -f "$SD_STORE_ROOT/cam_disk.bin" ] || return 1
+  [ -e "$SD_FALLBACK_UNSAVED" ] || ! image_checked sd
+}
+
+# Background, once the car has the USB drive (after a switch or a boot): make
+# the SD fallback ready again. The car is already recording on the USB drive,
+# so none of this costs it anything. drive_switch_watcher tries again until
+# nothing is left to do.
 function tidy_sd_fallback () {
-  local rc=0
   (
     flock -n 9 || exit 0
-    with_gadget_lock check_sd_fallback_locked || rc=$?
-    [ "$rc" = 0 ] || exit 0
-    [ -e "$SD_FALLBACK_UNSAVED" ] || exit 0
+    sd_fallback_untidy || exit 0
     snapshot_space_guard sd || true
-    if /root/bin/make_snapshot.sh --store=sd --fallback nofsck >> "$LOG_FILE" 2>&1
-    then
-      log "Drive switch: kept what the car recorded on the SD drive in a snapshot"
-      load_active_store
-      # Back on SD meanwhile: there is new footage to keep.
-      [ "$ACTIVE_STORE" = sd ] || rm -f "$SD_FALLBACK_UNSAVED"
-    else
-      log "ERROR: Drive switch: the snapshot of the SD drive failed (exit $?); trying again at the next switch or restart"
-    fi
+    with_gadget_lock tidy_sd_fallback_locked || true
   ) 9> "$STORES_RUN_DIR/tidy-sd.lock"
 }
 
@@ -5914,6 +6190,8 @@ function drive_switch_locked () {
   # (The connect below waits for the web UI's media mounts either way.)
   if [ "$to" = usb ]
   then
+    # The car keeps the SD drive while the Pi still has the USB image.
+    car_image_free "$ACTIVE_CAM_IMAGE" || return 1
     if ! release_www_media_mounts
     then
       log "ERROR: Drive switch: a web UI media mount is busy; retrying"
@@ -5931,7 +6209,6 @@ function drive_switch_locked () {
   then
     # Never check or write the drive the car leaves, only let go of it.
     release_usb_store_mounts_bounded
-    note_sd_fallback_in_use
   fi
   if connect_usb_drives_to_host_locked
   then
@@ -5960,13 +6237,13 @@ function drive_switch_locked () {
 # (the watcher's active-store file), so turning it on needs no restart.
 function drive_switch_watcher () {
   echo -n driveswitch > /proc/self/comm 2>/dev/null || true
-  local request
+  local request tidy_at=0 tidy_wait=60
   while [ ! -e "$ACTIVE_STORE_FILE" ]
   do
     sleep "${DRIVE_SWITCH_IDLE_POLL:-10}"
   done
   load_active_store
-  if [ "$ACTIVE_STORE" = sd ]; then note_sd_fallback_in_use; else tidy_sd_fallback & fi
+  if [ "$ACTIVE_STORE" = sd ]; then note_sd_fallback_in_use; fi
   while true
   do
     if [ -e "$DRIVE_SWITCH_REQUEST" ]
@@ -5976,10 +6253,23 @@ function drive_switch_watcher () {
       then
         # Only the request just carried out: a newer one waits its turn.
         [ "$(cat "$DRIVE_SWITCH_REQUEST" 2>/dev/null || true)" != "$request" ] || rm -f "$DRIVE_SWITCH_REQUEST"
-        load_active_store
-        [ "$ACTIVE_STORE" != usb ] || tidy_sd_fallback &
+        tidy_at=0 tidy_wait=60
       else
         sleep 2
+      fi
+    fi
+    # Also after a boot with the USB drive, once the car has it. Again while
+    # something is left to do, at longer and longer intervals.
+    if [ "$SECONDS" -ge "$tidy_at" ]
+    then
+      if ! sd_fallback_untidy
+      then
+        tidy_at=$((SECONDS + 60)) tidy_wait=60
+      elif [ "$(presented_cam_image || true)" = "$USB_STORE_ROOT/cam_disk.bin" ]
+      then
+        tidy_sd_fallback &
+        tidy_at=$((SECONDS + tidy_wait))
+        tidy_wait=$((tidy_wait < 1800 ? tidy_wait * 2 : 3600))
       fi
     fi
     sleep "${DRIVE_SWITCH_POLL:-1}"
@@ -5996,7 +6286,7 @@ function boot_clean_and_connect () {
     return
   fi
   local mode=boot
-  if [ -e "$CAM_CLEANUP_PENDING" ]
+  if cam_cleanup_owed
   then
     log "Completing cam cleanup deferred from an interrupted archive"
     mode=freespace
@@ -10232,6 +10522,7 @@ then
   then
     # default (fsck) mode is safe here: it runs on the reflink copy, never
     # the live image — same as every mid-loop snapshot while the car records
+    note_cycle_store
     snapshot_space_guard || true
     /root/bin/make_snapshot.sh || log "ERROR: make_snapshot.sh failed (exit $?)"
   fi
@@ -10259,6 +10550,7 @@ else
     # them. A mid-write copy is fine: make_snapshot fscks the copy (default
     # mode), and a partial in-flight clip was always possible across the
     # power-loss boundary anyway.
+    note_cycle_store
     snapshot_space_guard || true
     /root/bin/make_snapshot.sh || log "ERROR: boot make_snapshot.sh failed (exit $?)"
     save_clock_checkpoint || true
@@ -10350,6 +10642,7 @@ do
   # take a snapshot before archive_clips starts deleting files
   if has_cam_disk && ! archive_cancel_requested
   then
+    note_cycle_store
     snapshot_space_guard || true
     if ! /root/bin/make_snapshot.sh; then
       log "ERROR: make_snapshot.sh failed (exit $?)"

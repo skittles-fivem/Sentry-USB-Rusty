@@ -9,25 +9,19 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use tracing::{error, info};
 
 use crate::env::SetupEnv;
+use crate::markers::{Markers, PartitionPlan};
 use crate::uas_quirks::{known_uas_quirk_ids, plan_uas_quirks, UasQuirkPlan};
 use crate::SetupEmitter;
 
 const SETUP_LOG: &str = "/sentryusb/sentryusb-setup.log";
 const SETUP_PHASES_FILE: &str = "/sentryusb/setup-phases.jsonl";
-const SETUP_FINISHED_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_FINISHED";
-const SETUP_STARTED_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_STARTED";
 /// Written by the API when a run fails. Cleared here, where the boot
 /// partition is known to be writable, so a good run never leaves it behind.
 pub const SETUP_ERROR_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_ERROR";
-/// Records the DATA_DRIVE that successfully completed setup, so a
-/// subsequent re-run can detect a swap to a different external disk
-/// and only format the new one (Change 7). Empty file for SD-card
-/// installs where no DATA_DRIVE was used.
-const LAST_DATA_DRIVE_MARKER: &str = "/sentryusb/last-data-drive";
 
 /// Build a `SetupEmitter` whose progress callback writes to the setup log
 /// file and whose phase callback appends to `setup-phases.jsonl`. The two
@@ -93,20 +87,13 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     // because that phase early-returns when the system is already read-only.
     crate::readonly::ensure_boot_rw().await;
 
-    let resuming = Path::new(SETUP_STARTED_MARKER).exists();
-    // Capture this BEFORE we delete the finished marker — the partition
-    // phase uses it to skip wipefs/parted entirely on a re-run when the
-    // current DATA_DRIVE matches what last completed setup. Defense in
-    // depth: even if a future bug reintroduces destructive behavior in
-    // setup_data_drive, this prevents it from running on a system the
-    // user already finished setting up.
-    let already_finished = Path::new(SETUP_FINISHED_MARKER).exists();
-
-    let _ = std::fs::remove_file(SETUP_FINISHED_MARKER);
-    // A new attempt supersedes the prior failure.
-    let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
-    let _ = std::fs::create_dir_all("/sentryusb");
-    let _ = std::fs::write(SETUP_STARTED_MARKER, "");
+    let markers = Markers::boot();
+    let resuming = markers.resuming();
+    // Whether this Pi was ever set up, also when this is another attempt
+    // after a failure or a restart: it decides whether the partition phase
+    // may erase anything.
+    let already_finished = markers.begin()
+        .context("could not record on the boot partition that this Pi was set up before; not starting")?;
 
     // Clear the phases ledger on a fresh start so the UI list starts empty.
     // Only truncate on the very first run (no STARTED marker yet, no
@@ -127,6 +114,18 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     let env = SetupEnv::detect().await?;
     if !resuming {
         emitter.progress(&format!("Detected: {}", env.pi_model.display_name()));
+    }
+
+    // A Pi set up before whose drive is missing: say so before anything is
+    // changed or restarted. A drive may still be coming up after a restart.
+    let current_drive = env.data_drive.clone().unwrap_or_default();
+    for wait in (0..10).rev() {
+        let present = crate::partition::partitions_exist().await;
+        match markers.plan(already_finished, &current_drive, present) {
+            PartitionPlan::Stop(why) if wait == 0 => return Err(refuse(&markers, crate::ConfigError(why).into())),
+            PartitionPlan::Stop(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            _ => break,
+        }
     }
 
     // Pre-setup sanity checks — hardware model, XFS + reflink support,
@@ -224,25 +223,29 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     // present, skip the partition phase entirely. The user is here to
     // change a config value (archive server, hostname, samba etc.) —
     // we have no business calling wipefs/parted on a working install.
-    let last_drive = std::fs::read_to_string(LAST_DATA_DRIVE_MARKER)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let current_drive = env.data_drive.clone().unwrap_or_default();
     let partitions_present = crate::partition::partitions_exist().await;
-    match partition_plan(already_finished, &last_drive, &current_drive, partitions_present) {
+    match markers.plan(already_finished, &current_drive, partitions_present) {
         PartitionPlan::Skip => info!(
             "[setup] Skipping partition phase: setup already finished, DATA_DRIVE unchanged ({}), partitions present.",
             if current_drive.is_empty() { "SD card" } else { current_drive.as_str() }
         ),
-        PartitionPlan::Stop(why) => bail!("{why}"),
-        PartitionPlan::Run => {
+        PartitionPlan::Stop(why) => return Err(refuse(&markers, crate::ConfigError(why).into())),
+        PartitionPlan::Run { may_erase } => {
             // Removable-drive mode needs DATA_DRIVE unset, so it always
             // takes the SD path: the USB store is never partitioned here.
-            if env.data_drive.is_some() {
-                crate::partition::setup_data_drive(&env, &emitter, already_finished).await?;
+            let done = if env.data_drive.is_some() {
+                crate::partition::setup_data_drive(&env, &emitter, may_erase).await
             } else {
-                crate::partition::setup_sd_card(&env, &emitter, already_finished).await?;
+                crate::partition::setup_sd_card(&env, &emitter, may_erase).await
+            };
+            if let Err(e) = done {
+                // Refused, nothing changed: a finished Pi stays finished.
+                return Err(if already_finished && e.is::<crate::ConfigError>() { refuse(&markers, e) } else { e });
+            }
+            // From here the new drive is the one in use: another attempt of
+            // this run must not erase it (or what then has its name).
+            if already_finished {
+                markers.record_drive(&current_drive);
             }
         }
     }
@@ -352,26 +355,19 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
         let _ = sentryusb_shell::run("apt-get", &["clean"]).await;
     }
 
-    // Record the active DATA_DRIVE so the next setup re-run can detect
-    // a swap (Change 7) and skip partitioning when nothing changed.
-    let _ = std::fs::write(
-        LAST_DATA_DRIVE_MARKER,
-        env.data_drive.clone().unwrap_or_default(),
-    );
-
     // The make_readonly phase above may have left the boot partition
     // read-only on this run (it early-returns without remounting when the
     // system was already read-only). Re-assert writability so the FINISHED
     // marker — the one thing that stops setup from re-running every boot —
     // actually lands, and don't swallow its error.
     crate::readonly::ensure_boot_rw().await;
-    let _ = std::fs::remove_file(SETUP_STARTED_MARKER);
-    let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
-    if let Err(e) = std::fs::write(SETUP_FINISHED_MARKER, "") {
+    // Record the active DATA_DRIVE so the next setup re-run can detect
+    // a swap (Change 7) and skip partitioning when nothing changed.
+    markers.record_drive(&current_drive);
+    if let Err(e) = markers.complete() {
         error!(
-            "[setup] CRITICAL: failed to write {} ({e}). Setup will re-run on \
+            "[setup] CRITICAL: failed to write the setup-finished markers ({e}). Setup will re-run on \
              the next boot — the boot partition may be read-only.",
-            SETUP_FINISHED_MARKER
         );
     }
 
@@ -1162,39 +1158,10 @@ async fn mount_partitions(emitter: &SetupEmitter) -> Result<()> {
     Ok(())
 }
 
-/// What the partition phase may do.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PartitionPlan {
-    /// Finished before, same DATA_DRIVE, partitions present: nothing to do.
-    Skip,
-    /// Never erase: finished before with this same DATA_DRIVE, but its
-    /// partitions are missing or not ours (unplugged, renamed, another disk
-    /// at that /dev name).
-    Stop(String),
-    /// First setup, or a deliberate change of DATA_DRIVE (warned as before).
-    Run,
-}
-
-/// The partition phase's decision. `already_finished` is read before the
-/// FINISHED marker is removed for this run, so a re-run of a finished setup
-/// can never reach a wipe because its drive is missing.
-pub(crate) fn partition_plan(
-    already_finished: bool,
-    last_drive: &str,
-    current_drive: &str,
-    partitions_present: bool,
-) -> PartitionPlan {
-    if !already_finished || last_drive != current_drive {
-        return PartitionPlan::Run;
-    }
-    if partitions_present {
-        return PartitionPlan::Skip;
-    }
-    let what = if current_drive.is_empty() { "SD card data partitions".to_string() } else { format!("data drive {current_drive}") };
-    PartitionPlan::Stop(format!(
-        "Setup finished before on this Pi, but the {what} are missing or not ours; not erasing anything. \
-         Plug the drive back in (or restart to let it settle) and run setup again."
-    ))
+/// A run that was refused before it changed any drive.
+fn refuse(markers: &Markers, error: anyhow::Error) -> anyhow::Error {
+    markers.refused();
+    error
 }
 
 /// Update fstab with sentryusb mount entries for disk image files.
@@ -1277,20 +1244,6 @@ async fn initialize_drive_directories() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::strip_auto_expand_tokens;
-    use super::{partition_plan, PartitionPlan};
-
-    #[test]
-    fn finished_setup_with_its_drive_missing_stops_instead_of_wiping() {
-        // Finished, same DATA_DRIVE, drive missing or not ours: STOP.
-        assert!(matches!(partition_plan(true, "/dev/sda", "/dev/sda", false), PartitionPlan::Stop(m) if m.contains("not erasing")));
-        // The SD-only layout the same way.
-        assert!(matches!(partition_plan(true, "", "", false), PartitionPlan::Stop(_)));
-        // Present: skip, never re-run the partition phase.
-        assert_eq!(partition_plan(true, "/dev/sda", "/dev/sda", true), PartitionPlan::Skip);
-        // First setup, or a deliberate DATA_DRIVE change: today's path.
-        assert_eq!(partition_plan(false, "", "/dev/sda", false), PartitionPlan::Run);
-        assert_eq!(partition_plan(true, "/dev/sda", "/dev/sdb", false), PartitionPlan::Run);
-    }
 
     #[test]
     fn strips_firstboot_init_token() {

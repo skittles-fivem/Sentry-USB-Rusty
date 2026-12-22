@@ -583,12 +583,13 @@ WantedBy=multi-user.target
 /// crates/sentryusb/src/drive_watch.rs). Installed and enabled only in
 /// removable mode, by the prepare action and by setup. No `After=` on
 /// anything slow: it starts with the boot and waits for the drive itself (at
-/// most USB_DRIVE_BOOT_WAIT). Before archiveloop's connect, which waits for
+/// most USB_DRIVE_BOOT_WAIT). After /mutable, a small partition on the SD
+/// card that holds its dropout history. Before archiveloop's connect, which waits for
 /// the active-store file it writes.
 pub const DRIVE_WATCH_SERVICE: &str = r#"[Unit]
 Description=Sentry USB removable drive watcher (records on SD while the USB drive is away)
 DefaultDependencies=no
-After=local-fs.target
+After=mutable.mount
 Before=sentryusb-archive.service shutdown.target
 Conflicts=shutdown.target
 ConditionPathExists=/opt/sentryusb/sentryusb
@@ -1594,6 +1595,10 @@ mod drive_watch_service_tests {
         assert!(unit.contains("Restart=always") && unit.contains("RestartSec=2"));
         assert!(unit.contains("Before=sentryusb-archive.service"));
         assert!(!unit.contains("network") && !unit.contains("backingfiles.mount"));
+        // Its dropout history is on /mutable, a nofail mount that
+        // local-fs.target does not wait for.
+        assert!(unit.lines().any(|l| l == "After=mutable.mount"));
+        assert!(!unit.contains("Requires") && !unit.contains("local-fs.target"));
     }
 }
 

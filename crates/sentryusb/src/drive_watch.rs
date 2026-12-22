@@ -91,6 +91,11 @@ pub struct Obs {
     pub switch_failed: bool,
     /// A manual request from the API.
     pub manual: Option<Manual>,
+    /// Another USB disk is plugged in while ours is not.
+    pub foreign: bool,
+    /// Just after a boot: a drive that is not there yet may still come up,
+    /// so it does not count as unplugged.
+    pub settling: bool,
 }
 
 /// Owner's buttons.
@@ -112,7 +117,8 @@ pub enum Action {
     MountAndCheck,
     /// Unmount the USB store (lazily, after the car left it).
     Unmount,
-    /// archiveloop did not take the request in time: unbind the gadget.
+    /// archiveloop did not take the request in time: unbind the gadget if
+    /// the car is still on the vanished drive, and say so.
     FallbackDetach,
     /// A push notification.
     Notify(String),
@@ -127,8 +133,11 @@ pub enum Check {
     Good,
     /// The drive dropped off again meanwhile.
     Gone,
-    /// Could not be mounted now (an old mount of it still ending): try again.
+    /// Could not be mounted or read now: try again, a few times.
     Retry(String),
+    /// The kernel still holds the filesystem from before the dropout (a
+    /// snapshot of it is in use): try again until it is gone.
+    Wait(String),
     /// Not ours, or damaged: leave it alone.
     Bad(String),
 }
@@ -169,6 +178,25 @@ pub fn gate(d1h: usize, d24h: usize) -> Gate {
         Gate::Wait(60_000)
     }
 }
+
+/// Whether the car may get the USB drive right at a boot. Not while the owner
+/// parked it, nor while it is held after too many dropouts: then the car
+/// starts on the SD card and the drive returns through the normal checks and
+/// gate (or Switch back now). `returned` says that the car went back to the
+/// drive after its last dropout, which ended any hold.
+pub fn usb_allowed_at_boot(parked: bool, (d1h, d24h): (usize, usize), returned: bool) -> bool {
+    !parked && (returned || matches!(gate(d1h, d24h), Gate::Wait(_)))
+}
+
+/// How long a boot waits for the drive before the car starts on the SD card:
+/// `setting` seconds after power-on (a USB 3 drive shows up within the first
+/// few), 2 s when it was away already the last time.
+pub fn boot_wait_left(setting: Duration, uptime: Duration, was_away: bool) -> Duration {
+    let short = Duration::from_secs(2).min(setting);
+    if was_away { short } else { setting.saturating_sub(uptime).max(short) }
+}
+
+const FOREIGN: &str = "another USB drive is connected; it is not your car drive";
 
 /// The decision logic.
 #[derive(Debug)]
@@ -250,6 +278,12 @@ impl Machine {
         self.parked
     }
 
+    /// Parked before a restart.
+    pub fn restore_parked(&mut self) {
+        self.parked = true;
+        self.reason = "switched to SD by you".into();
+    }
+
     /// A switch request found outstanding when the watcher started.
     pub fn resume_pending(&mut self, now: u64, to: Store) {
         self.pending = Some((now, to));
@@ -327,6 +361,11 @@ impl Machine {
                 self.reason = format!("{why}; trying again");
                 out.push(Action::Unmount);
             }
+            Check::Wait(why) => {
+                self.retry_at = now + RETRY_MS;
+                self.reason = format!("{why}; trying again");
+                out.push(Action::Unmount);
+            }
             Check::Retry(why) | Check::Bad(why) => {
                 self.retries = 0;
                 self.attention(why, &mut out);
@@ -366,9 +405,6 @@ impl Machine {
             {
                 self.fallback_done = true;
                 out.push(Action::FallbackDetach);
-                out.push(Action::Notify(
-                    "USB drive dropped out and the archive loop did not answer: the Pi unplugged the car's drive itself.".into(),
-                ));
             }
         }
 
@@ -411,12 +447,18 @@ impl Machine {
                 }
             }
             State::Away => {
-                if !o.seen {
+                if !o.seen && !o.settling {
                     // Unplugged: a parked drive returns by itself next time.
                     self.parked = false;
                     self.manual_back = false;
                     self.retries = 0;
                     self.retry_at = 0;
+                    if o.foreign && self.reason != FOREIGN {
+                        self.reason = FOREIGN.into();
+                        out.push(Action::Event("other_drive", String::new()));
+                    } else if !o.foreign && self.reason == FOREIGN {
+                        self.reason = "not connected".into();
+                    }
                 }
                 let may_return = !self.parked && self.pending.is_none() && now >= self.retry_at;
                 if o.seen && may_return && !self.checking {
@@ -609,6 +651,37 @@ pub fn check_contents(marker: Option<&Marker>, want_id: &str, image_len: Option<
     }
 }
 
+/// What was read from a mounted store for [`check_contents`].
+#[derive(Debug, Default)]
+pub struct Contents {
+    pub marker: Option<Marker>,
+    pub image_len: Option<u64>,
+    pub sector: Option<Vec<u8>>,
+}
+
+/// Read the marker, the image's size and its boot sector. A file that is not
+/// there is an answer; a read that fails is not (`Err`): it says nothing
+/// about whose drive this is.
+pub fn read_contents(marker: &Path, image: &Path) -> std::io::Result<Contents> {
+    use std::io::{ErrorKind, Read};
+    let there = |e: std::io::Error| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) };
+    let mut c = Contents::default();
+    match std::fs::read(marker) {
+        Ok(b) => c.marker = parse_marker(&String::from_utf8_lossy(&b)),
+        Err(e) => there(e)?,
+    }
+    match std::fs::metadata(image) {
+        Ok(m) => c.image_len = m.is_file().then_some(m.len()),
+        Err(e) => there(e)?,
+    }
+    if c.image_len.is_some() {
+        let mut sector = Vec::new();
+        std::fs::File::open(image)?.take(512).read_to_end(&mut sector)?;
+        c.sector = Some(sector);
+    }
+    Ok(c)
+}
+
 // ── kernel log ────────────────────────────────────────────────────────────
 
 /// What a kernel line says about the drive.
@@ -683,16 +756,27 @@ pub fn append_event_line(path: &Path, line: &str) -> std::io::Result<()> {
     stores::write_atomic(path, out.as_bytes())
 }
 
-/// `lost` events of the last 24 h (unix seconds) from the dropout log.
+/// `lost` events of the last 24 h (unix seconds) from the dropout log. Until
+/// its clock is set, a Pi can start with one that is behind the last run's:
+/// a dropout up to a day ahead of it counts as one just now.
 pub fn recent_losses(text: &str, now_unix: u64) -> Vec<u64> {
     text.lines()
         .filter_map(|l| {
             let mut f = l.split('\t');
             let t = f.next()?.parse::<u64>().ok()?;
-            // A time ahead of the clock (no RTC yet) proves nothing.
-            (f.next()? == "lost" && t <= now_unix && now_unix - t < 86_400).then_some(t)
+            (f.next()? == "lost" && now_unix.abs_diff(t) < 86_400).then_some(t.min(now_unix))
         })
         .collect()
+}
+
+/// Whether the car went back to the drive after its last dropout, by the
+/// dropout log's own order.
+pub fn returned_since_loss(text: &str) -> bool {
+    text.lines()
+        .rev()
+        .filter_map(|l| l.split('\t').nth(1))
+        .find(|e| matches!(*e, "lost" | "returned"))
+        .is_some_and(|e| e == "returned")
 }
 
 fn clean(field: &str) -> String {
@@ -773,6 +857,58 @@ fn mode_turned_off() -> bool {
 
 fn by_uuid(uuid: &str) -> PathBuf {
     Path::new("/dev/disk/by-uuid").join(uuid)
+}
+
+/// Our drive's partition as the kernel names it now (`sda1`).
+fn part_name(dev: &Path) -> Option<String> {
+    std::fs::canonicalize(dev).ok()?.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// A mounted XFS filesystem on that partition is alive in the kernel.
+fn xfs_alive(part: &str) -> bool {
+    !part.is_empty() && Path::new("/sys/fs/xfs").join(part).exists()
+}
+
+/// A USB disk with a medium that nothing on the Pi uses. Only looked at, never
+/// opened. `sys_block` is /sys/block, `mounts` the mount table.
+pub fn unused_usb_disk(sys_block: &Path, mounts: &str) -> Option<String> {
+    std::fs::read_dir(sys_block).ok()?.flatten().find_map(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let usb = std::fs::read_link(e.path()).is_ok_and(|t| t.to_string_lossy().contains("/usb"));
+        let size = std::fs::read_to_string(e.path().join("size")).ok()?.trim().parse::<u64>().unwrap_or(0);
+        let used = mounts.lines().any(|l| l.starts_with(&format!("/dev/{name}")));
+        (usb && size > 0 && !used).then_some(name)
+    })
+}
+
+fn mutable_file(name: &str) -> PathBuf {
+    Path::new(sentryusb_config::mutable_dir()).join(name)
+}
+
+/// Make or remove a flag file on /mutable, only when that changes something.
+fn set_flag(name: &str, on: bool) {
+    let path = mutable_file(name);
+    if path.exists() == on {
+        return;
+    }
+    let done = if on { std::fs::write(&path, b"") } else { std::fs::remove_file(&path) };
+    if let Err(e) = done {
+        log(&format!("could not {} {}: {e}", if on { "write" } else { "remove" }, path.display()));
+    }
+}
+
+fn uptime() -> Duration {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok())
+        .map(Duration::from_secs_f64)
+        .unwrap_or_default()
+}
+
+/// The Pi is working on the car's drive (an archive cycle, or anything that
+/// holds the gadget lock): the car having no drive is then no quiet moment.
+fn drive_work_running() -> bool {
+    Path::new("/tmp/archive-cycle").exists() || sentryusb_gadget::cycle_lock::acquire(Duration::ZERO).is_err()
 }
 
 /// The block device behind `/backingfiles-usb` still exists.
@@ -1042,6 +1178,10 @@ fn mount_and_check(s: &Settings, at_boot: bool, mut mounted: impl FnMut()) -> Ch
         // Left from before the dropout: never trust an old mount.
         unmount_usb();
     }
+    if part_name(&dev).is_some_and(|p| xfs_alive(&p)) {
+        // Mounting it now would only bring back the old, shut down mount.
+        return Check::Wait("the drive's old connection is still ending".into());
+    }
     if let Err(e) = mkdir_root(stores::USB_ROOT) {
         return Check::Retry(e);
     }
@@ -1053,15 +1193,15 @@ fn mount_and_check(s: &Settings, at_boot: bool, mut mounted: impl FnMut()) -> Ch
     }
     log(&format!("mounted {} at {}", dev_s, stores::USB_ROOT));
     mounted();
-    let marker = std::fs::read_to_string(stores::USB_MARKER).ok().and_then(|t| parse_marker(&t));
-    let image = stores::cam_image(Store::Usb);
-    let len = std::fs::metadata(image).ok().filter(|m| m.is_file()).map(|m| m.len());
-    let mut sector = vec![0u8; 512];
-    let sector_ok = std::fs::File::open(image).ok().and_then(|f| {
-        use std::os::unix::fs::FileExt;
-        f.read_exact_at(&mut sector, 0).ok()
-    });
-    if let Err(why) = check_contents(marker.as_ref(), &s.store_id, len, sector_ok.map(|_| sector.as_slice())) {
+    let c = match read_contents(Path::new(stores::USB_MARKER), Path::new(stores::cam_image(Store::Usb))) {
+        Ok(c) => c,
+        Err(_) if !still_there(&s.uuid) => return Check::Gone,
+        Err(e) => {
+            log(&format!("the USB drive could not be read: {e}; unmounting it and trying again"));
+            return Check::Retry(format!("the drive could not be read ({e})"));
+        }
+    };
+    if let Err(why) = check_contents(c.marker.as_ref(), &s.store_id, c.image_len, c.sector.as_deref()) {
         if !still_there(&s.uuid) {
             return Check::Gone;
         }
@@ -1131,7 +1271,7 @@ fn gadget_on_usb() -> bool {
 
 fn fallback_detach() {
     if !gadget_on_usb() {
-        log("archive loop did not take the switch request, but the car is not on the USB drive; nothing to unplug");
+        log("archive loop did not take the switch request yet, but the car is not on the USB drive; nothing to unplug");
         return;
     }
     let t = Instant::now();
@@ -1139,11 +1279,16 @@ fn fallback_detach() {
     if guard.is_err() {
         log("gadget lock still held after 30 s; unplugging the car's drive anyway (the car must not write to a vanished drive)");
     }
+    if !gadget_on_usb() {
+        log("the archive loop took the car off the USB drive meanwhile");
+        return;
+    }
     match sentryusb_gadget::disable() {
         Ok(()) => log(&format!("unplugged the car's drive (it was on the vanished USB drive) in {} ms", t.elapsed().as_millis())),
         Err(e) => log(&format!("could not unplug the car's drive: {e:#}")),
     }
     drop(guard);
+    notify("USB drive dropped out and the archive loop did not answer: the Pi unplugged the car's drive itself.");
 }
 
 fn notify(text: &str) {
@@ -1219,7 +1364,8 @@ impl Exec {
         let w = file_storage_written();
         let now = Instant::now();
         let idle = match (w, self.last_written) {
-            (None, _) => true,
+            // No drive: the car is not there, or the Pi is working on it.
+            (None, _) => !drive_work_running(),
             (Some(a), Some(b)) if a.saturating_sub(b) < 500_000 => true,
             _ => false,
         };
@@ -1252,7 +1398,7 @@ fn write_state(m: &Machine, now: u64, seen: bool, temp: Option<i32>, ident: &Ide
         "present": seen,
         "mounted": mounted,
         // The filesystem is really let go, not only lazily unmounted.
-        "safe_to_unplug": !mounted && (ident.part.is_empty() || !Path::new("/sys/fs/xfs").join(&ident.part).exists()),
+        "safe_to_unplug": !mounted && !xfs_alive(&ident.part),
         "sd_ready": stores::image_checked(Store::Sd),
     });
     let path = Path::new(stores::DRIVE_STATE_FILE);
@@ -1375,8 +1521,9 @@ pub fn run() -> i32 {
     let mut m = Machine::new(State::Away, ex.settings.hot_c);
     let now_unix = unix_now();
     let base = now_ms(start);
+    let history = std::fs::read_to_string(events_path()).unwrap_or_default();
     m.restore_dropouts(
-        recent_losses(&std::fs::read_to_string(events_path()).unwrap_or_default(), now_unix)
+        recent_losses(&history, now_unix)
             .into_iter()
             .map(|t| base.saturating_sub((now_unix - t) * 1000)),
     );
@@ -1389,10 +1536,25 @@ pub fn run() -> i32 {
             false
         })
     };
+    let parked = mutable_file(stores::USB_PARKED_FILE).exists();
+    if parked {
+        m.restore_parked();
+    }
+    let mut boot = false;
     match resumed {
+        None if !usb_allowed_at_boot(parked, m.counts(base), returned_since_loss(&history)) => {
+            // At once: the car need not wait for a drive it won't get.
+            boot = true;
+            first_word(Store::Sd);
+            let why = if parked { "switched to SD by you" } else { "held after too many dropouts" };
+            m.reason = why.into();
+            log(&format!("boot: the car starts on the SD card ({why})"));
+        }
         None => {
-            // Boot: wait a little for the drive (usually already there).
-            let deadline = Instant::now() + ex.settings.boot_wait;
+            boot = true;
+            // Wait a little for the drive (usually already there).
+            let was_away = mutable_file(stores::USB_AWAY_FILE).exists();
+            let deadline = Instant::now() + boot_wait_left(ex.settings.boot_wait, uptime(), was_away);
             while !by_uuid(&ex.settings.uuid).exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -1419,7 +1581,7 @@ pub fn run() -> i32 {
                         notify(&format!("USB drive needs attention: {why}. The car records on the SD card."));
                     }
                     // Tried again by the first steps below.
-                    Check::Gone | Check::Retry(_) => {
+                    Check::Gone | Check::Retry(_) | Check::Wait(_) => {
                         first_word(Store::Sd);
                     }
                 }
@@ -1432,6 +1594,7 @@ pub fn run() -> i32 {
         // The car is (or is about to be) on the USB drive. If it vanished
         // meanwhile, the first step below treats it as lost.
         Some(Store::Usb) => m.state = State::UsbActive,
+        Some(Store::Sd) if parked => {}
         Some(Store::Sd) => m.reason = "not connected".into(),
     }
     // A request from before a restart of the watcher is still outstanding.
@@ -1449,6 +1612,9 @@ pub fn run() -> i32 {
     let mut last_written_state = String::new();
     let mut mode_checked = Instant::now();
     let mut mode_off = false;
+    let mut foreign = false;
+    let mut absent_since: Option<Instant> = None;
+    let mut looked: Option<Instant> = None;
     loop {
         // Wait up to 1 s; a kernel signal wakes the loop at once.
         let mut signal = match rx.recv_timeout(Duration::from_secs(1)) {
@@ -1522,6 +1688,20 @@ pub fn run() -> i32 {
             manual = (m.state != State::Away || !m.parked()).then_some(Manual::ToSd);
         }
         let seen = by_uuid(&ex.settings.uuid).exists();
+        if seen {
+            absent_since = None;
+            foreign = false;
+            set_flag(stores::USB_AWAY_FILE, false);
+        } else {
+            let since = *absent_since.get_or_insert_with(Instant::now);
+            // Not for a short dropout.
+            if since.elapsed() >= Duration::from_secs(10) && looked.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                looked = Some(Instant::now());
+                set_flag(stores::USB_AWAY_FILE, true);
+                foreign = std::fs::read_to_string("/proc/self/mounts")
+                    .is_ok_and(|t| unused_usb_disk(Path::new("/sys/block"), &t).is_some());
+            }
+        }
         let o = Obs {
             now_ms: now,
             mounted_alive: alive.is_some(),
@@ -1534,6 +1714,8 @@ pub fn run() -> i32 {
             switch_acked: done.is_some(),
             switch_failed: done.as_ref().is_some_and(|(s, ok, _)| *s == Store::Sd && !ok),
             manual,
+            foreign,
+            settling: boot && start.elapsed() < Duration::from_secs(30),
         };
         if stalled && m.state == State::UsbActive {
             log("the USB drive did not answer a read for 20 s");
@@ -1574,6 +1756,10 @@ pub fn run() -> i32 {
                 unmount_usb();
             }
         }
+        // Turning the mode off parks the drive too, but only for that.
+        if !mode_off {
+            set_flag(stores::USB_PARKED_FILE, m.parked());
+        }
         if m.state != last_state {
             log(&format!("state {} -> {} {}", last_state.as_str(), m.state.as_str(), m.reason));
             last_state = m.state;
@@ -1588,6 +1774,123 @@ mod tests {
 
     fn obs(now_s: u64) -> Obs {
         Obs { now_ms: now_s * 1000, mounted_alive: true, seen: true, ..Default::default() }
+    }
+
+    #[test]
+    fn a_boot_respects_the_hold_and_the_parked_drive() {
+        let n = 200_000;
+        let history = |k: u64| (0..k).map(|i| format!("{}\tlost\tusb\n", n - 60 * (i + 1))).collect::<String>();
+        let allowed = |parked: bool, text: &str| {
+            let mut m = Machine::new(State::Away, 65);
+            m.restore_dropouts(recent_losses(text, n).into_iter().map(|t| t * 1000));
+            usb_allowed_at_boot(parked, m.counts(n * 1000), returned_since_loss(text))
+        };
+        assert!(allowed(false, ""));
+        assert!(allowed(false, &history(2)));
+        assert!(!allowed(false, &history(3)));
+        assert!(!allowed(false, &history(6)));
+        assert!(!allowed(true, ""));
+        // Switch back now (or the quiet hour) ended the hold; a new dropout
+        // brings it back.
+        let back = history(6) + &format!("{n}\treturned\tusb\n");
+        assert!(allowed(false, &back));
+        assert!(!allowed(false, &format!("{back}{n}\tlost\tusb\n")));
+
+        // The drive then comes in as usual, and stays held.
+        let mut m = Machine::new(State::Away, 65);
+        m.restore_dropouts([n - 300, n - 200, n - 100].map(|t| t * 1000));
+        assert!(has(&m.step(&obs(n)), &Action::MountAndCheck));
+        m.checked((n + 1) * 1000, Check::Good);
+        assert!(!has(&m.step(&Obs { car_idle: true, ..obs(n + 90) }), &Action::SwitchTo(Store::Usb)));
+        assert_eq!(m.state, State::Held);
+    }
+
+    #[test]
+    fn a_parked_drive_stays_parked_over_a_restart_until_it_is_unplugged() {
+        let mut m = Machine::new(State::Away, 65);
+        m.restore_parked();
+        // Not up yet just after power-on: not unplugged.
+        m.step(&Obs { seen: false, mounted_alive: false, settling: true, ..obs(100) });
+        assert!(m.parked());
+        assert!(m.step(&Obs { mounted_alive: false, ..obs(110) }).is_empty());
+        m.step(&Obs { seen: false, mounted_alive: false, ..obs(200) });
+        assert!(!m.parked());
+        assert!(has(&m.step(&Obs { mounted_alive: false, ..obs(210) }), &Action::MountAndCheck));
+    }
+
+    #[test]
+    fn a_boot_waits_from_power_on_and_briefly_for_a_drive_that_was_away() {
+        let s = Duration::from_secs;
+        assert_eq!(boot_wait_left(s(10), s(6), false), s(4));
+        assert_eq!(boot_wait_left(s(10), s(30), false), s(2));
+        assert_eq!(boot_wait_left(s(40), s(6), false), s(34));
+        assert_eq!(boot_wait_left(s(10), s(3), true), s(2));
+        assert_eq!(boot_wait_left(s(0), s(3), false), s(0));
+    }
+
+    #[test]
+    fn a_drive_whose_old_mount_still_ends_is_waited_for() {
+        let mut m = Machine::new(State::Away, 65);
+        let mut t = 100;
+        // Longer than failed mounts are tried.
+        for _ in 0..20 {
+            assert!(has(&m.step(&Obs { mounted_alive: false, ..obs(t) }), &Action::MountAndCheck));
+            let a = m.checked(t * 1000, Check::Wait("old".into()));
+            assert_eq!(m.state, State::Away);
+            assert!(!a.iter().any(|x| matches!(x, Action::Notify(_))));
+            t += 31;
+        }
+        m.step(&Obs { mounted_alive: false, ..obs(t) });
+        m.checked(t * 1000, Check::Good);
+        assert_eq!(m.state, State::Returning);
+    }
+
+    #[test]
+    fn only_a_marker_that_was_read_tells_whose_drive_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, image) = (dir.path().join("marker"), dir.path().join("cam_disk.bin"));
+        // Nothing there: not ours.
+        let c = read_contents(&marker, &image).unwrap();
+        assert!(check_contents(c.marker.as_ref(), "id", c.image_len, c.sector.as_deref()).is_err());
+        // Ours.
+        let mut boot = vec![0u8; 4096];
+        boot[510] = 0x55;
+        boot[511] = 0xaa;
+        std::fs::write(&image, &boot).unwrap();
+        std::fs::write(&marker, r#"{"format":1,"role":"usb","store_id":"id","cam_bytes":4096}"#).unwrap();
+        let c = read_contents(&marker, &image).unwrap();
+        assert_eq!(check_contents(c.marker.as_ref(), "id", c.image_len, c.sector.as_deref()), Ok(()));
+        // A read that fails (here a directory, on a dead drive EIO) says nothing.
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert!(read_contents(&marker, &image).is_err());
+    }
+
+    #[test]
+    fn another_usb_drive_is_named_while_ours_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = dir.path().join("block");
+        std::fs::create_dir(&block).unwrap();
+        let disk = |name: &str, bus: &str, size: &str| {
+            let real = dir.path().join("devices").join(bus).join(name);
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::write(real.join("size"), size).unwrap();
+            std::os::unix::fs::symlink(&real, block.join(name)).unwrap();
+        };
+        disk("mmcblk0", "mmc0", "900000");
+        disk("sdb", "usb1/1-1", "0\n");
+        assert_eq!(unused_usb_disk(&block, ""), None);
+        disk("sda", "usb2/2-1", "400000\n");
+        assert_eq!(unused_usb_disk(&block, "/dev/mmcblk0p2 / ext4 rw 0 0\n").as_deref(), Some("sda"));
+        assert_eq!(unused_usb_disk(&block, "/dev/sda1 /media/x vfat rw 0 0\n"), None);
+
+        let mut m = Machine::new(State::Away, 65);
+        let away = |t| Obs { seen: false, mounted_alive: false, ..obs(t) };
+        assert_eq!(m.step(&Obs { foreign: true, ..away(100) }), vec![Action::Event("other_drive", String::new())]);
+        assert!(m.reason.contains("not your car drive"));
+        assert!(m.step(&Obs { foreign: true, ..away(101) }).is_empty());
+        m.step(&away(102));
+        assert_eq!(m.reason, "not connected");
     }
 
     fn has(a: &[Action], want: &Action) -> bool {

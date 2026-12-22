@@ -49,6 +49,7 @@ usb_active=true
 logs=""
 
 log() { logs+="$*"$'\n'; }
+removable_mode() { return 1; }
 usb_gadget_is_active() { [ "$usb_active" = true ]; }
 connect_usb_drives_to_host_locked() {
   connect_calls=$((connect_calls + 1))

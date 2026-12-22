@@ -33,7 +33,7 @@ export function CarDrives() {
   return (
     <>
       {!removable && <Recording24hRow backingGiB={backingGiB} otherGiB={otherGiB} />}
-      <SizeRow settingKey="CAM_SIZE" label={removable ? "SD fallback size" : "Dashcam"} defaultVal="40" warning={camWarning(cam) ?? largeFat32Warning(cam, draft.USE_EXFAT)}
+      <SizeRow settingKey="CAM_SIZE" label={removable ? "SD fallback size" : "Dashcam"} readOnly={removable} defaultVal="40" warning={camWarning(cam) ?? largeFat32Warning(cam, draft.USE_EXFAT)}
         note={recording24hNote(cam, backingGiB, otherGiB)} error={storageError(draft)} />
       <SizeRow settingKey="MUSIC_SIZE" label="Music" defaultVal="" placeholder="Off" />
       {music && <InputRow settingKey="MUSIC_SHARE_NAME" label="Music share" placeholder={rsync ? "/mnt/user/music" : "Music"} />}
@@ -41,7 +41,7 @@ export function CarDrives() {
       <SizeRow settingKey="BOOMBOX_SIZE" label="Boombox" defaultVal="" placeholder="Off" />
       {removable && (
         <p className="border-t border-white/[0.06] px-3.5 py-2 text-[11.5px] text-slate-500">
-          Used while the removable USB drive is away. Setup keeps the SD drive you have; it is not resized.
+          Used while the removable USB drive is away. Its size can&apos;t be changed in this mode: setup keeps the SD drive you have.
         </p>
       )}
       <DataDriveRow devices={devices} />

@@ -9,6 +9,7 @@ pub mod apt;
 pub mod emitter;
 pub mod env;
 pub mod error;
+mod markers;
 pub mod partition;
 pub mod disk_images;
 pub mod system;

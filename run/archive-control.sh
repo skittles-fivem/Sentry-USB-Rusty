@@ -14,6 +14,14 @@ archive_cancel_requested() {
     [ -e "$ARCHIVE_CONTROL_DIR/archive-cycle-cancel-$ARCHIVE_CYCLE_ID" ]
 }
 
+# Whether the running command must stop: the user skipped the cycle, or work
+# on the car's drive image is in the way of moving the car to the SD drive
+# (DRIVE_MAINTENANCE is set by archiveloop only, in removable USB drive mode).
+archive_stop_requested() {
+  archive_cancel_requested && return 0
+  [ "${DRIVE_MAINTENANCE:-0}" = 1 ] && drive_move_to_sd_waiting
+}
+
 archive_cycle_end() {
   local rc=0
   (
@@ -46,11 +54,11 @@ archive_allow_cleanup_after_success() {
 # services can be running unrelated rsync/rclone commands at the same time.
 # 125 is a deliberate skip, distinct from backend transfer failures.
 archive_run_command() {
-  archive_cancel_requested && return 125
+  archive_stop_requested && return 125
   setsid --wait "$@" &
   local child=$! rc=0
   while kill -0 "$child" 2>/dev/null; do
-    if archive_cancel_requested; then
+    if archive_stop_requested; then
       kill -TERM -- "-$child" 2>/dev/null || true
       for _ in 1 2 3 4 5; do
         kill -0 -- "-$child" 2>/dev/null || break
@@ -65,6 +73,6 @@ archive_run_command() {
   wait "$child" || rc=$?
   # Reap stray watchdogs even when the backend exited first.
   kill -TERM -- "-$child" 2>/dev/null || true
-  archive_cancel_requested && return 125
+  archive_stop_requested && return 125
   return "$rc"
 }

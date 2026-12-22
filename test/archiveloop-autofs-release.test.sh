@@ -43,6 +43,7 @@ fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
 
 LOG_FILE="$work/log"
 log() { printf '%s\n' "$*" >> "$LOG_FILE"; }
+removable_mode() { return 1; }
 event() { printf '%s\n' "$*" >> "$work/events"; }
 events() { tr '\n' ' ' < "$work/events" 2>/dev/null || true; }
 

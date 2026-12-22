@@ -4,7 +4,7 @@ import { Modal } from "@/components/ui/Modal"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { configDraft } from "@/lib/settings/configDraft"
 import {
-  camSizeProblem, driveNotice, eventName, usbAction, usbDriveChanged, useDrives, type Drives, type UsbDisk,
+  camSizeProblem, driveInUse, driveNotice, eventName, usbAction, usbDriveChanged, useDrives, type Drives, type UsbDisk,
 } from "@/lib/storage/usbDrive"
 import { cn, formatBytes } from "@/lib/utils"
 
@@ -33,7 +33,11 @@ export function UsbDrive() {
   useEffect(() => { if (on) void configDraft.load() }, [on])
   const sd = drives?.stores.find((s) => s.store === "sd")
   const usb = drives?.stores.find((s) => s.store === "usb")
-  const notice = driveNotice(drives)
+  // Turned off, but still connected: say when it can be unplugged.
+  const letGo = !on && state?.present === true && !driveInUse(drives)
+  const notice = letGo
+    ? { tone: "blue" as const, title: "Recording to the SD card", text: "The USB drive is safe to unplug." }
+    : driveNotice(drives)
   const away = state && state.state !== "usb_active"
   return (
     <>
@@ -55,7 +59,7 @@ export function UsbDrive() {
           </RowButton>
         )}
       </SettingRow>
-      {on && drives && (
+      {drives && (driveInUse(drives) || letGo) && (
         <SettingRow id="usb-drive-state" label="The car records on"
           hint={[
             usb && `USB drive ${state?.present ? (usb.cam_bytes ? formatBytes(usb.cam_bytes) : drives.usb_cam_size) : "not connected"}`,
@@ -68,8 +72,8 @@ export function UsbDrive() {
           <span className="text-[13px] font-medium text-slate-100">
             {state?.switching ? "Switching…" : drives.active === "usb" ? "USB drive" : "SD card"}
           </span>
-          {drives.active === "usb" && <RowButton disabled={busy || state?.switching} onClick={() => void act("switch-to-sd")}>Switch to SD now</RowButton>}
-          {away && state.present && drives.active === "sd" && (
+          {on && drives.active === "usb" && <RowButton disabled={busy || state?.switching} onClick={() => void act("switch-to-sd")}>Switch to SD now</RowButton>}
+          {on && away && state.present && drives.active === "sd" && (
             <RowButton disabled={busy || state.switching} onClick={() => void act("switch-back")}>Switch back now</RowButton>
           )}
         </SettingRow>

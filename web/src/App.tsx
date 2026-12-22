@@ -120,14 +120,15 @@ function AppContent() {
       try {
         const res = await fetch("/api/setup/status")
         const data = await res.json()
-        if (data.setup_finished) {
-          finalBootIdRef.current = data.boot_id
-          setAppState("finalizing")
-        } else if (data.error) {
+        if (data.error) {
           // Failed mid-run (e.g. a config validation bail) — surface it
-          // instead of spinning forever.
+          // instead of spinning forever. First: a run refused on a Pi that
+          // was set up before leaves setup finished, with no reboot to wait for.
           setSetupError(data.error)
           setAppState("setup_error")
+        } else if (data.setup_finished) {
+          finalBootIdRef.current = data.boot_id
+          setAppState("finalizing")
         }
       } catch {
         // Server rebooting — keep polling

@@ -391,6 +391,8 @@ jobs:
           bash test/archive-cancel.test.sh
           bash test/live-activity-processing.test.sh
           bash test/archive-retry.test.sh
+          bash test/archiveloop-drive-switch.test.sh
+          bash test/archiveloop-drive-maintenance.test.sh
           bash test/archive-transport-recovery.test.sh
           bash test/rsync-archive-reachable.test.sh
           bash test/wifi-watchdog.test.sh

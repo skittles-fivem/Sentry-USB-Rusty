@@ -84,6 +84,8 @@ interface SizeRowProps {
   /** Information about this size (blue), e.g. 24-hour recording. */
   note?: string
   error?: string | null
+  /** Shown, not changeable. */
+  readOnly?: boolean
 }
 
 /**
@@ -91,7 +93,7 @@ interface SizeRowProps {
  * number is committed with its unit when the field loses focus, and an
  * emptied field falls back to `defaultVal`.
  */
-export function SizeRow({ settingKey, label, defaultVal, placeholder, warning, note, error }: SizeRowProps) {
+export function SizeRow({ settingKey, label, defaultVal, placeholder, warning, note, error, readOnly = false }: SizeRowProps) {
   const setting = useSetting(settingKey)
   const raw = setting.value
   const numericVal = sizeNumber(raw)
@@ -126,13 +128,13 @@ export function SizeRow({ settingKey, label, defaultVal, placeholder, warning, n
         {showWarning && <Callout tone="amber">{warning}</Callout>}
         {note && <Callout tone="blue">{note}</Callout>}
       </div>}>
-      <input type="text" inputMode="decimal" aria-label={label} disabled={!setting.ready}
+      <input type="text" inputMode="decimal" aria-label={label} disabled={!setting.ready || readOnly}
         value={focused ? localVal : numericVal} placeholder={placeholder ?? defaultVal}
         onFocus={() => { setFocused(true); setLocalVal(numericVal) }}
         onBlur={commit}
         onChange={(event) => setLocalVal(cleanSizeInput(event.target.value))}
         className={rowInputClass({ bad: !!error, width: "small" })} />
-      <SelectMenu size="row" label={`${label} units`} value={unit} disabled={!setting.ready} onChange={(value) => changeUnit(value as Unit)}
+      <SelectMenu size="row" label={`${label} units`} value={unit} disabled={!setting.ready || readOnly} onChange={(value) => changeUnit(value as Unit)}
         options={sizeUnitOptions(unit)} />
     </SettingRow>
   )

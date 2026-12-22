@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { camSizeProblem, driveNotice, drivesOf, type Drives, type UsbDisk, type WatchState } from "./usbDrive.ts"
+import { camSizeProblem, driveInUse, driveNotice, drivesOf, type Drives, type UsbDisk, type WatchState } from "./usbDrive.ts"
 
 const state = (patch: Partial<WatchState>): WatchState => ({
   state: "usb_active", reason: "", since: 1_790_000_000, dropouts_1h: 0, dropouts_24h: 0, temp_c: null, switching: false,
@@ -14,7 +14,7 @@ const drives = (patch: Partial<WatchState>, more: Partial<Drives> = {}): Drives 
 test("no notice while the car is on the USB drive, or without the mode", () => {
   assert.equal(driveNotice(null), null)
   assert.equal(driveNotice(drives({})), null)
-  assert.equal(driveNotice(drives({ state: "away" }, { removable_mode: false })), null)
+  assert.equal(driveNotice(drives({ state: "away", safe_to_unplug: true }, { removable_mode: false })), null)
   assert.equal(driveNotice(drives({}, { state: null })), null)
 })
 
@@ -31,6 +31,15 @@ test("safe to unplug is only said when the drive was really let go", () => {
   const parked = { state: "away", parked: true } as const
   assert.match(driveNotice(drives({ ...parked, safe_to_unplug: false }))!.text, /Wait/)
   assert.match(driveNotice(drives({ ...parked, safe_to_unplug: true }))!.text, /safe to unplug/)
+})
+
+test("turned off: not finished until the drive is let go", () => {
+  const off = (patch: Partial<WatchState>, active: "sd" | "usb") => drives(patch, { removable_mode: false, active })
+  assert.match(driveNotice(off({}, "usb"))!.title, /Moving the car/)
+  assert.match(driveNotice(off({ state: "away", safe_to_unplug: false }, "sd"))!.text, /Wait/)
+  assert.equal(driveInUse(off({ state: "away", safe_to_unplug: false }, "sd")), true)
+  assert.equal(driveInUse(off({ state: "away", safe_to_unplug: true }, "sd")), false)
+  assert.equal(driveInUse(drives({}, { removable_mode: false, active: "sd", state: null })), false)
 })
 
 test("only a real answer is taken", () => {

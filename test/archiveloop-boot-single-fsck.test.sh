@@ -31,7 +31,7 @@ extract() {
 }
 for fn in with_gadget_lock run_bounded disconnect_usb_drives_from_host \
   disconnect_usb_drives_from_host_locked drive_images_attached \
-  boot_clean_and_connect_locked boot_clean_and_connect connect_usb_drives_to_host \
+  boot_clean_and_connect_locked boot_clean_and_connect cam_cleanup_owed cam_cleanup_stores connect_usb_drives_to_host \
   connect_usb_drives_to_host_locked connect_usb_at_startup unmount_mount_point \
   unmount_cam_file ensure_cam_file_is_mounted clean_cam_mount cam_trim_due \
   release_www_media_mounts path_is_mounted log_attached_drive_images boot_sync_media_mounted \
@@ -80,6 +80,8 @@ clear_archive_status() { :; }
 usb_storage_ready() { return 0; }
 boot_mark() { :; }
 archive_cancel_requested() { return 1; }
+removable_mode() { return 1; }
+archive_stop_requested() { archive_cancel_requested; }
 archive_run_command() { "$@"; }
 clean_empty_cam_directories() { :; }
 trim_free_space() { bump trim; }

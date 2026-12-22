@@ -183,8 +183,14 @@ freespace_pass
 [[ "$logs" == *"running the cleanup (clip index nearly full)"* && "$logs" != *"below the"* ]] || fail "inode-only header: $logs"
 
 # 13. Every snapshot archiveloop takes runs the guard right before it.
-sites=$(grep -c '/root/bin/make_snapshot.sh' <(grep -v '^ *#' "$script"))
-guarded=$(grep -v '^ *#' "$script" | grep -B1 '/root/bin/make_snapshot.sh' | grep -c '^ *snapshot_space_guard\( sd\)\? || true$')
+# Not the ones for the removable USB drive (--store=): the gadget lock is held
+# and the car may be waiting for its drive, so a cleanup can't run there. The
+# SD fallback's regular one runs the guard before it takes the lock.
+snapshot_code=$(grep -v '^ *#' "$script" | grep -v 'make_snapshot.sh.*--store=')
+sites=$(grep -c '/root/bin/make_snapshot.sh' <<< "$snapshot_code")
+awk '/^function tidy_sd_fallback \(/ {on=1} on {print} on && /^}/ {exit}' "$script" | grep -A1 'snapshot_space_guard sd || true' | grep -q 'with_gadget_lock tidy_sd_fallback_locked' ||
+  fail "the SD fallback's snapshot runs without the space guard"
+guarded=$(echo "$snapshot_code" | grep -B1 '/root/bin/make_snapshot.sh' | grep -c '^ *snapshot_space_guard\( sd\)\? || true$')
 [ "$sites" -ge 4 ] || fail "expected at least 4 snapshot call sites, found $sites"
 [ "$sites" = "$guarded" ] || fail "$guarded of $sites snapshot call sites run snapshot_space_guard first"
 grep -q '^    freespace_pass$' "$script" || fail "freespacemanager does not run freespace_pass"

@@ -215,6 +215,19 @@ fn keep_existing_cam_size(images: &mut [RequestedImage], removable: bool) -> Opt
     Some(existing)
 }
 
+/// `kb` as a size setting the web can show (whole GB, else MB).
+fn size_setting(kb: u64) -> String {
+    if kb >= GIB_KB && kb.is_multiple_of(GIB_KB) { format!("{}G", kb / GIB_KB) } else { format!("{}M", kb / 1024) }
+}
+
+/// Save the kept size as `CAM_SIZE`: the setting and the drive must agree, or
+/// a setup after the mode is turned off would recreate the drive for it.
+fn save_kept_cam_size(config_path: &str, kb: u64) -> Result<()> {
+    let (mut active, _) = sentryusb_config::parse_file(config_path)?;
+    active.insert("CAM_SIZE".into(), size_setting(kb));
+    sentryusb_config::write_file(config_path, &active)
+}
+
 /// The filesystem inside a drive image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FsType {
@@ -703,9 +716,11 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
     if let Some(kept) = keep_existing_cam_size(&mut sizes, removable) {
         emitter.progress(&format!(
             "Removable USB drive mode: keeping the SD fallback car drive at its size ({} GB); \
-             CAM_SIZE is not applied to an existing drive.",
+             CAM_SIZE is not applied to an existing drive and is set back to this size.",
             kept.div_ceil(GIB_KB),
         ));
+        save_kept_cam_size(sentryusb_config::find_config_path(), kept)
+            .context("could not save the SD car drive's real size as CAM_SIZE")?;
     }
 
     // Reclaim the 4 GB the dedicated wraps disk used to occupy. Runs before
@@ -880,6 +895,17 @@ mod tests {
         // Removable: the request becomes the size the image has.
         assert_eq!(keep_existing_cam_size(&mut sizes, true), Some(64 * 1024));
         assert!(all_images_match(&sizes, None));
+        // The setting is put right with it, so that with the mode off again
+        // the next setup finds nothing to recreate.
+        let conf = dir.join("sentryusb.conf");
+        std::fs::write(&conf, "export CAM_SIZE=1100G\nexport USE_EXFAT=true\n").unwrap();
+        save_kept_cam_size(conf.to_str().unwrap(), 64 * 1024).unwrap();
+        let (saved, _) = sentryusb_config::parse_file(conf.to_str().unwrap()).unwrap();
+        assert_eq!(saved["USE_EXFAT"], "true");
+        let after = requested_images(&dir, |k| if k == "CAM_SIZE" { saved["CAM_SIZE"].clone() } else { "0".into() }).unwrap();
+        assert_eq!(keep_existing_cam_size(&mut after.clone(), false), None);
+        assert!(all_images_match(&after, None));
+        assert_eq!((size_setting(40 * GIB_KB), size_setting(GIB_KB / 2)), ("40G".into(), "512M".into()));
         // No image yet: nothing to keep, it is made as requested.
         std::fs::remove_file(dir.join("cam_disk.bin")).unwrap();
         let mut fresh = requested_images(&dir, |k| if k == "CAM_SIZE" { "1G".into() } else { "0".into() }).unwrap();

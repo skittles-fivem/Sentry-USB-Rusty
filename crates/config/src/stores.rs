@@ -68,6 +68,13 @@ pub const DRIVE_SWITCH_DONE: &str = "/run/sentryusb/drive-switch-done";
 /// unmount the SSD for unplugging) or `usb` (switch back now).
 pub const DRIVE_MANUAL_REQUEST: &str = "/run/sentryusb/drive-manual-request";
 
+/// On /mutable: the owner switched to SD (to unplug the drive). Outlives a
+/// restart; goes once the drive was seen unplugged, or with Switch back now.
+pub const USB_PARKED_FILE: &str = "sentryusb_usb_drive_parked";
+/// On /mutable: the USB drive is not connected. The next boot then waits
+/// only briefly for it.
+pub const USB_AWAY_FILE: &str = "sentryusb_usb_drive_away";
+
 /// Root of the USB store.
 pub const USB_ROOT: &str = "/backingfiles-usb";
 /// XFS label of the USB store (12 characters at most; must not start with

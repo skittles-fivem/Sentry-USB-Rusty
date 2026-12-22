@@ -325,12 +325,27 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   `sentryusb-drive-watch.service`, installed only in this mode) decides. It polls every second,
   follows `/dev/kmsg`, and reads the image with `O_DIRECT` every 5 s (EIO, or 20 s without an
   answer, counts as lost). archiveloop's `drive_switch_watcher` carries out a switch through its
-  usual disconnect/connect code under the gadget lock. If it does not within 15 s and the drive
-  is gone, the watcher unplugs the gadget itself.
+  usual disconnect/connect code under the gadget lock. If it does not within 15 s and the car is
+  still on the vanished drive, the watcher unplugs the gadget itself.
   - Request `/run/sentryusb/drive-switch-request` (`<store> <id>`), answer `drive-switch-done`,
     button presses `drive-manual-request` (`sd`/`usb`), state for the web `drive-state.json`,
     log `/mutable/drive-events.tsv` (last 2000 lines: reason, temperatures, throttling, how long
     the car had no drive).
+  - **Boot:** the watcher waits for the drive until `USB_DRIVE_BOOT_WAIT` (10) seconds after
+    power-on, only 2 s when it was away already (`/mutable/sentryusb_usb_drive_away`), and not at
+    all when the owner parked it with Switch to SD now (`sentryusb_usb_drive_parked`, until it is
+    seen unplugged) or when it is held after dropouts. archiveloop waits 10 s longer than the
+    setting, 20 s at least, for the watcher's word.
+- **One writer per image.** In this mode archiveloop holds the gadget lock from the disconnect to
+  the unmount around its cam cleanup and music copy, so a switch waits for them; a move to SD
+  stops the running command (`DRIVE_MAINTENANCE`, `archive_stop_requested`). Before a check and
+  before the bind, `car_image_free` refuses an image that a loop device still has (by inode).
+- **Free-space cleanup is owed per drive** (`pending usb` in `sentryusb_cam_cleanup_pending`): it
+  runs only while the car is on the drive whose clips were archived, and after a switch, at boot
+  or on the SD fallback it first takes a snapshot; no snapshot, no deletion.
+- **SD fallback footage** (`sentryusb_sd_fallback_unsaved`): once the car has the USB drive, a
+  snapshot first, then the SD image's check, tried again until both worked. Not kept by the time
+  the car needs the SD drive again: a snapshot right before it gets it.
 - **Return:** by-uuid link seen, label/fstype/uuid checked, mounted (log replay), marker, image
   size and boot sector checked, return snapshot, `fsck -p` of the image, then stable for 60 s
   (10 min after a 2nd dropout in an hour; held for a quiet hour after a 3rd; only by hand after 6
@@ -344,13 +359,17 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   (`ARCHIVE_FALLBACK_RECENTCLIPS`, default on). Clips on an away drive are left out of the archive
   list and counted in `/run/sentryusb/waiting-for-usb`.
 - **Erasing** happens only in `POST /api/storage/usb/prepare` (`crates/api/src/usb_store.rs`):
-  typed `ERASE`, USB only, nothing mounted, not the system disk, no `backingfiles`/`mutable`
+  typed `ERASE`, no setup or storage repair at the same time, USB only, nothing mounted, not the system disk, no `backingfiles`/`mutable`
   label, and by-id name, serial and size read again right before `wipefs`, and again before
   `mkfs`. It mounts at `/run/sentryusb/prepare-usb`, so archiveloop leaves it alone. Setup never
-  touches the USB store, and keeps the existing SD car drive whatever `CAM_SIZE` says.
+  touches the USB store, and keeps the existing SD car drive whatever `CAM_SIZE` says
+  (it sets `CAM_SIZE` back to the real size, so turning the mode off recreates nothing).
   A settings save that does not mention the store's keys keeps them.
-- **Setup re-runs:** a finished setup whose `DATA_DRIVE` is missing or not ours now stops ("not
-  erasing"). Before, the FINISHED marker was removed first and the drive at that name was wiped.
+- **Setup re-runs** (`crates/setup/src/markers.rs`): a finished setup whose `DATA_DRIVE` is
+  missing or not ours stops, on every attempt and after a restart in the middle: the boot
+  partition's `SETUP_FINISHED_ONCE` stays when `SENTRYUSB_SETUP_FINISHED` goes. The refusal puts
+  FINISHED back and is never resumed by itself. Changing or clearing `DATA_DRIVE` still erases the
+  new drive after the web's warning; without a `last-data-drive` record nothing is erased.
 - **Archive from both drives at once** (`run/archive-two-drives.sh`, cifs/nfs/rsync): a first pass
   with one rsync per drive, then the usual pass for whatever is left; only the usual pass decides
   success. `ARCHIVE_TWO_DRIVES=no` turns it off. rclone goes one after the other. The CIFS

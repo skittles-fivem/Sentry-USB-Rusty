@@ -112,11 +112,16 @@ impl SetupFailure {
     }
 }
 
+/// The last run since the server started failed. With a finished setup that
+/// is a run refused before it changed anything (its data drive is missing).
+static LAST_RUN_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Whether a recorded failure still applies. An active retry supersedes it,
-/// and so does a finished setup: releases before the runner cleared the
-/// marker could leave one behind after a good run.
-fn failure_applies(running: bool, finished: bool) -> bool {
-    !running && !finished
+/// and so does a finished setup, unless the failure is this boot's: releases
+/// before the runner cleared the marker could leave one behind after a good
+/// run.
+fn failure_applies(running: bool, finished: bool, failed_this_boot: bool) -> bool {
+    !running && (!finished || failed_this_boot)
 }
 
 /// Resume interrupted or transient failures, but wait for user correction of
@@ -143,7 +148,7 @@ fn clear_setup_failure() {
 /// Call at server startup to resume an interrupted setup after reboot.
 pub fn auto_resume_setup(hub: sentryusb_ws::Hub) {
     let finished = is_setup_finished();
-    let failure = if failure_applies(false, finished) { read_setup_failure() } else { None };
+    let failure = if failure_applies(false, finished, false) { read_setup_failure() } else { None };
     if should_auto_resume(is_setup_started(), finished, failure.as_ref()) {
         info!("[setup] Detected interrupted setup (STARTED marker present, no FINISHED). Auto-resuming...");
         spawn_setup(hub);
@@ -177,7 +182,7 @@ async fn setup_status() -> (StatusCode, Json<serde_json::Value>) {
         }
     };
 
-    let failure = if failure_applies(running, finished) { read_setup_failure() } else { None };
+    let failure = if failure_applies(running, finished, LAST_RUN_FAILED.load(Ordering::SeqCst)) { read_setup_failure() } else { None };
 
     // A recorded failure makes STARTED terminal until the next retry.
     let effective_running = running || (!finished && is_setup_started() && failure.is_none());
@@ -379,6 +384,7 @@ fn spawn_setup(hub: sentryusb_ws::Hub) {
         }
         // A new attempt supersedes the prior failure, and is the run that
         // was left for the next restart.
+        LAST_RUN_FAILED.store(false, Ordering::SeqCst);
         clear_setup_failure();
         let _ = std::fs::remove_file(APPLY_ON_RESTART_MARKER);
         hub.broadcast("setup_status", &serde_json::json!({"status": "running"}));
@@ -397,6 +403,12 @@ fn spawn_setup(hub: sentryusb_ws::Hub) {
 
         let result = sentryusb_setup::runner::run_full_setup(emitter).await;
 
+        // Persist the failure class (page reloads, auto-resume) before the
+        // run reads as over.
+        if let Err(e) = &result {
+            write_setup_failure(&SetupFailure::from_error(e));
+            LAST_RUN_FAILED.store(true, Ordering::SeqCst);
+        }
         SETUP_RUNNING.store(false, Ordering::SeqCst);
 
         match result {
@@ -405,9 +417,7 @@ fn spawn_setup(hub: sentryusb_ws::Hub) {
             }
             Err(e) => {
                 tracing::error!("[setup] Failed: {:#}", e);
-                // Persist failure class for reload and auto-resume behavior.
                 let failure = SetupFailure::from_error(&e);
-                write_setup_failure(&failure);
                 // Surface the terminal error in the wizard log as well as journalctl.
                 let line = format!("ERROR: setup failed: {:#}", e);
                 let stamped = format!(
@@ -1706,10 +1716,12 @@ mod tests {
 
     #[test]
     fn finished_or_running_setup_hides_an_old_failure() {
-        assert!(failure_applies(false, false));
-        assert!(!failure_applies(true, false));
-        assert!(!failure_applies(false, true));
-        assert!(!failure_applies(true, true));
+        assert!(failure_applies(false, false, false));
+        assert!(!failure_applies(true, false, false));
+        assert!(!failure_applies(false, true, false));
+        assert!(!failure_applies(true, true, true));
+        // A run refused on a finished Pi says why.
+        assert!(failure_applies(false, true, true));
     }
 
     #[test]

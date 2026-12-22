@@ -91,13 +91,13 @@ With **Removable USB drive** the car records on a USB drive (for example a 2 TB 
 
 **Set it up:** the Pi must be set up on its SD card (**External data drive** on *None*). Plug the drive into a blue USB 3 port, then open **Settings → Footage & Archive → Removable USB drive → Set up a USB drive**. It shows what is on the drive now and erases it once you type `ERASE`. 1100 GB for the car's drive gives [24-hour recording](#24-hour-recording); the rest holds snapshots. The SD card keeps its own car drive and footage. A drive that holds a Sentry USB data drive is refused.
 
-**Unplugging it:** press **Switch to SD now** and wait for *safe to unplug*. If you just pull it, or it drops out (heat, power, cable), the car gets the SD card's drive within seconds instead. The clip being written at that moment is cut short, and up to about the last 30 seconds before a sudden dropout can be missing.
+**Unplugging it:** press **Switch to SD now** and wait for *safe to unplug*. The same goes for turning **Removable USB drive** off. If you just pull it, or it drops out (heat, power, cable), the car gets the SD card's drive within seconds instead. The clip being written at that moment is cut short, and up to about the last 30 seconds before a sudden dropout can be missing.
 
-**When it comes back:** the Pi checks the drive, waits until it has been stable for a minute, and moves the car back at a quiet moment, after 15 minutes at the latest. A drive that keeps dropping out stays off: 10 minutes after the second time in an hour, and until an hour without dropouts after the third. **Switch back now** skips the wait. After 6 dropouts in a day only that button brings it back. The history shows each dropout with its reason and temperature.
+**When it comes back:** the Pi checks the drive, waits until it has been stable for a minute, and moves the car back at a quiet moment, after 15 minutes at the latest. A drive that keeps dropping out stays off: 10 minutes after the second time in an hour, and until an hour without dropouts after the third. **Switch back now** skips the wait. After 6 dropouts in a day only that button brings it back, also after a restart. The history shows each dropout with its reason and temperature.
 
 **Your footage:** clips on both drives are archived, from both at the same time when both have some. Clips on an unplugged drive wait until it is back. Recent clips recorded on the SD card meanwhile are archived too, even if **Recent clips** is off (**Advanced → Archive recent clips from the SD card**).
 
-A drive that doesn't look like the one you set up, or whose contents are damaged, is never erased or repaired by itself: the car stays on the SD card and a message tells you.
+A drive that doesn't look like the one you set up, or whose contents are damaged, is never erased or repaired by itself: the car stays on the SD card and a message tells you. If another USB drive is plugged in instead, the page says that it isn't your car drive.
 
 ## Keeping the car awake
 

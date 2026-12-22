@@ -107,6 +107,19 @@ test("while the car is on the USB drive it can be sent to the SD card; away it c
   })
 })
 
+test("turned off, the page says when the drive can be unplugged", async () => {
+  const state = { state: "usb_active", reason: "", since: 1, dropouts_1h: 0, dropouts_24h: 0, temp_c: null, switching: true, switch_back_in_s: null, parked: false, present: true, mounted: true, safe_to_unplug: false }
+  const off = { ...BASE, prepared: true, active: "usb", state }
+  await withDrive(off, [], async (page) => {
+    assert.ok(page.doc.body.textContent?.includes("Wait before you unplug"))
+    assert.ok(!page.doc.body.textContent?.includes("Switch to SD now"))
+  })
+  await withDrive({ ...off, active: "sd", state: { ...state, state: "away", parked: true, switching: false, mounted: false, safe_to_unplug: true } }, [], async (page) => {
+    assert.ok(page.doc.body.textContent?.includes("safe to unplug"))
+    assert.ok(!page.doc.body.textContent?.includes("Switch back now"))
+  })
+})
+
 test("a data-drive Pi is told why it can't", async () => withDrive({ ...BASE, unsupported: "Everything is on your data drive." }, [], async (page) => {
   assert.ok(page.doc.body.textContent?.includes("Everything is on your data drive."))
   assert.equal(page.doc.querySelectorAll("button").length, 0)

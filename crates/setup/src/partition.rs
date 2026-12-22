@@ -63,7 +63,8 @@ fn partition_prefix(device: &str) -> &'static str {
 }
 
 /// Create partitions on an external DATA_DRIVE. Returns true if any work was performed.
-pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter, already_finished: bool) -> Result<bool> {
+/// Without `may_erase` a drive that is not ours already is refused, unchanged.
+pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter, may_erase: bool) -> Result<bool> {
     let data_drive = env.data_drive.as_deref()
         .context("DATA_DRIVE not set")?;
 
@@ -80,30 +81,13 @@ pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter, already_fi
     // with a clear message so the user can disconnect the old drive
     // first; their old data is preserved untouched.
     if let Some(stale) = label_on_other_drive(data_drive).await {
-        bail!(
+        return Err(crate::ConfigError(format!(
             "DATA_DRIVE is set to {} but the {} from a previous setup is still \
              attached at {}. Disconnect the old drive before re-running setup, \
              or change DATA_DRIVE back to {}. Your old drive will not be modified.",
             data_drive, stale.label, stale.device, stale.parent
-        );
+        )).into());
     }
-
-    // Belt-and-suspenders: refuse to enter the destructive
-    // wipefs/parted/mkfs branch on a system where setup previously
-    // completed. The runner's skip_partitioning guard is the primary
-    // defense, but it depends on partitions_exist() (label symlink
-    // probe) which can momentarily miss on a udev race. If the
-    // FINISHED marker exists at this point we KNOW the user already
-    // had a working install — surfacing a hard error is always the
-    // right answer over silently destroying their data. They can
-    // delete the marker manually and re-run setup if they really
-    // mean to wipe.
-    // `already_finished` is the runner's reading, taken before it removed
-    // the FINISHED marker for this run (the marker itself is gone by now).
-    let setup_finished = already_finished
-        || std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
-        || std::path::Path::new("/boot/firmware/SENTRYUSB_SETUP_FINISHED").exists()
-        || std::path::Path::new("/boot/SENTRYUSB_SETUP_FINISHED").exists();
 
     let bf_ok = check_label_matches(&p2, "backingfiles").await;
     let mut_ok = check_label_matches(&p1, "mutable").await;
@@ -154,28 +138,16 @@ pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter, already_fi
         return Ok(false);
     }
 
-    // We're about to fall through to the destructive branch (wipefs,
-    // parted mktable, mkfs). On an already-finished install this is
-    // never the right answer — refuse loudly. The user gets a clear
-    // error in the wizard log and their data stays put. Recovery
-    // path: investigate why the labels/fstypes drifted (often an
-    // unmounted partition or a transient blkid blip) and re-run.
-    if setup_finished {
-        bail!(
-            "Refusing to wipe {}: setup previously completed on this device, \
-             but the partition labels or filesystem types are not what we \
-             expected ({} backingfiles label match, {} mutable label match, \
-             {} backingfiles is xfs, {} mutable is ext4). The drive contents \
-             have NOT been modified. If the drive really needs to be \
-             reformatted, delete /sentryusb/SENTRYUSB_SETUP_FINISHED and \
-             re-run setup. Otherwise, reboot to let udev resettle and try again.",
-            data_drive,
-            if bf_ok { "✓" } else { "✗" },
-            if mut_ok { "✓" } else { "✗" },
-            if bf_xfs { "✓" } else { "✗" },
-            if mut_ext4 { "✓" } else { "✗" },
-        );
-    }
+    // Everything below erases the drive (wipefs, parted mktable, mkfs). On a
+    // Pi that was set up before with this same drive that is never right:
+    // labels that don't match are a drive that is missing, renamed, or not
+    // the one set up.
+    let yes = |ok: bool| if ok { "yes" } else { "no" };
+    crate::markers::refuse_erase(data_drive, may_erase, &format!(
+        "the partitions there are not what we expected (backingfiles label: {}, mutable label: {}, \
+         backingfiles is xfs: {}, mutable is ext4: {})",
+        yes(bf_ok), yes(mut_ok), yes(bf_xfs), yes(mut_ext4),
+    ))?;
 
     emitter.begin_phase("partitions", "Disk partitioning");
     emitter.progress(&format!("DATA_DRIVE is set to {}", data_drive));
@@ -248,7 +220,8 @@ pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter, already_fi
 }
 
 /// Create partitions on the SD card (after the root partition). Returns true if work was done.
-pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter, already_finished: bool) -> Result<bool> {
+/// Without `may_erase` missing partitions are refused, not made.
+pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter, may_erase: bool) -> Result<bool> {
     let boot_disk = env.boot_disk.as_deref()
         .context("Could not detect boot disk")?;
 
@@ -259,25 +232,9 @@ pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter, already_finis
         return Ok(false);
     }
 
-    // Belt-and-suspenders: if setup previously finished we should
-    // never be carving fresh partitions on the SD card. Bail with a
-    // clear error rather than running sfdisk against a working
-    // install. Same reasoning as the data-drive path above.
-    // `already_finished` is the runner's reading, taken before it removed
-    // the FINISHED marker for this run (the marker itself is gone by now).
-    let setup_finished = already_finished
-        || std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
-        || std::path::Path::new("/boot/firmware/SENTRYUSB_SETUP_FINISHED").exists()
-        || std::path::Path::new("/boot/SENTRYUSB_SETUP_FINISHED").exists();
-    if setup_finished {
-        bail!(
-            "Refusing to repartition the SD card: setup previously completed \
-             but partitions_exist() returned false (label symlinks may have \
-             temporarily disappeared due to a udev race). Reboot and try \
-             again, or delete /sentryusb/SENTRYUSB_SETUP_FINISHED to force \
-             a fresh install."
-        );
-    }
+    // Never carve partitions on the SD card of a Pi that was set up before,
+    // unless it is moving here from a DATA_DRIVE.
+    crate::markers::refuse_erase("space on the SD card", may_erase, "its data partitions can't be found")?;
 
     emitter.begin_phase("partitions", "Disk partitioning");
 
@@ -654,6 +611,33 @@ async fn update_fstab() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env_with(data_drive: Option<&str>) -> SetupEnv {
+        SetupEnv {
+            pi_model: crate::env::PiModel::Pi4,
+            boot_path: String::new(),
+            cmdline_path: None,
+            piconfig_path: None,
+            boot_disk: Some("/nonexistent/sentryusb-disk".into()),
+            root_partition: None,
+            data_drive: data_drive.map(Into::into),
+            config: Default::default(),
+        }
+    }
+
+    /// Both refuse before the first command that touches a drive, with an
+    /// error that is never retried by itself.
+    #[tokio::test]
+    async fn without_leave_to_erase_a_drive_that_is_not_ours_is_refused() {
+        if partitions_exist().await {
+            return; // a real Sentry USB Pi
+        }
+        let quiet = SetupEmitter::new(|_: &str| {}, |_: &str, _: &str| {});
+        let e = setup_data_drive(&env_with(Some("/nonexistent/sentryusb-x")), &quiet, false).await.unwrap_err();
+        assert!(e.is::<crate::ConfigError>() && e.to_string().contains("Refusing to erase /nonexistent/sentryusb-x"), "{e}");
+        let e = setup_sd_card(&env_with(None), &quiet, false).await.unwrap_err();
+        assert!(e.is::<crate::ConfigError>() && e.to_string().contains("SD card"), "{e}");
+    }
 
     /// Field sizes: an 8 TB T7 wants ~781k inodes but a 1.8 GiB mutable
     /// partition caps at bytes/4096 ≈ 472k; a small SD's backingfiles

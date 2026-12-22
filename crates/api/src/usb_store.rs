@@ -475,7 +475,14 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
         }
         let _rw = WritableRoot::acquire();
         set_config(&[(stores::KEY_REMOVABLE, m.on.to_string())])?;
-        if m.on { start_watching() } else { Ok(()) }
+        if m.on {
+            return start_watching();
+        }
+        // The watcher sees the setting within 20 s; this moves the car now.
+        if let Err(e) = stores::write_atomic(Path::new(stores::DRIVE_MANUAL_REQUEST), b"sd\n") {
+            tracing::warn!("[usb-store] could not ask for the move to the SD drive at once: {e}");
+        }
+        Ok(())
     })
     .await;
     match done {
@@ -491,6 +498,9 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
 /// holds the root writable.
 fn start_watching() -> Result<()> {
     std::fs::create_dir_all(stores::RUN_DIR)?;
+    // Left from turning the mode off: the drive may come back by itself.
+    let _ = std::fs::remove_file(stores::DRIVE_MANUAL_REQUEST);
+    let _ = std::fs::remove_file(Path::new(sentryusb_config::mutable_dir()).join(stores::USB_PARKED_FILE));
     stores::write_active_store_if_unset(Path::new(stores::ACTIVE_STORE_FILE), Store::Sd)
         .context("could not record the car's drive")?;
     sentryusb_setup::automount::ensure_usb_snapshot_map().context("could not install the snapshot map")?;
@@ -575,15 +585,16 @@ pub async fn prepare(Json(req): Json<PrepareRequest>) -> (StatusCode, Json<Value
     if let Some(why) = busy {
         return crate::json_error(StatusCode::CONFLICT, &format!("Not now: {why}. The drive was not touched."));
     }
-    if crate::storage_repair::try_pause_repairs().is_none() {
+    // Held until the drive is ready: a repair restarts the Pi when it is done.
+    let Some(repairs_paused) = crate::storage_repair::try_pause_repairs() else {
         return crate::json_error(StatusCode::CONFLICT, "Not now: a storage repair is running. The drive was not touched.");
-    }
+    };
     if let Err(e) = precheck(&req).await {
         return crate::json_error(StatusCode::CONFLICT, &format!("{e:#}"));
     }
     step("Starting");
     tokio::spawn(async move {
-        let _slot = slot;
+        let _held = (slot, repairs_paused);
         let result = run_prepare(&req).await;
         if let Err(e) = &result {
             tracing::error!("[usb-store] preparing the USB drive failed: {e:#}");

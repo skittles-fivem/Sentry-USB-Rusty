@@ -8,6 +8,7 @@ trap 'rm -rf "$work"' EXIT
 export ARCHIVE_CONTROL_DIR="$work"
 source "$root/run/archive-control.sh"
 log() { :; }
+removable_mode() { return 1; }
 
 archive_cycle_begin
 first=$ARCHIVE_CYCLE_ID
