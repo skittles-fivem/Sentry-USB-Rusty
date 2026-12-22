@@ -6,6 +6,7 @@ import ViewerNotice from "@/components/viewer/ViewerNotice"
 import { useArchiving } from "@/hooks/useArchiving"
 import type { ClipSet } from "@/hooks/useClipPlayer"
 import type { ClipEntry, ClipGroup } from "@/lib/api"
+import { responseError } from "@/lib/file-upload"
 
 const CLIPS_PAGE_SIZE = 20
 
@@ -32,6 +33,7 @@ export default function Viewer() {
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [category, setCategory] = useState("RecentClips")
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const [selectedClip, setSelectedClip] = useState<ClipEntry | null>(null)
   const [panelOpen, setPanelOpen] = useState(true)
   const [metric, setMetric] = useState(false)
@@ -95,6 +97,7 @@ export default function Viewer() {
     if (next !== category) setLoading(true)
     setCategory(next)
     setSelectedClip(null)
+    setDeleteError(null)
   }
 
   function selectClip(clip: ClipEntry) {
@@ -104,22 +107,24 @@ export default function Viewer() {
   }
 
   async function deleteClip(clip: ClipEntry) {
+    setDeleteError(null)
     try {
       // Delete via /mutable/TeslaCam (the snapshot-symlink tree this view
       // actually lists from), NOT /mnt/cam. /mnt/cam is the live cam-disk
       // image, which is unmounted on the Pi side whenever the USB gadget is
       // presenting it to the car — so the old path silently no-op'd in
-      // normal operation while the row vanished optimistically here. The
-      // backend's delete handler also runs its SavedClips/SentryClips
-      // snapshot-symlink cleanup off this exact path. Matches the download
-      // button below and the Files page.
+      // normal operation while the row vanished optimistically here.
+      // Matches the download button below and the Files page.
       const fullPath = `/mutable/TeslaCam/${category}/${clip.date}`
-      await fetch(`/api/files?path=${encodeURIComponent(fullPath)}`, { method: "DELETE" })
+      const response = await fetch(`/api/files?path=${encodeURIComponent(fullPath)}`, { method: "DELETE" })
+      if (!response.ok) throw new Error(await responseError(response, "Could not remove the clip"))
       setGroups((prev) => prev.map((g) => (
         g.name === category ? { ...g, clips: g.clips.filter((c) => c.date !== clip.date) } : g
       )))
       if (selectedClip?.date === clip.date) setSelectedClip(null)
-    } catch { /* ignore */ }
+    } catch (e) {
+      setDeleteError(e instanceof Error ? e.message : "Could not remove the clip")
+    }
   }
 
   // Recent clips are grouped by day and have no folder of their own to zip.
@@ -152,6 +157,7 @@ export default function Viewer() {
       selected={selectedClip}
       onSelect={selectClip}
       onDelete={deleteClip}
+      deleteError={deleteError}
     />
   )
 

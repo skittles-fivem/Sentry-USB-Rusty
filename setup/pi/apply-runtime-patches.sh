@@ -2369,6 +2369,51 @@ apply_auto_www_media_hold() {
     return 0
 }
 
+# ── auto.www mounts the media drives read-only ───────────────────────────
+#
+# The car has the same images as USB drives: a Pi that also writes to one
+# corrupts it. The web app changes them on a mount of its own, while the car
+# does not have them (crates/api/src/media_drive.rs). Fresh installs get
+# run/auto.www, which ends the same way; this replaces the last command of an
+# installed copy.
+AUTO_WWW_READ_ONLY_BLOCK='# Read-only: the web app only lists and reads here. The car has these images
+# too; crates/api/src/media_drive.rs changes them on a mount of its own.
+sed '"'s/,rw,/,ro,/'"' "$optfile"'
+_auto_www_set_read_only() { # map
+    if awk -v block="$AUTO_WWW_READ_ONLY_BLOCK" '
+            $0 == "cat \"$optfile\"" { print block; found = 1; next }
+            { print }
+            END { exit !found }' "$1" > "$1.sentryusb-new" 2>/dev/null \
+        && chmod 755 "$1.sentryusb-new" 2>/dev/null \
+        && sh -n "$1.sentryusb-new" 2>/dev/null \
+        && mv -f "$1.sentryusb-new" "$1" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$1.sentryusb-new" 2>/dev/null || true
+    return 1
+}
+apply_auto_www_read_only() {
+    local map=${SENTRYUSB_AUTO_WWW:-/root/bin/auto.www}
+    if [ ! -f "$map" ]; then
+        log "auto-www-ro: no $map — not applicable"
+        return 0
+    fi
+    if grep -q '/,ro,/' "$map" 2>/dev/null; then
+        log "auto-www-ro: already patched"
+        return 0
+    fi
+    if ! grep -qxF 'cat "$optfile"' "$map" 2>/dev/null; then
+        err "auto-www-ro: $map is not the expected script — left alone"
+        return 1
+    fi
+    if ! with_root_rw _auto_www_set_read_only "$map"; then
+        err "auto-www-ro: could not update $map (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    log "auto-www-ro: $map mounts the media drives read-only"
+    return 0
+}
+
 # ── Run all patches ─────────────────────────────────────────────────────
 
 apply_status_led_cleanup() {
@@ -3723,6 +3768,7 @@ _time_sync_write() {
 # the only one that downloads (up to 20 s on a stalled connection).
 run_patch apply_archive_runtime
 run_patch apply_auto_www_media_hold
+run_patch apply_auto_www_read_only
 run_patch apply_status_led_cleanup
 run_patch apply_inode_reserve_cap
 run_patch apply_fstab_bind_nofail

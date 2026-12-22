@@ -242,6 +242,11 @@ pub(crate) async fn recheck(state: &AppState, c: &Cycle) -> Result<()> {
     Ok(())
 }
 
+/// Whether the car is known to be out of Park.
+pub(crate) fn car_is_driving() -> bool {
+    std::fs::read_to_string(GATE_PATH).is_ok_and(|gate| gate_says_driving(&gate))
+}
+
 /// The gate file reports a driving gear. The daemon holds the last gear a
 /// drive poll read, so one it has marked stale (no drive poll for 10 min)
 /// is no evidence the car is moving.

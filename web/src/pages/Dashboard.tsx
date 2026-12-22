@@ -18,6 +18,7 @@ import {
   WifiIcon,
   WifiOffIcon,
 } from "@/components/icons"
+import { settingsHref } from "@/lib/settings/areas"
 import { DROPDOWN_OPTION, DROPDOWN_SURFACE, DROPDOWN_TRIGGER } from "@/components/ui/dropdownStyles"
 import { api } from "@/lib/api"
 import { CancelArchiveButton } from "@/components/dashboard/CancelArchiveButton"
@@ -490,7 +491,7 @@ export default function Dashboard() {
         : `${storageHealth.monitor.reason ?? "Errors on the footage drive"}. It's still recording, but the drive may be failing.`,
       action: (
         <div className="flex shrink-0 gap-2">
-          <Link to="/settings?tab=System" className="action-chip action-chip--accent">
+          <Link to={settingsHref({ area: "footage", row: "repair-storage" })} className="action-chip action-chip--accent">
             Details <ChevronRightIcon className="h-3.5 w-3.5" />
           </Link>
           <button onClick={storageHealth.dismiss} className="action-chip">
@@ -1179,11 +1180,11 @@ function KeepAwakeInline({ keepAwake }: { keepAwake: ReturnType<typeof useKeepAw
     ? "Auto"
     : "Idle"
   const sub = isActive
-    ? "Keeping car awake"
+    ? status.problem ? "The car may fall asleep" : "Keeping car awake"
     : isPending
     ? "Waiting for archive..."
     : mode === "auto"
-    ? "Activates on interaction"
+    ? status.stopped ? "Stopped until you reload the page" : "Activates on interaction"
     : "Tap to start"
 
   const iconColor = isActive
@@ -1272,6 +1273,7 @@ function KeepAwakeInline({ keepAwake }: { keepAwake: ReturnType<typeof useKeepAw
         <span className="text-base font-semibold text-slate-100">{value}</span>
       </div>
       <p className="t-xs">{pending ? "Saving…" : sub}</p>
+      {isActive && status.problem && <p role="alert" className="mt-1 text-xs text-amber-300">{status.problem}</p>}
       {error && <p role="alert" className="mt-1 text-xs text-red-300">{error}</p>}
     </div>
   )

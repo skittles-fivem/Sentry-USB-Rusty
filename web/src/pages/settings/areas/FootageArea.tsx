@@ -66,7 +66,7 @@ export default function FootageArea() {
         <InputRow settingKey="ARCHIVE_DELAY" label="Archive delay" placeholder="20" small suffix="s" />
         <SwitchRow settingKey="DRIVE_MAP_ENABLED" label="Map drives after archive" fallback="true" />
         {(map.value || "true") === "true" && (
-          <SwitchRow settingKey="DRIVE_MAP_WHILE_AWAY" label="Map drives while away" fallback="true" hint="Turn off if the Pi overheats" />
+          <SwitchRow settingKey="DRIVE_MAP_WHILE_AWAY" label="Map drives while away" fallback="false" hint="Turn off if the Pi overheats" />
         )}
         {removable && (
           <>

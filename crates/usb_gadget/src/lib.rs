@@ -542,6 +542,12 @@ pub fn disable() -> Result<()> {
     Ok(())
 }
 
+/// Whether the car may have the drives at all, complete or not. Unlike
+/// [`is_active`], a gadget with a missing drive counts too.
+pub fn is_bound() -> bool {
+    fs::read_to_string("/sys/kernel/config/usb_gadget/sentryusb/UDC").is_ok_and(|s| !s.trim().is_empty())
+}
+
 /// True when the gadget is bound and its primary LUN is populated.
 pub fn is_active() -> bool {
     let root = Path::new("/sys/kernel/config/usb_gadget/sentryusb");

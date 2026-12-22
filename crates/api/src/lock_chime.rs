@@ -319,8 +319,7 @@ async fn with_cam_disk(
 
     let store = stores::active_store();
     if !Path::new(stores::cam_image(store)).exists() {
-        info!("lockchime: cam disk image not found, skipping cam sync");
-        return Ok(());
+        return Err("the car's drive was not found on the Pi".into());
     }
     // Before the car loses its drive: it could not get it back.
     let image = RealCamImage(store);
@@ -362,6 +361,65 @@ async fn with_cam_disk(
     }
 
     result
+}
+
+/// How far the changes the owner asked for on the page have got.
+struct CarSync {
+    waiting: u32,
+    /// Why one of the last ones did not reach the drive.
+    error: Option<String>,
+    any: bool,
+}
+
+static CAR_SYNC: std::sync::Mutex<CarSync> = std::sync::Mutex::new(CarSync { waiting: 0, error: None, any: false });
+
+impl CarSync {
+    fn begin(&mut self) {
+        if self.waiting == 0 {
+            self.error = None;
+        }
+        self.waiting += 1;
+        self.any = true;
+    }
+
+    fn end(&mut self, result: &Result<(), String>) {
+        self.waiting = self.waiting.saturating_sub(1);
+        if let Err(e) = result {
+            self.error = Some(e.clone());
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let state = match (&self.error, self.waiting, self.any) {
+            (_, 1.., _) => "pending",
+            (Some(_), ..) => "failed",
+            (None, _, true) => "done",
+            _ => "idle",
+        };
+        serde_json::json!({"state": state, "error": self.error})
+    }
+}
+
+fn car_sync() -> std::sync::MutexGuard<'static, CarSync> {
+    CAR_SYNC.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Brings a change to the car's drive in the background (it can wait minutes
+/// for an archive). The list answers how it went, as `car_sync`.
+fn send_to_car(what: &'static str, work: impl std::future::Future<Output = Result<(), String>> + Send + 'static) {
+    car_sync().begin();
+    tokio::spawn(async move {
+        // In a task of its own, so that a panic can't leave it waiting for ever.
+        let result = tokio::spawn(work).await.unwrap_or_else(|e| Err(e.to_string()));
+        match &result {
+            Ok(()) => lock_chime_log(&format!("{what} -- cam disk sync OK")),
+            Err(e) => {
+                info!("lockchime: {what}: cam disk sync failed: {e}");
+                lock_chime_log(&format!("{what} -- cam disk sync FAILED: {e}"));
+            }
+        }
+        car_sync().end(&result);
+    });
 }
 
 async fn sync_chime_to_cam_disk(
@@ -764,6 +822,20 @@ fn load_random_config() -> RandomConfig {
     serde_json::from_str(&data).unwrap_or_default()
 }
 
+/// A save that leaves out the hour or the day keeps the stored one: it used to
+/// become midnight and Sunday.
+fn with_stored_time(body: &str, stored: &RandomConfig) -> serde_json::Result<RandomConfig> {
+    let sent: serde_json::Value = serde_json::from_str(body)?;
+    let mut cfg: RandomConfig = serde_json::from_value(sent.clone())?;
+    if sent.get("hour").is_none() {
+        cfg.hour = stored.hour;
+    }
+    if sent.get("day").is_none() {
+        cfg.day = stored.day;
+    }
+    Ok(cfg)
+}
+
 fn save_random_config_to_disk(cfg: &RandomConfig) -> Result<(), String> {
     // Validate
     if !cfg.mode.is_empty()
@@ -1146,6 +1218,8 @@ pub async fn list(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::V
             "ass_active_name": ass_active_name,
             "ass_active_set": ass_active_set,
             "ass_active_gain_applied": read_ass_active_gain(),
+            "car_sync": car_sync().json(),
+            "driving": crate::auto_update::car_is_driving(),
         })),
     )
 }
@@ -1290,19 +1364,15 @@ pub async fn activate(
     let _ = std::fs::write(LOCK_CHIME_ACTIVE_FILE, &filename);
     write_active_gain(gain_db);
 
-    // Sync to cam disk in background
-    tokio::spawn(async {
-        if let Err(e) = sync_chime_to_cam_disk(LOCK_CHIME_TARGET, "LockChime.wav").await {
-            info!("lockchime: cam disk sync failed after activate: {}", e);
-        }
-    });
+    send_to_car("set lock chime", sync_chime_to_cam_disk(LOCK_CHIME_TARGET, "LockChime.wav"));
 
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "success": true,
             "active": filename,
-            "usb_rebound": true,
+            // Not yet: see `car_sync` in the list.
+            "usb_rebound": false,
         })),
     )
 }
@@ -1351,18 +1421,15 @@ pub async fn activate_ass(
     let _ = std::fs::write(ASS_CHIME_ACTIVE_FILE, &filename);
     write_ass_active_gain(gain_db);
 
-    tokio::spawn(async {
-        if let Err(e) = sync_chime_to_cam_disk(ASS_CHIME_TARGET, "ASSChime.wav").await {
-            info!("lockchime: cam disk sync failed after ASS activate: {}", e);
-        }
-    });
+    send_to_car("set summon chime", sync_chime_to_cam_disk(ASS_CHIME_TARGET, "ASSChime.wav"));
 
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "success": true,
             "active": filename,
-            "usb_rebound": true,
+            // Not yet: see `car_sync` in the list.
+            "usb_rebound": false,
         })),
     )
 }
@@ -1380,12 +1447,7 @@ pub async fn clear_active(
     let _ = std::fs::remove_file(LOCK_CHIME_ACTIVE_GAIN_FILE);
     let _ = sentryusb_shell::run_with_timeout(Duration::from_secs(60), "sync", &[]).await;
 
-    // Clear from cam disk in background
-    tokio::spawn(async {
-        if let Err(e) = clear_chimes_from_cam_disk(vec!["LockChime.wav"]).await {
-            info!("lockchime: cam disk clear failed: {}", e);
-        }
-    });
+    send_to_car("clear lock chime", clear_chimes_from_cam_disk(vec!["LockChime.wav"]));
 
     crate::json_ok()
 }
@@ -1406,11 +1468,7 @@ pub async fn clear_ass_active(
     let _ = std::fs::remove_file(ASS_CHIME_ACTIVE_GAIN_FILE);
     let _ = sentryusb_shell::run_with_timeout(Duration::from_secs(60), "sync", &[]).await;
 
-    tokio::spawn(async {
-        if let Err(e) = clear_chimes_from_cam_disk(vec!["ASSChime.wav"]).await {
-            info!("lockchime: cam disk ASS clear failed: {}", e);
-        }
-    });
+    send_to_car("clear summon chime", clear_chimes_from_cam_disk(vec!["ASSChime.wav"]));
 
     crate::json_ok()
 }
@@ -1471,11 +1529,7 @@ pub async fn delete_chime(
         if was_ass_active {
             usb_filenames.push("ASSChime.wav");
         }
-        tokio::spawn(async move {
-            if let Err(e) = clear_chimes_from_cam_disk(usb_filenames).await {
-                info!("lockchime: cam disk clear after delete failed: {}", e);
-            }
-        });
+        send_to_car("delete active chime", clear_chimes_from_cam_disk(usb_filenames));
     }
 
     crate::json_ok()
@@ -1562,7 +1616,7 @@ pub async fn save_random_config(
     State(_s): State<AppState>,
     body: String,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let req: RandomConfig = match serde_json::from_str(&body) {
+    let req = match with_stored_time(&body, &load_random_config()) {
         Ok(r) => r,
         Err(_) => return crate::json_error(StatusCode::BAD_REQUEST, "Invalid JSON"),
     };
@@ -1603,6 +1657,8 @@ pub async fn save_random_config(
     if let Err(e) = save_random_config_to_disk(&req) {
         return crate::json_error(StatusCode::BAD_REQUEST, &e);
     }
+    // As saved: a value out of range was replaced.
+    let req = load_random_config();
 
     (
         StatusCode::OK,
@@ -1631,23 +1687,15 @@ pub async fn randomize(
 
     lock_chime_log(&format!("manual randomize -- changed lock chime to {:?}", chosen));
 
-    // Sync to cam disk in background
-    tokio::spawn(async {
-        match sync_chime_to_cam_disk(LOCK_CHIME_TARGET, "LockChime.wav").await {
-            Ok(()) => lock_chime_log("manual randomize -- cam disk sync OK"),
-            Err(e) => {
-                info!("lockchime: cam disk sync failed after manual randomize: {}", e);
-                lock_chime_log(&format!("manual randomize -- cam disk sync FAILED: {}", e));
-            }
-        }
-    });
+    send_to_car("manual randomize", sync_chime_to_cam_disk(LOCK_CHIME_TARGET, "LockChime.wav"));
 
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "success": true,
             "active": chosen,
-            "usb_rebound": true,
+            // Not yet: see `car_sync` in the list.
+            "usb_rebound": false,
         })),
     )
 }
@@ -1986,6 +2034,32 @@ mod tests {
         assert!(parse_volumes_json("{not json").is_empty());
         assert!(parse_volumes_json("").is_empty());
         assert!(parse_volumes_json("[1,2]").is_empty());
+    }
+
+    #[test]
+    fn a_schedule_keeps_its_hour_and_day() {
+        let stored = RandomConfig { hour: 7, day: 3, ..Default::default() };
+        let kept = with_stored_time(r#"{"enabled":true,"mode":"scheduled","interval":"weekly"}"#, &stored).unwrap();
+        assert_eq!((kept.enabled, kept.hour, kept.day), (true, 7, 3));
+        let sent = with_stored_time(r#"{"enabled":true,"mode":"scheduled","interval":"weekly","hour":0,"day":0}"#, &stored).unwrap();
+        assert_eq!((sent.hour, sent.day), (0, 0));
+        assert!(with_stored_time("nonsense", &stored).is_err());
+    }
+
+    #[test]
+    fn a_change_is_done_only_once_the_drive_has_it() {
+        let mut sync = CarSync { waiting: 0, error: None, any: false };
+        assert_eq!(sync.json()["state"], "idle");
+        sync.begin();
+        assert_eq!(sync.json()["state"], "pending");
+        sync.begin();
+        sync.end(&Err("busy".into()));
+        assert_eq!(sync.json()["state"], "pending");
+        sync.end(&Ok(()));
+        assert_eq!(sync.json(), serde_json::json!({"state": "failed", "error": "busy"}));
+        sync.begin();
+        sync.end(&Ok(()));
+        assert_eq!(sync.json(), serde_json::json!({"state": "done", "error": null}));
     }
 
     #[test]

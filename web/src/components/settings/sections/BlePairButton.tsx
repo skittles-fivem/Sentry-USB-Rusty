@@ -122,6 +122,7 @@ export function BlePairButton() {
   const [vin, setVin] = useState("")
   const [savedVin, setSavedVin] = useState("")
   const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [statusFailed, setStatusFailed] = useState(false)
   const [binariesInstalled, setBinariesInstalled] = useState<boolean>(false)
   const [lastSuccessTs, setLastSuccessTs] = useState<number>(0)
   const [sampleCount10min, setSampleCount10min] = useState<number>(0)
@@ -214,6 +215,7 @@ export function BlePairButton() {
     }).catch(error => {
       if (controller.signal.aborted) return
       setBleState("error")
+      setStatusFailed(true)
       setBleMsg(error instanceof Error ? error.message : "Could not load BLE status.")
     })
   }, [])
@@ -560,6 +562,7 @@ export function BlePairButton() {
 
   function handleReset() {
     cleanup()
+    setStatusFailed(false)
     reloadStatus()
   }
 
@@ -672,7 +675,8 @@ export function BlePairButton() {
     bleState === "disabled" ||
     (bleState !== "error" && !validVin(vin))
 
-  const buttonHandler = bleState === "error" ? handleReset : handlePair
+  // Retry repeats what failed: the pairing, or reading the status.
+  const buttonHandler = bleState === "error" && (statusFailed || !validVin(vin)) ? handleReset : handlePair
   const statusMessage = showLive && healthPresentation.severity !== "green"
     ? healthPresentation.guidance
     : bleMsg || "Initiate Bluetooth Low Energy pairing with your car."

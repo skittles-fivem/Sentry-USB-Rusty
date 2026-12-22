@@ -465,6 +465,20 @@ test("the Live row shows whether the car is recording, the schedule, and takes a
     assert.equal(refreshPosts, 1)
     assert.match(button().textContent, /Taking snapshot/)
     assert.equal(button().disabled, true)
+    const reload = async () => {
+      await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent === "Refresh")!.click())
+      await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    }
+    // It ended without a snapshot and without a check: says so.
+    freshAnswer = { ...freshAnswer, refreshing: false }
+    await reload()
+    assert.match(liveText(), /No snapshot was taken/)
+    // It checked and found nothing new.
+    freshAnswer = { ...freshAnswer, refreshing: true }
+    await act(async () => button().click())
+    freshAnswer = { ...freshAnswer, refreshing: false, checked_ts: 1000 }
+    await reload()
+    assert.match(liveText(), /No new footage since the last snapshot/)
     // Rate-limited: says when it's available again.
     freshAnswer = { snapshot_ts: 1000 - 60, refreshing: false, next_refresh_ts: 1000 + 120, checked_ts: 1000, server_ts: 1000 }
     liveAnswer = { car_last_write_ts: 1000 - 4000, next_scheduled_ts: null, server_ts: 1000 }

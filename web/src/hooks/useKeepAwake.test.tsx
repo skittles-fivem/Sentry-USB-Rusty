@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import React, { act, createElement } from 'react'
 import { Window } from 'happy-dom'
+import { preferencesChanged } from '@/lib/preferences'
 import { KeepAwakeProvider, useKeepAwake } from './useKeepAwake.tsx'
 
 function Controls() {
@@ -44,6 +45,44 @@ test('failed keep-awake mutations preserve server-confirmed mode and status', as
     assert.equal(container.querySelector('[data-status]')?.textContent, 'idle')
   } finally {
     await act(async () => root.unmount()); globalThis.fetch = oldFetch
+    for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
+    win.close()
+  }
+})
+
+test('a refused start shows the reason; only the first heartbeat of a page ends a Stop', async () => {
+  const win = new Window({ url: 'http://localhost/' })
+  const descriptors = ['window', 'document', 'navigator', 'IS_REACT_ACT_ENVIRONMENT'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  for (const [key, value] of Object.entries({ window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true })) Object.defineProperty(globalThis, key, { configurable: true, value })
+  const oldFetch = globalThis.fetch
+  const realNow = Date.now
+  const beats: string[] = []
+  preferencesChanged()
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url.includes('heartbeat')) { beats.push(url); return Response.json({ state: 'idle' }) }
+    if (url.includes('/start')) return Response.json({ error: 'No way to keep the car awake is set up.' }, { status: 400 })
+    if (init?.method) return Response.json({})
+    return url.includes('/preference') ? Response.json({ keep_awake_webui_mode: 'auto' }) : Response.json({ state: 'idle', mode: '' })
+  }
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.createElement('div')
+  win.document.body.append(container)
+  const root = createRoot(container)
+  const click = async (label: string) => act(async () => [...container.querySelectorAll('button')].find(button => button.textContent === label)!.click())
+  try {
+    await act(async () => root.render(createElement(KeepAwakeProvider, { children: createElement(Controls) })))
+    assert.deepEqual(beats, ['/api/keep-awake/heartbeat?resume=true'])
+    await click('Start')
+    assert.equal(container.querySelector('[role="alert"]')?.textContent, 'No way to keep the car awake is set up.')
+    await click('Stop')
+    Date.now = () => realNow() + 60_000
+    await act(async () => { win.dispatchEvent(new win.Event('scroll')) })
+    assert.deepEqual(beats.slice(1), ['/api/keep-awake/heartbeat'])
+  } finally {
+    Date.now = realNow
+    await act(async () => root.unmount()); globalThis.fetch = oldFetch
+    preferencesChanged()
     for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
     win.close()
   }

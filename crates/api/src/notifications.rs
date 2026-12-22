@@ -743,6 +743,9 @@ pub async fn send_notification(
     Json(body): Json<SendNotificationRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let notification_type = body.notification_type.as_deref();
+    if notification_type == Some("keep_awake_failure") {
+        crate::keep_awake::note_failure(body.summary.as_deref().unwrap_or(&body.message));
+    }
     let Some(out) = dispatch_and_record(
         &body.title,
         &body.message,

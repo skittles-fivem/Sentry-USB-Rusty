@@ -503,6 +503,15 @@ confirmed ids are kept on the boot partition (`SENTRYUSB_SETUP_CONFIRMED`) so a
 run that continues after a restart checks them again. A run started without
 that file (an older release, or outside the web app) continues as before.
 
+## Music, LightShow and Boombox are changed only while the car does not have them (not run on a Pi yet)
+
+The car has the same images as USB drives, and two writers on one image corrupt it. `run/auto.www` now mounts
+them read-only for listing (installed copies: `apply_auto_www_read_only`). Every change from Files (upload, new
+folder, move, copy, delete) goes through `crates/api/src/media_drive.rs`: refused with 423 while the gadget is
+bound, else done under the gadget cycle lock on a mount at `/mnt/<drive>` that is gone again before the lock is
+let go. Files offers Disconnect USB (with a confirmation) and Connect USB. Not built: staging the files and
+copying them in by itself during the next drive cycle.
+
 ## Car control: no limits unless the owner sets one
 After test.61 (owner's decision, 2026-12-14): the Pi's fixed caps on commands are
 gone. Settings > Sentry Mate control has a part "Limits" with three optional ones.

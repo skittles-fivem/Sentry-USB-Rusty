@@ -239,7 +239,7 @@ function BrowseTab({ adminPasscode, onAdminExit }: { adminPasscode: string | nul
         const data = await res.json().catch(() => ({}))
         throw new Error(data.error || `HTTP ${res.status}`)
       }
-      setToast({ message: `"${wrap.name}" added to your Wraps folder!`, type: "success" })
+      setToast({ message: `"${wrap.name}" is saved on the Pi. The car gets it when its drive next reconnects, usually after the next archive.`, type: "success" })
       setSelectedWrap(null)
     } catch (err) {
       setToast({ message: errorMessage(err, "Download failed"), type: "error" })

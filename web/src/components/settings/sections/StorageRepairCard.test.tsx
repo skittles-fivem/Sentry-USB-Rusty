@@ -4,6 +4,8 @@ import { act, createElement } from 'react'
 import { Window } from 'happy-dom'
 
 type Event = { status: string; line?: string; error?: string; message?: string; seconds?: number }
+let savePreference = async () => Response.json({})
+
 type Card = {
   container: HTMLElement
   emit: (event: Event) => void
@@ -36,6 +38,7 @@ async function withCard(repair: () => Promise<Response>, check: (card: Card) => 
     const url = String(input)
     if (url === '/api/storage/health') return Response.json(health)
     if (url.startsWith('/api/config/preference?')) return Response.json({ value: false })
+    if (url === '/api/config/preference') return savePreference()
     assert.equal(url, '/api/storage/repair')
     if ((init?.method || 'GET') === 'GET') return Response.json({ active: false, record: saved, saved: persisted })
     requests.push(init || {})
@@ -205,5 +208,19 @@ test('a drive that reported errors but still works says so instead of "healthy"'
   }, null, true, {
     ...CORRUPT, state: 'healthy', mounted: true, cam_disk_present: true,
     monitor: { state: 'warning', since_unix: 1, device: 'mmcblk0p3', reason: 'XFS reported damage', first_line: 'XFS (mmcblk0p3): Metadata CRC error', last_line: null, events: 1 },
+  })
+})
+
+test('an auto repair switch that could not be saved goes back and says so', async () => {
+  await withCard(async () => Response.json({}), async card => {
+    const toggle = () => card.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[0]
+    savePreference = async () => Response.json({ error: 'The drive is read-only' }, { status: 500 })
+    await act(async () => toggle().click())
+    assert.equal(toggle().checked, false)
+    assert.match(card.container.querySelector('[role="alert"]')?.textContent ?? '', /The drive is read-only/)
+    savePreference = async () => Response.json({})
+    await act(async () => toggle().click())
+    assert.equal(toggle().checked, true)
+    assert.equal(card.container.querySelector('[role="alert"]'), null)
   })
 })

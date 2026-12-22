@@ -16,7 +16,7 @@
 //! has no USB drive). Each step up alerts once per boot, and the same
 //! severity at most once a day across boots. The state is saved in
 //! /mutable/storage_health.json, shown on the dashboard, in Settings →
-//! System → Repair Storage, and in `.sentryusb/device-status.json`.
+//! Footage & Archive → Repair Storage, and in `.sentryusb/device-status.json`.
 //!
 //! It never runs checks of its own on the drive (no `xfs_scrub`): the car's
 //! reads and writes on the same disk always come first.
@@ -379,7 +379,7 @@ fn alert_text(sev: Severity, reason: &str, device: &str) -> (String, String) {
     match sev {
         Severity::Failed => (
             format!(
-                "The footage drive ({device}) has failed: {reason}. Reboot the Pi. If the drive doesn't come back, open Settings → System → Repair Storage (if automatic storage repair is on, the Pi repairs it at boot by itself)."
+                "The footage drive ({device}) has failed: {reason}. Reboot the Pi. If the drive doesn't come back, open Settings → Footage & Archive → Repair Storage (if automatic storage repair is on, the Pi repairs it at boot by itself)."
             ),
             "Footage drive failed: the car has no USB drive. Reboot the Pi.".into(),
         ),

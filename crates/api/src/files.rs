@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
-use tracing::info;
 
 use crate::router::AppState;
 
@@ -274,16 +273,32 @@ pub struct MoveRequest {
     dest: String,
 }
 
+/// Changes files, off the async workers. One on a media drive waits for that
+/// drive, or is refused while the car has it (see `media_drive`).
+async fn change_files(
+    paths: Vec<PathBuf>,
+    failed: &'static str,
+    work: impl FnOnce(&[PathBuf]) -> std::io::Result<()> + Send + 'static,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let done = tokio::task::spawn_blocking(move || {
+        crate::media_drive::change(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>(), work)
+    })
+    .await;
+    match done {
+        Ok(Ok(Ok(()))) => crate::json_ok(),
+        Ok(Ok(Err(e))) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{failed}: {e}")),
+        Ok(Err(refused)) => crate::json_error(StatusCode::LOCKED, &refused),
+        Err(_) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, failed),
+    }
+}
+
 /// POST /api/files/mkdir
 pub async fn create_dir(State(_s): State<AppState>, Json(req): Json<PathRequest>) -> (StatusCode, Json<serde_json::Value>) {
     let (clean, allowed) = is_path_allowed(&req.path);
     if !allowed {
         return crate::json_error(StatusCode::FORBIDDEN, "Access denied");
     }
-    match std::fs::create_dir_all(&clean) {
-        Ok(()) => crate::json_ok(),
-        Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to create directory: {}", e)),
-    }
+    change_files(vec![clean], "Failed to create directory", |p| std::fs::create_dir_all(&p[0])).await
 }
 
 /// POST /api/files/mv
@@ -293,10 +308,7 @@ pub async fn move_file(State(_s): State<AppState>, Json(req): Json<MoveRequest>)
     if !src_ok || !dst_ok {
         return crate::json_error(StatusCode::FORBIDDEN, "Access denied");
     }
-    match std::fs::rename(&src, &dst) {
-        Ok(()) => crate::json_ok(),
-        Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to move: {}", e)),
-    }
+    change_files(vec![src, dst], "Failed to move", |p| std::fs::rename(&p[0], &p[1])).await
 }
 
 /// POST /api/files/cp
@@ -306,10 +318,7 @@ pub async fn copy_file(State(_s): State<AppState>, Json(req): Json<MoveRequest>)
     if !src_ok || !dst_ok {
         return crate::json_error(StatusCode::FORBIDDEN, "Access denied");
     }
-    match std::fs::copy(&src, &dst) {
-        Ok(_) => crate::json_ok(),
-        Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to copy: {}", e)),
-    }
+    change_files(vec![src, dst], "Failed to copy", |p| std::fs::copy(&p[0], &p[1]).map(|_| ())).await
 }
 
 #[derive(Deserialize)]
@@ -331,10 +340,7 @@ pub async fn delete_file(State(_s): State<AppState>, Query(params): Query<Delete
         }
     }
 
-    // A large folder on a busy card takes a while: not on the async workers.
-    tokio::task::spawn_blocking(move || delete_blocking(&clean)).await.unwrap_or_else(|_| {
-        crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete")
-    })
+    change_files(vec![clean], "Failed to delete", |p| delete_blocking(&p[0])).await
 }
 
 /// Where archiveloop looks for the names of the files deleted here that the
@@ -349,34 +355,25 @@ fn tombstone_dir(deleted: &str) -> Option<&'static str> {
     }
 }
 
-fn delete_blocking(clean: &Path) -> (StatusCode, Json<serde_json::Value>) {
-    let clean_str = clean.to_str().unwrap_or("");
-    let result = if clean.is_dir() {
-        std::fs::remove_dir_all(clean)
+/// Deletes a file or folder. For a clip that is only its links in
+/// `/mutable/TeslaCam`: the footage stays in the snapshots.
+fn delete_blocking(clean: &Path) -> std::io::Result<()> {
+    if clean.is_dir() {
+        std::fs::remove_dir_all(clean)?;
     } else {
-        std::fs::remove_file(clean)
-    };
-
-    match result {
-        Ok(()) => {
-            // Tombstones prevent reverse-sync from restoring deleted wraps
-            // and license plates.
-            if let Some(tombstone_dir) = tombstone_dir(clean_str) {
-                let tombstone_dir = Path::new(tombstone_dir);
-                if std::fs::create_dir_all(tombstone_dir).is_ok() {
-                    if let Some(base) = clean.file_name() {
-                        let _ = std::fs::write(tombstone_dir.join(base), b"");
-                    }
-                }
-            }
-            if clean_str.contains("/SavedClips/") || clean_str.contains("/SentryClips/") {
-                let path = clean_str.to_string();
-                tokio::task::spawn_blocking(move || cleanup_snapshot_symlinks(&path));
-            }
-            crate::json_ok()
-        }
-        Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to delete: {}", e)),
+        std::fs::remove_file(clean)?;
     }
+    // Tombstones prevent reverse-sync from restoring deleted wraps and
+    // license plates.
+    if let Some(tombstone_dir) = tombstone_dir(clean.to_str().unwrap_or("")) {
+        let tombstone_dir = Path::new(tombstone_dir);
+        if std::fs::create_dir_all(tombstone_dir).is_ok() {
+            if let Some(base) = clean.file_name() {
+                let _ = std::fs::write(tombstone_dir.join(base), b"");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A folder upload must remain below its selected destination.
@@ -505,7 +502,20 @@ pub async fn upload_file(
         Ok(path) => path,
         Err((status, message)) => return crate::json_error(status, message),
     };
-    if let Err(e) = publish_upload(&temp.0, &destination, overwrite).await {
+    let published = {
+        let (source, destination) = (temp.0.clone(), destination.clone());
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            crate::media_drive::change(&[&destination], |p| runtime.block_on(publish_upload(&source, &p[0], overwrite)))
+        })
+        .await
+    };
+    let published = match published {
+        Ok(Ok(result)) => result,
+        Ok(Err(refused)) => return crate::json_error(StatusCode::LOCKED, &refused),
+        Err(e) => Err(std::io::Error::other(e)),
+    };
+    if let Err(e) = published {
         let status = if e.kind() == std::io::ErrorKind::AlreadyExists { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR };
         let message = if status == StatusCode::CONFLICT { "A file with this name already exists. Choose Replace to overwrite it.".to_owned() } else { e.to_string() };
         return crate::json_error(status, &message);
@@ -942,65 +952,6 @@ where
         Body::from_stream(stream),
     )
         .into_response()
-}
-
-/// Clean up snapshot symlinks after deleting SavedClips/SentryClips files.
-fn cleanup_snapshot_symlinks(deleted_path: &str) {
-    let mut clip_type = "";
-    let mut event_name = "";
-
-    for ct in &["SavedClips", "SentryClips"] {
-        let marker = format!("/{}/", ct);
-        if let Some(idx) = deleted_path.find(&marker) {
-            clip_type = ct;
-            let rest = &deleted_path[idx + marker.len()..];
-            event_name = rest.split('/').next().unwrap_or("");
-            break;
-        }
-    }
-
-    if clip_type.is_empty() || event_name.is_empty() {
-        return;
-    }
-
-    info!("[files] Cleaning up snapshot symlinks for {}/{}", clip_type, event_name);
-
-    // Both drives' in removable USB drive mode; a missing folder is skipped.
-    for store in sentryusb_config::stores::Store::ALL {
-        let snapshots_base = Path::new(sentryusb_config::stores::snapshots_dir(store));
-        let Ok(entries) = std::fs::read_dir(snapshots_base) else { continue };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if !entry.path().is_dir() || !name_str.starts_with("snap-") {
-                continue;
-            }
-
-            let event_dir = snapshots_base.join(&name).join("mnt/TeslaCam").join(clip_type).join(event_name);
-            if !event_dir.exists() {
-                continue;
-            }
-
-            if let Ok(clip_entries) = std::fs::read_dir(&event_dir) {
-                for ce in clip_entries.flatten() {
-                    let link_path = ce.path();
-                    if let Ok(meta) = std::fs::symlink_metadata(&link_path) {
-                        if meta.file_type().is_symlink() {
-                            let _ = std::fs::remove_file(&link_path);
-                        }
-                    }
-                }
-            }
-
-            if let Ok(remaining) = std::fs::read_dir(&event_dir) {
-                if remaining.count() == 0 {
-                    let _ = std::fs::remove_dir(&event_dir);
-                }
-            }
-        }
-    }
-
-    info!("[files] Snapshot symlink cleanup complete for {}/{}", clip_type, event_name);
 }
 
 #[cfg(test)]

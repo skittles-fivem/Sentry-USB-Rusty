@@ -24,13 +24,14 @@ interface ClipsPanelProps {
   selected: ClipEntry | null
   onSelect: (clip: ClipEntry) => void
   onDelete: (clip: ClipEntry) => void
+  deleteError: string | null
 }
 
 // The clip browser: a panel that floats over the cameras and folds away to a
 // small button, as in Sentry Studio, instead of a column that takes a fifth
 // of the screen whether or not it is in use.
 export default function ClipsPanel({
-  open, onOpenChange, groups, category, onCategory, loading, loadingMore, onLoadMore, selected, onSelect, onDelete,
+  open, onOpenChange, groups, category, onCategory, loading, loadingMore, onLoadMore, selected, onSelect, onDelete, deleteError,
 }: ClipsPanelProps) {
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null)
   const group = groups.find((g) => g.name === category)
@@ -93,6 +94,8 @@ export default function ClipsPanel({
 
       {selected && event?.reason && <EventSummary event={event} />}
 
+      {deleteError && <p role="alert" className="border-t border-white/5 px-2.5 py-1.5 text-[11px] text-red-300">{deleteError}</p>}
+
       <div className="min-h-0 flex-1 overflow-y-auto border-t border-white/5 p-1.5">
         {loading ? (
           <div className="flex items-center justify-center p-8">
@@ -138,14 +141,16 @@ export default function ClipsPanel({
                     <button
                       onClick={() => setDeleteConfirm(clip.date)}
                       className="absolute right-1 top-1 rounded p-1 text-slate-500 opacity-0 transition hover:bg-red-500/15 hover:text-red-400 focus-visible:opacity-100 group-hover:opacity-100"
-                      title="Delete clip"
-                      aria-label={`Delete the clip from ${formatClipListLabel(clip.date)}`}
+                      title="Remove clip"
+                      aria-label={`Remove the clip from ${formatClipListLabel(clip.date)}`}
                     >
                       <DeleteIcon className="h-3 w-3" />
                     </button>
                     {deleteConfirm === clip.date && (
                       <div className="mx-1 mb-1 flex items-center gap-1 rounded-md bg-red-500/10 px-2 py-1.5">
-                        <span className="flex-1 text-[10px] text-red-400">Delete this clip?</span>
+                        <span className="flex-1 text-[10px] text-red-400">
+                          Remove this clip from the list? The footage stays in its snapshots, and the clip can come back with the next one.
+                        </span>
                         <button
                           onClick={() => { setDeleteConfirm(null); onDelete(clip) }}
                           className="rounded bg-red-500/20 px-2 py-0.5 text-[10px] font-medium text-red-400 hover:bg-red-500/30"

@@ -6,7 +6,7 @@ const WHAT = "What you hear about"
 
 export const rows: SearchRow[] = [
   { id: "MOBILE_PUSH_ENABLED", label: "Sentry Connect app", group: WHERE, keywords: "mobile push phone iphone ios android" },
-  { id: "paired-phones", label: "Paired phones", group: WHERE, keywords: "mobile devices remove unpair sentry connect" },
+  { id: "paired-phones", label: "Paired phones", group: WHERE, keywords: "mobile devices remove unpair sentry connect send a test" },
   ...SERVICES.map((service) => ({
     id: serviceRowId(service), label: service.label, group: WHERE,
     keywords: `notification service provider ${service.fields.map((field) => field.label).join(" ")}`,

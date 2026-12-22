@@ -231,3 +231,30 @@ test('Enlarging a camera keeps the other cameras playing, so they stay in step w
     assert.deepEqual([...tile('back').querySelectorAll('video')], backVideos)
   }) } finally { globalThis.fetch = oldFetch }
 })
+
+test('a clip that could not be removed stays in the list, with the reason', async () => {
+  const oldFetch = globalThis.fetch
+  let fail = true
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (init?.method === 'DELETE') return fail ? Response.json({ error: 'Failed to delete: busy' }, { status: 500 }) : Response.json({})
+    if (url.startsWith('/api/clips?')) return Response.json([{ name: new URL(url, 'http://localhost').searchParams.get('category'), clips: [clip('first', 2)] }])
+    return Response.json({})
+  }
+  try { await mount(async container => {
+    const button = (text: string) => [...container.querySelectorAll('button')].find(b => b.textContent === text)!
+    await act(async () => button('Saved').click())
+    const remove = async () => {
+      await act(async () => (container.querySelector('[title="Remove clip"]') as HTMLElement).click())
+      assert.match(container.textContent ?? '', /The footage stays in its snapshots/)
+      await act(async () => button('Yes').click())
+    }
+    await remove()
+    assert.ok(container.textContent?.includes('first'))
+    assert.equal(container.querySelector('[role="alert"]')?.textContent, 'Failed to delete: busy')
+    fail = false
+    await remove()
+    assert.ok(!container.textContent?.includes('first'))
+    assert.equal(container.querySelector('[role="alert"]'), null)
+  }) } finally { globalThis.fetch = oldFetch }
+})

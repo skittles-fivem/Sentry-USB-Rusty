@@ -6,6 +6,10 @@ interface KeepAwakeStatus {
   mode: string
   expires_at?: string
   remaining_sec?: number
+  /** What went wrong with waking the car during this session. */
+  problem?: string
+  /** The owner pressed Stop: heartbeats start nothing for now. */
+  stopped?: boolean
 }
 interface KeepAwakeContextValue {
   status: KeepAwakeStatus
@@ -25,7 +29,7 @@ export function useKeepAwake() { return useContext(KeepAwakeContext) }
 
 async function checkedFetch(url: string, init?: RequestInit) {
   const response = await fetch(url, init)
-  if (!response.ok) throw new Error(`Request failed (${response.status}). Try again.`)
+  if (!response.ok) throw new Error((await response.json().catch(() => null))?.error || `Request failed (${response.status}). Try again.`)
   return response
 }
 
@@ -35,6 +39,8 @@ export function KeepAwakeProvider({ children }: { children: React.ReactNode }) {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const lastHeartbeat = useRef(0)
+  // The first heartbeat of this page ends an earlier Stop; later ones do not.
+  const resume = useRef(true)
   const mutation = useRef(0)
   const busy = useRef(false)
   const mounted = useRef(true)
@@ -102,10 +108,14 @@ export function KeepAwakeProvider({ children }: { children: React.ReactNode }) {
       lastHeartbeat.current = now
       const version = mutation.current
       try {
-        const response = await checkedFetch("/api/keep-awake/heartbeat", { method: "POST" })
+        const response = await checkedFetch(`/api/keep-awake/heartbeat${resume.current ? "?resume=true" : ""}`, { method: "POST" })
         const data = await response.json()
-        if (!stopped && version === mutation.current) setStatus(previous => ({ ...previous, state: data.state }))
-      } catch { /* A later user interaction retries the heartbeat. */ }
+        resume.current = false
+        if (!stopped && version === mutation.current) { setStatus(previous => ({ ...previous, state: data.state })); setError(null) }
+      } catch (e) {
+        // A later user interaction retries the heartbeat.
+        if (!stopped && version === mutation.current && !(e instanceof TypeError)) setError(e instanceof Error ? e.message : null)
+      }
       finally { inFlight = false }
     }
     const events = ["click", "keydown", "scroll", "touchstart", "mousemove"] as const
@@ -136,7 +146,8 @@ export function KeepAwakeProvider({ children }: { children: React.ReactNode }) {
   }), [runMutation])
   const stop = useCallback(() => runMutation(async () => {
     await checkedFetch("/api/keep-awake", { method: "DELETE" })
-    if (mounted.current) setStatus({ state: "idle", mode: "" })
+    resume.current = false
+    if (mounted.current) setStatus({ state: "idle", mode: "", stopped: true })
   }), [runMutation])
   const updateMode = useCallback((newMode: string) => runMutation(async () => {
     await checkedFetch("/api/config/preference", {
@@ -147,7 +158,7 @@ export function KeepAwakeProvider({ children }: { children: React.ReactNode }) {
     if (!mounted.current) return
     setMode(newMode)
     if (newMode === "auto") {
-      const response = await checkedFetch("/api/keep-awake/heartbeat", { method: "POST" })
+      const response = await checkedFetch("/api/keep-awake/heartbeat?resume=true", { method: "POST" })
       const data = await response.json()
       lastHeartbeat.current = Date.now()
       if (mounted.current) setStatus(previous => ({ ...previous, state: data.state }))

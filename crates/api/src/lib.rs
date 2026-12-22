@@ -48,6 +48,7 @@ mod update_restart;
 pub mod runtime_patches;
 pub mod update_file;
 pub mod ttl_cache;
+mod media_drive;
 pub mod memory;
 pub mod logs;
 pub mod devices;

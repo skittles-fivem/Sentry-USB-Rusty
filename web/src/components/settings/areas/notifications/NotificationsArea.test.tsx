@@ -109,15 +109,15 @@ test("a half-filled service is held with the wizard's error; completing it saves
   },
 ))
 
-test("event switches save their notify_* preference; the area action sends a test", async () => render(
+test("event switches save their notify_* preference; the paired phones row sends a test", async () => render(
   { MOBILE_PUSH_ENABLED: "true" }, { notify_drives: "true" },
-  async ({ container, slot, writes, settle }) => {
+  async ({ container, writes, settle }) => {
     const drives = byLabel(container, "New drives") as unknown as HTMLInputElement
     assert.equal(drives.checked, true)
     await act(async () => drives.click())
     await settle()
     assert.deepEqual(writes.at(-1), { method: "PUT", url: "/api/config/preference", body: { key: "notify_drives", value: "false" } })
-    const send = [...slot.querySelectorAll("button")].find((button) => button.textContent === "Send a test")
+    const send = [...container.querySelectorAll("button")].find((button) => button.textContent === "Test the phone app")
     assert.ok(send)
     await act(async () => (send as HTMLElement).click())
     await settle()

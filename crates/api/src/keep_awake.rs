@@ -18,6 +18,45 @@ use crate::router::AppState;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const AUTO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long after Stop the web app's own heartbeats (every click or scroll in
+/// "While browsing" mode) start nothing. Start, a new page or choosing the
+/// mode again ends it earlier.
+const STOP_HOLDS: Duration = Duration::from_secs(60 * 60);
+
+/// The last failure awake_start or the telemetry daemon reported, and when.
+static LAST_FAILURE: std::sync::Mutex<Option<(SystemTime, String)>> = std::sync::Mutex::new(None);
+
+/// They report failures only as notifications of the type
+/// `keep_awake_failure`; the status shows them too, whatever the owner's
+/// notification settings.
+pub(crate) fn note_failure(message: &str) {
+    *LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((SystemTime::now(), message.to_string()));
+}
+
+/// Why awake_start could do nothing with this config (its own checks: no
+/// method, no valid SENTRY_CASE, or a method that can't do case 3).
+fn cannot_work(config: &sentryusb_config::SetupConfig) -> Option<&'static str> {
+    let set = |key: &str| config.get(key).is_some_and(|v| !v.trim().is_empty());
+    let nudges = set("TESSIE_API_TOKEN") || set("KEEP_AWAKE_WEBHOOK_URL")
+        || (set("TESLA_BLE_VIN") && config.get("BLE_KEEP_AWAKE_ENABLED").is_some_and(|v| matches!(v.as_str(), "yes" | "true" | "1")));
+    if !nudges && !set("TESLAFI_API_TOKEN") {
+        return Some("No way to keep the car awake is set up. Choose one in Settings → Car → While archiving.");
+    }
+    match config.get("SENTRY_CASE").map(|v| v.trim()) {
+        Some("1" | "2") => None,
+        Some("3") if nudges => None,
+        Some("3") => Some("TeslaFi can keep the car awake only with Sentry Mode. Change Sentry Mode in Settings → Car."),
+        _ => Some("Choose what keep-awake does with Sentry Mode in Settings → Car."),
+    }
+}
+
+fn check_config() -> Result<(), &'static str> {
+    // An unreadable config refuses nothing: awake_start reads its own.
+    match sentryusb_config::parse_file(sentryusb_config::find_config_path()) {
+        Ok((config, _)) => cannot_work(&config).map_or(Ok(()), Err),
+        Err(_) => Ok(()),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum KaState {
@@ -46,6 +85,14 @@ struct KaInner {
     /// watcher/queue tasks detect they have been superseded and exit.
     epoch: Arc<AtomicU64>,
     stop_notify: Arc<Notify>,
+    /// When the owner pressed Stop (see [`STOP_HOLDS`]).
+    user_stopped: Option<std::time::Instant>,
+}
+
+impl KaInner {
+    fn held_by_stop(&self) -> bool {
+        self.state == KaState::Idle && self.user_stopped.is_some_and(|at| at.elapsed() < STOP_HOLDS)
+    }
 }
 
 pub struct KeepAwakeManager {
@@ -64,6 +111,7 @@ impl KeepAwakeManager {
                 pending_duration: Duration::ZERO,
                 epoch: Arc::new(AtomicU64::new(0)),
                 stop_notify: Arc::new(Notify::new()),
+                user_stopped: None,
             }),
             is_busy,
         })
@@ -72,6 +120,7 @@ impl KeepAwakeManager {
     /// Start or extend a keep-awake session.
     pub async fn start(self: &Arc<Self>, mode: String, duration: Duration) {
         let mut inner = self.inner.lock().await;
+        inner.user_stopped = None;
         self.start_locked(&mut inner, mode, duration);
     }
 
@@ -154,8 +203,9 @@ impl KeepAwakeManager {
     /// Auto-mode heartbeat: extend by AUTO_TIMEOUT, start if idle.
     ///
     /// Manual sessions retain their explicit duration; only automatic sessions
-    /// are extended by heartbeats.
-    pub async fn heartbeat(self: &Arc<Self>) -> KaState {
+    /// are extended by heartbeats. After the owner's Stop only a `resume` one
+    /// (a new page, or the mode chosen again) starts a session.
+    pub async fn heartbeat(self: &Arc<Self>, resume: bool) -> KaState {
         {
             let mut inner = self.inner.lock().await;
             match inner.state {
@@ -174,12 +224,19 @@ impl KeepAwakeManager {
                     }
                     return KaState::Pending;
                 }
+                KaState::Idle if !resume && inner.held_by_stop() => return KaState::Idle,
                 KaState::Idle => {}
             }
         }
         self.start("auto".to_string(), AUTO_TIMEOUT).await;
         let inner = self.inner.lock().await;
         inner.state
+    }
+
+    /// The owner's Stop: also holds off the web app's heartbeats.
+    pub async fn stop_by_user(self: &Arc<Self>) {
+        self.inner.lock().await.user_stopped = Some(std::time::Instant::now());
+        self.stop().await;
     }
 
     /// Immediately stop / cancel keep-awake.
@@ -221,8 +278,13 @@ impl KeepAwakeManager {
         let mut obj = serde_json::json!({
             "state": inner.state.as_str(),
             "mode": inner.mode,
+            "stopped": inner.held_by_stop(),
         });
         if inner.state == KaState::Active {
+            let failure = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((_, message)) = failure.filter(|(at, _)| inner.started_at.is_some_and(|start| *at >= start)) {
+                obj["problem"] = message.into();
+            }
             if let Some(exp) = inner.expires_at {
                 let remaining = exp
                     .duration_since(SystemTime::now())
@@ -411,15 +473,30 @@ pub async fn start(
         Ok(r) => r,
         Err(_) => return crate::json_error(StatusCode::BAD_REQUEST, "invalid request body"),
     };
+    if let Err(why) = check_config() {
+        return crate::json_error(StatusCode::BAD_REQUEST, why);
+    }
     let mode = req.mode.unwrap_or_else(|| "manual".to_string());
     let duration = Duration::from_secs(req.duration_min.unwrap_or(10) * 60).max(Duration::from_secs(1));
     s.keep_awake.start(mode, duration).await;
     (StatusCode::OK, Json(s.keep_awake.status().await))
 }
 
-/// POST /api/keep-awake/heartbeat
-pub async fn heartbeat(State(s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
-    let state = s.keep_awake.heartbeat().await;
+#[derive(Deserialize)]
+pub struct HeartbeatParams {
+    #[serde(default)]
+    resume: bool,
+}
+
+/// POST /api/keep-awake/heartbeat[?resume=true]
+pub async fn heartbeat(
+    State(s): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<HeartbeatParams>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if let Err(why) = check_config() {
+        return crate::json_error(StatusCode::BAD_REQUEST, why);
+    }
+    let state = s.keep_awake.heartbeat(params.resume).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({ "state": state.as_str() })),
@@ -428,7 +505,7 @@ pub async fn heartbeat(State(s): State<AppState>) -> (StatusCode, Json<serde_jso
 
 /// POST /api/keep-awake/stop
 pub async fn stop(State(s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
-    s.keep_awake.stop().await;
+    s.keep_awake.stop_by_user().await;
     crate::json_ok()
 }
 
@@ -464,6 +541,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeats_start_nothing_after_the_owners_stop() {
+        let m = manager();
+        m.stop_by_user().await;
+        assert!(m.heartbeat(false).await == KaState::Idle);
+        assert_eq!(m.status().await["stopped"], true);
+        // A session that is on is still lengthened.
+        set(&m, KaState::Active, "auto", Duration::from_secs(60)).await;
+        assert!(m.heartbeat(false).await == KaState::Active);
+        assert_eq!(m.status().await["stopped"], false);
+        assert!(left(&m.status().await) > 300);
+    }
+
+    #[tokio::test]
+    async fn a_failure_shows_in_the_session_it_happened_in() {
+        let m = manager();
+        set(&m, KaState::Active, "manual", Duration::from_secs(60)).await;
+        m.inner.lock().await.started_at = Some(SystemTime::now() - Duration::from_secs(5));
+        note_failure("Tessie: Could not keep the car awake.");
+        assert_eq!(m.status().await["problem"], "Tessie: Could not keep the car awake.");
+        m.inner.lock().await.started_at = Some(SystemTime::now() + Duration::from_secs(5));
+        assert!(m.status().await.get("problem").is_none());
+    }
+
+    #[test]
+    fn start_is_refused_when_awake_start_could_do_nothing() {
+        let config = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert!(cannot_work(&config(&[("SENTRY_CASE", "1")])).is_some());
+        assert!(cannot_work(&config(&[("TESSIE_API_TOKEN", "t")])).is_some());
+        assert!(cannot_work(&config(&[("TESLA_BLE_VIN", "v"), ("BLE_KEEP_AWAKE_ENABLED", "no"), ("SENTRY_CASE", "1")])).is_some());
+        assert!(cannot_work(&config(&[("TESLAFI_API_TOKEN", "t"), ("SENTRY_CASE", "3")])).is_some());
+        assert!(cannot_work(&config(&[("TESLAFI_API_TOKEN", "t"), ("SENTRY_CASE", "2")])).is_none());
+        for (key, value) in [("TESSIE_API_TOKEN", "t"), ("KEEP_AWAKE_WEBHOOK_URL", "http://x"), ("TESLA_BLE_VIN", "v")] {
+            assert!(cannot_work(&config(&[(key, value), ("BLE_KEEP_AWAKE_ENABLED", "yes"), ("SENTRY_CASE", "3")])).is_none(), "{key}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_longer_session_is_never_shortened() {
         let m = manager();
         set(&m, KaState::Active, "manual", Duration::from_secs(5 * 3600)).await;
@@ -472,7 +586,7 @@ mod tests {
         // An auto heartbeat does not cut a lengthened session back to 10 min.
         set(&m, KaState::Active, "auto", Duration::from_secs(60)).await;
         assert!(!m.start_or_extend_to_at_least("system-update".into(), Duration::from_secs(2 * 3600)).await);
-        assert!(m.heartbeat().await == KaState::Active);
+        assert!(m.heartbeat(false).await == KaState::Active);
         assert!(left(&m.status().await) >= 2 * 3600 - 5);
     }
 

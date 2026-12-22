@@ -429,7 +429,7 @@ const MSG_LOG_RESET: &str = "The safe repair couldn't fix the footage drive. The
 
 // Auto-repair notification copy (spec-fixed wording — do not edit).
 const MSG_AUTO_SUCCESS: &str = "Backing-files corruption detected at boot. Automatic repair succeeded — rebooting the Pi now.";
-const MSG_NEEDS_MANUAL_FORCE: &str = "Backing-files corruption detected at boot. Automatic repair failed — you must run the force fix manually from Settings → System → Repair Storage.";
+const MSG_NEEDS_MANUAL_FORCE: &str = "Backing-files corruption detected at boot. Automatic repair failed — you must run the force fix manually from Settings → Footage & Archive → Repair Storage.";
 const MSG_FORCE_SUCCESS: &str = "Backing-files corruption detected at boot. Force fix succeeded after the regular repair failed — rebooting the Pi now.";
 const MSG_HARD_FAIL: &str = "Backing-files corruption detected at boot. Automatic repair FAILED — the drive may be failing. Check the SSD's power, cable and enclosure.";
 const MSG_REPEAT_CORRUPTION: &str = "Backing-files corruption detected again after a recent auto repair. Not retrying automatically — the SSD may be failing. Check power/cable/enclosure and run repair manually.";
@@ -540,7 +540,7 @@ async fn boot_check(hub: sentryusb_ws::Hub, marker: &str) {
             tracing::warn!("[storage-boot] /backingfiles didn't mount (corrupt); automatic repair is off, telling the owner");
             crate::storage_health::report(
                 crate::storage_health::Severity::Failed,
-                "it didn't mount at boot because it's damaged, so the car has no USB drive (automatic storage repair is off: open Settings → System → Repair Storage)",
+                "it didn't mount at boot because it's damaged, so the car has no USB drive (automatic storage repair is off: open Settings → Footage & Archive → Repair Storage)",
                 "/backingfiles failed to mount at boot, and a retry failed",
             );
         }
@@ -1422,7 +1422,7 @@ async fn run_repair(
                 }),
             );
             if auto {
-                notify_storage_repair(MSG_NEEDS_MANUAL_FORCE, "Automatic drive repair failed. Open Settings → System → Repair Storage for manual recovery.").await;
+                notify_storage_repair(MSG_NEEDS_MANUAL_FORCE, "Automatic drive repair failed. Open Settings → Footage & Archive → Repair Storage for manual recovery.").await;
             }
             return;
         }

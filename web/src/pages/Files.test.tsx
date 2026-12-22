@@ -248,3 +248,77 @@ test("files waiting to be shared hold back the reload until they are sent", asyn
     isEntryReady: () => true, onUpload: async () => ({ success: true, message: "" }),
   }))
 })
+
+test("Music can't be changed while the car has the drive; disconnecting asks first", async () => {
+  const previous = globalThis.fetch
+  let connected = true
+  const posts: string[] = []
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url === "/api/config") return Response.json({ has_music: "yes" })
+    if (url === "/api/status") return Response.json({ drives_active: connected ? "yes" : "no" })
+    if (init?.method) {
+      posts.push(url)
+      connected = JSON.parse(String(init.body)).connected
+      return Response.json({})
+    }
+    return Response.json({ entries: [] })
+  }
+  const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 20)))
+  try {
+    await mount(async (container, win) => {
+      const press = async (label: string) => {
+        const found = [...win.document.body.querySelectorAll("button")].filter((b) => b.textContent === label).at(-1)
+        assert.ok(found, label)
+        await act(async () => (found as unknown as HTMLButtonElement).click())
+        await settle()
+      }
+      const go = async (tab: string) => {
+        await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="File location"]')!.click())
+        await act(async () => container.ownerDocument.querySelector<HTMLElement>(`[role="option"][data-value="${tab}"]`)!.click())
+        await settle()
+      }
+      await go("Music")
+      assert.match(container.textContent!, /The car is using this drive\. To add or delete files, disconnect USB/)
+      await press("New folder")
+      assert.match(container.querySelector('[role="alert"]')!.textContent!, /Disconnect USB first/)
+      assert.deepEqual(posts, [])
+      await press("Disconnect USB")
+      assert.deepEqual(posts, [], "asked first")
+      await press("Disconnect USB")
+      assert.deepEqual(posts, ["/api/system/toggle-drives"])
+      // The way back stays on every tab.
+      await go("Wraps")
+      assert.match(container.textContent!, /the car isn't recording/)
+      assert.match(container.textContent!, /saved on the Pi\. The car gets them when its drive next reconnects/)
+      await press("Connect USB")
+      assert.equal(connected, true)
+      assert.doesNotMatch(container.textContent!, /isn't recording/)
+    })
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test("removing clips says that the footage stays in its snapshots", async () => {
+  const previous = globalThis.fetch
+  globalThis.fetch = async (input) => String(input) === "/api/config"
+    ? Response.json({ has_cam: "yes" })
+    : Response.json({ entries: [entry("clip", "/mutable/TeslaCam/SavedClips/clip")] })
+  try {
+    await mount(async (container, win) => {
+      const location = container.querySelector<HTMLButtonElement>('[aria-label="File location"]')!
+      if (!location.textContent?.includes("TeslaCam")) {
+        await act(async () => location.click())
+        await act(async () => container.ownerDocument.querySelector<HTMLElement>('[role="option"][data-value="TeslaCam"]')!.click())
+        await act(async () => new Promise((resolve) => setTimeout(resolve, 20)))
+      }
+      await act(async () => container.querySelector<HTMLInputElement>('[aria-label="Select clip"]')!.click())
+      await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent === "Delete")!.click())
+      assert.match(win.document.body.textContent!, /The footage stays in its snapshots/)
+      assert.doesNotMatch(win.document.body.textContent!, /deleted permanently/)
+    })
+  } finally {
+    globalThis.fetch = previous
+  }
+})

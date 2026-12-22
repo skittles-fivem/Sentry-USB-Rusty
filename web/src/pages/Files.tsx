@@ -15,6 +15,7 @@ import {
 import { cn } from "@/lib/utils"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { useAppDialog } from "@/components/ui/useAppDialog"
+import { CAR_HAS_DRIVE, useMediaDrive } from "@/hooks/useMediaDrive"
 import { useHoldReload } from "@/lib/holdReload"
 import { responseError, uploadRelativePath } from "@/lib/file-upload"
 
@@ -68,6 +69,9 @@ interface UploadProgress {
   error: string | null
   conflict: boolean
 }
+/** Drives the car has too: changed only while it does not have them. */
+const CAR_DRIVES = ["Music", "LightShow", "Boombox"]
+const NOTE = "rounded-xl border border-amber-400/20 bg-amber-400/10 p-3 text-sm text-amber-300"
 let remembered: { drive: string; path: string; search: string; sort: SortOption } | null = null
 const buttonClass =
   "inline-flex min-h-9 items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-slate-300 hover:bg-white/10 disabled:opacity-50"
@@ -100,6 +104,11 @@ export default function Files() {
   const [musicSynced, setMusicSynced] = useState(false)
   const uploadMenuRef = useRef<HTMLDetailsElement>(null)
   const dialogs = useAppDialog()
+  const onCarDrive = !!activeDrive && CAR_DRIVES.includes(activeDrive.id)
+  // Disconnected from here: the way back stays on screen on every tab.
+  const [disconnected, setDisconnected] = useState(false)
+  const usb = useMediaDrive(onCarDrive || disconnected)
+  const carHasDrive = onCarDrive && usb.connected === true
   const request = useRef(0)
   const controller = useRef<AbortController | null>(null)
   const locationRef = useRef("")
@@ -248,13 +257,28 @@ export default function Files() {
     [files, sort],
   )
 
+  async function switchUsb(connect: boolean) {
+    if (!connect && !(await dialogs.confirm({
+      title: "Disconnect USB?",
+      message: "The car can't record or play from the USB drive until you connect it again. Do this only while parked.",
+      confirmLabel: "Disconnect USB",
+      danger: true,
+    }))) return
+    if (!connect) setDisconnected(true)
+    await usb.connect(connect)
+  }
   async function deleteSelected() {
     if (busy || !selected.size) return
+    if (carHasDrive) return setOperationError(CAR_HAS_DRIVE)
+    // What is under TeslaCam are links to clips in the snapshots.
+    const links = [...selected].every((path) => path.startsWith("/mutable/TeslaCam/"))
     const count = selected.size
     const ok = await dialogs.confirm({
-      title: `Delete ${count} ${count === 1 ? "item" : "items"}?`,
-      message: "The selected files and folders are deleted permanently.",
-      confirmLabel: "Delete permanently",
+      title: `${links ? "Remove" : "Delete"} ${count} ${count === 1 ? "item" : "items"}?`,
+      message: links
+        ? "They are removed from Files and the Viewer. The footage stays in its snapshots, so this frees no space, and clips still on the car's drive come back with the next snapshot."
+        : "The selected files and folders are deleted permanently.",
+      confirmLabel: links ? "Remove" : "Delete permanently",
       danger: true,
     })
     if (!ok) return
@@ -284,6 +308,7 @@ export default function Files() {
     setBusy(false)
   }
   async function newFolder() {
+    if (carHasDrive) return setOperationError(CAR_HAS_DRIVE)
     const name = (await dialogs.prompt({ title: "New folder", label: "Folder name", confirmLabel: "Create" }))?.trim()
     if (!name) return
     if ([".", ".."].includes(name) || /[/\\\0]/.test(name)) {
@@ -350,6 +375,7 @@ export default function Files() {
   }
   async function processFiles(list: File[]) {
     if (!list.length || uploadBusy.current) return
+    if (carHasDrive) return setOperationError(CAR_HAS_DRIVE)
     let batch: UploadProgress[]
     try {
       batch = list.map((file) => ({
@@ -492,9 +518,27 @@ export default function Files() {
           options={Object.entries(SORT_LABELS).map(([value, label]) => ({ value, label }))} />
       </div>
       {musicSynced && activeDrive.id === "Music" && (
-        <p role="note" className="rounded-xl border border-amber-400/20 bg-amber-400/10 p-3 text-sm text-amber-300">
+        <p role="note" className={NOTE}>
           Music copies your music share. Files added here are deleted at the next music sync; add them to the share instead.
         </p>
+      )}
+      {["Wraps", "License Plates"].includes(activeDrive.id) && (
+        <p role="note" className={NOTE}>
+          Changes here are saved on the Pi. The car gets them when its drive next reconnects, usually after the next archive.
+        </p>
+      )}
+      {(onCarDrive ? usb.connected !== null : disconnected && usb.connected === false) && (
+        <div role="note" className={cn(NOTE, "flex flex-wrap items-center gap-3")}>
+          <span className="min-w-48 flex-1">
+            {usb.connected
+              ? "The car is using this drive. To add or delete files, disconnect USB, make the changes, then connect it again."
+              : "USB is disconnected, so the car isn't recording. Connect it when you are done; the car then sees your changes."}
+          </span>
+          <button className={buttonClass} disabled={usb.switching || uploading || busy} onClick={() => void switchUsb(!usb.connected)}>
+            {usb.switching ? "Please wait…" : usb.connected ? "Disconnect USB" : "Connect USB"}
+          </button>
+          {usb.error && <span role="alert" className="w-full text-red-300">{usb.error}</span>}
+        </div>
       )}
       {operationError && (
         <div

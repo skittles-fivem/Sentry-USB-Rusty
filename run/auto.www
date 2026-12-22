@@ -48,4 +48,6 @@ then
   }
 fi
 
-cat "$optfile"
+# Read-only: the web app only lists and reads here. The car has these images
+# too; crates/api/src/media_drive.rs changes them on a mount of its own.
+sed 's/,rw,/,ro,/' "$optfile"

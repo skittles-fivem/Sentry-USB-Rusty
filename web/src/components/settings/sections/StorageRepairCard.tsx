@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
+import { responseError } from "@/lib/file-upload"
 import { preferencesChanged, readAllPreferences } from "@/lib/preferences"
 import {
   CheckCircleIcon,
@@ -95,6 +96,8 @@ export function StorageRepairCard({ onRunSetup }: {
   const [countdown, setCountdown] = useState(0)
   const [autoRepair, setAutoRepair] = useState(false)
   const [autoForce, setAutoForce] = useState(false)
+  const [savingPref, setSavingPref] = useState(false)
+  const [prefError, setPrefError] = useState<string | null>(null)
   const [prefsLoaded, setPrefsLoaded] = useState(false)
   const logRef = useRef<HTMLDivElement>(null)
   const rebootPollRef = useRef<number | null>(null)
@@ -190,14 +193,21 @@ export function StorageRepairCard({ onRunSetup }: {
     key: "storage_auto_repair" | "storage_auto_force_repair",
     value: boolean
   ) {
-    if (key === "storage_auto_repair") setAutoRepair(value)
-    else setAutoForce(value)
-    await fetch("/api/config/preference", {
+    const show = key === "storage_auto_repair" ? setAutoRepair : setAutoForce
+    show(value)
+    setSavingPref(true)
+    setPrefError(null)
+    const response = await fetch("/api/config/preference", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key, value }),
-    }).catch(() => {})
-    preferencesChanged()
+    }).catch(() => null)
+    if (response?.ok) preferencesChanged()
+    else {
+      show(!value)
+      setPrefError(response ? await responseError(response, "Could not save this setting") : "Could not reach the Pi. The setting was not saved.")
+    }
+    setSavingPref(false)
   }
 
   const applyRepairMsg = useCallback((d: RepairMsg) => {
@@ -564,7 +574,7 @@ export function StorageRepairCard({ onRunSetup }: {
           <input
             type="checkbox"
             checked={autoRepair}
-            disabled={!prefsLoaded}
+            disabled={!prefsLoaded || savingPref}
             onChange={(e) => setAutoPref("storage_auto_repair", e.target.checked)}
             className="toggle-switch mt-0.5"
           />
@@ -593,11 +603,12 @@ export function StorageRepairCard({ onRunSetup }: {
           <input
             type="checkbox"
             checked={autoForce}
-            disabled={!prefsLoaded || !autoRepair}
+            disabled={!prefsLoaded || savingPref || !autoRepair}
             onChange={(e) => setAutoPref("storage_auto_force_repair", e.target.checked)}
             className="toggle-switch mt-0.5"
           />
         </label>
+        {prefError && <p role="alert" className="text-xs text-red-300">{prefError}</p>}
       </div>
 
       <p className="t-xs text-[11.5px] leading-relaxed">

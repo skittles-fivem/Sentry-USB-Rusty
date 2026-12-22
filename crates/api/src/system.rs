@@ -66,7 +66,7 @@ fn wanted_drives(body: &str) -> Result<Option<bool>, serde_json::Error> {
     serde_json::from_str::<Wanted>(body).map(|w| Some(w.connected))
 }
 
-const DRIVE_BUSY: &str = "The Pi is working on the drive. It reconnects to the car when it is done.";
+pub(crate) const DRIVE_BUSY: &str = "The Pi is working on the drive. It reconnects to the car when it is done.";
 
 /// POST /api/system/toggle-drives — `{"connected": true | false}`. Does nothing
 /// when the drives are that way already.
@@ -128,13 +128,13 @@ pub async fn toggle_drives(State(_s): State<AppState>, body: String) -> (StatusC
 /// Keeps the web UI's Music, LightShow and Boombox mounts (autofs) away while
 /// the drives go to the car, like archiveloop's release_www_media_mounts.
 /// Only with the gadget cycle lock held.
-struct MediaHold;
+pub(crate) struct MediaHold;
 
 impl MediaHold {
     /// Must match WWW_MEDIA_HOLD in run/archiveloop and run/auto.www.
     const PATH: &str = "/run/sentryusb-media-held";
 
-    fn take() -> Result<Self, String> {
+    pub(crate) fn take() -> Result<Self, String> {
         if let Err(e) = std::fs::write(Self::PATH, b"") {
             tracing::warn!("{}: {e}", Self::PATH);
         }
@@ -165,7 +165,7 @@ impl Drop for MediaHold {
     }
 }
 
-fn mounted_not_autofs(mounts: &str, dir: &str) -> bool {
+pub(crate) fn mounted_not_autofs(mounts: &str, dir: &str) -> bool {
     mounts.lines().any(|line| {
         let mut fields = line.split_whitespace().skip(1);
         fields.next() == Some(dir) && fields.next().is_some_and(|fstype| fstype != "autofs")

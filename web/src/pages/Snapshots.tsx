@@ -99,6 +99,8 @@ export function LiveRow({ onSnapshotTaken, reloadKey = 0 }: { onSnapshotTaken: (
   const [fresh, setFresh] = useState<Freshness | null>(null)
   const [note, setNote] = useState<string | null>(null)
   const wasRefreshing = useRef(false)
+  // The newest snapshot and last check when a snapshot was asked for here.
+  const asked = useRef<{ snapshot: number | null; checked: number | null } | null>(null)
   // Ages tick every second: the Pi's clock = this browser's clock + offset,
   // measured at each fetch, so "Car last wrote 12 s ago" counts up live
   // between polls without trusting the browser's clock to be set right.
@@ -124,6 +126,14 @@ export function LiveRow({ onSnapshotTaken, reloadKey = 0 }: { onSnapshotTaken: (
         // A snapshot started here (or by the app) just finished.
         if (wasRefreshing.current && !next.refreshing) onSnapshotTaken()
         wasRefreshing.current = next.refreshing
+        if (asked.current && !next.refreshing) {
+          const { snapshot, checked } = asked.current
+          asked.current = null
+          if (next.snapshot_ts === snapshot)
+            setNote(next.checked_ts !== checked
+              ? "No new footage since the last snapshot, so there is no new one."
+              : "No snapshot was taken. An archive may have started, or the car's drive was busy. Try again later.")
+        }
       }
     } catch {
       // Offline for a moment: keep the last values.
@@ -150,14 +160,16 @@ export function LiveRow({ onSnapshotTaken, reloadKey = 0 }: { onSnapshotTaken: (
   }, [load, fresh?.refreshing])
   async function snapshotNow() {
     setNote(null)
+    const before = { snapshot: fresh?.snapshot_ts ?? null, checked: fresh?.checked_ts ?? null }
     try {
       const response = await fetch("/api/clips/refresh", { method: "POST" })
       const next: Freshness = await response.json()
       setFresh(next)
       wasRefreshing.current = next.refreshing
+      asked.current = next.refreshing ? before : null
       if (!next.refreshing)
         setNote(next.next_refresh_ts && next.next_refresh_ts > next.server_ts
-          ? `A snapshot was taken recently; try again in ${formatAgo(next.next_refresh_ts - next.server_ts)}.`
+          ? `Snapshots can be asked for only every few minutes. Try again in ${formatAgo(next.next_refresh_ts - next.server_ts)}.`
           : "Can't take a snapshot right now (an archive is running, a snapshot is already in progress, or space is low).")
     } catch {
       setNote("Couldn't reach the Pi. Try again.")
@@ -184,6 +196,7 @@ export function LiveRow({ onSnapshotTaken, reloadKey = 0 }: { onSnapshotTaken: (
           {snapAge !== null && ` · newest snapshot ${formatAgo(snapAge)} ago`}
           {nextIn !== null && (nextIn > 0 ? ` · next scheduled in ${formatAgo(nextIn)}` : " · scheduled snapshot due now")}
         </p>
+        {fresh?.refreshing && <p className="mt-1 text-xs text-slate-400">This can take a minute or two: it waits for the car to pause writing.</p>}
         {note && <p role="status" className="mt-1 text-xs text-amber-300">{note}</p>}
       </div>
       <button

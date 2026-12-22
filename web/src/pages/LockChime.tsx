@@ -25,6 +25,7 @@ import {
 } from "@/components/icons"
 import MultiFileUploader, { type FileEntry } from "../components/upload/MultiFileUploader"
 import { SelectMenu } from "@/components/ui/SelectMenu"
+import { useAppDialog } from "@/components/ui/useAppDialog"
 import { useHoldReload } from "@/lib/holdReload"
 import { useObjectUrl } from "@/hooks/useObjectUrl"
 
@@ -54,9 +55,17 @@ interface ListResponse {
   ass_active_name: string
   ass_active_set: boolean
   ass_active_gain_applied?: number
+  car_sync?: CarSync
+  driving?: boolean
 }
 
 type ChimeTarget = "lock" | "summon"
+
+/** How far the last change has got on its way to the car's drive. */
+interface CarSync {
+  state: "idle" | "pending" | "done" | "failed"
+  error: string | null
+}
 
 interface RandomConfig {
   enabled: boolean
@@ -247,8 +256,8 @@ export default function LockChime({ adminPasscode }: { adminPasscode: string | n
         <div className="rounded-xl border border-amber-500/20 bg-amber-500/[0.06] p-3 flex items-start gap-3">
           <PowerOffIcon className="h-4 w-4 shrink-0 mt-0.5 text-amber-400" />
           <p className="text-xs text-amber-200/80 leading-relaxed">
-            Changing or clearing an active chime requires a brief USB disconnect (~5 seconds).
-            Tesla will temporarily lose access to the drives during this time.
+            Changing or clearing an active chime disconnects USB for about 5 seconds, and the car
+            doesn&apos;t record then. If the drive is busy, the change waits for it.
           </p>
         </div>
       )}
@@ -371,12 +380,15 @@ function MyLibraryTab({ volume }: { volume: number }) {
   const [bleTestResult, setBleTestResult] = useState<{ success: boolean; label?: string; shift_state?: string; error?: string } | null>(null)
 
   const { showToast, ToastView } = useToast()
+  const dialogs = useAppDialog()
+  const [carSync, setCarSync] = useState<CarSync | null>(null)
 
   const fetchSounds = useCallback(async () => {
     return fetch(`${API_BASE}/lockchime/list`).then(async res => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data: ListResponse = await res.json()
       setSounds(data.sounds ?? [])
+      setCarSync(data.car_sync ?? null)
       setActiveName(data.active_name ?? "")
       setActiveSet(data.active_set ?? false)
       setActiveGainApplied(data.active_gain_applied ?? 0)
@@ -386,6 +398,29 @@ function MyLibraryTab({ volume }: { volume: number }) {
       setGains(Object.fromEntries((data.sounds ?? []).map((s) => [s.name, s.gain_db ?? 0])))
     }).catch(() => showToast("Failed to load sounds", "error")).finally(() => setLoading(false))
   }, [showToast])
+
+  // Waiting for the car's drive can take as long as an archive holds it.
+  const waitingForCar = carSync?.state === "pending"
+  useEffect(() => {
+    if (!waitingForCar) return
+    const timer = setInterval(() => {
+      fetch(`${API_BASE}/lockchime/list`).then(async res => {
+        if (res.ok) setCarSync(((await res.json()) as ListResponse).car_sync ?? null)
+      }).catch(() => { /* the next one tells */ })
+    }, 3000)
+    return () => clearInterval(timer)
+  }, [waitingForCar])
+
+  // The car loses its drive for a moment: asked first when it is driving.
+  async function mayDisconnect() {
+    const list = await fetch(`${API_BASE}/lockchime/list`).then(res => res.json() as Promise<ListResponse>).catch(() => null)
+    return !list?.driving || dialogs.confirm({
+      title: "The car isn't in Park",
+      message: "Changing the chime disconnects USB for about 5 seconds, and the car doesn't record then.",
+      confirmLabel: "Change it now",
+      danger: true,
+    })
+  }
 
   const fetchRandomConfig = useCallback(async () => {
     return fetch(`${API_BASE}/lockchime/random-config`).then(async res => {
@@ -535,6 +570,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
   }
 
   async function handleActivate(name: string, target: ChimeTarget = "lock") {
+    if (!(await mayDisconnect())) return
     setActivating({ name, target })
     try {
       const endpoint = target === "summon" ? "activate-ass" : "activate"
@@ -543,9 +579,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
       const targetLabel = target === "summon" ? "Summon chime" : "lock chime"
       showToast(
-        data.usb_rebound
-          ? `"${name}" set as the ${targetLabel} — USB re-enumerated`
-          : `"${name}" is now your active ${targetLabel}`,
+        `"${name}" is saved as the ${targetLabel}`,
         "success"
       )
       await fetchSounds()
@@ -557,6 +591,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
   }
 
   async function handleClear(target: ChimeTarget = "lock") {
+    if (!(await mayDisconnect())) return
     const isSummon = target === "summon"
     if (isSummon) setClearingAss(true)
     else setClearing(true)
@@ -578,8 +613,9 @@ function MyLibraryTab({ volume }: { volume: number }) {
   }
 
   async function handleDelete(name: string) {
-    setDeleting(name)
     setDeleteConfirm(null)
+    if ((name === activeName || name === assActiveName) && !(await mayDisconnect())) return
+    setDeleting(name)
     try {
       const res = await fetch(`${API_BASE}/lockchime/${encodeURIComponent(name)}`, { method: "DELETE" })
       if (!res.ok) {
@@ -605,11 +641,11 @@ function MyLibraryTab({ volume }: { volume: number }) {
       const res = await fetch(`${API_BASE}/lockchime/random-config`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: newCfg.enabled, mode: newCfg.mode, interval: newCfg.interval }),
+        body: JSON.stringify({ enabled: newCfg.enabled, mode: newCfg.mode, interval: newCfg.interval, hour: newCfg.hour, day: newCfg.day }),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-      setRandomCfg((prev) => ({ ...prev, ...newCfg, enabled: data.enabled }))
+      setRandomCfg((prev) => ({ ...prev, ...newCfg, enabled: data.enabled, hour: data.hour ?? newCfg.hour, day: data.day ?? newCfg.day }))
       showToast(newCfg.enabled ? "Random mode enabled" : "Random mode disabled", "success")
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : "Failed to save", "error")
@@ -619,15 +655,14 @@ function MyLibraryTab({ volume }: { volume: number }) {
   }
 
   async function handleRandomizeNow() {
+    if (!(await mayDisconnect())) return
     setRandomizing(true)
     try {
       const res = await fetch(`${API_BASE}/lockchime/randomize`, { method: "POST" })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
       showToast(
-        data.usb_rebound
-          ? `Randomly selected "${data.active}" — USB re-enumerated`
-          : `Randomly selected "${data.active}"`,
+        `Randomly selected "${data.active}"`,
         "success"
       )
       await fetchSounds()
@@ -640,6 +675,18 @@ function MyLibraryTab({ volume }: { volume: number }) {
 
   return (
     <div className="space-y-5">
+      {carSync && carSync.state !== "idle" && (
+        <p
+          role={carSync.state === "failed" ? "alert" : "status"}
+          className={`text-xs ${carSync.state === "failed" ? "text-red-300" : carSync.state === "done" ? "text-emerald-300" : "text-amber-300"}`}
+        >
+          {carSync.state === "pending"
+            ? "Waiting for the car's drive…"
+            : carSync.state === "done"
+              ? "The last change is on the car's drive."
+              : `The last change did not reach the car's drive: ${carSync.error}. Try again.`}
+        </p>
+      )}
       {/* Active chime assignments */}
       <div className="grid gap-3">
         <div
@@ -1424,6 +1471,7 @@ function MyLibraryTab({ volume }: { volume: number }) {
       )}
 
       {ToastView}
+      {dialogs.dialog}
     </div>
   )
 }
