@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useLocation } from "react-router-dom"
 import { DeleteIcon, ProgressActivityIcon } from "@/components/icons"
-import { bulkDeleteDrives, setDriveTags } from "@/api/drives"
+import { bulkDeleteDrives, setDriveTags, triggerProcessNew } from "@/api/drives"
 import { Modal } from "@/components/ui/Modal"
 import type { DriveSummary } from "@/types/drives"
+import { DATE_PRESETS } from "@/lib/date-range"
 import { drivesCsv } from "@/lib/drive-export"
 import { cn } from "@/lib/utils"
 import { DriveRow } from "@/components/drives/DriveRow"
@@ -14,6 +16,21 @@ import { useDrivesList } from "@/hooks/useDrivesList"
 
 export default function Drives() {
   const list = useDrivesList()
+  // Back from a drive: put its row back on screen, once.
+  const opened = (useLocation().state as { openedDrive?: unknown } | null)?.openedDrive
+  const returned = useRef(false)
+  const rowsShown = list.visible.length
+  useEffect(() => {
+    if (returned.current || typeof opened !== "string" || rowsShown === 0) return
+    returned.current = true
+    document.getElementById(`drive-${opened}`)?.scrollIntoView?.({ block: "center" })
+  }, [opened, rowsShown])
+  const [startError, setStartError] = useState<string | null>(null)
+  const processNew = async () => {
+    setStartError(null)
+    try { await triggerProcessNew() }
+    catch (error) { setStartError(error instanceof Error ? error.message : String(error)) }
+  }
   // Distance/speed unit preference, sourced from setup config
   // (DRIVE_MAP_UNIT). Default to imperial — matches the wizard default
   // and Dashboard's behaviour before the config fetch resolves, so the
@@ -153,6 +170,15 @@ export default function Drives() {
     [list],
   )
 
+  const hasFilters = list.filters.tag !== undefined || list.filters.minDistanceMi !== undefined
+  const allTime = list.range.kind === "preset" && list.range.preset === "all"
+  const { range } = list
+  const rangeLabel = range.kind === "preset" ? DATE_PRESETS.find((preset) => preset.value === range.preset)?.label : null
+  const emptyText = hasFilters ? "No drives match these filters."
+    : allTime ? "No drives yet. They appear here after the next archive."
+    : range.kind === "custom" ? "No drives between these dates."
+    : /^(Today|Yesterday)$/.test(rangeLabel ?? "") ? `No drives ${rangeLabel!.toLowerCase()}.` : `No drives ${/year/.test(rangeLabel ?? "") ? "" : "in the "}${(rangeLabel ?? "chosen dates").toLowerCase()}.`
+
   const sortIcon = list.sortDir === "desc" ? "↓" : "↑"
   const toggleSort = () =>
     list.setSortDir(list.sortDir === "desc" ? "asc" : "desc")
@@ -229,21 +255,33 @@ export default function Drives() {
         {list.error && !list.loading && (
           <div className="rounded-2xl border border-rose-400/30 bg-rose-500/5 p-6 text-sm text-rose-200">
             Failed to load drives: {list.error}
+            <button type="button" onClick={() => void list.refresh()} className="ml-3 rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5">
+              Retry
+            </button>
           </div>
         )}
         {!list.loading && !list.error && list.visible.length === 0 && (
           <div className="rounded-2xl border border-white/[0.06] bg-white/[0.025] p-10 text-center text-sm text-slate-400">
-            No drives match these filters.
-            <button
-              type="button"
-              onClick={() => {
-                list.setFilters({})
-                list.setRange({ kind: "preset", preset: "all" })
-              }}
-              className="ml-2 text-emerald-300 underline-offset-2 hover:underline"
-            >
-              Clear filters
-            </button>
+            {emptyText}
+            {hasFilters || !allTime ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (hasFilters) list.clearAll()
+                  else list.setRange({ kind: "preset", preset: "all" })
+                }}
+                className="ml-2 text-emerald-300 underline-offset-2 hover:underline"
+              >
+                {hasFilters ? "Clear filters" : "Show all time"}
+              </button>
+            ) : (
+              <div className="mt-3">
+                <button type="button" onClick={() => void processNew()} className="rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5">
+                  Process new drives
+                </button>
+                {startError && <p role="alert" className="mt-2 text-xs text-rose-300">{startError}</p>}
+              </div>
+            )}
           </div>
         )}
         {!list.loading &&

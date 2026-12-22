@@ -21,7 +21,7 @@ export function UsbDriveBanner() {
         <span className="font-medium">{notice.title}</span>{" "}
         <span className="text-xs opacity-80">{notice.text}</span>
       </p>
-      <Link to="/settings?area=footage" className="shrink-0 text-xs underline">Details</Link>
+      <Link to="/settings?area=footage&row=usb-drive-state" className="shrink-0 text-xs underline">Details</Link>
     </div>
   )
 }

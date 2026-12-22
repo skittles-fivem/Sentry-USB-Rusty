@@ -11,6 +11,13 @@ export type DatePreset =
   | "lastYear"
   | "all"
 
+export const DATE_PRESETS: { value: DatePreset; label: string }[] = [
+  { value: "today", label: "Today" }, { value: "yesterday", label: "Yesterday" },
+  { value: "last7", label: "Last 7 days" }, { value: "last30", label: "Last 30 days" },
+  { value: "thisYear", label: "This year" }, { value: "lastYear", label: "Last year" },
+  { value: "all", label: "All time" },
+]
+
 export function parseLocalDate(value: string): Date | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
   if (!match) return null

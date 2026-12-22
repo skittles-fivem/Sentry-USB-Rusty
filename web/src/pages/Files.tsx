@@ -13,10 +13,12 @@ import {
   UploadIcon,
 } from "@/components/icons"
 import { cn } from "@/lib/utils"
+import { Modal } from "@/components/ui/Modal"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { useAppDialog } from "@/components/ui/useAppDialog"
 import { CAR_HAS_DRIVE, useMediaDrive } from "@/hooks/useMediaDrive"
 import { useHoldReload } from "@/lib/holdReload"
+import { downloadFile, downloadZip } from "@/lib/downloads"
 import { responseError, uploadRelativePath } from "@/lib/file-upload"
 
 type SortOption =
@@ -72,13 +74,53 @@ interface UploadProgress {
 /** Drives the car has too: changed only while it does not have them. */
 const CAR_DRIVES = ["Music", "LightShow", "Boombox"]
 const NOTE = "rounded-xl border border-amber-400/20 bg-amber-400/10 p-3 text-sm text-amber-300"
-let remembered: { drive: string; path: string; search: string; sort: SortOption } | null = null
+let remembered: { drive: string; path: string; search: string } | null = null
+const SORT_KEY = "files-sort"
+function savedSort(): SortOption | null {
+  try {
+    const saved = localStorage.getItem(SORT_KEY)
+    return saved && Object.hasOwn(SORT_LABELS, saved) ? (saved as SortOption) : null
+  } catch {
+    return null
+  }
+}
 const buttonClass =
   "inline-flex min-h-9 items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-slate-300 hover:bg-white/10 disabled:opacity-50"
 function formatSize(bytes: number): string {
   if (!bytes) return "0 B"
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), 3)
   return `${(bytes / 1024 ** i).toFixed(i ? 1 : 0)} ${["B", "KB", "MB", "GB"][i]}`
+}
+
+/** One file: what it is, a look at it when the browser can show it, and the file itself. */
+function FileSheet({ file, onClose }: { file: FileEntry; onClose: () => void }) {
+  const [failed, setFailed] = useState(false)
+  const video = /\.mp4$/i.test(file.name) && file.path.startsWith("/mutable/TeslaCam/")
+  const picture = /\.(png|jpe?g)$/i.test(file.name)
+  const encoded = (path: string) => path.split("/").map(encodeURIComponent).join("/")
+  return (
+    <Modal title={<span className="break-all">{file.name}</span>} onClose={onClose} size="md"
+      footer={
+        <button type="button" className={cn(buttonClass, "w-full")} onClick={() => downloadFile(file.path)}>
+          <DownloadIcon className="h-4 w-4" />
+          Download
+        </button>
+      }>
+      {failed ? (
+        <p className={NOTE}>This file can't be shown here. Download it to open it.</p>
+      ) : video ? (
+        <video controls autoPlay muted playsInline className="max-h-[55vh] w-full rounded-lg bg-black"
+          src={encoded(file.path.slice("/mutable".length))} onError={() => setFailed(true)} />
+      ) : picture ? (
+        <img alt={file.name} className="mx-auto max-h-[55vh] max-w-full rounded-lg"
+          src={`/api/files/download?path=${encodeURIComponent(file.path)}`} onError={() => setFailed(true)} />
+      ) : null}
+      <p className={cn("text-sm text-slate-400", (video || picture) && "mt-3")}>
+        {formatSize(file.size)}
+        {file.mod_time && ` · ${new Date(file.mod_time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`}
+      </p>
+    </Modal>
+  )
 }
 
 export default function Files() {
@@ -93,7 +135,8 @@ export default function Files() {
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState(false)
   const [search, setSearch] = useState(remembered?.search ?? "")
-  const [sort, setSort] = useState<SortOption>(remembered?.sort ?? "name-asc")
+  const [chosenSort, setChosenSort] = useState<SortOption | null>(savedSort)
+  const [opened, setOpened] = useState<FileEntry | null>(null)
   const [visibleCount, setVisibleCount] = useState(100)
   const [uploads, setUploads] = useState<UploadProgress[]>([])
   const [uploading, setUploading] = useState(false)
@@ -207,10 +250,13 @@ export default function Files() {
     }
   }, [currentPath, search, fetchFiles])
 
+  // Clips and event folders are named by date: the newest first, unless the owner chose otherwise.
+  const sort: SortOption = chosenSort ?? (currentPath.startsWith("/mutable/TeslaCam/") ? "name-desc" : "name-asc")
+
   useEffect(() => {
     if (activeDrive && currentPath)
-      remembered = { drive: activeDrive.id, path: currentPath, search, sort }
-  }, [activeDrive, currentPath, search, sort])
+      remembered = { drive: activeDrive.id, path: currentPath, search }
+  }, [activeDrive, currentPath, search])
 
   function navigate(path: string) {
     controller.current?.abort()
@@ -424,18 +470,10 @@ export default function Files() {
     if (locationRef.current === item.destination) await fetchFiles(item.destination, search)
   }
   function downloadSelected() {
-    const form = document.createElement("form")
-    form.method = "POST"
-    form.action = "/api/files/download-zip-multi"
-    form.style.display = "none"
-    const input = document.createElement("input")
-    input.type = "hidden"
-    input.name = "paths"
-    input.value = JSON.stringify([...selected])
-    form.appendChild(input)
-    document.body.appendChild(form)
-    form.submit()
-    form.remove()
+    // One file comes as itself; folders and several items as a zip.
+    const only = selected.size === 1 ? files.find((f) => selected.has(f.path)) : undefined
+    if (only && !only.is_dir) downloadFile(only.path)
+    else downloadZip([...selected])
   }
 
   if (!activeDrive)
@@ -449,6 +487,7 @@ export default function Files() {
   return (
     <div className="flex min-h-[70vh] flex-col gap-4">
       {dialogs.dialog}
+      {opened && <FileSheet file={opened} onClose={() => setOpened(null)} />}
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold text-slate-100">Files</h1>
         <div className="flex gap-2">
@@ -514,7 +553,10 @@ export default function Files() {
             className="min-h-10 w-full rounded-xl border border-white/10 bg-white/5 py-2 pl-9 pr-3 text-sm text-slate-200"
           />
         </div>
-        <SelectMenu label="Sort files" value={sort} align="end" onChange={value => setSort(value as SortOption)}
+        <SelectMenu label="Sort files" value={sort} align="end" onChange={value => {
+            setChosenSort(value as SortOption)
+            try { localStorage.setItem(SORT_KEY, value) } catch { /* not remembered */ }
+          }}
           options={Object.entries(SORT_LABELS).map(([value, label]) => ({ value, label }))} />
       </div>
       {musicSynced && activeDrive.id === "Music" && (
@@ -729,7 +771,7 @@ export default function Files() {
                       <td className="max-w-[50vw] py-3 pr-3">
                         <button
                           className="flex max-w-full items-center gap-3 text-left text-slate-200"
-                          onClick={() => (f.is_dir ? navigate(f.path) : toggle(f.path))}
+                          onClick={() => (f.is_dir ? navigate(f.path) : setOpened(f))}
                         >
                           {f.is_dir ? (
                             <FolderIcon className="h-4 w-4 shrink-0 text-emerald-400" />

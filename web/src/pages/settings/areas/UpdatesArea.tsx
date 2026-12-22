@@ -1,4 +1,5 @@
 import { useRef, useState, type ReactNode } from "react"
+import { Link } from "react-router-dom"
 import { ProgressActivityIcon } from "@/components/icons"
 import { useAreaScope } from "@/components/settings/rows/rowContext"
 import {
@@ -7,11 +8,13 @@ import {
 import { LinkButton } from "@/components/settings/areas/system/parts"
 import { InstallFromFile } from "@/components/settings/areas/updates/InstallFromFile"
 import { UpdateSourceControl } from "@/components/settings/sections/UpdateSourceControl"
+import { ReleaseNotes } from "@/components/settings/areas/updates/ReleaseNotes"
 import { SystemPackages } from "@/components/settings/areas/updates/SystemPackages"
 import { UpdateProgressModal } from "@/components/settings/areas/updates/UpdateProgressModal"
 import { useUpdates, type ReleaseInfo, type Updates } from "@/components/settings/areas/updates/useUpdates"
 import { api } from "@/lib/api"
 import { InfoButton } from "@/components/ui/InfoButton"
+import { formatRelativeTime } from "@/lib/drive-format"
 import { usePref } from "@/lib/settings/configDraft"
 import { cn } from "@/lib/utils"
 
@@ -37,6 +40,7 @@ interface Asked {
   version: string
   /** What its button said. */
   action: string
+  notes?: string
 }
 
 /** An update on offer: its version, the release notes and the button that asks to install it. */
@@ -50,16 +54,17 @@ function OfferRow({ label, hint, release, action, kind, updates, onAsk }: {
   onAsk: (asked: Asked) => void
 }) {
   return (
-    <SettingRow id="installed" label={`${label}: ${release.version}`} hint={hint}>
-      {release.release_url && <LinkButton href={release.release_url}>Notes</LinkButton>}
-      <RowButton kind={kind} disabled={updates.installing} onClick={() => onAsk({ version: release.version, action })}>{action}</RowButton>
+    <SettingRow id="installed" label={`${label}: ${release.version}`} hint={hint}
+      below={release.release_notes?.trim() ? <ReleaseNotes notes={release.release_notes} href={release.release_url} /> : undefined}>
+      {release.release_url && !release.release_notes?.trim() && <LinkButton href={release.release_url}>Notes</LinkButton>}
+      <RowButton kind={kind} disabled={updates.installing} onClick={() => onAsk({ version: release.version, action, notes: release.release_notes })}>{action}</RowButton>
     </SettingRow>
   )
 }
 
 function ThisVersion({ updates }: { updates: Updates }) {
   const { filter } = useAreaScope()
-  const { version, developerBuild, installAgain, updateStatus, updateError, updateMessage, stable, prerelease, revert, revertPrerelease } = updates
+  const { version, developerBuild, installAgain, updateStatus, updateError, updateMessage, checkedAt, installFailed, stable, prerelease, revert, revertPrerelease } = updates
   const idle = updateStatus === "idle"
   const [asked, setAsked] = useState<Asked | null>(null)
   const [archiving, setArchiving] = useState(false)
@@ -70,16 +75,23 @@ function ThisVersion({ updates }: { updates: Updates }) {
   }
   async function returnToOfficial() {
     const official = revert ?? (await updates.check())?.revert
-    if (official) ask({ version: official.version, action: "Return to" })
+    if (official) ask({ version: official.version, action: "Return to", notes: official.release_notes })
   }
   const note = developerBuild ? "developer build"
     : updateStatus === "done" ? updateMessage ?? undefined
       : updates.installing ? updateMessage ?? "Installing…"
-        : undefined
+        : checkedAt ? `Checked ${formatRelativeTime(checkedAt).replace(/^(Today|Yesterday)/, (day) => day.toLowerCase())}`
+          : undefined
   const error = updateStatus === "error" ? updateError || "Update failed." : idle ? updateError : null
   return (
     <SettingsGroup title="This version">
-      <SettingRow id="installed" label="Installed" hint={note} below={error && <RowError>{error}</RowError>}>
+      <SettingRow id="installed" label="Installed" hint={note} 
+        below={error && (
+          <div>
+            <RowError>{error}</RowError>
+            {installFailed && <Link to="/logs?tab=update" className="mt-1 inline-block text-xs text-blue-400 hover:text-blue-300">Open update log</Link>}
+          </div>
+        )}>
         <VersionChip version={version} developer={developerBuild} />
         {/* The area's heading holds this button; search results have no heading. */}
         {filter && <CheckButton updates={updates} />}
@@ -91,7 +103,7 @@ function ThisVersion({ updates }: { updates: Updates }) {
             {/* The pre-release the build was made on is older than the build, so it is no update. */}
             {revertPrerelease && (
               <RowButton kind="solid" disabled={updates.installing || updates.checking}
-                onClick={() => ask({ version: revertPrerelease.version, action: "Return to" })}>
+                onClick={() => ask({ version: revertPrerelease.version, action: "Return to", notes: revertPrerelease.release_notes })}>
                 Return to pre-release {revertPrerelease.version}
               </RowButton>
             )}
@@ -125,6 +137,7 @@ function ThisVersion({ updates }: { updates: Updates }) {
               The Pi restarts, and the car’s drive disconnects for a few minutes. Do this while parked, with Sentry Mode off.
               {archiving && " An archive is running and will be cut off."}
             </p>
+            {asked.notes && <div className="mt-1"><ReleaseNotes notes={asked.notes} /></div>}
             <div className="mt-2 flex gap-2">
               <RowButton onClick={() => { setAsked(null); void updates.install(asked.version) }}>Install and restart</RowButton>
               <RowButton onClick={() => setAsked(null)}>Cancel</RowButton>

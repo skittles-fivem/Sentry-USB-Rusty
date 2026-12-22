@@ -1676,6 +1676,7 @@ function travel_mode_pace () {
   # would be a silent no-op until the interval expired. Consuming the
   # canary also keeps a stale one from faking a later reachability probe.
   local deadline=$((SECONDS + interval))
+  archive_state_note travel "$(($(date +%s) + interval))"
   local remaining slice
   while [ "$SECONDS" -lt "$deadline" ]; do
     if [ -e /tmp/archive_is_reachable ]; then
@@ -1693,7 +1694,51 @@ function travel_mode_pace () {
   return 0
 }
 
+# What the Dashboard says when nothing is copying: how the last archive went,
+# and what the loop waits for. In RAM, written only when it changes; the last
+# result is also kept in /mutable (one small write a cycle) for after a
+# restart. For information only: a write that fails never stops the loop.
+# Args: what it waits for (starting, working, away, retry, full, travel,
+# home), and for retry and travel when it goes on (unix time).
+ARCHIVE_STATE_FILE=${ARCHIVE_STATE_FILE:-/run/sentryusb-archive-state.json}
+ARCHIVE_STATE_LAST_FILE=${ARCHIVE_STATE_LAST_FILE:-/mutable/sentryusb-archive-last.json}
+function archive_state_note () {
+  if [ "${ARCHIVE_SYSTEM:-none}" = none ]; then
+    rm -f "$ARCHIVE_STATE_FILE" 2>/dev/null || true
+    return 0
+  fi
+  [ "${ARCHIVE_STATE_NOW:-}" != "$1 ${2:-}" ] || return 0
+  ARCHIVE_STATE_NOW="$1 ${2:-}"
+  if [ -z "${ARCHIVE_STATE_LAST:-}" ]; then
+    ARCHIVE_STATE_LAST=$(head -c 400 "$ARCHIVE_STATE_LAST_FILE" 2>/dev/null) || true
+    [[ "$ARCHIVE_STATE_LAST" =~ ^\{[^{}]*\}$ ]] || ARCHIVE_STATE_LAST=null
+  fi
+  { printf '{"wait":"%s","since":%s,"until":%s,"last":%s}\n' "$1" "$(date +%s)" "${2:-null}" "$ARCHIVE_STATE_LAST" \
+      > "$ARCHIVE_STATE_FILE.tmp" && mv -f "$ARCHIVE_STATE_FILE.tmp" "$ARCHIVE_STATE_FILE"; } 2>/dev/null || true
+}
+
+# The result of the cycle that just ended. $1: ARCHIVE_LAST_END before it; the
+# same afterwards means it failed before it got to the clips.
+function archive_state_result () {
+  [ "${ARCHIVE_SYSTEM:-none}" != none ] || return 0
+  local result=nothing_new archived=0 left=null
+  if [ "${ARCHIVE_LAST_END:-}" != "$1" ]; then
+    result=${ARCHIVE_LAST_RESULT:-nothing_new}
+    archived=${ARCHIVE_LAST_ARCHIVED:-0} left=${ARCHIVE_LAST_LEFT:-0}
+  elif [ "${ARCHIVE_CYCLE_FAILED:-0}" = 1 ]; then
+    result=failed
+  fi
+  [ "${ARCHIVE_CYCLE_CANCELLED:-0}" != 1 ] || result=cancelled
+  ARCHIVE_STATE_LAST="{\"result\":\"$result\",\"finished_unix\":$(date +%s),\"files_archived\":$archived,\"files_left\":$left}"
+  { printf '%s\n' "$ARCHIVE_STATE_LAST" > "$ARCHIVE_STATE_LAST_FILE.tmp" &&
+      mv -f "$ARCHIVE_STATE_LAST_FILE.tmp" "$ARCHIVE_STATE_LAST_FILE"; } 2>/dev/null || true
+  # The next note has a new result to show, also for the same wait.
+  ARCHIVE_STATE_NOW=""
+}
+
 function run_archive_cycle () {
+  archive_state_note working
+  local last_end_before=${ARCHIVE_LAST_END:-}
   ARCHIVE_NEW_FILES=0
   ARCHIVE_ALL_STAGES_OK=1
   export ARCHIVE_STAGE_FAILURE_FILE="/tmp/archive-stage-failed-${ARCHIVE_CYCLE_ID:-unknown}"
@@ -1728,6 +1773,7 @@ function run_archive_cycle () {
     ARCHIVE_CYCLE_CANCELLED=1
     ARCHIVE_CYCLE_FAILED=0
   fi
+  archive_state_result "$last_end_before"
 }
 
 function auto_update_cycle_eligible () {
@@ -1757,7 +1803,9 @@ function legacy_available_update_notification () {
 import json,re,sys
 r=json.load(sys.stdin)
 version=r.get("latest_version","") if r.get("update_available") is True else ""
-if not version and "prerelease" in sys.argv[1]:
+# Releases of a custom source are test builds, whatever the channel says.
+custom=str(r.get("source_repo") or "sentry-six/sentry-usb-rusty").lower()!="sentry-six/sentry-usb-rusty"
+if not version and (custom or "prerelease" in sys.argv[1]):
  p=r.get("prerelease",{})
  version=p.get("version","") if p.get("available") is True else ""
 if isinstance(version,str) and re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?",version): print(version)
@@ -1837,6 +1885,7 @@ function archive_destination_full_notice_due () {
 # No timed retries.
 function wait_for_departure_or_manual_sync () {
   log "Archive destination is full; waiting for departure or a manual sync"
+  archive_state_note full
   local unreachable=0 checked=0
   while true; do
     if [ -e /tmp/archive_is_reachable ] && rm -f -- /tmp/archive_is_reachable; then
@@ -1894,6 +1943,7 @@ function home_archive_retry_pace () {
   fi
   ARCHIVE_HOME_RETRY_PENDING=1
   log "Archive transfer failed; automatic retry in ${delay}s"
+  archive_state_note retry "$(($(date +%s) + delay))"
   local deadline=$((SECONDS + delay))
   # A single failed probe on Wi-Fi is not a departure. Treating it as one
   # cleared the retry state, so every later failed attempt announced itself
@@ -2202,6 +2252,7 @@ function wait_for_archive_to_be_reachable () {
     # WiFi recovery while waiting for home network.
     # When Away Mode is active the AP has exclusive radio access — skip
     # all scanning and wifi_cycle so the AP stays up uninterrupted.
+    archive_state_note away
     scan_counter=$((scan_counter + 1))
     if ! away_mode_active; then
       # Normal mode: AP is off, scan freely
@@ -2407,6 +2458,7 @@ function unmount_music_file () {
 
 function wait_for_archive_to_be_unreachable () {
   log "Waiting for archive to be unreachable..."
+  archive_state_note home
   while true
     do
       if ! retry archive_is_reachable
@@ -11173,6 +11225,8 @@ else
     recover_snapshot_toc_at_low_priority
   fi
 fi
+
+archive_state_note starting
 
 if archive_is_reachable
 then

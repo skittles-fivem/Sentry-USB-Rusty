@@ -110,6 +110,18 @@ pub struct NotificationSettings {
     /// Boot-time storage auto repair events (success/failure/needs-manual).
     #[serde(default = "default_true")]
     pub storage_repair: bool,
+    /// Battery heating that may still be on, or a scheduled run that did not heat.
+    #[serde(default = "default_true")]
+    pub battery_heat: bool,
+    /// The removable USB drive: dropped out, needs attention, is back.
+    #[serde(default = "default_true")]
+    pub usb_drive: bool,
+    /// The car's USB connection: `drive_absent` and `gadget_stall` alerts.
+    #[serde(default = "default_true")]
+    pub car_usb: bool,
+    /// `snapshot_gap`, `snapshot_health` and `storage_pressure` alerts.
+    #[serde(default = "default_true")]
+    pub footage_risk: bool,
 }
 
 fn default_true() -> bool {
@@ -130,6 +142,10 @@ impl Default for NotificationSettings {
             music_sync: true,
             keep_accessory: true,
             storage_repair: true,
+            battery_heat: true,
+            usb_drive: true,
+            car_usb: true,
+            footage_risk: true,
         }
     }
 }
@@ -156,6 +172,10 @@ fn load_settings() -> NotificationSettings {
         music_sync: bool_pref(&prefs, "notify_music_sync", true),
         keep_accessory: bool_pref(&prefs, "notify_keep_accessory", true),
         storage_repair: bool_pref(&prefs, "notify_storage_repair", true),
+        battery_heat: bool_pref(&prefs, "notify_battery_heat", true),
+        usb_drive: bool_pref(&prefs, "notify_usb_drive", true),
+        car_usb: bool_pref(&prefs, "notify_car_usb", true),
+        footage_risk: bool_pref(&prefs, "notify_footage_risk", true),
     }
 }
 
@@ -177,6 +197,10 @@ fn save_settings(store:&sentryusb_drives::DriveStore,s:&NotificationSettings)->a
     put(prefs, "notify_music_sync", s.music_sync);
     put(prefs, "notify_keep_accessory", s.keep_accessory);
     put(prefs, "notify_storage_repair", s.storage_repair);
+    put(prefs, "notify_battery_heat", s.battery_heat);
+    put(prefs, "notify_usb_drive", s.usb_drive);
+    put(prefs, "notify_car_usb", s.car_usb);
+    put(prefs, "notify_footage_risk", s.footage_risk);
     Ok(true)
     })
 }
@@ -191,9 +215,9 @@ pub async fn update_settings(
     State(state): State<AppState>,
     body: String,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let settings: NotificationSettings = match serde_json::from_str(&body) {
-        Ok(s) => s,
-        Err(_) => return crate::json_error(StatusCode::BAD_REQUEST, "Invalid request body"),
+    let settings = match settings_from_body(&body, load_settings()) {
+        Some(s) => s,
+        None => return crate::json_error(StatusCode::BAD_REQUEST, "Invalid request body"),
     };
     let store=state.drives.store.clone();
     match tokio::task::spawn_blocking(move||save_settings(&store,&settings)).await {
@@ -222,7 +246,8 @@ pub async fn get_history(
     };
     if let Some(t) = &q.event_type {
         if !t.is_empty() {
-            events.retain(|e| &e.event_type == t);
+            // One type, or several with commas between.
+            events.retain(|e| t.split(',').any(|wanted| wanted == e.event_type));
         }
     }
     let total = events.len();
@@ -337,8 +362,23 @@ pub(crate) fn is_type_enabled(notification_type: Option<&str>) -> bool {
         "music_sync" => s.music_sync,
         "keep_accessory" => s.keep_accessory,
         "storage_repair" => s.storage_repair,
+        "battery_heat" => s.battery_heat,
+        "usb_drive" => s.usb_drive,
+        "drive_absent" | "gadget_stall" => s.car_usb,
+        "snapshot_gap" | "snapshot_health" | "storage_pressure" => s.footage_risk,
         _ => true,
     }
+}
+
+/// The settings a PUT asks for. A switch an older client does not know, and so
+/// leaves out, keeps the value it has.
+fn settings_from_body(body: &str, current: NotificationSettings) -> Option<NotificationSettings> {
+    // Everything an older client must send is still required.
+    serde_json::from_str::<NotificationSettings>(body).ok()?;
+    let mut merged = serde_json::to_value(current).ok()?;
+    let sent: serde_json::Map<String, serde_json::Value> = serde_json::from_str(body).ok()?;
+    merged.as_object_mut()?.extend(sent);
+    serde_json::from_value(merged).ok()
 }
 
 /// DELETE /api/notifications/history
@@ -472,6 +512,22 @@ pub(crate) fn archive_results() -> ArchiveResults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_client_keeps_the_switches_it_does_not_know() {
+        let current = NotificationSettings { usb_drive: false, ..NotificationSettings::default() };
+        let mut old = serde_json::to_value(NotificationSettings::default()).unwrap();
+        for key in ["battery_heat", "usb_drive", "car_usb", "footage_risk"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        old["drives"] = false.into();
+        let saved = settings_from_body(&old.to_string(), current).unwrap();
+        assert!(!saved.usb_drive && !saved.drives && saved.car_usb && saved.footage_risk && saved.battery_heat);
+        old["usb_drive"] = true.into();
+        assert!(settings_from_body(&old.to_string(), current).unwrap().usb_drive);
+        old.as_object_mut().unwrap().remove("archive_error");
+        assert!(settings_from_body(&old.to_string(), current).is_none());
+    }
 
     #[test]
     fn archive_results_are_the_newest_of_each_kind_and_only_for_recorded_kinds() {

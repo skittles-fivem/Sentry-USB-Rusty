@@ -36,6 +36,8 @@ interface UpdateReply {
   revert_stable?: ReleaseInfo
   /** On a developer build: the latest pre-release, when the Pi takes pre-releases. */
   revert_prerelease?: ReleaseInfo
+  /** When the Pi last asked GitHub. */
+  checked_at?: string
 }
 
 function release(info: ReleaseInfo): ReleaseInfo {
@@ -73,6 +75,9 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
   const [prerelease, setPrerelease] = useState<ReleaseInfo | null>(null)
   const [revert, setRevert] = useState<ReleaseInfo | null>(null)
   const [revertPrerelease, setRevertPrerelease] = useState<ReleaseInfo | null>(null)
+  const [checkedAt, setCheckedAt] = useState<string | null>(null)
+  /** The last failure was an install: its details are in the update log. */
+  const [installFailed, setInstallFailed] = useState(false)
   const [showModal, setShowModal] = useState(false)
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null)
   const initialRequest = useRef<AbortController | null>(null)
@@ -111,6 +116,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
       .then((data: UpdateReply) => {
         if (controller.signal.aborted) return
         const found = offers(data)
+        setCheckedAt(data.checked_at ?? null)
         if (found.stable) setStable(found.stable)
         if (found.prerelease) setPrerelease(found.prerelease)
         if (found.revert) setRevert(found.revert)
@@ -129,6 +135,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     setRevert(null)
     setRevertPrerelease(null)
     setUpdateError(null)
+    setInstallFailed(false)
     // The offers show only when idle: a failed install must not hide them.
     setUpdateStatus((now) => now === "error" ? "idle" : now)
     try {
@@ -141,6 +148,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         return null
       }
       const found = offers(data)
+      setCheckedAt(data.checked_at ?? null)
       setStable(found.stable)
       setPrerelease(found.prerelease)
       setRevert(found.revert)
@@ -168,6 +176,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     stopListening.current?.()
     setUpdateStatus("checking_internet")
     setUpdateError(null)
+    setInstallFailed(false)
     setUpdateMessage("Checking internet connection...")
     setShowModal(true)
     setDownloadPercent(null)
@@ -201,6 +210,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         setShowModal(false)
         setUpdateStatus("error")
         setUpdateError(message.error)
+        setInstallFailed(true)
         setUpdateMessage(null)
         return
       }
@@ -295,6 +305,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
           setUpdateMessage(null)
           setInstalledVersion(null)
           setUpdateError("Update may still be in progress. Refresh the page in a moment.")
+          setInstallFailed(true)
         }
       }, 180000)
     }
@@ -325,6 +336,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
       setShowModal(false)
       setUpdateStatus("error")
       setUpdateError(error instanceof Error ? error.message : "Update failed")
+      setInstallFailed(true)
       setUpdateMessage(null)
       setInstalledVersion(null)
       setRevert(null)
@@ -335,7 +347,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
   const installing = updateStatus !== "idle" && updateStatus !== "error" && updateStatus !== "done"
 
   return {
-    version, developerBuild, installAgain, updateStatus, updateError, updateMessage, installedVersion, checking,
+    version, developerBuild, installAgain, updateStatus, updateError, updateMessage, installedVersion, checking, checkedAt, installFailed,
     stable, prerelease, revert, revertPrerelease, showModal, downloadPercent, installing,
     check, install, closeModal: () => setShowModal(false),
   }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act, createElement } from "react"
+import { MemoryRouter } from "react-router-dom"
 import { Window } from "happy-dom"
 import Snapshots from "./Snapshots.tsx"
 
@@ -83,7 +84,7 @@ test("a delayed pre-delete list cannot resurrect a removed snapshot", async () =
   win.document.body.append(container)
   const root = createRoot(container)
   try {
-    await act(async () => root.render(createElement(Snapshots)))
+    await act(async () => root.render(createElement(MemoryRouter, null, createElement(Snapshots))))
     await act(async () =>
       [...container.querySelectorAll("button")].find((b) => b.textContent === "Refresh")!.click(),
     )
@@ -126,7 +127,7 @@ test("snapshots finish loading after StrictMode cancels the first mount request"
   const container = win.document.createElement("div"); win.document.body.append(container)
   const root = createRoot(container)
   try {
-    await act(async () => root.render(createElement(StrictMode, null, createElement(Snapshots))))
+    await act(async () => root.render(createElement(StrictMode, null, createElement(MemoryRouter, null, createElement(Snapshots)))))
     assert.ok(container.querySelector('[aria-label="Delete only snap-existing"]'))
     assert.ok(!container.textContent.includes("Loading snapshots"))
   } finally {
@@ -156,7 +157,7 @@ test("delete preview follows exact chronological IDs in both sort orders without
   const root = createRoot(container)
   const highlighted = () => [...container.querySelectorAll('[data-delete-preview="true"]')].map(row => row.getAttribute('data-snapshot-id'))
   try {
-    await act(async () => root.render(createElement(Snapshots)))
+    await act(async () => root.render(createElement(MemoryRouter, null, createElement(Snapshots))))
     const through = container.querySelector<HTMLElement>('[aria-label="Delete through middle"]')!
     await act(async () => through.dispatchEvent(new win.MouseEvent("mouseover", { bubbles: true })))
     assert.deepEqual(highlighted(), ["oldest", "middle"])
@@ -202,7 +203,7 @@ test("tied timestamps preserve the API reclaim prefix in both sorts and delete e
   const root = createRoot(container)
   const highlighted = () => [...container.querySelectorAll('[data-delete-preview="true"]')].map(row => row.getAttribute("data-snapshot-id"))
   try {
-    await act(async () => root.render(createElement(Snapshots)))
+    await act(async () => root.render(createElement(MemoryRouter, null, createElement(Snapshots))))
     const through = container.querySelector<HTMLElement>('[aria-label="Delete through snap-100"]')!
     await act(async () => through.focus())
     assert.deepEqual(highlighted(), ["snap-200", "snap-100"])
@@ -267,7 +268,7 @@ test("a timed out deletion unlocks the modal, preserves unknown IDs and never co
   const container = win.document.createElement("div"); win.document.body.append(container)
   const root = createRoot(container)
   try {
-    await act(async () => root.render(createElement(Snapshots)))
+    await act(async () => root.render(createElement(MemoryRouter, null, createElement(Snapshots))))
     await act(async () => container.querySelector<HTMLElement>('[aria-label="Delete through snap-3"]')!.click())
     await act(async () => [...win.document.querySelectorAll("button")].find(button => button.textContent === "Delete permanently")!.click())
     assert.deepEqual(deletes, ["/api/snapshots/snap-1", "/api/snapshots/snap-2"])
@@ -317,7 +318,7 @@ test("archive tags show verification state and the delete dialog warns about unv
   const root = createRoot(container)
   const row = (id: string) => container.querySelector(`[data-snapshot-id="${id}"]`)!.textContent
   try {
-    await act(async () => root.render(createElement(Snapshots)))
+    await act(async () => root.render(createElement(MemoryRouter, null, createElement(Snapshots))))
     assert.match(row("twice"), /Verified on archive ×2/)
     assert.match(row("twice"), /Deleting after next archive/)
     assert.match(row("bad"), /Checksum mismatch · re-sending/)
@@ -370,7 +371,7 @@ test("verification progress: tags count up and the banner says whether a check i
   const container = win.document.createElement("div"); win.document.body.append(container)
   const root = createRoot(container)
   try {
-    await act(async () => root.render(createElement(Snapshots)))
+    await act(async () => root.render(createElement(MemoryRouter, null, createElement(Snapshots))))
     assert.match(container.querySelector('[data-snapshot-id="snap-1"]')!.textContent, /Verifying 412 \/ 794/)
     assert.doesNotMatch(container.textContent, /Sent · verifying/)
     const banner = () => container.querySelector('[aria-label="Archive check"]')?.textContent ?? ""
@@ -409,7 +410,7 @@ test("the list refreshes itself when the page becomes visible, but not with the 
   const container = win.document.createElement("div"); win.document.body.append(container)
   const root = createRoot(container)
   try {
-    await act(async () => root.render(createElement(Snapshots)))
+    await act(async () => root.render(createElement(MemoryRouter, null, createElement(Snapshots))))
     assert.equal(lists, 1)
     assert.equal(container.querySelector('[data-snapshot-id="snap-2"]'), null)
     // Coming back to the tab reloads the list; the new snapshot shows up.
@@ -445,7 +446,7 @@ test("the Live row shows whether the car is recording, the schedule, and takes a
   const liveText = () => container.querySelector('[aria-label="Live"]')!.textContent
   const button = () => [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Live"] button')][0]
   try {
-    await act(async () => root.render(createElement(Snapshots)))
+    await act(async () => root.render(createElement(MemoryRouter, null, createElement(Snapshots))))
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     assert.match(liveText(), /Live · recording/)
     assert.match(liveText(), /Car last wrote 12 s ago · newest snapshot 23 min ago · next scheduled in 35 min/)
@@ -495,7 +496,7 @@ test("the Live row shows whether the car is recording, the schedule, and takes a
     await act(async () => root.unmount())
     const container2 = win.document.createElement("div"); win.document.body.append(container2)
     const root2 = createRoot(container2)
-    await act(async () => root2.render(createElement(Snapshots)))
+    await act(async () => root2.render(createElement(MemoryRouter, null, createElement(Snapshots))))
     await act(async () => { await new Promise(r => setTimeout(r, 0)) })
     const text2 = container2.querySelector('[aria-label="Live"]')!.textContent
     assert.match(text2, /Live · not recording/)
@@ -509,6 +510,65 @@ test("the Live row shows whether the car is recording, the schedule, and takes a
     globalThis.fetch = oldFetch
     liveAnswer = { car_last_write_ts: null, next_scheduled_ts: null, server_ts: 1000 }
     freshAnswer = { snapshot_ts: null, refreshing: false, next_refresh_ts: null, checked_ts: null, server_ts: 1000 }
+    for (const [key, descriptor] of originals) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
+    win.close()
+  }
+})
+
+test("a snapshot's tag explains itself on tap, and waiting clips can be verified from here", async () => {
+  const win = new Window({ url: "http://localhost/snapshots" })
+  const values = { window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true }
+  const originals = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
+  const oldFetch = globalThis.fetch
+  let autoDelete = false
+  let posts = 0
+  const coverage = (extra: object) => ({ clips: 120, verified: 90, verified_twice: 0, pending: 20, failed: 0, not_archived: 10, ready_to_delete: false, last_checked_unix: null, ...extra })
+  globalThis.fetch = async (input, init) => {
+    const path = String(input)
+    if (path.includes("free-space")) return Response.json({ mounted: false })
+    if (path.includes("archive-verify/settings")) return Response.json({ verify: true, auto_delete: autoDelete })
+    if (path.includes("archive-verify/now")) { assert.equal(init?.method, "POST"); posts++; return Response.json({ message: "Saved. Verifying starts when the car is home." }) }
+    return Response.json({
+      verification: { running: false, checked: 0, total: 0, stopped: null, queued: 350 },
+      snapshots: [
+        { id: "snap-1", created_unix: 100, older_count: 0, cumulative_reclaim_bytes: 1024, archive: coverage({ state: "partial" }) },
+        { id: "snap-2", created_unix: 200, older_count: 1, cumulative_reclaim_bytes: 1024, archive: coverage({ state: "verified", verified: 120, verified_twice: 120, pending: 0, not_archived: 0, ready_to_delete: true }) },
+      ],
+    })
+  }
+  const { createRoot } = await import("react-dom/client")
+  const container = win.document.createElement("div"); win.document.body.append(container)
+  const root = createRoot(container)
+  const button = (text: string, scope: ParentNode = win.document as unknown as ParentNode) => [...scope.querySelectorAll("button")].find(b => b.textContent.trim() === text)
+  try {
+    await act(async () => root.render(createElement(MemoryRouter, null, createElement(Snapshots))))
+    const row = (id: string) => container.querySelector(`[data-snapshot-id="${id}"]`)! as unknown as HTMLElement
+    // The reason shows without a tap; the rest on tap, one row at a time.
+    assert.match(row("snap-1").textContent!, /10 clips are in a folder that isn't archived/)
+    assert.equal(row("snap-1").querySelector("ul"), null)
+    await act(async () => button("90 / 120 verified · 20 queued")!.click())
+    assert.match(row("snap-1").querySelector("ul")!.textContent!, /90 of 120 clips.*Waiting to be checked: 20 clips/)
+    await act(async () => button("Deleting after next archive")!.click())
+    assert.equal(row("snap-1").querySelector("ul"), null)
+    assert.match(row("snap-2").querySelector("ul")!.textContent!, /checked twice.*deleted at the next archive cycle/)
+    // Auto-delete off: a link to the setting instead of a button that can't work.
+    assert.equal(button("Verify now"), undefined)
+    assert.match(container.querySelector<HTMLAnchorElement>('[aria-label="Archive check"] a')!.getAttribute("href")!, /row=archive-verify-delete/)
+    // On: asks first, then shows what the Pi answered.
+    await act(async () => root.unmount())
+    autoDelete = true
+    const root2 = createRoot(container)
+    await act(async () => root2.render(createElement(MemoryRouter, null, createElement(Snapshots))))
+    await act(async () => button("Verify now")!.click())
+    assert.equal(posts, 0)
+    const dialog = win.document.querySelector('[role="dialog"]')! as unknown as ParentNode
+    await act(async () => button("Verify now", dialog)!.click())
+    assert.equal(posts, 1)
+    assert.match(container.querySelector('[aria-label="Archive check"]')!.textContent, /Verifying starts when the car is home/)
+    await act(async () => root2.unmount())
+  } finally {
+    globalThis.fetch = oldFetch
     for (const [key, descriptor] of originals) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
     win.close()
   }

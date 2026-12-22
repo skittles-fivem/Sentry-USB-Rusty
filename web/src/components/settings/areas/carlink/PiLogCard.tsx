@@ -1,11 +1,26 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { RowButton, RowError, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { carlink, parseLogPage, parseLogVerify, piTime, type LogEntryView, type LogVerify } from "./api"
-import { droppedRelock, fields } from "./logText"
+import { droppedRelock, fields, summary } from "./logText"
 
 const PAGE = 50
 /** Entries shown before the list scrolls. */
 export const VISIBLE = 5
+
+/** The line of one entry: in plain words, or its fields for a kind without words. */
+function Entry({ entry }: { entry: LogEntryView }) {
+  const words = summary(entry.line)
+  const rest = words ? "" : fields(entry.line)
+  return (
+    <>
+      <span className="text-slate-500">{piTime(entry.at_ms)}</span>{" · "}
+      {words ? <span className={words.failed ? "text-red-300" : "text-slate-200"}>{words.text}</span>
+        : <b className="font-semibold text-slate-200">{entry.kind}</b>}
+      {rest && <span className="text-slate-400"> · {rest}</span>}
+      <span className="font-mono text-slate-600"> #{entry.n}</span>
+    </>
+  )
+}
 
 /** The Pi's append-only command log (D.8), newest first, and its chain check. */
 export function PiLogCard({ headN }: { headN: number }) {
@@ -92,11 +107,7 @@ export function PiLogCard({ headN }: { headN: number }) {
               {entries.map((entry) => (
                 <li key={entry.n} className="px-3 py-1.5">
                   <details>
-                    <summary className="cursor-pointer text-xs text-slate-300">
-                      <span className="font-mono text-slate-500">#{entry.n}</span>{" "}
-                      {piTime(entry.at_ms)} · <b className="font-semibold text-slate-200">{entry.kind}</b>
-                      {fields(entry.line) && <span className="text-slate-400"> · {fields(entry.line)}</span>}
-                    </summary>
+                    <summary className="cursor-pointer text-xs text-slate-300"><Entry entry={entry} /></summary>
                     <code className="mt-1 block break-all font-mono text-[11px] text-slate-400">{entry.line}</code>
                   </details>
                   {droppedRelock(entry.line) && <RowError>{droppedRelock(entry.line)}</RowError>}

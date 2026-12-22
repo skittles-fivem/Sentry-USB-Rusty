@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react"
-import { Link, useParams } from "react-router-dom"
+import { Link, useLocation, useParams } from "react-router-dom"
 import {
   AirIcon,
   AlbumIcon,
@@ -14,12 +14,14 @@ import {
   SettingsRemoteIcon,
   SpeedIcon,
   StartIcon,
+  VideocamIcon,
 } from "@/components/icons"
 import { cn } from "@/lib/utils"
 import { monotonicTrack } from "@/lib/drive-track"
+import { clipMomentIso, parseEventTime } from "@/lib/clipTime"
 import { useDriveDetail } from "@/hooks/useDriveDetail"
 import { useUnits } from "@/lib/units"
-import { ScrubberProvider, useScrubberActions } from "@/hooks/useScrubberSync"
+import { ScrubberProvider, useScrubberActions, useScrubberState } from "@/hooks/useScrubberSync"
 import {
   formatDistance,
   formatDuration,
@@ -48,11 +50,14 @@ const TemperatureChart = lazy(
 export default function DriveDetail() {
   const { id } = useParams<{ id: string }>()
   const { drive, loading, error, saveTags } = useDriveDetail(id)
+  // The list this drive was opened from; plain /drives when it was opened directly.
+  const from = (useLocation().state as { drivesSearch?: unknown } | null)?.drivesSearch
 
   return (
     <div className="w-full">
       <Link
-        to="/drives"
+        to={`/drives${typeof from === "string" ? from : ""}`}
+        state={{ openedDrive: id }}
         className="mb-4 inline-flex items-center gap-2 text-sm text-slate-400 hover:text-slate-200"
       >
         <ArrowBackIcon className="h-4 w-4" />
@@ -75,6 +80,24 @@ export default function DriveDetail() {
         </ScrubberProvider>
       )}
     </div>
+  )
+}
+
+/** Opens the car's video at the time the playhead is on (the drive's start until it is moved). */
+function WatchFootage({ startTime, points }: { startTime: string; points: { 2: number }[] }) {
+  const { currentIndex } = useScrubberState()
+  // The drive's times come from the clips' names, so both are the car's own clock.
+  const start = parseEventTime(startTime)
+  if (start === null) return null
+  const into = points[currentIndex]?.[2] ?? 0
+  return (
+    <Link
+      to={`/viewer?at=${clipMomentIso(start + (Number.isFinite(into) ? into : 0))}`}
+      className="inline-flex items-center gap-1.5 rounded-full border border-blue-400/40 bg-blue-400/10 px-3 py-1.5 text-xs font-medium text-blue-200 transition-colors hover:bg-blue-400/20"
+    >
+      <VideocamIcon className="h-3.5 w-3.5" />
+      Watch footage{currentIndex > 0 ? " from here" : ""}
+    </Link>
   )
 }
 
@@ -262,6 +285,7 @@ function DriveDetailContent({ drive, onSaveTags }: DriveDetailContentProps) {
           startTime={drive.startTime}
           fsdStates={monoFsdStates}
         />
+        {!drive.source && <div className="mt-3 flex"><WatchFootage startTime={drive.startTime} points={monoPoints} /></div>}
       </div>
 
       <div className="mt-6">

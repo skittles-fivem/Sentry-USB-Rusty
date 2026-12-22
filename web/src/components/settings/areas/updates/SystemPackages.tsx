@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react"
 import { ProgressActivityIcon } from "@/components/icons"
 import { RowButton, RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { useSystemPackages, type PendingPackage } from "@/components/settings/areas/updates/useSystemPackages"
+import { api } from "@/lib/api"
+import { archiveRunning, restartNote } from "@/lib/restartNote"
 import { cn } from "@/lib/utils"
 
 function count(n: number, word: string) {
@@ -87,6 +89,7 @@ export function SystemPackages() {
   const packages = useSystemPackages()
   const [includeBoot, setIncludeBoot] = useState(false)
   const [confirming, setConfirming] = useState(false)
+  const [interrupts, setInterrupts] = useState<{ archiving: boolean; cameraWroteSecs?: number }>({ archiving: false })
   const { status, busy } = packages
   if (!status?.supported) return null
 
@@ -113,6 +116,7 @@ export function SystemPackages() {
               <div className="h-full rounded-full bg-blue-500 transition-[width]" style={{ width: `${status.progress}%` }} />
             </div>
           )}
+          {confirming && chosen > 0 && <p role="status" className="text-[11.5px] text-amber-300">The Pi restarts afterwards. {restartNote(interrupts)}</p>}
           {failure && <RowError>{failure}</RowError>}
           {(busy || status.state === "failed" || restartNeeded) && (
             <LiveOutput running={busy} defaultOpen={busy || status.state === "failed"} />
@@ -133,7 +137,13 @@ export function SystemPackages() {
             {checked && chosen > 0 && (
               <RowButton kind={confirming ? "destructive" : "solid"} disabled={busy}
                 onClick={() => {
-                  if (!confirming) { setConfirming(true); return }
+                  if (!confirming) {
+                    setConfirming(true)
+                    setInterrupts({ archiving: false })
+                    void Promise.all([archiveRunning(), api.getStatus().catch(() => null)])
+                      .then(([archiving, pi]) => setInterrupts({ archiving, cameraWroteSecs: pi?.cam_last_write_secs }))
+                    return
+                  }
                   setConfirming(false)
                   void packages.install(includeBoot)
                 }}>

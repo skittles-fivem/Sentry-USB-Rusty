@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import { act, createElement, StrictMode } from 'react'
 import { Window } from 'happy-dom'
+import { MemoryRouter } from 'react-router-dom'
 import { resetConfigDraftForTests } from '../../../../lib/settings/configDraft.ts'
 import { AreaScopeContext } from '../../rows/rowContext.ts'
 
@@ -95,7 +96,7 @@ test('a version that automatic updates gave up on can be installed again', async
       const container = win.document.createElement('div')
       win.document.body.append(container)
       const root = createRoot(container)
-      await act(async () => root.render(createElement(UpdatesArea)))
+      await act(async () => root.render(createElement(MemoryRouter, {}, createElement(UpdatesArea))))
       await settle()
       const button = [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install again')
       // A developer build came from a file: no release to download again.
@@ -147,7 +148,7 @@ test('a developer build offers the way back to the latest pre-release as well as
     const container = win.document.createElement('div') as unknown as HTMLElement
     win.document.body.append(container as never)
     const root = createRoot(container)
-    await act(async () => root.render(createElement(UpdatesArea)))
+    await act(async () => root.render(createElement(MemoryRouter, {}, createElement(UpdatesArea))))
     await settle()
     return { container, root }
   }
@@ -191,9 +192,16 @@ test('a release install shows why it was refused, and a Pi that did not restart'
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
   const oldFetch = globalThis.fetch
   let refuse = true
+  const tails: string[] = []
+  const line = (message: string) => `2026-12-21T21:27:22-07:00 up=12.3s boot=1a2b3c4d [install] ${message}\n`
   globalThis.fetch = async (input) => {
     const url = String(input)
-    if (url === '/api/system/update-status') return Response.json({ stable: { available: true, version: 'v3.23.0', release_url: '', release_notes: '' } })
+    if (url.startsWith('/api/logs/update/tail')) {
+      tails.push(url)
+      const first = !url.includes('cursor=')
+      return Response.json({ content: line(first ? 'an older update' : 'Copying the new files'), cursor: 'c1', before: 0, reset: first, has_more: false })
+    }
+    if (url === '/api/system/update-status') return Response.json({ checked_at: '2026-12-21T10:00:00Z', stable: { available: true, version: 'v3.23.0', release_url: 'https://example.com/r', release_notes: '## Changes\n- **Faster** `archive` <b>now</b>' } })
     if (url === '/api/system/check-internet') return Response.json({ connected: true })
     if (url === '/api/system/version') return Response.json({ version: 'v3.22.7', boot_id: 'boot-before' })
     if (url === '/api/setup/status') return Response.json({ boot_id: 'boot-before' })
@@ -216,16 +224,29 @@ test('a release install shows why it was refused, and a Pi that did not restart'
       const container = win.document.createElement('div')
       win.document.body.append(container)
       const root = createRoot(container)
-      await act(async () => root.render(createElement(UpdatesArea)))
+      await act(async () => root.render(createElement(MemoryRouter, {}, createElement(UpdatesArea))))
       await settle()
+      assert.match(container.textContent, /Checked /)
+      assert.match(container.textContent, /What’s newChanges•Faster archive <b>now<\/b>Open on GitHub/, 'the notes are text, never HTML')
       await act(async () => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install')!.click())
+      assert.equal(container.querySelectorAll('details summary').length >= 2, true, 'the question shows them too')
       await act(async () => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Install and restart')!.click())
       await settle()
       if (!refuse) {
+        const dialog = () => win.document.querySelector('[role="dialog"]')!.textContent
+        assert.doesNotMatch(dialog(), /older update/)
+        await act(async () => mock.timers.tick(2000))
+        await settle()
+        assert.match(dialog(), /Live output21:27:22 Copying the new files/)
         await statusMessage({ status: 'restarting' })
         await act(async () => mock.timers.tick(3000))
         await settle()
         assert.ok(waiting(), round)
+        assert.match(dialog(), /Restarting for \d+ s/)
+        const asked = tails.length
+        await act(async () => mock.timers.tick(10000))
+        await settle()
+        assert.equal(tails.length, asked, 'the log is not asked for while the Pi restarts')
         if (round === 'told after waiting') {
           await act(async () => mock.timers.tick(180000))
           await settle()
@@ -238,6 +259,7 @@ test('a release install shows why it was refused, and a Pi that did not restart'
       }
       assert.equal(win.document.querySelector('[role="dialog"]'), null, round)
       assert.ok(container.textContent.includes(NOT_RESTARTED), round)
+      assert.ok(container.querySelector('a[href="/logs?tab=update"]'), round)
       await act(async () => root.unmount())
     }
   } finally {

@@ -42,6 +42,23 @@ export interface SchedulesResponse {
   sync?: SyncView | null
 }
 
+/** The car's lists as the Pi last read them, sent when it can't read them now. */
+export interface LastRead {
+  atMs: number
+  charge: ChargeSchedule[]
+  precondition: PreconditionSchedule[]
+  /** Schedules in the car that this copy can't show. */
+  leftOut: number
+}
+
+/** "Last read 5:30 PM", with the day when it was not today. */
+export function lastReadText(last: LastRead, now: Date = new Date(), locale?: string): string {
+  const at = new Date(last.atMs)
+  const time = at.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" })
+  if (at.toDateString() === now.toDateString()) return `Last read ${time}`
+  return `Last read ${at.toLocaleDateString(locale, { month: "short", day: "numeric" })}, ${time}`
+}
+
 // ─── Sharing with Sentry Mate (the Pi's schedule store) ─────────────────────
 
 /** Who made a change: Sentry Mate, the car (or the Tesla app), or this Pi. */
@@ -584,11 +601,37 @@ export function winterStateText(status: WinterStatus, useF: boolean, locale?: st
   }
 }
 
+function windowDaysText(mask: number): string {
+  const days = daySummary(mask, false)
+  return ["Every day", "Weekdays", "Weekends"].includes(days) ? days.toLowerCase() : days
+}
+
+/** The warm-up in one line: what it does or waits for, then the readings that decide it. */
+export function winterSummary(status: WinterStatus, settings: WinterSettings, useF: boolean, locale?: string): string {
+  const window = `${formatMinutes(settings.windowStart, locale)} to ${formatMinutes(settings.windowEnd, locale)}`
+  const battery = status.packTempMinC == null ? null : `battery ${formatReadingC(status.packTempMinC, useF)}`
+  const plug = status.pluggedIn == null ? null : status.pluggedIn ? "plugged in" : "not plugged in"
+  const lead = ((): string => {
+    switch (status.state) {
+      case "off": return "Off"
+      case "not-configured": return "Not set up: add the Sentry Mate connection under Settings"
+      case "no-data": return "Waiting: no battery temperature from Sentry Mate"
+      case "unplugged": return "Waiting: not plugged in"
+      case "not-in-park": return "Waiting: not in Park"
+      case "outside-window": return `Waiting: outside ${window}${settings.windowDays === EVERY_DAY ? "" : `, ${windowDaysText(settings.windowDays)}`}`
+      case "waiting": return (status.mode ?? settings.mode) === "range" ? `Waiting for the battery to drop below ${formatTempF(settings.lowF, useF)}` : "Waiting"
+      case "error": return "Not working"
+      default: return winterStateText(status, useF, locale)
+    }
+  })()
+  if (status.state === "off" || status.state === "not-configured") return lead
+  return [lead, battery, status.state === "unplugged" ? null : plug].filter(Boolean).join(" · ")
+}
+
 /** "5:00 AM – 8:00 AM, every day"; a window past midnight says "next day". */
 export function winterWindowText(s: Pick<WinterSettings, "windowStart" | "windowEnd" | "windowDays">, locale?: string): string {
   const next = s.windowEnd < s.windowStart ? " next day" : ""
-  const days = daySummary(s.windowDays, false)
-  return `${formatMinutes(s.windowStart, locale)} – ${formatMinutes(s.windowEnd, locale)}${next}, ${["Every day", "Weekdays", "Weekends"].includes(days) ? days.toLowerCase() : days}`
+  return `${formatMinutes(s.windowStart, locale)} – ${formatMinutes(s.windowEnd, locale)}${next}, ${windowDaysText(s.windowDays)}`
 }
 
 /** "Yes (Sentry Mate)", "No (Bluetooth)", "Unknown". */
@@ -673,6 +716,8 @@ export interface BatteryHeatStatus {
   until?: number | null
   /** When the last run ended. */
   at?: number | null
+  /** The last run did heat the battery (absent on an older Pi). */
+  heated?: boolean
   nextRun: number | null
   error: string | null
   /** The last run is over, but the car refused its stop after a start it never answered. */
@@ -759,6 +804,7 @@ const BATTERY_HEAT_REASONS: Record<string, string> = {
   "not-plugged-in": "not plugged in",
   "plug-unknown": "no plug reading yet",
   "not-in-park": "not in Park",
+  "gear-unknown": "no gear reading",
   "no-temperature": "no live battery temperature",
   "refused": "the car refused",
   "retry": "retrying",
@@ -777,6 +823,29 @@ export function batteryHeatReasonText(reason: string | null | undefined): string
   return reason ? BATTERY_HEAT_REASONS[reason] ?? reason : ""
 }
 
+/** "Thu 6:30 AM"; with the date instead when that is more than 6 days off. */
+export function formatWhen(unixSecs: number, locale?: string, now: Date = new Date()): string {
+  const at = new Date(unixSecs * 1000)
+  const near = Math.abs(at.getTime() - now.getTime()) < 6 * 86_400_000
+  return at.toLocaleString(locale, near
+    ? { weekday: "short", hour: "numeric", minute: "2-digit" }
+    : { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+}
+
+/** These ends come only after heating. */
+const HEATED_REASONS = ["car-finished", "time-limit", "safety-limit", "target", "unplugged"]
+
+function didHeat(status: BatteryHeatStatus): boolean {
+  return status.heated === true || (status.reason != null && HEATED_REASONS.includes(status.reason))
+}
+
+/** The colour of a status: a run skipped for a problem is a warning. */
+export function batteryHeatTone(status: BatteryHeatStatus): "error" | "heating" | "warning" | "plain" {
+  if (status.state === "error" || status.state === "heating") return status.state
+  const fine = didHeat(status) || status.reason === "already-warm" || status.reason === "stopped"
+  return status.state === "done" && !fine ? "warning" : "plain"
+}
+
 /** The schedule's status in a few words. */
 export function batteryHeatStatusText(status: BatteryHeatStatus, locale?: string): string {
   const reason = batteryHeatReasonText(status.reason)
@@ -790,10 +859,14 @@ export function batteryHeatStatusText(status: BatteryHeatStatus, locale?: string
       const until = status.until != null ? ` (until ${formatUnixClock(status.until, locale)})` : ""
       return `Waiting${reason ? `: ${reason}` : ""}${until}`
     }
-    case "done": return `Done${reason ? `: ${reason}` : ""}`
+    case "done": {
+      const at = status.at != null ? ` ${formatWhen(status.at, locale)}` : ""
+      if (status.reason === "stopped" && !didHeat(status)) return `Stopped${at}`
+      return `${didHeat(status) ? "Heated, ended" : "Skipped"}${at}${reason ? `: ${reason}` : ""}`
+    }
     case "error": {
       const words = status.detail ?? status.error
-      return `Error${reason ? `: ${reason}` : ""}${words ? ` (${words})` : ""}`
+      return `${status.at != null ? `Failed ${formatWhen(status.at, locale)}` : "Error"}${reason ? `: ${reason}` : ""}${words ? ` (${words})` : ""}`
     }
     default: return "Idle"
   }

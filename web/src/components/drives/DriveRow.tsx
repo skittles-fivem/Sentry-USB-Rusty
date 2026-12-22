@@ -1,5 +1,5 @@
 import { Robot2Icon, ScheduleIcon, SettingsRemoteIcon, SpeedIcon, VerifiedUserIcon } from "@/components/icons"
-import { useNavigate } from "react-router-dom"
+import { useLocation, useNavigate } from "react-router-dom"
 import { cn } from "@/lib/utils"
 import { formatDistance, formatDuration, formatPercent } from "@/lib/drive-format"
 import type { DriveSummary } from "@/types/drives"
@@ -29,12 +29,14 @@ export function DriveRow({
   onTagsChange,
 }: DriveRowProps) {
   const navigate = useNavigate()
+  const { search } = useLocation()
   const onCardClick = () => {
     if (selectMode) {
       onToggleSelected(drive.id)
       return
     }
-    navigate(`/drives/${encodeURIComponent(drive.startTime)}`)
+    // For "Back to drives": the same filters and page, at this row.
+    navigate(`/drives/${encodeURIComponent(drive.startTime)}`, { state: { drivesSearch: search } })
   }
 
   const originLabel = drive.startLocation ?? formatGps(drive.startPoint) ?? "Unknown origin"
@@ -44,6 +46,7 @@ export function DriveRow({
 
   return (
     <div
+      id={`drive-${drive.startTime}`}
       role="button"
       tabIndex={0}
       onClick={onCardClick}

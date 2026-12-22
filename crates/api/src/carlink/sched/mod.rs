@@ -916,6 +916,29 @@ impl SchedStore {
         &self.sources
     }
 
+    /// The car's lists as last read, for a page that can't read them now: when,
+    /// the items, and how many are left out (one S.2 can't address, and one
+    /// whose write was never read back). None: never read.
+    pub(crate) fn last_read(&self) -> Option<(u64, Vec<RawCarItem>, u64)> {
+        let st = lock(&self.st);
+        let f = &st.file;
+        let at = f.car.ok_ms?;
+        let unconfirmed = f.unconfirmed.as_ref().and_then(|u| u.get("item")).and_then(|i| i.as_str());
+        let mut left_out = f.car.unaddressable + u64::from(unconfirmed.is_some());
+        let mut items = Vec::new();
+        for (key, item) in &f.items {
+            let Some(id @ (ItemId::Charge(_) | ItemId::Precond(_))) = ItemId::parse(key).ok() else { continue };
+            if unconfirmed == Some(key.as_str()) {
+                continue;
+            }
+            match from_value(&item.ty, &item.fields).and_then(|body| raw_of(id, &body)) {
+                Some(raw) => items.push(raw),
+                None => left_out += 1,
+            }
+        }
+        Some((at, items, left_out))
+    }
+
     /// The page's view (P4.12).
     pub(crate) fn view(&self) -> SyncView {
         let st = lock(&self.st);

@@ -14,11 +14,13 @@ const IDLE: ArchivingState = { archiving: false, etaSeconds: null }
 /**
  * Whether the Pi is archiving right now. Archiving sends clips over the same
  * Wi-Fi link the browser streams video over, and it can take most of it.
+ * `enabled` false asks nothing, for a page that already polls this.
  */
-export function useArchiving(): ArchivingState {
+export function useArchiving(enabled = true): ArchivingState {
   const [state, setState] = useState<ArchivingState>(IDLE)
 
   useEffect(() => {
+    if (!enabled) return
     const controller = new AbortController()
     const read = () => {
       api.getDriveStatus(controller.signal)
@@ -36,7 +38,7 @@ export function useArchiving(): ArchivingState {
     read()
     const interval = setInterval(read, POLL_MS)
     return () => { controller.abort(); clearInterval(interval) }
-  }, [])
+  }, [enabled])
 
   return state
 }

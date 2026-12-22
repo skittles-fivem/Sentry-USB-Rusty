@@ -127,6 +127,15 @@ fn read_archive_status() -> Option<serde_json::Value> {
     serde_json::from_str(&data).ok()
 }
 
+/// What archiveloop last wrote about the archive: how the last run went and
+/// what it waits for (`archive_state_note` in run/archiveloop). `None` when
+/// there is no archive, or the loop hasn't started.
+fn read_archive_state(path: &std::path::Path) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    value.get("wait")?.as_str()?;
+    Some(value)
+}
+
 /// The long archive task running now (verifying, pre-hashing, waiting for
 /// Sentry Manager's checksums), written by archiveloop. Null when there is
 /// none, or when it has gone stale: no update for 15 minutes, or a wait
@@ -568,6 +577,10 @@ pub async fn processing_status(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
     );
+
+    if let Some(state) = read_archive_state(std::path::Path::new("/run/sentryusb-archive-state.json")) {
+        resp["archive_state"] = state;
+    }
 
     let control = sentryusb_drives::archive_control::ArchiveControl::default();
     resp["archive_cycle"] = match control.active_cycle() {
@@ -1739,6 +1752,17 @@ mod export_temp_tests {
 #[cfg(test)]
 mod work_progress_tests {
     use super::*;
+
+    #[test]
+    fn the_archive_state_is_passed_on_only_when_it_is_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s.json");
+        assert!(read_archive_state(&p).is_none());
+        std::fs::write(&p, r#"{"wait":"retry","since":1,"until":2,"last":null}"#).unwrap();
+        assert_eq!(read_archive_state(&p).unwrap()["until"], 2);
+        std::fs::write(&p, r#"{"wait":"ret"#).unwrap();
+        assert!(read_archive_state(&p).is_none());
+    }
 
     #[test]
     fn work_progress_is_reported_while_fresh() {

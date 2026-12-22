@@ -209,6 +209,10 @@ fn a_failed_or_asleep_read_keeps_the_car_copy() {
     s.car_read(&[charge(5, 52.1)], 2_000);
     s.car_read_failed(CarReadState::Asleep);
     assert_eq!(s.view().car_read.state, "asleep");
+    // The page can still show it, with the time it was read.
+    let (at, items, left_out) = s.last_read().unwrap();
+    assert_eq!((at, items.len(), left_out), (2_000, 1, 0));
+    assert!(matches!(&items[0], RawCarItem::Charge { id: 5, start_time: 120, .. }), "{items:?}");
     assert_eq!(s.item_ver(&ItemId::Charge(5)), Some(2));
     assert_eq!(s.ver(), 2);
 }

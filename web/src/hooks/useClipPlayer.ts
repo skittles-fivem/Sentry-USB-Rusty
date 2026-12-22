@@ -57,12 +57,20 @@ interface ClipPlayerOptions {
   cameras: string[]
   /** Play every camera from the start, or only the lead camera. */
   startWithAll: boolean
+  /** Where to start; the first minute when left out. Read once. */
+  start?: { segment: number; offset: number } | null
   /** Called once as each next minute starts loading. */
   onNearEnd?: (nextSegment: number) => void
 }
 
-export function useClipPlayer({ clipSets, cameras, startWithAll, onNearEnd }: ClipPlayerOptions) {
-  const [clock] = useState(createPlaybackClock)
+export function useClipPlayer({ clipSets, cameras, startWithAll, start = null, onNearEnd }: ClipPlayerOptions) {
+  // Only the minute it starts in is loaded, not the first one before it.
+  const [first] = useState(() => (start && start.segment < clipSets.length ? start : { segment: 0, offset: 0 }))
+  const [clock] = useState(() => {
+    const created = createPlaybackClock()
+    created.set(first.offset)
+    return created
+  })
   // The camera the others follow: the front one, or failing that the first
   // camera this clip has.
   const leadCamera = useMemo(() => {
@@ -70,7 +78,7 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, onNearEnd }: Cl
     return present("front") ? "front" : cameras.find(present) ?? "front"
   }, [clipSets, cameras])
 
-  const [core, setCore] = useState<Core>({ segment: 0, slots: [0, null], front: 0, playing: false })
+  const [core, setCore] = useState<Core>({ segment: first.segment, slots: [first.segment, null], front: 0, playing: false })
   const [speed, setSpeed] = useState(1)
   const [durations, setDurations] = useState<number[]>(() => estimateSegmentSeconds(clipSets.map((set) => set.timestamp)))
   const [active, setActive] = useState<ReadonlySet<string>>(() => new Set(startWithAll ? cameras : [leadCamera]))
@@ -89,7 +97,7 @@ export function useClipPlayer({ clipSets, cameras, startWithAll, onNearEnd }: Cl
   }, [])
 
   const videos = useRef(new Map<string, HTMLVideoElement>())
-  const pendingSeek = useRef<number | null>(null)
+  const pendingSeek = useRef<number | null>(first.offset > 0 ? first.offset : null)
   const stalls = useRef<Stall[]>([])
   const stallStart = useRef<number | null>(null)
   const ignoreStallsUntil = useRef(0)

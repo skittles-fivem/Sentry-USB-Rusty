@@ -974,9 +974,12 @@ input[type="checkbox"]:not(.toggle-switch):checked {
 .pill--slate  { background: rgba(122,130,148,.15); color: #b8bfcf; }
 
 /* Small text helpers */
-.t-xs   { font-size: 11px; color: #7a8294; }
-.t-sm   { font-size: 12px; color: #b8bfcf; }
-.t-md   { font-size: 13px; color: #e6e9ef; }
+/* In a layer, so a colour utility beside one (an error in red) wins. */
+@layer components {
+  .t-xs { font-size: 11px; color: #7a8294; }
+  .t-sm { font-size: 12px; color: #b8bfcf; }
+  .t-md { font-size: 13px; color: #e6e9ef; }
+}
 .t-mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
 .t-num  { font-variant-numeric: tabular-nums; }
 

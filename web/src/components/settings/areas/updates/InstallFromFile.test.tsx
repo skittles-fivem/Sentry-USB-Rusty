@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import { act, createElement, StrictMode } from 'react'
 import { Window } from 'happy-dom'
+import { MemoryRouter } from 'react-router-dom'
 
 const STAGED = {
   version: '2026.49.5d', developer_build: true, built_at: '2026-12-06T18:04:00Z', commit: 'b5341f24da3d',
@@ -59,7 +60,7 @@ async function setup(routes: Record<string, Route>) {
   const container = win.document.createElement('div')
   win.document.body.append(container)
   const root = createRoot(container)
-  await act(async () => root.render(createElement(StrictMode, {}, createElement(InstallFromFile))))
+  await act(async () => root.render(createElement(StrictMode, {}, createElement(MemoryRouter, {}, createElement(InstallFromFile)))))
   const button = (text: string) => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === text)
   const statusMessage = async (data: unknown) => {
     await act(async () => { for (const socket of sockets) socket.onmessage?.({ data: JSON.stringify({ type: 'update_status', data }) }) })

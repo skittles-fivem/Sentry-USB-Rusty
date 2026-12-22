@@ -128,6 +128,44 @@ test("a sleeping car offers to wake, then lists and toggles schedules", async ()
   }
 })
 
+test("a sleeping car's last known schedules show, read only, until it is woken", async () => {
+  const atMs = Date.now()
+  const page = await mount(call => call.path === "/api/schedules"
+    ? Response.json({ error: "car asleep", asleep: true, last: { atMs, charge: SCHEDULES.charge, precondition: [], leftOut: 1 } }, { status: 502 }) : undefined)
+  try {
+    const text = page.container.textContent ?? ""
+    assert.match(text, /Last read .*\. The car is asleep\./)
+    assert.match(text, /Weekdays/)
+    assert.match(text, /1 schedule isn't in this copy/)
+    const toggle = page.container.querySelector<HTMLInputElement>('[aria-label="Charge enabled"]')!
+    assert.equal(toggle.disabled, true)
+    assert.equal(page.container.querySelector<HTMLButtonElement>('[aria-label="Edit Charge"]')!.disabled, true)
+    assert.ok(!page.calls.some(c => c.path.includes("wake=1")), "nothing woke the car")
+    await act(async () => page.button("Wake the car to edit")!.click())
+    assert.equal(page.container.querySelector<HTMLInputElement>('[aria-label="Charge enabled"]')!.disabled, false)
+  } finally {
+    await page.cleanup()
+  }
+})
+
+test("the heating warm-up has a Stop beside its status, and its settings are folded", async () => {
+  const heating = { ...WINTER, status: { ...WINTER.status, state: "heating", heating: true, heatingMethod: "climate" } }
+  const page = await mount(call => {
+    if (call.path === "/api/winter-precondition/test") return Response.json({ ok: true })
+    return call.path.includes("/api/winter-precondition") ? Response.json(heating) : undefined
+  })
+  try {
+    await winterLoaded(page)
+    const settings = [...page.container.querySelectorAll("details")].find(d => d.querySelector("summary")?.textContent === "Settings")!
+    assert.equal(settings.open, false)
+    await act(async () => page.container.querySelector<HTMLButtonElement>('[aria-label="Stop the warm-up\'s heating"]')!.click())
+    assert.deepEqual(page.calls.find(c => c.path.endsWith("/test"))?.body, { action: "stop", method: "climate" })
+    assert.match(page.container.textContent ?? "", /Stopped\. The car accepted it\./)
+  } finally {
+    await page.cleanup()
+  }
+})
+
 test("a car schedule change sends the page's list version; a stale page reloads and says why (Q106)", async () => {
   const sync = { ver: 12, n: 3, shared: false, tz: null, tzUnknown: false, sentMs: null,
     carRead: { state: "ok", okMs: 1, unaddressable: 0 }, items: {}, unconfirmed: null, origin: "pi", atMs: 1, paired: false }

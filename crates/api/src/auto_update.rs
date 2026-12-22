@@ -279,12 +279,20 @@ async fn latest_stable(current: &str) -> Result<Option<String>> {
     Ok(stable_target_is_newer(current, tag, draft, pre).then(|| tag.to_owned()))
 }
 
+/// The available release a push may name: a stable one first.
+fn release_to_announce(reply: &serde_json::Value, prereleases: bool) -> Option<&serde_json::Value> {
+    if reply["stable"]["available"] == true { return Some(&reply["stable"]); }
+    (prereleases && reply["prerelease"]["available"] == true).then(|| &reply["prerelease"])
+}
+
 async fn available_notification(state: &AppState) -> Result<()> {
     let settings = prefs(state)?;
     if settings.get("auto_update_check").and_then(|v| v.as_str()) == Some("disabled") { return Ok(()); }
     let (_, Json(v)) = crate::update::check_for_update(State(state.clone()), Query(Default::default())).await;
-    let release = if v["stable"]["available"] == true { &v["stable"] }
-        else if settings.get("update_channel").and_then(|v| v.as_str()) == Some("prerelease") && v["prerelease"]["available"] == true { &v["prerelease"] } else { return Ok(()); };
+    // A custom source's releases are test builds, whatever the channel says.
+    let prereleases = settings.get("update_channel").and_then(|v| v.as_str()) == Some("prerelease")
+        || !crate::update::update_repo().eq_ignore_ascii_case(crate::update::OFFICIAL_UPDATE_REPO);
+    let Some(release) = release_to_announce(&v, prereleases) else { return Ok(()); };
     let Some(tag) = release["version"].as_str().filter(|v| numeric_version(v).is_some()) else { return Ok(()); };
     let marker = format!("/tmp/sentryusb-update-notified-{tag}");
     if Path::new(&marker).exists() { return Ok(()); }
@@ -608,6 +616,23 @@ fn stable_target_is_newer(installed: &str, candidate: &str, draft: bool, prerele
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_test_build_is_announced_only_where_test_builds_are_wanted() {
+        use super::release_to_announce;
+        let reply = serde_json::json!({
+            "stable": {"available": false, "version": "v3.27.0"},
+            "prerelease": {"available": true, "version": "v3.28.10-test.71"},
+        });
+        assert_eq!(release_to_announce(&reply, true).unwrap()["version"], "v3.28.10-test.71");
+        assert!(release_to_announce(&reply, false).is_none());
+        let both = serde_json::json!({
+            "stable": {"available": true, "version": "v4.0.0"},
+            "prerelease": {"available": true, "version": "v3.28.10-test.71"},
+        });
+        assert_eq!(release_to_announce(&both, true).unwrap()["version"], "v4.0.0");
+        assert!(release_to_announce(&serde_json::json!({}), true).is_none());
+    }
+
     #[test]
     fn only_a_current_driving_gear_blocks_the_update() {
         use super::gate_says_driving;

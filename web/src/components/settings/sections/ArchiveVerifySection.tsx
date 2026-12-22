@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { Link } from "react-router-dom"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
 import { RowButton, RowError, RowSwitch, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { InfoButton } from "@/components/ui/InfoButton"
@@ -153,7 +154,8 @@ export function ArchiveVerifySection() {
           : "Turn on “Delete snapshots once verified twice” to use this."}
         below={verifyNow.message && (verifyNow.failed
           ? <RowError>{verifyNow.message}</RowError>
-          : <p className="t-xs text-[11.5px]" role="status">{verifyNow.message}</p>)}
+          : <p className="t-xs text-[11.5px]" role="status">{verifyNow.message}{" "}
+              <Link to="/snapshots" className="whitespace-nowrap text-blue-400 hover:text-blue-300">See progress</Link></p>)}
       >
         <RowButton
           kind="primary"

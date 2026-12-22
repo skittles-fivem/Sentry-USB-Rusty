@@ -1,10 +1,13 @@
 import { SelectMenu } from "@/components/ui/SelectMenu"
-import { useState, useEffect, useRef, useCallback, useMemo, type ReactNode } from "react"
+import { useState, useEffect, useRef, useCallback, useLayoutEffect, useMemo, type ReactNode } from "react"
 import { useSearchParams } from "react-router-dom"
 import {
   ArrowDownwardIcon,
   CachedIcon,
   DownloadIcon,
+  ExpandLessIcon,
+  PauseIcon,
+  PlayArrowIcon,
   ProgressActivityIcon,
   ReceiptLongIcon,
 } from "@/components/icons"
@@ -497,6 +500,24 @@ export default function Logs() {
     (level === "all" || parseLine(line).level === level),
   ).join("\n"), [content, search, level])
 
+  const loadedLines = useMemo(() => content.split("\n").filter((line) => line.trim()).length, [content])
+  const filteredOut = (search !== "" || level !== "all") && loadedLines > 0 && visibleContent.trim() === ""
+
+  // Where the page starts: lower while a banner is above it.
+  const pageRef = useRef<HTMLDivElement>(null)
+  const [top, setTop] = useState(96)
+  useLayoutEffect(() => {
+    const el = pageRef.current
+    const parent = el?.parentElement
+    if (!el || !parent) return
+    const measure = () => setTop(Math.max(0, Math.round(el.getBoundingClientRect().top + (el.closest("main")?.scrollTop ?? 0))))
+    measure()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(measure)
+    observer.observe(parent)
+    return () => observer.disconnect()
+  }, [])
+
   async function handleDownload() {
     if (activeTab === "diagnostics") {
       await handleCaptureDiagnostics()
@@ -585,11 +606,12 @@ export default function Logs() {
   }
 
   return (
-    <div className="flex h-[calc(100vh-120px)] flex-col space-y-4 md:h-[calc(100vh-96px)]">
+    // Fills what is left of the window under this point, whatever banner is above it.
+    <div ref={pageRef} style={{ height: `calc(100dvh - ${top}px - var(--page-end, 0px) - 2rem - env(safe-area-inset-bottom, 0px))` }} className="flex min-h-[320px] flex-col gap-2.5 sm:gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-2xl font-bold text-slate-100">Logs</h1>
-          <p className="mt-1 text-sm text-slate-500">
+          <p className="mt-1 hidden text-sm text-slate-500 sm:block">
             System logs and diagnostics
           </p>
         </div>
@@ -642,16 +664,31 @@ export default function Logs() {
         scrollable
       />
 
-      <div className="flex flex-wrap items-center gap-2">
-        {activeTab !== "diagnostics" && <button className="min-h-10 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm text-slate-200 hover:bg-white/10" aria-pressed={live} onClick={() => { if (live) pauseLive(); else resumeLive() }}>{live ? "Pause live" : "Resume live"}</button>}
-        <input aria-label="Search log entries" placeholder="Search loaded entries" value={search} onChange={e => setSearch(e.target.value)} className="min-h-10 min-w-40 flex-1 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm text-slate-200 outline-none focus:border-blue-500/50" />
+      <div className="flex items-center gap-2">
+        {activeTab !== "diagnostics" && <button className="inline-flex min-h-10 min-w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 text-sm text-slate-200 hover:bg-white/10 sm:px-4" aria-pressed={live} aria-label={live ? "Pause live" : "Resume live"} onClick={() => { if (live) pauseLive(); else resumeLive() }}>
+          {live ? <PauseIcon className="h-4 w-4 sm:hidden" /> : <PlayArrowIcon className="h-4 w-4 sm:hidden" />}
+          <span className="hidden sm:inline">{live ? "Pause live" : "Resume live"}</span>
+        </button>}
+        <input aria-label="Search log entries" placeholder="Search loaded entries" value={search} onChange={e => setSearch(e.target.value)} className="min-h-10 min-w-0 flex-1 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm text-slate-200 outline-none focus:border-blue-500/50" />
         <SelectMenu label="Log level" value={level} onChange={setLevel} align="end" options={[{ value: "all", label: "All levels" }, { value: "error", label: "Errors" }, { value: "warning", label: "Warnings" }, { value: "success", label: "Success" }, { value: "info", label: "Info" }]} />
-        {before !== null && <button disabled={loadingOlder} onClick={() => void loadOlder()} className="min-h-10 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm text-slate-200 hover:bg-white/10 disabled:opacity-50">{loadingOlder ? "Loading…" : "Load older"}</button>}
+        {before !== null && <button disabled={loadingOlder} onClick={() => void loadOlder()} aria-label={loadingOlder ? "Loading…" : "Load older"} className="inline-flex min-h-10 min-w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 text-sm text-slate-200 hover:bg-white/10 disabled:opacity-50 sm:px-4">
+          {loadingOlder ? <ProgressActivityIcon className="h-4 w-4 animate-spin sm:hidden" /> : <ExpandLessIcon className="h-4 w-4 sm:hidden" />}
+          <span className="hidden sm:inline">{loadingOlder ? "Loading…" : "Load older"}</span>
+        </button>}
       </div>
       {error && <p role="alert" className="text-sm text-amber-300">{error}</p>}
-      <p className="text-xs text-slate-400">{live && activeTab !== "diagnostics" ? "Live" : "Paused"} · Up to 2,000 loaded lines · Download includes the unfiltered log tail</p>
+      <p className="text-xs text-slate-400">{live && activeTab !== "diagnostics" ? "Live" : "Paused"}<span className="hidden sm:inline"> · Up to 2,000 loaded lines · Download includes the unfiltered log tail</span></p>
       {/* Log output */}
-      <div className="glass-card relative flex-1 overflow-hidden">
+      <div className="glass-card relative min-h-0 flex-1 overflow-hidden">
+        {filteredOut ? (
+          <div className="space-y-3 p-4 text-sm text-slate-400">
+            <p role="status">No matching lines in the {loadedLines.toLocaleString()} loaded.</p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={PAGE_ACTION_BUTTON} onClick={() => { setSearch(""); setLevel("all") }}>Clear filter</button>
+              {before !== null && <button type="button" className={PAGE_ACTION_BUTTON} disabled={loadingOlder} onClick={() => void loadOlder()}>{loadingOlder ? "Loading…" : "Load older"}</button>}
+            </div>
+          </div>
+        ) : (
         <pre
           ref={preRef}
           onScroll={handleScroll}
@@ -677,7 +714,8 @@ export default function Logs() {
             )}
           </div>
         </pre>
-        {showScrollBtn && (
+        )}
+        {!filteredOut && showScrollBtn && (
           <button
             onClick={scrollToBottom}
             className="absolute bottom-4 right-6 flex items-center gap-1.5 rounded-full bg-blue-500/90 px-3 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur transition-opacity hover:bg-blue-500"

@@ -249,7 +249,7 @@ test("search shows the matching rows under their area's name, and / focuses it",
   assert.equal(dom.container.querySelector("nav [aria-current]"), null, "no area is marked open while searching")
 
   await dom.type(search, "no setting is called this")
-  assert.equal(dom.container.querySelector("[aria-label='Search results'] h2")?.textContent, "0 results")
+  assert.equal(dom.container.querySelector("[aria-label='Search results'] h2")?.textContent, "Nothing found for “no setting is called this”")
 
   await dom.type(search, "")
   assert.equal(dom.container.querySelector("#settings-area-title")?.textContent, "Integrations")

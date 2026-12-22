@@ -581,6 +581,8 @@ pub(crate) struct Track {
     /// "May be heating" left by a run that is over ([`Left`]).
     left: Option<Left>,
     last: Option<Last>,
+    /// The last run heated the battery (not saved).
+    last_heated: bool,
     /// A command failed and its reason is shown until the next success.
     error: Option<String>,
 }
@@ -897,6 +899,7 @@ pub(crate) enum Sent {
 /// so the caller can turn off a one-time schedule and drop a deleted one.
 pub(crate) fn apply(s: &Schedule, t: &mut Track, step: Step, sent: Sent, detail: Option<String>, now: u64, now_unix: i64) -> bool {
     let end = |t: &mut Track, reason: &'static str, error: bool, detail: Option<String>| {
+        t.last_heated = t.run.is_some_and(|r| r.heating_since.is_some());
         t.run = None;
         t.last = Some(Last { error, reason, detail, at: now_unix });
         true
@@ -1299,6 +1302,45 @@ fn others_hold(entries: &[Entry], index: usize) -> bool {
         || entries.iter().enumerate().any(|(i, e)| i != index && e.track.run.is_some_and(|r| r.heating_since.is_some()))
 }
 
+/// What a push tells the owner after a step, or None. Once per run: it is made
+/// only when a step ends one ([`apply`]), so a restart does not repeat it.
+/// Not for a run the owner ended, a battery already warm or a run that heated
+/// and ended as it should.
+fn notice(s: &Schedule, scheduled: bool, before: Option<&Last>, t: &Track) -> Option<String> {
+    let last = t.last.as_ref().filter(|l| before != Some(*l))?;
+    let name = if s.name.is_empty() { "Battery heat".to_string() } else { format!("Battery heat '{}'", s.name) };
+    if last.reason == STOP_FAILED_REASON {
+        return Some(format!("{name} may still be on. Check the car."));
+    }
+    // Its off is sent again; how that ends is told then.
+    if !scheduled || t.last_heated || t.left.is_some() {
+        return None;
+    }
+    let why = match last.reason {
+        "refused" => "the car refused",
+        "missed" => "it could not start in time",
+        "not-plugged-in" => "the car was not plugged in",
+        "plug-unknown" => "the Pi could not tell whether the car was plugged in",
+        "not-in-park" => "the car was not in Park",
+        "gear-unknown" => "the Pi could not tell whether the car was in Park",
+        "no-temperature" => "there was no battery temperature",
+        _ => return None,
+    };
+    Some(format!("{name} didn't run: {why}."))
+}
+
+/// Sends a push of the `battery_heat` type on its own task: a slow provider
+/// never holds up a stop. It tells what is on record; the car is not contacted.
+pub(crate) fn push_notice(text: String) {
+    if cfg!(test) {
+        return;
+    }
+    tokio::spawn(async move {
+        let title = std::env::var("NOTIFICATION_TITLE").unwrap_or_else(|_| "SentryUSB".into());
+        crate::notifications::dispatch_and_record(&format!("{title}:"), &text, Some("battery_heat"), Some("warning"), None, Some(&text)).await;
+    });
+}
+
 /// Finish an ended run: a one-time schedule turns off; a deleted one goes.
 /// A Run now that ends inside a scheduled occurrence's start window uses
 /// that occurrence up, so the battery isn't heated twice in a row.
@@ -1414,10 +1456,13 @@ fn record_step(
     now: u64,
     now_unix: i64,
     local: LocalTime,
-) {
+) -> Option<String> {
+    let mut told = None;
     if let Some(index) = entries.iter().position(|e| e.schedule.id == schedule.id) {
         let scheduled = entries[index].track.run.is_some_and(|r| r.occurrence.is_some());
+        let before = entries[index].track.last.clone();
         let ended = apply(schedule, &mut entries[index].track, step, sent, detail, now, now_unix);
+        told = notice(schedule, scheduled, before.as_ref(), &entries[index].track);
         if ended {
             after_end(entries, index, scheduled, local);
         }
@@ -1425,7 +1470,10 @@ fn record_step(
     drop_deleted(entries);
     if asleep {
         end_heating_runs(entries, now, now_unix, local);
+        // A sleeping car is not heating.
+        told = None;
     }
+    told
 }
 
 /// One pass over every schedule. Commands go out one at a time, without
@@ -1477,7 +1525,11 @@ async fn tick(shared: &Shared) {
                     }
                     let scheduled = e.track.run.is_some_and(|r| r.occurrence.is_some());
                     let schedule = e.schedule.clone();
+                    let before = entries[index].track.last.clone();
                     let ended = apply(&schedule, &mut entries[index].track, step, Sent::Nothing, None, now, now_unix);
+                    if let Some(text) = notice(&schedule, scheduled, before.as_ref(), &entries[index].track) {
+                        push_notice(text);
+                    }
                     if ended {
                         after_end(&mut entries, index, scheduled, local);
                     }
@@ -1566,7 +1618,9 @@ async fn tick(shared: &Shared) {
             let now_unix = winter::unix_now();
             let local = winter::local_now();
             let mut entries = lock(&shared.entries);
-            record_step(&mut entries, &schedule, step, sent, detail, asleep, now, now_unix, local);
+            if let Some(text) = record_step(&mut entries, &schedule, step, sent, detail, asleep, now, now_unix, local) {
+                push_notice(text);
+            }
             publish_hold(&entries);
             save(&entries);
             if outcome != Outcome::Ok {
@@ -1633,6 +1687,8 @@ fn status_body(e: &Entry, now: u64, now_unix: i64, local: LocalTime, car: Option
             "reason": last.reason,
             "detail": last.detail,
             "at": last.at,
+            // The reason alone can't tell for "not in Park" and the like.
+            "heated": e.track.last_heated,
         }),
         (None, None) => json!({ "state": "idle" }),
     };
@@ -2324,6 +2380,28 @@ mod tests {
         assert_eq!(precon_idle_at(&gate("Idle", 400), 5000, 1030), None, "too old");
         assert_eq!(precon_idle_at("charging_state=Charging\nupdated=1000\n", 5000, 1030), None);
         assert_eq!(precon_idle_at("manual_precon_status=Idle\nupdated=1000\n", 5000, 1030), None, "no age");
+    }
+
+    #[test]
+    fn a_push_tells_only_what_the_owner_should_check() {
+        let s = sched();
+        let ended = |reason: &'static str, error: bool| Last { error, reason, detail: None, at: 5 };
+        let track = |last: Last| Track { last: Some(last), ..Track::default() };
+        let text = |t: &Track| notice(&s, true, None, t);
+        assert_eq!(text(&track(ended("refused", true))).as_deref(), Some("Battery heat 'Work' didn't run: the car refused."));
+        assert_eq!(text(&track(ended("not-plugged-in", false))).as_deref(), Some("Battery heat 'Work' didn't run: the car was not plugged in."));
+        assert_eq!(text(&track(ended(STOP_FAILED_REASON, true))).as_deref(), Some("Battery heat 'Work' may still be on. Check the car."));
+        for quiet in ["already-warm", "stopped", "car-finished", "time-limit", "target"] {
+            assert_eq!(text(&track(ended(quiet, false))), None, "{quiet}");
+        }
+        // Once: the same end is not told again. A run by hand is watched by its owner.
+        let refused = ended("refused", true);
+        assert_eq!(notice(&s, true, Some(&refused), &track(refused.clone())), None);
+        assert_eq!(notice(&s, false, None, &track(refused.clone())), None);
+        assert!(notice(&s, false, None, &track(ended(STOP_FAILED_REASON, true))).is_some(), "may still heat, however it began");
+        // It did heat: leaving Park ended it.
+        assert_eq!(text(&Track { last_heated: true, ..track(ended("not-in-park", false)) }), None);
+        assert_eq!(notice(&Schedule { name: String::new(), ..s.clone() }, true, None, &track(refused)).as_deref(), Some("Battery heat didn't run: the car refused."));
     }
 
     #[test]

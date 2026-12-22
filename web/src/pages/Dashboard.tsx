@@ -22,6 +22,8 @@ import { settingsHref } from "@/lib/settings/areas"
 import { DROPDOWN_OPTION, DROPDOWN_SURFACE, DROPDOWN_TRIGGER } from "@/components/ui/dropdownStyles"
 import { api } from "@/lib/api"
 import { CancelArchiveButton } from "@/components/dashboard/CancelArchiveButton"
+import { ArchiveNowButton } from "@/components/settings/areas/footage/ArchiveNowButton"
+import { archiveStateLines, type ArchiveStateLine } from "@/lib/archiveState"
 import { useKeepAwake } from "@/hooks/useKeepAwake"
 import { useAwayMode } from "@/hooks/useAwayMode"
 import { useUpdateAvailable } from "@/hooks/useUpdateAvailable"
@@ -32,7 +34,7 @@ import { footageDrive, type DriveHealthInfo, type SmartTool } from "@/components
 import { WifiFirmwareModal } from "@/components/dashboard/WifiFirmwareModal"
 import { fetchCurrentCharge } from "@/api/charging"
 import type { CurrentCharge } from "@/types/charging"
-import type { PiStatus, DriveStats, StorageBreakdown, ArchiveCycle, WorkProgress } from "@/lib/api"
+import type { PiStatus, DriveStats, StorageBreakdown, ArchiveCycle, ArchiveState, WorkProgress } from "@/lib/api"
 import { wsClient } from "@/lib/ws"
 import { formatUptime, formatBytes, formatTemp } from "@/lib/utils"
 import { useUnits } from "@/lib/units"
@@ -163,6 +165,7 @@ export default function Dashboard() {
     useState<StorageBreakdown | null>(null)
   const [archiveProgress, setArchiveProgress] = useState<ProcessProgress | null>(null)
   const [archiveCycle, setArchiveCycle] = useState<ArchiveCycle | null>(null)
+  const [archiveState, setArchiveState] = useState<ArchiveState | null>(null)
   const [work, setWork] = useState<WorkProgress | null>(null)
   const [processing, setProcessing] = useState(false)
   const [processProgress, setProcessProgress] = useState<ProcessProgress | null>(null)
@@ -239,6 +242,7 @@ export default function Dashboard() {
         if (progress.status !== "fulfilled") return
         const driveStatus = progress.value
         setArchiveCycle(driveStatus.archive_cycle ?? null)
+        setArchiveState(driveStatus.archive_state ?? null)
         setWork(driveStatus.work ?? null)
         if (eventVersion === processEventVersion) {
           setProcessing(driveStatus.running)
@@ -613,7 +617,7 @@ export default function Dashboard() {
       <CloudStatusBar />
 
       <ActivityTile driveStats={driveStats} archiveCycle={archiveCycle} archiveProgress={archiveProgress}
-        processProgress={processProgress} processing={processing} work={work} metric={metric} status={status} />
+        processProgress={processProgress} processing={processing} work={work} archiveState={archiveState} metric={metric} status={status} />
 
       <div className="dashboard-status-grid grid items-stretch gap-3 md:grid-cols-2 xl:grid-cols-3">
         <SystemTile status={status} uptime={uptime} useFahrenheit={systemUseFahrenheit} keepAwakeIdle={keepAwakeMode === ""} />
@@ -1039,13 +1043,30 @@ function WorkBlock({ work }: { work: WorkProgress }) {
   )
 }
 
-function ActivityTile({ driveStats, archiveCycle, archiveProgress, processProgress, processing, work, metric, status }: {
+const STATE_TONE: Record<ArchiveStateLine["tone"], string> = {
+  ok: "text-slate-200", muted: "text-slate-400", warn: "text-amber-300", error: "text-red-300",
+}
+
+/** How the last archive went and what comes next, while nothing is running. */
+function ArchiveStateBlock({ lines }: { lines: ArchiveStateLine[] }) {
+  return (
+    <div className="mt-4 flex flex-wrap items-start justify-between gap-3">
+      <div role="status" className="min-w-0 flex-1 basis-52 space-y-1">
+        {lines.map((line) => <p key={line.text} className={`text-sm ${STATE_TONE[line.tone]}`}>{line.text}</p>)}
+      </div>
+      <div className="flex max-w-full flex-col items-start gap-1.5"><ArchiveNowButton running={false} /></div>
+    </div>
+  )
+}
+
+function ActivityTile({ driveStats, archiveCycle, archiveProgress, processProgress, processing, work, archiveState, metric, status }: {
   driveStats: DriveStats | null
   archiveCycle: ArchiveCycle | null
   archiveProgress: ProcessProgress | null
   processProgress: ProcessProgress | null
   processing: boolean
   work: WorkProgress | null
+  archiveState: ArchiveState | null
   metric: boolean
   status: PiStatus
 }) {
@@ -1055,7 +1076,8 @@ function ActivityTile({ driveStats, archiveCycle, archiveProgress, processProgre
   // A long task (verifying, pre-hashing, waiting for Manager) shows when
   // there's no upload or processing progress to show.
   const showWork = !progress && work !== null
-  const title = archiveProgress ? "Archiving footage" : processing ? "Processing clips" : showWork ? work!.label : archiveCycle ? "Archive in progress" : "Your library"
+  const stateLines = active ? [] : archiveStateLines(archiveState)
+  const title = archiveProgress ? "Archiving footage" : processing ? "Processing clips" : showWork ? work!.label : archiveCycle ? "Archive in progress" : stateLines.length > 0 ? "Archive and library" : "Your library"
   const wifiRates = status.wifi_adapters
     ? status.wifi_adapters.filter(adapter => adapter.connected).map(adapter => ({ bps: adapter.tx_bps, state: adapter.rate_state }))
     : [{ bps: status.wifi_tx_bps ?? 0, state: status.wifi_rate_state }]
@@ -1080,6 +1102,7 @@ function ActivityTile({ driveStats, archiveCycle, archiveProgress, processProgre
           </div>
         </div>
       )}
+      {stateLines.length > 0 && <ArchiveStateBlock lines={stateLines} />}
       {driveStats ? (
         <dl className="mt-4 grid grid-cols-2 gap-4 border-t border-white/10 pt-4 sm:grid-cols-4">
           <div><dt className="text-xs text-slate-400">Clips</dt><dd className="mt-1 font-semibold text-slate-100">{driveStats.processed_count.toLocaleString()}</dd></div>

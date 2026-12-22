@@ -6,7 +6,7 @@ import {
   reviewView, stagedChanges, withoutDestructive,
 } from "./configDraft.ts"
 import { HIDDEN_VALUE, SETTINGS_META, displayValue, settingMeta } from "./meta.ts"
-import { highlightParts, searchRows } from "./search.ts"
+import { highlightParts, searchPages, searchRows } from "./search.ts"
 import { areaSummaries } from "./summaries.ts"
 
 test("the ten areas keep the page's order and names, and old tab links land in one of them", () => {
@@ -68,7 +68,7 @@ test("the metadata table says how each setting is saved and what changing it cos
     "community_chimes_enabled", "auto_install_stable_updates", "auto_update_check", "update_channel", "analytics_opt_in",
     "backup_location", "notify_archive_start", "notify_music_sync", "holiday_theme", "new_year_theme",
   ]
-  assert.equal(Object.keys(SETTINGS_META).filter((key) => key.startsWith("notify_")).length, 11)
+  assert.equal(Object.keys(SETTINGS_META).filter((key) => key.startsWith("notify_")).length, 15)
   assert.equal(SETTINGS_META.notify_rtc_battery.label, "Clock battery low")
   assert.equal(SETTINGS_META.BLE_ENABLED.area, "car")
   for (const key of prefs) assert.deepEqual([SETTINGS_META[key]?.kind, SETTINGS_META[key]?.pref], ["live", true], key)
@@ -464,12 +464,18 @@ test("search finds rows by label, hint, group and area name, grouped by area", (
     "an area's name finds all its rows when none of them match otherwise")
   assert.deepEqual(searchRows(areas, "key card"), [{ area: "car", ids: ["pairing"] }], "by keyword")
   assert.deepEqual(searchRows(areas, "nothing like this"), [])
+  assert.deepEqual(searchRows(areas, "card  pairing"), [{ area: "car", ids: ["pairing"] }], "words in any order")
+  assert.deepEqual(searchRows(areas, "card dashcam"), [], "every word has to be there")
+  assert.deepEqual(searchPages("ssh").map((page) => page.label), ["Terminal"])
+  assert.deepEqual(searchPages("logs").map((page) => page.label), ["Logs"])
+  assert.deepEqual(searchPages(" "), [])
 
   assert.deepEqual(highlightParts("Snapshot interval", "SHOT"), [
     { text: "Snap", match: false }, { text: "shot", match: true }, { text: " interval", match: false },
   ])
   assert.deepEqual(highlightParts("Dashcam", "dash"), [{ text: "Dash", match: true }, { text: "cam", match: false }])
   assert.deepEqual(highlightParts("Dashcam", "zone"), [{ text: "Dashcam", match: false }])
+  assert.deepEqual(highlightParts("Vehicle VIN", "bluetooth vin"), [{ text: "Vehicle ", match: false }, { text: "VIN", match: true }])
   assert.deepEqual(highlightParts("Dashcam", ""), [{ text: "Dashcam", match: false }])
 })
 
@@ -488,7 +494,7 @@ test("each area's one-line summary is made from what the page already knows", ()
     footage: "NFS 4.1 · 95% full",
     car: "Keep awake: Bluetooth",
     network: "Wi-Fi 5 GHz, -62 dBm",
-    notifications: "Mobile push, Discord · 9 of 11 events",
+    notifications: "Mobile push, Discord · 13 of 15 events",
     integrations: "Home Assistant on",
     "sentry-mate-control": "",
     display: "°C · km · psi",

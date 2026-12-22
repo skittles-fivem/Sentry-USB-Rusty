@@ -33,6 +33,36 @@ export interface EventPosition {
   global: number
 }
 
+export interface StartPosition {
+  segment: number
+  offset: number
+}
+
+/** `seconds` before an event, for a clip to start at; the clip's start when the event is nearer to it. */
+export function startBefore(event: StartPosition, seconds: number, segmentSeconds: number[]): StartPosition {
+  let { segment, offset } = event
+  offset -= seconds
+  while (offset < 0 && segment > 0) {
+    segment -= 1
+    offset += segmentSeconds[segment] ?? 0
+  }
+  return { segment, offset: Math.max(0, offset) }
+}
+
+/**
+ * Where a clock time is in a clip, for opening a drive's footage. A time in a
+ * short gap goes to the next minute; null when the footage around it is gone.
+ */
+export function momentPosition(ms: number, segmentStamps: string[], segmentSeconds: number[]): StartPosition | null {
+  const inside = eventPosition(ms, segmentStamps, segmentSeconds)
+  if (inside) return { segment: inside.segment, offset: inside.offset }
+  const next = segmentStamps.findIndex((stamp) => {
+    const start = parseClipStamp(stamp)
+    return start !== null && start >= ms && start - ms <= 120_000
+  })
+  return next >= 0 ? { segment: next, offset: 0 } : null
+}
+
 // The event can be stamped a moment after the last file closes.
 const END_SLACK_SECONDS = 5
 

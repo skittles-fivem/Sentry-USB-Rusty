@@ -1394,6 +1394,8 @@ fn notify(text: &str) {
     let _ = std::process::Command::new("/root/bin/send-push-message")
         .arg(format!("{title}:"))
         .arg(text)
+        .arg(if text.starts_with("USB drive is back") { "info" } else { "warning" })
+        .arg("usb_drive")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();

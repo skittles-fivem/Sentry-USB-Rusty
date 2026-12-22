@@ -18,7 +18,7 @@ test("a service is On only with every required field, and partial with some", ()
 })
 
 test("event switches read the notify_* preferences, on unless set to false", () => {
-  assert.equal(EVENTS.length, 11)
+  assert.equal(EVENTS.length, 15)
   assert.equal(eventOn(undefined), true)
   assert.equal(eventOn("false"), false)
   assert.equal(eventOn(false), false)

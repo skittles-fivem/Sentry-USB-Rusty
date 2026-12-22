@@ -10,7 +10,8 @@ from pathlib import Path
 source = Path(sys.argv[1]).read_text()
 names = ['home_archive_retry_pace', 'wait_after_archive_cycle', 'run_archive_cycle',
          'wait_for_archive_to_be_reachable', 'archive_clips', 'archive_destination_is_full',
-         'archive_destination_full_notice_due', 'wait_for_departure_or_manual_sync']
+         'archive_destination_full_notice_due', 'wait_for_departure_or_manual_sync',
+         'archive_state_note', 'archive_state_result']
 functions = []
 for name in names:
     match = re.search(r'^function ' + name + r'\b[^\n]*\n.*?^}', source, re.M | re.S)
@@ -20,6 +21,7 @@ functions.append('ARCHIVE_DEST_FULL_MARKER=' + sys.argv[2] + '/archive_destinati
 Path(sys.argv[2], 'functions').write_text('\n'.join(functions))
 PY
 source "$work/functions"
+ARCHIVE_STATE_FILE=$work/state.json ARCHIVE_STATE_LAST_FILE=$work/last.json
 # The waits count SECONDS against a deadline. Bash's SECONDS keeps adding
 # real time to whatever is assigned, so a slow runner crossing a wall-clock
 # second mid-loop would end a wait one fake sleep early. Unset, it is an
@@ -274,6 +276,50 @@ grep -q 'notification_category=archive_error; ARCHIVE_FAILURE_UNTOLD=0; fi' "$ro
 # a move).
 grep -q 'if archive_link_switch_cut; then' "$root/run/archiveloop"
 
+# What the Dashboard shows: the last result and what the loop waits for.
+state() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["wait"], d["until"] is not None, *(d["last"] or {}).values())' "$work/state.json" | sed -E 's/ [0-9]{10}/ T/'; }
+reset
+switch_cut=0
+archive_clips() { ARCHIVE_LAST_END=$((${ARCHIVE_LAST_END:-0} + 1)) ARCHIVE_LAST_RESULT=$1 ARCHIVE_LAST_ARCHIVED=312 ARCHIVE_LAST_LEFT=$2; [[ $1 == ok ]]; }
+eval "$(declare -f archive_clips | sed 's/\$1/$fake_result/g; s/\$2/$fake_left/g')"
+fake_result=ok fake_left=0
+run_archive_cycle
+[[ $(cat "$work/last.json") == '{"result":"ok","finished_unix":'*',"files_archived":312,"files_left":0}' ]]
+reachable=0 during_sleep=reconnect
+wait_for_archive_to_be_reachable
+[[ $(state) == "away False ok T 312 0" ]] || { state; exit 1; }
+fake_result=failed fake_left=5 during_sleep=''
+run_archive_cycle
+wait_after_archive_cycle
+[[ $(state) == "retry True failed T 312 5" ]] || { state; exit 1; }
+# Failing before it got to the clips does not repeat the old numbers.
+archive_clips() { return 1; }
+run_archive_cycle
+[[ $(cat "$work/last.json") == '{"result":"failed","finished_unix":'*',"files_archived":0,"files_left":null}' ]]
+ARCHIVE_DEST_FULL=1 during_sleep=manual
+wait_after_archive_cycle
+[[ $(state) == "full False failed T 0 None" ]] || { state; exit 1; }
+# After a restart the last result comes from storage; a broken file is no result.
+ARCHIVE_STATE_LAST="" ARCHIVE_STATE_NOW=""
+archive_state_note starting
+[[ $(state) == "starting False failed T 0 None" ]]
+echo '{"result":' > "$work/last.json"
+ARCHIVE_STATE_LAST="" ARCHIVE_STATE_NOW=""
+archive_state_note starting
+[[ $(state) == "starting False" ]]
+# The same wait is written once.
+rm -f "$work/state.json"
+archive_state_note starting
+[[ ! -e "$work/state.json" ]]
+# A place that can't be written never stops the loop.
+(set -eu; ARCHIVE_STATE_FILE=/nonexistent/a ARCHIVE_STATE_LAST_FILE=/nonexistent/b ARCHIVE_STATE_LAST=""; archive_state_note away; archive_state_result x; archive_state_note home) 2> "$work/err"
+[[ ! -s "$work/err" ]]
+# No archive set up: nothing to show.
+echo '{}' > "$work/state.json"
+ARCHIVE_SYSTEM=none archive_state_note home
+[[ ! -e "$work/state.json" ]]
+reset
+switch_cut=0
 
 # While the server answers it is asked every 5 s, not every second; the marker
 # file is still looked at every second.

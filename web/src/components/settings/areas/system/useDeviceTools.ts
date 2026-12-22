@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import type { PiStatus } from "@/lib/api"
+import { archiveRunning, restartNote } from "@/lib/restartNote"
 import { useRestart } from "@/lib/update/useRestart"
 
 /**
@@ -11,6 +12,7 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
   const [healthOpen, setHealthOpen] = useState(false)
   const [speedOpen, setSpeedOpen] = useState(false)
   const [confirmRestart, setConfirmRestart] = useState(false)
+  const [archiving, setArchiving] = useState(false)
   const reboot = useRestart(() => { void refreshStatus().catch(() => { /* the next poll shows it */ }) })
   const [toggling, setToggling] = useState(false)
   const [confirmDisconnect, setConfirmDisconnect] = useState(false)
@@ -27,6 +29,8 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
     reboot.clearError()
     if (!confirmRestart) {
       setConfirmRestart(true)
+      setArchiving(false)
+      void archiveRunning().then(setArchiving)
       confirmTimer.current = setTimeout(() => setConfirmRestart(false), 10000)
       return
     }
@@ -65,6 +69,8 @@ export function useDeviceTools(status: PiStatus | null, refreshStatus: () => Pro
     error: error ?? reboot.error,
     restartLabel: reboot.restarting ? "Rebooting…" : confirmRestart ? "Confirm Restart" : "Restart Pi",
     restarting: reboot.restarting,
+    /** What the restart would interrupt, while it waits for the second press. */
+    restartNote: confirmRestart ? restartNote({ archiving, cameraWroteSecs: status?.cam_last_write_secs }) : null,
     restart,
     usbLabel: confirmDisconnect ? "Confirm disconnect" : usbConnected === null ? "USB drives" : usbConnected ? "Disconnect USB" : "Connect USB",
     usbReady: usbConnected !== null,

@@ -117,6 +117,26 @@ pub(crate) fn raw_precond(p: &PreconditionScheduleJson) -> RawCarItem {
     }
 }
 
+/// The stored copy of the car's lists in the page's form, read only: a sleeping
+/// car is not woken to show them.
+fn last_read(store: Option<&crate::carlink::sched::SchedStore>) -> Option<serde_json::Value> {
+    let (at, items, left_out) = store?.last_read()?;
+    let (mut charge, mut precondition) = (Vec::new(), Vec::new());
+    for item in items {
+        match item {
+            RawCarItem::Charge { id, name, days_of_week, start_enabled, start_time, end_enabled, end_time, one_time, enabled, lat, lon } => {
+                charge.push(ChargeScheduleJson {
+                    id, name, days_of_week, start_enabled, start_time, end_enabled, end_time, one_time, enabled, latitude: lat, longitude: lon,
+                })
+            }
+            RawCarItem::Precond { id, name, days_of_week, precondition_time, one_time, enabled, lat, lon } => {
+                precondition.push(PreconditionScheduleJson { id, name, days_of_week, precondition_time, one_time, enabled, latitude: lat, longitude: lon })
+            }
+        }
+    }
+    Some(serde_json::json!({ "atMs": at, "charge": charge, "precondition": precondition, "leftOut": left_out }))
+}
+
 /// The helper's one-shot verbs: the page's list reads (`schedules`, which
 /// never wakes the car, or `schedules-wake` for "Wake and load") and, without
 /// the car-control service (`--dev`), a plain send.
@@ -199,7 +219,9 @@ pub async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> 
             (StatusCode::OK, Json(body))
         }
         Err(message) if message.starts_with("unreadable: ") => {
-            crate::json_error(StatusCode::BAD_GATEWAY, &format!("the car's schedule reply was {message}"))
+            let mut e = crate::json_error(StatusCode::BAD_GATEWAY, &format!("the car's schedule reply was {message}"));
+            e.1.0["last"] = serde_json::json!(last_read(store));
+            e
         }
         Err(message) => {
             let asleep = !wake && looks_asleep(&message);
@@ -208,6 +230,7 @@ pub async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> 
                 Json(serde_json::json!({
                     "error": if asleep { "The car didn't answer. It may be asleep.".to_string() } else { format!("reading schedules failed: {message}") },
                     "asleep": asleep,
+                    "last": last_read(store),
                 })),
             )
         }

@@ -1,31 +1,14 @@
 import { SelectMenu } from "@/components/ui/SelectMenu"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { CheckCircleIcon, ChevronRightIcon, DeleteIcon, ErrorIcon, HardDriveIcon, ProgressActivityIcon, ScheduleIcon } from "@/components/icons"
 import { Modal } from "@/components/ui/Modal"
 import type { ManagedStorageHealth } from "@/lib/api"
 import { responseError } from "@/lib/file-upload"
+import { Link } from "react-router-dom"
+import { formatAgo, useClipsRefresh } from "@/hooks/useClipsRefresh"
+import { archiveDetails, archiveReason, READY_TO_DELETE, type ArchiveCoverage } from "@/lib/snapshotArchive"
+import { settingsHref } from "@/lib/settings/areas"
 
-/** How much of a snapshot's footage is verified (SHA-256) on the archive
- *  server. Absent when verification is off or there is no archive server. */
-export interface ArchiveCoverage {
-  state: "verified" | "pending" | "partial" | "failed" | "unverified" | "nothing"
-  clips: number
-  verified: number
-  verified_twice: number
-  /** Of verified: re-encoded in place by Sentry Manager (checked by codec, not checksum). */
-  converted?: number
-  /** Of verified: matched by the SMB/NFS quick check rather than a full checksum. */
-  quick?: number
-  /** Of verified: matched by the basic check (size and frames) rather than a checksum. */
-  basic?: number
-  /** Re-encoded by Sentry Manager before anything confirmed the original. */
-  unconfirmed?: number
-  pending: number
-  failed: number
-  not_archived: number
-  ready_to_delete: boolean
-  last_checked_unix: number | null
-}
 interface SnapshotEntry {
   id: string
   /** Removable USB drive mode: the drive this snapshot is on. */
@@ -63,31 +46,14 @@ function formatDate(unix: number) {
 
 const tagClass = "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
 
-/** "Verified on archive" and related tags for one snapshot row. */
 /** GET /api/snapshots/live */
 interface LiveStatus {
   car_last_write_ts: number | null
   next_scheduled_ts: number | null
   server_ts: number
 }
-/** GET /api/clips/freshness, POST /api/clips/refresh (the app's contract). */
-interface Freshness {
-  snapshot_ts: number | null
-  refreshing: boolean
-  next_refresh_ts: number | null
-  checked_ts: number | null
-  server_ts: number
-}
 /** The car counts as recording if it wrote to its drive this recently. */
 const RECORDING_WITHIN_SECS = 120
-
-function formatAgo(secs: number): string {
-  if (secs < 60) return `${Math.max(0, Math.round(secs))} s`
-  if (secs < 3600) return `${Math.round(secs / 60)} min`
-  const h = Math.floor(secs / 3600)
-  const m = Math.round((secs % 3600) / 60)
-  return m ? `${h} h ${m} min` : `${h} h`
-}
 
 /** The top row: footage the car has recorded that isn't in a snapshot yet.
  *  The car's drive is never read directly while the car writes to it (that
@@ -96,11 +62,7 @@ function formatAgo(secs: number): string {
  *  up as a new snapshot row. */
 export function LiveRow({ onSnapshotTaken, reloadKey = 0 }: { onSnapshotTaken: () => void; reloadKey?: number }) {
   const [live, setLive] = useState<LiveStatus | null>(null)
-  const [fresh, setFresh] = useState<Freshness | null>(null)
-  const [note, setNote] = useState<string | null>(null)
-  const wasRefreshing = useRef(false)
-  // The newest snapshot and last check when a snapshot was asked for here.
-  const asked = useRef<{ snapshot: number | null; checked: number | null } | null>(null)
+  const { fresh, note, load: loadFresh, request: snapshotNow } = useClipsRefresh(onSnapshotTaken)
   // Ages tick every second: the Pi's clock = this browser's clock + offset,
   // measured at each fetch, so "Car last wrote 12 s ago" counts up live
   // between polls without trusting the browser's clock to be set right.
@@ -112,7 +74,7 @@ export function LiveRow({ onSnapshotTaken, reloadKey = 0 }: { onSnapshotTaken: (
   }, [])
   const load = useCallback(async () => {
     try {
-      const [l, f] = await Promise.all([fetch("/api/snapshots/live"), fetch("/api/clips/freshness")])
+      const [l] = await Promise.all([fetch("/api/snapshots/live"), loadFresh()])
       if (l.ok) {
         const next: LiveStatus = await l.json()
         setLive(next)
@@ -120,25 +82,10 @@ export function LiveRow({ onSnapshotTaken, reloadKey = 0 }: { onSnapshotTaken: (
         setClockOffset(next.server_ts - at)
         setLocalNow(at)
       }
-      if (f.ok) {
-        const next: Freshness = await f.json()
-        setFresh(next)
-        // A snapshot started here (or by the app) just finished.
-        if (wasRefreshing.current && !next.refreshing) onSnapshotTaken()
-        wasRefreshing.current = next.refreshing
-        if (asked.current && !next.refreshing) {
-          const { snapshot, checked } = asked.current
-          asked.current = null
-          if (next.snapshot_ts === snapshot)
-            setNote(next.checked_ts !== checked
-              ? "No new footage since the last snapshot, so there is no new one."
-              : "No snapshot was taken. An archive may have started, or the car's drive was busy. Try again later.")
-        }
-      }
     } catch {
       // Offline for a moment: keep the last values.
     }
-  }, [onSnapshotTaken])
+  }, [loadFresh])
   // The page's Refresh button bumps reloadKey: reload now, not at the next poll.
   useEffect(() => {
     if (!reloadKey) return
@@ -158,23 +105,6 @@ export function LiveRow({ onSnapshotTaken, reloadKey = 0 }: { onSnapshotTaken: (
       clearInterval(timer)
     }
   }, [load, fresh?.refreshing])
-  async function snapshotNow() {
-    setNote(null)
-    const before = { snapshot: fresh?.snapshot_ts ?? null, checked: fresh?.checked_ts ?? null }
-    try {
-      const response = await fetch("/api/clips/refresh", { method: "POST" })
-      const next: Freshness = await response.json()
-      setFresh(next)
-      wasRefreshing.current = next.refreshing
-      asked.current = next.refreshing ? before : null
-      if (!next.refreshing)
-        setNote(next.next_refresh_ts && next.next_refresh_ts > next.server_ts
-          ? `Snapshots can be asked for only every few minutes. Try again in ${formatAgo(next.next_refresh_ts - next.server_ts)}.`
-          : "Can't take a snapshot right now (an archive is running, a snapshot is already in progress, or space is low).")
-    } catch {
-      setNote("Couldn't reach the Pi. Try again.")
-    }
-  }
   const now = live ? localNow + clockOffset : fresh?.server_ts ?? 0
   const carAge = live?.car_last_write_ts != null ? now - live.car_last_write_ts : null
   const recording = carAge !== null && carAge <= RECORDING_WITHIN_SECS
@@ -226,9 +156,77 @@ export interface VerifyProgress {
   queued: number
 }
 
+/** Verify now, where the clips are waiting. The Pi's own answer is shown: it
+ *  may start at once, after the current archive, or only once it is home. */
+function VerifyNow({ onAsked }: { onAsked: () => void }) {
+  const [settings, setSettings] = useState<{ verify?: boolean; auto_delete?: boolean } | null>(null)
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [reply, setReply] = useState<{ text: string; failed: boolean } | null>(null)
+  useEffect(() => {
+    let active = true
+    fetch("/api/archive-verify/settings")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => { if (active && typeof data?.auto_delete === "boolean") setSettings(data) })
+      .catch(() => { /* Without the settings there is no button; the line above still says what waits. */ })
+    return () => { active = false }
+  }, [])
+  async function verify() {
+    setConfirming(false)
+    setBusy(true)
+    setReply(null)
+    try {
+      const response = await fetch("/api/archive-verify/now", { method: "POST" })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(data?.error ?? "Could not start verification. Try again.")
+      setReply({ text: data?.message ?? "Verifying now.", failed: false })
+      onAsked()
+    } catch (e) {
+      setReply({ text: e instanceof Error ? e.message : "Could not start verification. Try again.", failed: true })
+    }
+    setBusy(false)
+  }
+  if (!settings || settings.verify === false) return null
+  if (!settings.auto_delete)
+    return (
+      <p className="text-slate-400">
+        Verify now needs “Delete snapshots once verified twice”.{" "}
+        <Link to={settingsHref({ area: "footage", row: "archive-verify-delete" })} className="text-blue-400 hover:text-blue-300">Open that setting</Link>
+      </p>
+    )
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <button type="button" className={buttonClass} disabled={busy} onClick={() => setConfirming(true)}>
+          {busy ? <><ProgressActivityIcon className="h-4 w-4 animate-spin" /> Starting…</> : "Verify now"}
+        </button>
+        <span className="min-w-0 flex-1 basis-48 text-slate-400">Snapshots verified twice are then removed from the Pi.</span>
+      </div>
+      {reply && <p role={reply.failed ? "alert" : "status"} className={reply.failed ? "text-red-300" : "text-emerald-300"}>{reply.text}</p>}
+      {confirming && (
+        <Modal
+          title="Verify now?"
+          onClose={() => setConfirming(false)}
+          footer={
+            <div className="flex justify-end gap-2">
+              <button type="button" className={buttonClass} onClick={() => setConfirming(false)}>Cancel</button>
+              <button type="button" className={`${buttonClass} border-blue-400/40 text-blue-300`} onClick={() => void verify()}>Verify now</button>
+            </div>
+          }
+        >
+          <p className="text-sm text-slate-300">
+            The Pi checks the waiting clips against the archive server twice. Snapshots that pass both checks are then
+            deleted from the Pi, and the archive server holds the only copy. The newest snapshot is always kept.
+          </p>
+        </Modal>
+      )}
+    </>
+  )
+}
+
 /** One line under the Live row: is the archive check running now, and if
  *  not, what's waiting and when it happens. */
-export function VerifyBanner({ progress }: { progress: VerifyProgress | null }) {
+export function VerifyBanner({ progress, onAsked }: { progress: VerifyProgress | null; onAsked?: () => void }) {
   if (!progress || (!progress.running && progress.queued === 0)) return null
   const pct = progress.total ? Math.round((progress.checked / progress.total) * 100) : 0
   return (
@@ -251,6 +249,7 @@ export function VerifyBanner({ progress }: { progress: VerifyProgress | null }) 
           {progress.stopped ? ` The last pass stopped early: ${progress.stopped}.` : ""}
         </p>
       )}
+      {!progress.running && onAsked && <VerifyNow onAsked={onAsked} />}
       <p className="text-slate-500">
         Snapshots share most of their clips, so several snapshots move forward together as clips are checked.
       </p>
@@ -271,55 +270,65 @@ function unverifiedCount(entries: SnapshotEntry[]): number {
   return entries.filter((e) => e.archive && e.archive.state !== "verified" && e.archive.state !== "nothing").length
 }
 
-export function ArchiveTag({ archive }: { archive?: ArchiveCoverage | null }) {
+/** One tag in a snapshot row. With `onToggle` a button that opens what it means. */
+function RowTag({ tone, title, open, onToggle, children }: {
+  tone: string
+  title: string
+  open?: boolean
+  onToggle?: () => void
+  children: ReactNode
+}) {
+  if (!onToggle) return <span className={`${tagClass} ${tone}`} title={title}>{children}</span>
+  return (
+    <button type="button" className={`${tagClass} ${tone} relative before:absolute before:-inset-x-1 before:-inset-y-2.5`} title={title} aria-expanded={open} onClick={onToggle}>
+      {children}
+      <ChevronRightIcon className={`h-3 w-3 opacity-70 transition-transform ${open ? "rotate-90" : ""}`} />
+    </button>
+  )
+}
+
+/** "Verified on archive" and related tags for one snapshot row. */
+export function ArchiveTag({ archive, open, onToggle }: { archive?: ArchiveCoverage | null; open?: boolean; onToggle?: () => void }) {
   if (!archive || archive.state === "nothing") return null
-  const checked = archive.last_checked_unix ? ` Last checked ${formatDate(archive.last_checked_unix)}.` : ""
-  const notArchived = archive.not_archived
-    ? ` ${archive.not_archived} clip(s) are in a folder this device doesn't archive, so this snapshot is never deleted automatically.`
-    : ""
+  const tag = { title: archiveDetails(archive, formatDate).join(" "), open, onToggle }
   switch (archive.state) {
     case "verified":
       return (
-        <span className={`${tagClass} border-emerald-400/30 bg-emerald-400/10 text-emerald-300`}
-          title={`All ${archive.clips} clips were sent to the archive server and ${archive.basic === archive.clips ? "match the Pi's copy by size and frames (basic check)" : "their SHA-256 checksums match the Pi's copy"}.${archive.basic && archive.basic < archive.clips ? ` ${archive.basic} of them were checked by size and frames (basic check) instead of SHA-256.` : ""}${archive.converted ? ` ${archive.converted} of them were re-encoded by Sentry Manager (H.265/AV1); their originals were confirmed by checksum before or during conversion.` : ""}${archive.quick ? ` ${archive.quick} were checked with the quick check (size, frame index and spot checks of the video) instead of reading them back whole.` : ""}${archive.verified_twice === archive.clips ? " Every clip has been checked twice." : ""}${checked}`}>
+        <RowTag {...tag} tone="border-emerald-400/30 bg-emerald-400/10 text-emerald-300">
           <CheckCircleIcon className="h-3 w-3" />
           Verified on archive{archive.verified_twice === archive.clips ? " ×2" : ""}
-        </span>
+        </RowTag>
       )
     case "pending":
       return (
-        <span className={`${tagClass} border-sky-400/30 bg-sky-400/10 text-sky-300`}
-          title={`On the archive server; ${archive.verified} of ${archive.clips} clips checked so far, ${archive.pending} waiting. Consecutive snapshots share most of their clips (each one is a full copy of the car's drive), so checking a clip moves every snapshot that holds it forward together.${checked}`}>
+        <RowTag {...tag} tone="border-sky-400/30 bg-sky-400/10 text-sky-300">
           <ScheduleIcon className="h-3 w-3" />
           Verifying {archive.verified} / {archive.clips}
           <span className="ml-1 inline-block h-1 w-10 overflow-hidden rounded-full bg-sky-400/20" aria-hidden="true">
             <span className="block h-full bg-sky-300" style={{ width: `${archive.clips ? Math.round((archive.verified / archive.clips) * 100) : 0}%` }} />
           </span>
-        </span>
+        </RowTag>
       )
     case "failed":
       return (
-        <span className={`${tagClass} border-red-400/30 bg-red-400/10 text-red-300`}
-          title={`${archive.failed} clip(s) on the archive server didn't match the Pi's copy or were missing. They're sent again on the next archive.${checked}`}>
+        <RowTag {...tag} tone="border-red-400/30 bg-red-400/10 text-red-300">
           <ErrorIcon className="h-3 w-3" />
           Checksum mismatch · re-sending
-        </span>
+        </RowTag>
       )
     case "partial":
       return (
-        <span className={`${tagClass} border-amber-400/30 bg-amber-400/10 text-amber-300`}
-          title={`${archive.verified} of ${archive.clips} clips verified on the archive server.${archive.unconfirmed ? ` ${archive.unconfirmed} clip(s) were re-encoded by Sentry Manager before their original could be checked, so they're on the server but unconfirmed; this snapshot is never deleted automatically.` : ""}${notArchived}${checked}`}>
+        <RowTag {...tag} tone="border-amber-400/30 bg-amber-400/10 text-amber-300">
           {archive.verified} / {archive.clips} verified
           {archive.pending > 0 && ` · ${archive.pending} queued`}
           {(archive.unconfirmed ?? 0) > 0 && ` · ${archive.unconfirmed} unconfirmed`}
-        </span>
+        </RowTag>
       )
     default:
       return (
-        <span className={`${tagClass} border-white/10 bg-white/5 text-slate-400`}
-          title={`None of this snapshot's ${archive.clips} clips are verified on the archive server yet.${notArchived}`}>
+        <RowTag {...tag} tone="border-white/10 bg-white/5 text-slate-400">
           {archive.pending > 0 ? `0 / ${archive.clips} verified · ${archive.pending} queued` : "Not archived yet"}
-        </span>
+        </RowTag>
       )
   }
 }
@@ -341,6 +350,10 @@ export default function Snapshots() {
   const [liveReload, setLiveReload] = useState(0)
   const [verification, setVerification] = useState<VerifyProgress | null>(null)
   const [completed, setCompleted] = useState(0)
+  // The one row whose tag is explained.
+  const [openTag, setOpenTag] = useState<string | null>(null)
+  // Until when to look often for a check that was just asked for.
+  const [verifyAsked, setVerifyAsked] = useState(false)
   const inFlight = useRef(false)
   const requestId = useRef(0)
   const abort = useRef<AbortController | null>(null)
@@ -403,7 +416,7 @@ export default function Snapshots() {
     if (deleting || deletionOpen) return
     const timer = setInterval(() => {
       if (!document.hidden) void refresh()
-    }, checking ? 10_000 : AUTO_REFRESH_MS)
+    }, checking ? 10_000 : verifyAsked ? 5_000 : AUTO_REFRESH_MS)
     const onVisible = () => {
       if (!document.hidden) void refresh()
     }
@@ -412,7 +425,13 @@ export default function Snapshots() {
       clearInterval(timer)
       document.removeEventListener("visibilitychange", onVisible)
     }
-  }, [deleting, deletionOpen, refresh, checking])
+  }, [deleting, deletionOpen, refresh, checking, verifyAsked])
+  // Two minutes is enough for a check to start; after that the usual pace.
+  useEffect(() => {
+    if (!verifyAsked) return
+    const timer = setTimeout(() => setVerifyAsked(false), 120_000)
+    return () => clearTimeout(timer)
+  }, [verifyAsked])
   const oldest = useMemo(
     () =>
       // Equal timestamps retain API order: its cumulative estimates use that prefix.
@@ -580,7 +599,7 @@ export default function Snapshots() {
         <SelectMenu label="Sort snapshots" value={sort} onChange={value => { setHoverPreview(null); setFocusPreview(null); setSort(value) }} align="end" options={[{ value: "oldest", label: "Oldest first" }, { value: "newest", label: "Newest first" }]} />
       </div>
       <LiveRow onSnapshotTaken={onSnapshotTaken} reloadKey={liveReload} />
-      <VerifyBanner progress={verification} />
+      <VerifyBanner progress={verification} onAsked={() => { setVerifyAsked(true); void refresh() }} />
       {loading ? (
         <p role="status" className="p-8 text-slate-400">
           Loading snapshots…
@@ -598,14 +617,20 @@ export default function Snapshots() {
                   {bothDrives && (
                     <span className={`${tagClass} border-white/10 bg-white/5 text-slate-400`}>{s.store === "usb" ? "USB drive" : "SD card"}</span>
                   )}
-                  <ArchiveTag archive={s.archive} />
+                  <ArchiveTag archive={s.archive} open={openTag === s.id} onToggle={() => setOpenTag(openTag === s.id ? null : s.id)} />
                   {s.archive?.ready_to_delete && (
-                    <span className={`${tagClass} border-white/10 bg-white/5 text-slate-400`}
-                      title="Auto-delete is on and every clip is verified twice: this snapshot is deleted at the next archive cycle.">
+                    <RowTag tone="border-white/10 bg-white/5 text-slate-400" title={READY_TO_DELETE}
+                      open={openTag === s.id} onToggle={() => setOpenTag(openTag === s.id ? null : s.id)}>
                       Deleting after next archive
-                    </span>
+                    </RowTag>
                   )}
                 </p>
+                {archiveReason(s.archive) && openTag !== s.id && <p className="mt-1 text-xs text-slate-300">{archiveReason(s.archive)}</p>}
+                {s.archive && openTag === s.id && (
+                  <ul aria-label="What this tag means" className="mt-2 space-y-1 rounded-lg bg-white/5 px-3 py-2 text-xs text-slate-300">
+                    {archiveDetails(s.archive, formatDate).map((line) => <li key={line}>{line}</li>)}
+                  </ul>
+                )}
                 <p className="mt-1 text-xs text-slate-400">
                   {s.id} ·{" "}
                   {s.cumulative_reclaim_bytes === null

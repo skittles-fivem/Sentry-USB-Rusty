@@ -3135,6 +3135,10 @@ const PRESS_AGAIN: &str = ". Nothing was sent. Press Stop heating again in a mom
 /// A heating command failed: what the page and the status say.
 fn note_failed(rt: &mut Runtime, action: Action, outcome: Outcome, e: String, now: u64) {
     tracing::warn!("[winter-precondition] {e}");
+    // Given up once, so told once.
+    if matches!(action, Action::Stop { why: StopWhy::GaveUp, .. }) {
+        crate::battery_heat::push_notice("The winter battery warm-up may still be heating. Check the car.".into());
+    }
     rt.last_error = Some(e);
     rt.last_failed = Some((action, outcome));
     rt.failed_at = Some(now);

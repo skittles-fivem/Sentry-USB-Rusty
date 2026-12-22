@@ -167,6 +167,17 @@ test('the update log is a tab of its own, with time, part and message', async ()
     assert.ok(text.includes('21:27:22') && text.includes('[shutdown]') && text.includes('stopping, 1 jobs'))
     assert.ok(!text.includes('boot=aaaa1111') && !text.includes('up=812.4s'))
     assert.equal(text.split('Mar 20').length - 1, 2, 'a date heading for each start of the Pi')
+
+    // A filter that hides everything says so, and one tap brings the log back.
+    const search = container.querySelector('[aria-label="Search log entries"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')!.set!.call(search, 'battery')
+      search.dispatchEvent(new win.Event('input', { bubbles: true }))
+    })
+    assert.match(container.textContent, /No matching lines in the 2 loaded\./)
+    assert.doesNotMatch(container.textContent, /No log content/)
+    await act(async () => [...container.querySelectorAll('button')].find(button => button.textContent === 'Clear filter')!.click())
+    assert.ok(container.textContent.includes('stopping, 1 jobs'))
   } finally {
     await act(async () => root.unmount()); globalThis.fetch = oldFetch
     for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }

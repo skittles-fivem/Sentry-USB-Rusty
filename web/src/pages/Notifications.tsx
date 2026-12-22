@@ -13,6 +13,7 @@ import {
   DownloadIcon,
   FilterAltIcon,
   HardDriveIcon,
+  LocalFireDepartmentIcon,
   MusicNoteIcon,
   NotificationsIcon,
   NotificationsOffIcon,
@@ -20,6 +21,8 @@ import {
   ProgressActivityIcon,
   ScheduleIcon,
   SettingsIcon,
+  UsbIcon,
+  WarningIcon,
 } from "@/components/icons"
 import { MobileNotificationsSection } from "@/components/settings/sections/MobileNotificationsSection"
 import { TabBar } from "@/components/ui/TabBar"
@@ -43,6 +46,10 @@ interface NotificationSettings {
   music_sync: boolean
   keep_accessory: boolean
   storage_repair: boolean
+  battery_heat: boolean
+  usb_drive: boolean
+  car_usb: boolean
+  footage_risk: boolean
 }
 
 interface HistoryResponse {
@@ -56,7 +63,8 @@ type Tab = "history" | "events" | "delivery"
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-const NOTIFICATION_TYPES = [
+/** `types`: the event types a switch covers, when they are not its own key. */
+const NOTIFICATION_TYPES: { key: keyof NotificationSettings; label: string; description: string; icon: typeof ArchiveIcon; types?: string[] }[] = [
   { key: "archive_start", label: "Archive Started", description: "When file archiving begins", icon: ArchiveIcon },
   { key: "archive_complete", label: "Archive Complete", description: "When file archiving finishes successfully", icon: CheckCircleIcon },
   { key: "archive_error", label: "Archive Errors", description: "When archiving encounters errors", icon: CancelIcon },
@@ -68,20 +76,29 @@ const NOTIFICATION_TYPES = [
   { key: "music_sync", label: "Music Sync", description: "When music files finish syncing to USB", icon: MusicNoteIcon },
   { key: "keep_accessory", label: "Keep Accessory", description: "When the Pi releases 12V accessory power at home and is about to go offline", icon: PowerIcon },
   { key: "storage_repair", label: "Storage Auto Repair", description: "When boot-time repair of dashcam storage succeeds, fails, or needs manual action", icon: BuildIcon },
-] as const
+  { key: "footage_risk", label: "Footage at Risk", description: "When no snapshot was taken for an hour, snapshots don't keep the car's footage, or storage is nearly full. Recommended: footage may be lost without it", icon: WarningIcon, types: ["snapshot_gap", "snapshot_health", "storage_pressure"] },
+  { key: "car_usb", label: "Car USB Connection", description: "When the car had no USB drive for a while, or its USB connection stalled", icon: UsbIcon, types: ["drive_absent", "gadget_stall"] },
+  { key: "usb_drive", label: "USB Drive", description: "When the removable USB drive drops out, needs attention or is back", icon: HardDriveIcon },
+  { key: "battery_heat", label: "Battery Heat", description: "When a scheduled battery heat did not run, or heating may still be on", icon: LocalFireDepartmentIcon },
+]
+
+/** The switch an event of `type` belongs to. */
+function typeEntry(type: string) {
+  return NOTIFICATION_TYPES.find(t => t.key === type || t.types?.includes(type))
+}
 
 function typeIcon(type: string) {
-  const found = NOTIFICATION_TYPES.find(t => t.key === type)
+  const found = typeEntry(type)
   return found?.icon || NotificationsIcon
 }
 
 function typeLabel(type: string): string {
-  const found = NOTIFICATION_TYPES.find(t => t.key === type)
+  const found = typeEntry(type)
   return found?.label || type.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase())
 }
 
 function typeColor(type: string): string {
-  switch (type) {
+  switch (typeEntry(type)?.key) {
     case "archive_start": return "text-blue-400"
     case "archive_complete": return "text-emerald-400"
     case "archive_error": return "text-red-400"
@@ -92,12 +109,15 @@ function typeColor(type: string): string {
     case "rtc_battery": return "text-yellow-400"
     case "music_sync": return "text-pink-400"
     case "storage_repair": return "text-rose-400"
+    case "footage_risk": return "text-red-400"
+    case "car_usb": case "usb_drive": return "text-amber-400"
+    case "battery_heat": return "text-orange-400"
     default: return "text-slate-400"
   }
 }
 
 function typeBgColor(type: string): string {
-  switch (type) {
+  switch (typeEntry(type)?.key) {
     case "archive_start": return "bg-blue-500/15"
     case "archive_complete": return "bg-emerald-500/15"
     case "archive_error": return "bg-red-500/15"
@@ -108,6 +128,9 @@ function typeBgColor(type: string): string {
     case "rtc_battery": return "bg-yellow-500/15"
     case "music_sync": return "bg-pink-500/15"
     case "storage_repair": return "bg-rose-500/15"
+    case "footage_risk": return "bg-red-500/15"
+    case "car_usb": case "usb_drive": return "bg-amber-500/15"
+    case "battery_heat": return "bg-orange-500/15"
     default: return "bg-white/5"
   }
 }
@@ -162,7 +185,7 @@ export default function Notifications() {
     const controller = new AbortController()
     historyRequest.current = controller
     const params = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(currentOffset) })
-    if (filter) params.set("type", filter)
+    if (filter) params.set("type", typeEntry(filter)?.types?.join(",") ?? filter)
     return fetch(`/api/notifications/history?${params}`, { signal: controller.signal })
       .then(async res => {
         if (!res.ok) throw new Error("Failed to load history")
@@ -418,7 +441,7 @@ export default function Notifications() {
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {NOTIFICATION_TYPES.map((nt) => {
               const Icon = nt.icon
-              const enabled = settings[nt.key as keyof NotificationSettings]
+              const enabled = settings[nt.key]
               const color = typeColor(nt.key)
               const bg = typeBgColor(nt.key)
               return (
@@ -437,7 +460,7 @@ export default function Notifications() {
                     <p className="text-xs text-slate-500 leading-relaxed">{nt.description}</p>
                   </div>
                   <button
-                    onClick={() => handleToggle(nt.key as keyof NotificationSettings)}
+                    onClick={() => handleToggle(nt.key)}
                     disabled={savingSettings || settingsLoading || !!settingsError}
                     role="switch"
                     aria-checked={enabled}

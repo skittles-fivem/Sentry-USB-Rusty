@@ -827,6 +827,8 @@ pub async fn test_archive(
     let timeout = std::time::Duration::from_secs(15);
     let tmp_dir = "/tmp/sentryusb-archive-test";
 
+    // The words of the tool behind a plain message; the UI keeps them under "Details".
+    let mut detail: Option<String> = None;
     let test_result: Result<(), String> = match system {
         "cifs" => {
             let server = params.get("ARCHIVE_SERVER").cloned().unwrap_or_default();
@@ -877,12 +879,17 @@ pub async fn test_archive(
             }
             let _ = std::fs::remove_dir(tmp_dir);
             res.map(|_| ()).map_err(|e| {
-                // Lead with the hint: the UI clamps this message to two lines, so a
-                // suffix would be pushed off the end past the mount.cifs(8) stderr.
+                let raw = e.to_string();
+                let plain = smb_mount_error(&raw);
+                if plain.is_some() {
+                    let raw = raw.split_once("stderr: ").map_or(raw.as_str(), |(_, after)| after);
+                    detail = Some(raw.trim().replace(&pass, "[password]"));
+                }
+                let message = plain.map_or(raw, str::to_string);
                 if looks_like_path {
-                    format!("Share Name looks like a path; enter just the SMB share name, e.g. TeslaCam. {e}")
+                    format!("Share Name looks like a path; enter just the SMB share name, e.g. TeslaCam. {message}")
                 } else {
-                    e.to_string()
+                    message
                 }
             }).and(writable)
         }
@@ -982,13 +989,38 @@ pub async fn test_archive(
             if let Some(idx) = err_msg.find("stderr: ") {
                 err_msg = err_msg[idx + "stderr: ".len()..].to_string();
             }
-            tracing::warn!("[setup] Archive test failed for {}: {}", system, err_msg);
-            (StatusCode::OK, Json(serde_json::json!({
+            tracing::warn!("[setup] Archive test failed for {}: {} {}", system, err_msg, detail.as_deref().unwrap_or(""));
+            let mut reply = serde_json::json!({
                 "success": false,
                 "error": err_msg.trim(),
-            })))
+            });
+            if let Some(detail) = detail {
+                reply["detail"] = detail.into();
+            }
+            (StatusCode::OK, Json(reply))
         }
     }
+}
+
+/// The likely cause of a failed SMB mount in plain words, from the number in
+/// `mount error(13): Permission denied` or a mount that never answered.
+fn smb_mount_error(raw: &str) -> Option<&'static str> {
+    if raw.contains("command timed out") {
+        return Some("The NAS does not answer at this address. Is it on and on the same network?");
+    }
+    if raw.contains("could not resolve address") {
+        return Some("No device with this name was found. Check the server, or enter its IP address.");
+    }
+    let code: u32 = raw.split_once("mount error(")?.1.split_once(')')?.0.trim().parse().ok()?;
+    Some(match code {
+        13 => "The NAS refused this user name or password, or this user may not use the share.",
+        2 | 6 => "The NAS seems to have no share with this name.",
+        // No route, refused, timed out, unreachable.
+        101 | 110 | 111 | 113 => "The NAS does not answer at this address. Is it on and on the same network?",
+        // Not supported, host is down (what an SMB1-only server gives).
+        95 | 112 => "The NAS probably does not accept this SMB version. See Advanced, SMB version.",
+        _ => return None,
+    })
 }
 
 const WRITE_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1929,6 +1961,18 @@ mod fresh_drive_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smb_mount_errors_name_what_to_check() {
+        let raw = |code: u32, text: &str| format!("command failed (exit status 32): stderr: mount error({code}): {text}\nRefer to the mount.cifs(8) manual page");
+        assert!(smb_mount_error(&raw(13, "Permission denied")).unwrap().contains("user name or password"));
+        assert!(smb_mount_error(&raw(2, "No such file or directory")).unwrap().contains("no share"));
+        assert!(smb_mount_error(&raw(113, "could not connect")).unwrap().contains("does not answer"));
+        assert!(smb_mount_error(&raw(112, "Host is down")).unwrap().contains("SMB version"));
+        assert!(smb_mount_error("command timed out after 15s").unwrap().contains("does not answer"));
+        assert_eq!(smb_mount_error(&raw(22, "Invalid argument")), None);
+        assert_eq!(smb_mount_error("something else"), None);
+    }
 
     #[tokio::test]
     async fn the_archive_test_writes_a_file_and_leaves_nothing() {

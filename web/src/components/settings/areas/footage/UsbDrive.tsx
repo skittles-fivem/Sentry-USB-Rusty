@@ -93,21 +93,35 @@ export function UsbDrive() {
 function History({ drives }: { drives: Drives }) {
   const [all, setAll] = useState(false)
   const events = drives.events ?? []
+  const shown = all ? events : events.slice(0, 5)
+  const when = (e: { time: number }) => new Date(e.time * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+  const gap = (e: { car_gap_ms?: number | null }) => e.car_gap_ms != null ? `${(e.car_gap_ms / 1000).toFixed(1)} s` : ""
   return (
     <SettingRow id="usb-drive-history" label="USB drive history" below={
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-[11.5px] text-slate-400">
+      <div className={cn(all && "max-h-[50vh] overflow-y-auto")}>
+        <ul className="text-[11.5px] text-slate-400 sm:hidden">
+          {shown.map((e, i) => (
+            <li key={`${e.time}-${i}`} className={cn("py-1.5", i > 0 && "border-t border-white/[0.06]")}>
+              <p className="flex justify-between gap-3">
+                <span className={e.event === "lost" ? "text-amber-300" : "text-slate-300"}>{eventName(e.event)}</span>
+                <span className="shrink-0 text-slate-500">{when(e)}</span>
+              </p>
+              <p>{[e.reason, e.ssd_temp_c != null && `${e.ssd_temp_c} °C`, gap(e) && `car without a drive ${gap(e)}`].filter(Boolean).join(" · ")}</p>
+            </li>
+          ))}
+        </ul>
+        <table className="hidden w-full text-left text-[11.5px] text-slate-400 sm:table">
           <thead className="text-slate-500">
             <tr>{["When", "What", "Why", "Drive", "Car without a drive"].map((h) => <th key={h} className="whitespace-nowrap py-1 pr-3 font-medium">{h}</th>)}</tr>
           </thead>
           <tbody>
-            {(all ? events : events.slice(0, 5)).map((e, i) => (
+            {shown.map((e, i) => (
               <tr key={`${e.time}-${i}`} className="border-t border-white/[0.06]">
-                <td className="whitespace-nowrap py-1 pr-3">{new Date(e.time * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</td>
+                <td className="whitespace-nowrap py-1 pr-3">{when(e)}</td>
                 <td className={cn("whitespace-nowrap py-1 pr-3", e.event === "lost" && "text-amber-300")}>{eventName(e.event)}</td>
                 <td className="py-1 pr-3">{e.reason ?? ""}</td>
                 <td className="whitespace-nowrap py-1 pr-3">{e.ssd_temp_c != null ? `${e.ssd_temp_c} °C` : ""}</td>
-                <td className="whitespace-nowrap py-1">{e.car_gap_ms != null ? `${(e.car_gap_ms / 1000).toFixed(1)} s` : ""}</td>
+                <td className="whitespace-nowrap py-1">{gap(e)}</td>
               </tr>
             ))}
           </tbody>
@@ -181,9 +195,10 @@ export function PrepareDialog({ onClose }: { onClose: () => void }) {
             <Callout tone="red" title="Everything on this USB drive will be erased.">
               <label className="block">
                 Type ERASE to confirm
-                <input className={inputClass} aria-label="Type ERASE to confirm" autoComplete="off" value={word} disabled={sending}
-                  onChange={(event) => setWord(event.target.value)} />
+                <input className={inputClass} aria-label="Type ERASE to confirm" autoComplete="off" autoCapitalize="characters" autoCorrect="off" spellCheck={false}
+                  value={word} disabled={sending} onChange={(event) => setWord(event.target.value.toUpperCase())} />
               </label>
+              {word !== "" && word !== "ERASE" && <p role="status" className="mt-1">Type the whole word ERASE.</p>}
             </Callout>
           </>
         )}

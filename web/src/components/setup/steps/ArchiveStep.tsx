@@ -490,7 +490,7 @@ export function ArchiveStep({ data, onChange }: StepProps) {
               ) : (
                 <>
                   <CancelIcon className="h-4 w-4 shrink-0" />
-                  <span className="line-clamp-2">{testResult.error || "Connection failed"}</span>
+                  <span className="min-w-0 break-words">{testResult.error || "Connection failed"}</span>
                 </>
               )}
             </div>

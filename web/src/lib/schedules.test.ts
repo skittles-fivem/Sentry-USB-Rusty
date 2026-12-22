@@ -22,6 +22,8 @@ import {
   batteryHeatReasonText,
   batteryHeatStatusText,
   batteryHeatTimes,
+  batteryHeatTone,
+  winterSummary,
   splitDayTimes,
   startOn,
   validateBatteryHeat,
@@ -290,8 +292,8 @@ test("battery heat validation mirrors the Pi", () => {
 test("battery heat status reads in words", () => {
   assert.equal(batteryHeatStatusText({ state: "idle", nextRun: null, error: null }), "Idle")
   assert.equal(batteryHeatStatusText({ state: "waiting", reason: "plug-unknown", nextRun: null, error: null }), "Waiting: no plug reading yet")
-  assert.equal(batteryHeatStatusText({ state: "done", reason: "car-finished", nextRun: null, error: null }), "Done: the car finished")
-  assert.equal(batteryHeatStatusText({ state: "done", reason: "already-warm", nextRun: null, error: null }), "Done: battery already warm")
+  assert.equal(batteryHeatStatusText({ state: "done", reason: "car-finished", nextRun: null, error: null }), "Heated, ended: the car finished")
+  assert.equal(batteryHeatStatusText({ state: "done", reason: "already-warm", nextRun: null, error: null }), "Skipped: battery already warm")
   assert.equal(
     batteryHeatStatusText({ state: "error", reason: "refused", detail: "The car refused to start battery heating: not allowed", nextRun: null, error: null }),
     "Error: the car refused (The car refused to start battery heating: not allowed)",
@@ -401,4 +403,26 @@ test("the hold of a Stop reads as stopped until the next window (Q111)", () => {
   assert.equal(winterHeldText({ held: true, heldUntilClockSet: true }), "Stopped until the Pi's clock syncs over the internet, or until you switch the warm-up off and on")
   assert.equal(winterHeldText({ held: true, heldUntilClockSet: true, state: "heating" }), "Automatic heating held until the Pi's clock syncs over the internet, or until you switch the warm-up off and on")
   assert.equal(winterHeldText({ held: false, heldUntilClockSet: true }), null)
+})
+
+test("a battery heat result says when it was and whether it heated", () => {
+  const at = Math.floor(Date.now() / 1000) - 3600
+  const base = { at, nextRun: null, error: null }
+  const day = new Date(at * 1000).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" })
+  const text = (extra: object) => batteryHeatStatusText({ state: "done", ...base, ...extra } as Parameters<typeof batteryHeatStatusText>[0], "en-US")
+  assert.equal(text({ reason: "not-plugged-in" }), `Skipped ${day}: not plugged in`)
+  assert.equal(text({ reason: "time-limit" }), `Heated, ended ${day}: time limit reached`)
+  assert.equal(text({ reason: "not-in-park", heated: true }), `Heated, ended ${day}: not in Park`)
+  assert.equal(text({ reason: "stopped" }), `Stopped ${day}`)
+  assert.equal(text({ state: "error", reason: "refused" }), `Failed ${day}: the car refused`)
+  assert.equal(batteryHeatTone({ state: "done", reason: "not-plugged-in", ...base }), "warning")
+  assert.equal(batteryHeatTone({ state: "done", reason: "already-warm", ...base }), "plain")
+})
+
+test("the warm-up's line leads with why it waits", () => {
+  const settings = { ...WINTER_DEFAULTS, windowStart: 300, windowEnd: 480 }
+  const status = { state: "outside-window", mode: "range", packTempMinC: 6, pluggedIn: true } as unknown as Parameters<typeof winterSummary>[0]
+  assert.match(winterSummary(status, settings, true, "en-US"), /^Waiting: outside 5:00\sAM to 8:00\sAM.* · battery 42\.8°F · plugged in$/)
+  assert.equal(winterSummary({ ...status, state: "off" }, settings, true), "Off")
+  assert.equal(winterSummary({ ...status, state: "unplugged", pluggedIn: false }, settings, true), "Waiting: not plugged in · battery 42.8°F")
 })

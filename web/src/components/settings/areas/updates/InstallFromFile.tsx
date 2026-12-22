@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom"
 import { useEffect, useRef, useState, type DragEvent } from "react"
 import { UploadFileIcon } from "@/components/icons"
 import { Callout, RowButton, RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
@@ -113,7 +114,12 @@ export function InstallFromFile() {
   }
 
   const shownError = error ?? fileInstall.updateError
-  const below = shownError ? <RowError>{shownError}</RowError> : undefined
+  const below = shownError ? (
+    <div>
+      <RowError>{shownError}</RowError>
+      {!error && <Link to="/logs?tab=update" className="mt-1 inline-block text-xs text-blue-400 hover:text-blue-300">Open update log</Link>}
+    </div>
+  ) : undefined
   const percent = upload ? (upload.total ? Math.round((upload.loaded / upload.total) * 100) : 0) : 0
 
   return (

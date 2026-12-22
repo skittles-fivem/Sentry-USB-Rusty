@@ -4,9 +4,10 @@ import { act, createElement, StrictMode } from 'react'
 import { Window } from 'happy-dom'
 import Viewer from './Viewer.tsx'
 
-async function mount(run: (container: HTMLElement) => Promise<void>) {
-  const win = new Window({ url: 'http://localhost/viewer', width: 1280, height: 900 })
-  const values = { window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true,
+async function mount(run: (container: HTMLElement) => Promise<void>, { query = '', tab = '' } = {}) {
+  const win = new Window({ url: `http://localhost/viewer${query}`, width: 1280, height: 900 })
+  if (tab) win.localStorage.setItem('viewer-tab', tab)
+  const values = { window: win, document: win.document, navigator: win.navigator, localStorage: win.localStorage, IS_REACT_ACT_ENVIRONMENT: true,
     HTMLInputElement: win.HTMLInputElement, HTMLTextAreaElement: win.HTMLTextAreaElement,
     requestAnimationFrame: win.requestAnimationFrame.bind(win), cancelAnimationFrame: win.cancelAnimationFrame.bind(win) }
   const originals = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
@@ -113,10 +114,23 @@ test('Viewer names the camera that triggered an event and jumps to the event', a
     assert.ok(!container.textContent?.includes('Triggered: 5'))
     assert.ok(container.querySelector('[data-camera="left_repeater"]')?.textContent?.includes('⚡'))
     assert.ok(!container.querySelector('[data-camera="front"]')?.textContent?.includes('⚡'))
+    // Telemetry is read once the first picture is where it was sent.
+    await act(async () => {
+      for (const video of container.querySelectorAll('[data-camera="front"] video')) video.dispatchEvent(new window.Event('loadedmetadata'))
+      await new Promise(resolve => setTimeout(resolve, 150))
+    })
     // A Sentry clip with no telemetry is a parked car, and says so, as Sentry Studio does.
     assert.ok(container.querySelector('[aria-label="Telemetry"]')?.textContent?.includes('PARKED'))
     // Lengths come from the file names (61 s, then 60 s), not a flat minute each.
-    assert.ok(container.textContent?.includes('0:00 / 3:01'))
+    // It starts 10 seconds before the event, in the minute the event is in.
+    assert.ok(container.textContent?.includes('1:30 / 3:01'), container.textContent ?? '')
+    assert.equal(clock(), '2026-11-09T14:29:13')
+    const sources = () => [...container.querySelectorAll('video')].map(v => v.getAttribute('src')).filter(Boolean)
+    assert.ok(sources().length > 0 && sources().every(src => src!.includes('14-28-44')), 'only the minute it starts in is loaded')
+    assert.ok(container.textContent?.includes('Starts at the event'))
+    await act(async () => [...container.querySelectorAll('button')].find(b => b.textContent === 'From the beginning')!.click())
+    assert.equal(clock(), '2026-11-09T14:27:43')
+    assert.ok(!container.textContent?.includes('Starts at the event'))
     const jump = container.querySelector('button[aria-label="Jump to the event"]') as HTMLButtonElement
     assert.ok(jump.title.includes('Object Detected'))
     await act(async () => jump.click())
@@ -256,5 +270,108 @@ test('a clip that could not be removed stays in the list, with the reason', asyn
     await remove()
     assert.ok(!container.textContent?.includes('first'))
     assert.equal(container.querySelector('[role="alert"]'), null)
+  }) } finally { globalThis.fetch = oldFetch }
+})
+
+test('a drive opens the minute it asked for, or says the footage is gone', async () => {
+  const oldFetch = globalThis.fetch
+  const day = '2026-11-14'
+  const files = ['2026-11-14_08-26-41-front.mp4', '2026-11-14_08-27-42-front.mp4', '2026-11-14_12-00-00-front.mp4']
+  const asked: string[] = []
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url.startsWith('/api/clips?')) {
+      asked.push(url)
+      const before = new URL(url, 'http://localhost').searchParams.get('before')
+      return Response.json([{ name: 'RecentClips', clips: before && before <= day ? [] : [{ date: day, path: `/TeslaCam/RecentClips/${day}`, files }] }])
+    }
+    if (url.includes('telemetry')) return Response.json({ frames: [] })
+    return Response.json({})
+  }
+  try {
+    await mount(async container => {
+      assert.ok(asked.includes('/api/clips?category=RecentClips&limit=1&before=2026-11-15'))
+      assert.equal(container.querySelector('time')?.getAttribute('datetime'), '2026-11-14T08:28:02')
+      assert.ok(!container.textContent?.includes('no longer on the Pi'))
+      // A remembered tab does not get in the way.
+      assert.equal(container.querySelector('button[title="Show clips"]')?.textContent, 'Clips')
+    }, { query: '?at=2026-11-14T08:28:02', tab: 'SentryClips' })
+    await mount(async container => {
+      assert.ok(container.textContent?.includes('This footage is no longer on the Pi. It may be on the archive.'))
+    }, { query: '?at=2026-11-14T10:00:00' })
+  } finally { globalThis.fetch = oldFetch }
+})
+
+test('a failed list says so and can be retried; the tab is remembered', async () => {
+  const oldFetch = globalThis.fetch
+  let fail = true
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url.startsWith('/api/clips?')) return fail
+      ? Response.json({ error: 'busy' }, { status: 500 })
+      : Response.json([{ name: new URL(url, 'http://localhost').searchParams.get('category'), clips: [clip('found', 1)] }])
+    return Response.json({})
+  }
+  try { await mount(async container => {
+    assert.match(container.querySelector('[role="alert"]')?.textContent ?? '', /Couldn't load clips/)
+    fail = false
+    await act(async () => [...container.querySelectorAll('button')].find(b => b.textContent === 'Retry')!.click())
+    assert.ok(container.textContent?.includes('found'))
+    assert.equal(container.querySelector('button[aria-pressed="true"]')?.textContent?.startsWith('Sentry'), true)
+    await act(async () => [...container.querySelectorAll('button')].find(b => b.textContent?.startsWith('Saved'))!.click())
+    assert.equal(localStorage.getItem('viewer-tab'), 'SavedClips')
+  }, { tab: 'SentryClips' }) } finally { globalThis.fetch = oldFetch }
+})
+
+test('Get newest takes a snapshot only on a tap and reloads the list, keeping the open clip', async () => {
+  const oldFetch = globalThis.fetch
+  let posts = 0
+  let taken = false
+  const freshness = (refreshing: boolean) => ({ snapshot_ts: taken ? 2000 : 1000, refreshing, next_refresh_ts: null, checked_ts: null, server_ts: 1000 + 38 * 60 })
+  let refreshing = false
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url.startsWith('/api/clips?')) return Response.json([{ name: 'RecentClips', clips: [...(taken ? [clip('newest', 1)] : []), clip('first', 2)] }])
+    if (url === '/api/clips/freshness') return Response.json(freshness(refreshing))
+    if (url === '/api/clips/refresh') { assert.equal(init?.method, 'POST'); posts++; refreshing = true; return Response.json(freshness(true)) }
+    if (url.includes('telemetry')) return Response.json({ frames: [] })
+    return Response.json({})
+  }
+  try { await mount(async container => {
+    const button = (text: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.includes(text))!
+    assert.match(container.textContent ?? '', /Up to .*\(38 min ago\)/)
+    await act(async () => button('first').click())
+    assert.equal(posts, 0)
+    await act(async () => button('Get newest').click())
+    assert.equal(posts, 1)
+    assert.match(container.textContent ?? '', /Getting the newest clips/)
+    refreshing = false; taken = true
+    await act(async () => { document.dispatchEvent(new window.Event('visibilitychange')) })
+    assert.ok(container.textContent?.includes('newest'))
+    assert.ok(container.textContent?.includes('2:00'), 'the open clip stays open')
+  }) } finally { globalThis.fetch = oldFetch }
+})
+
+test('the download menu saves the minute on screen, and the whole event only where there is one', async () => {
+  const oldFetch = globalThis.fetch
+  const day = '2026-11-14'
+  const files = ['2026-11-14_08-26-41-front.mp4', '2026-11-14_08-26-41-back.mp4', '2026-11-14_08-27-42-front.mp4']
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url.startsWith('/api/clips?')) return Response.json([{ name: 'RecentClips', clips: [{ date: day, path: `/TeslaCam/RecentClips/${day}`, files }] }])
+    if (url.includes('telemetry')) return Response.json({ frames: [] })
+    return Response.json({})
+  }
+  try { await mount(async container => {
+    await act(async () => [...container.querySelectorAll('button')].find(b => b.textContent?.includes('Nov 14'))!.click())
+    await act(async () => (container.querySelector('button[aria-label="Download"]') as HTMLElement).click())
+    const items = () => [...container.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    assert.deepEqual(items().map(i => i.textContent), ['This minute, front cameraOne video', 'This minute, all camerasZip, 2 videos'])
+    const links: string[] = []
+    const click = window.HTMLAnchorElement.prototype.click
+    window.HTMLAnchorElement.prototype.click = function () { links.push(this.getAttribute('href')!) }
+    try { await act(async () => items()[0].click()) } finally { window.HTMLAnchorElement.prototype.click = click }
+    assert.deepEqual(links.map(decodeURIComponent), ['/api/files/download?path=/mutable/TeslaCam/RecentClips/2026-11-14/2026-11-14_08-26-41-front.mp4'])
+    assert.equal(items().length, 0)
   }) } finally { globalThis.fetch = oldFetch }
 })

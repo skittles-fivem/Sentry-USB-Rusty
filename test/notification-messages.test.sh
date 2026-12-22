@@ -102,13 +102,15 @@ root = Path(sys.argv[1])
 pairs = [("run/post-archive-process.sh", "drive_mapping_summary"),
          ("run/temperature_monitor", "temperature_summary"),
          ("run/temperature_monitor", "readable"),
+         ("run/temperature_monitor", "short_readable"),
+         ("run/temperature_monitor", "check_temperature_levels"),
          ("run/archiveloop", "soc_temperature"),
          ("run/cifs_archive/copy-music.sh", "music_sync_summary")]
 functions = []
 for file, name in pairs:
     match = re.search(r"^function " + name + r"\b[^\n]*\n.*?^}", (root/file).read_text(), re.M | re.S)
     assert match, f"missing production formatter {name}"
-    functions.append(match[0].replace('/sys/class/thermal/thermal_zone0/temp', str(Path(sys.argv[2]).parent/'cpu-temperature')))
+    functions.append(match[0].replace('/root/bin/send-push-message', 'sent_message').replace('/sys/class/thermal/thermal_zone0/temp', str(Path(sys.argv[2]).parent/'cpu-temperature')))
 Path(sys.argv[2]).write_text("\n".join(functions))
 # Redirect the real resolver's config paths into fixtures; never read or modify
 # the host's configuration, start a monitor, or send a real notification.
@@ -168,6 +170,25 @@ source "$work/other-functions"
   check_temperature_unit C
   rm "$work/boot-firmware.conf"
   check_temperature_unit F
+)
+(
+  export TEMPERATURE_UNIT=C
+  rm -f "$work/root.conf" "$work/boot.conf" "$work/boot-firmware.conf"
+  sent_message() { printf '%s\n' "$5" >> "$work/temperature-sent"; }
+  log() { :; }
+  NOTIFICATION_TITLE=SentryUSB TEMPERATURE_WARNING=68000 TEMPERATURE_CAUTION=55000
+  set_warning=0 set_caution=0 warning_peak=0
+  # Caution; the same again; warning; hotter; not cool enough; cooled down.
+  for raw_temp in 57000 58000 71000 74000 65000 60000 60000; do check_temperature_levels; done
+  diff - "$work/temperature-sent" <<'SENT'
+The Pi is getting warm: 57°C (caution at 55°C).
+The Pi is very hot: 71°C (warning at 68°C). Move it out of the sun or give it air.
+The Pi has cooled down to 60°C (peak 74°C).
+SENT
+  # Both levels passed in one minute: only the warning.
+  : > "$work/temperature-sent"; set_warning=0 set_caution=0
+  raw_temp=72000; check_temperature_levels
+  [[ $(wc -l < "$work/temperature-sent") -eq 1 && "$(< "$work/temperature-sent")" == *'very hot: 72°C'* && $set_caution -eq 1 ]]
 )
 [[ "$(music_sync_summary 12 2 0)" == 'Music synced: 12 copied, 2 removed.' ]]
 [[ "$(music_sync_summary 12 2 1)" == 'Music sync incomplete: 12 copied, 2 removed, 1 error.' ]]

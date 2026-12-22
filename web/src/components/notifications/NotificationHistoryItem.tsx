@@ -1,5 +1,7 @@
 import type { ReactNode } from "react"
+import { Link } from "react-router-dom"
 import { CheckCircleIcon, CancelIcon, ChevronRightIcon, CloseIcon, WarningIcon } from "@/components/icons"
+import { eventLink } from "@/lib/notificationLinks"
 import { cn } from "@/lib/utils"
 
 export interface NotificationEvent {
@@ -39,6 +41,7 @@ export function NotificationHistoryItem({
     : "Unknown time"
   // Include providers mentioned only by legacy results or newer error details.
   const providers = [...new Set([...event.providers, ...Object.keys(results), ...Object.keys(event.provider_errors ?? {})])]
+  const link = eventLink(event.type)
   return (
     <div className="glass-card group relative overflow-hidden p-4 transition-colors hover:bg-white/[0.04]">
       <button onClick={() => onDismiss(event.id)} aria-label="Dismiss notification"
@@ -68,7 +71,9 @@ export function NotificationHistoryItem({
               </span>
             ))}
           </div>
-          <details className="group/details mt-2 text-xs text-slate-400">
+          <div className="relative mt-2">
+          {link && <Link to={link.to} className="absolute right-0 top-0 z-10 rounded py-1 text-xs font-medium text-blue-400 hover:text-blue-300">{link.label}</Link>}
+          <details className="group/details text-xs text-slate-400">
             <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded py-1 text-slate-300 focus-visible:outline-2 focus-visible:outline-blue-400 [&::-webkit-details-marker]:hidden">
               <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 transition-transform group-open/details:rotate-90" />
               Details
@@ -87,6 +92,7 @@ export function NotificationHistoryItem({
               })}
             </div>
           </details>
+          </div>
         </div>
       </div>
     </div>

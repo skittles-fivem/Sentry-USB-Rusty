@@ -7,7 +7,7 @@ import { Window } from "happy-dom"
 import CarlinkArea from "../../../../pages/settings/areas/CarlinkArea.tsx"
 import { rows } from "../../../../pages/settings/areas/carlink.rows.ts"
 import { carFromUser, groupFingerprint, parseView } from "./api.ts"
-import { droppedRelock, fields } from "./logText.ts"
+import { droppedRelock, fields, summary } from "./logText.ts"
 import { PiLogCard } from "./PiLogCard.tsx"
 
 const SM_FP = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567"
@@ -662,6 +662,18 @@ test("limits: none until a number is typed, checked before it is sent, and taken
     assert.match(dom.text(), /The Pi said no/)
     assert.equal(pressed(names[2]), "Limit", "still set")
   })
+})
+
+test("Pi log: an entry in plain words, the result before anything else", () => {
+  const line = (o: Record<string, unknown>) => JSON.stringify(o)
+  assert.deepEqual(summary(line({ kind: "cmd", id: "01J", verb: "climate-on", actor: "Sam", seq: 1, status: "done", code: "ok" })), { text: "Climate on: done, asked by Sam", failed: false })
+  assert.deepEqual(summary(line({ kind: "cmd", id: "01J", verb: "trunk-open", seq: 1, status: "refused", code: "not_in_park" })), { text: "Open trunk: failed: not in Park", failed: true })
+  assert.equal(summary(line({ kind: "cmd", verb: "new-thing", status: "failed", code: "odd_code" }))?.text, "New thing: failed: odd_code", "an unknown verb or code is not hidden")
+  assert.equal(summary(line({ kind: "sched", ver: 4, origin: "sm", items_changed: ["ch-1", "ch-2"] }))?.text, "Schedules changed in Sentry Mate (2 items)")
+  assert.equal(summary(line({ kind: "boot", version: "v3.1" }))?.text, "Pi started, version v3.1")
+  assert.equal(summary(line({ kind: "dropped", count: 5, reasons: { rate_limited: 5 } }))?.text, "5 messages ignored: too many commands")
+  assert.equal(summary(line({ kind: "brand_new", a: 1 })), null)
+  assert.equal(summary("not json"), null)
 })
 
 test("Pi log: a dropped relock in red with its reason, the v1.2 words, never a raw null", async () => {
@@ -1384,7 +1396,7 @@ test("Pi log: an older page that comes after the list went back to the newest is
     }
     return { status: 404, body: {} }
   }, async (dom) => {
-    const shown = () => [...dom.container.querySelectorAll("li summary span.font-mono")].map((el) => el.textContent)
+    const shown = () => [...dom.container.querySelectorAll("li summary span.font-mono")].map((el) => el.textContent!.trim())
     assert.equal(shown()[0], "#200")
     assert.equal(shown().at(-1), "#151")
     await dom.click(dom.button("Older"))

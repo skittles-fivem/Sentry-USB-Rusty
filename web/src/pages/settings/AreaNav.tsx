@@ -16,20 +16,22 @@ interface Props {
   searchRef: RefObject<HTMLInputElement | null>
   /** Leaves the areas out, for a phone showing search results. */
   searchOnly?: boolean
+  /** Leaves the search box out, for the areas under an empty result. */
+  listOnly?: boolean
 }
 
 /** The left pane: the search box and the ten areas. */
-export function AreaNav({ selected, summaries, pendingCounts, query, onQuery, onSelect, searchRef, searchOnly }: Props) {
+export function AreaNav({ selected, summaries, pendingCounts, query, onQuery, onSelect, searchRef, searchOnly, listOnly }: Props) {
   return (
     <nav aria-label="Settings areas" className="flex flex-col gap-[3px]">
-      <label className="mb-2 flex items-center gap-2 rounded-[11px] border border-[#1e242f] bg-slate-900 px-3 py-[9px] focus-within:border-accent/50">
+      {!listOnly && <label className="mb-2 flex items-center gap-2 rounded-[11px] border border-[#1e242f] bg-slate-900 px-3 py-[9px] focus-within:border-accent/50">
         <SearchIcon className="h-[15px] w-[15px] shrink-0 text-slate-600" />
         <input ref={searchRef} type="search" value={query} onChange={(event) => onQuery(event.target.value)}
           onKeyDown={(event) => { if (event.key === "Escape" && query) { event.stopPropagation(); onQuery("") } }}
           placeholder="Search settings" aria-label="Search settings" autoComplete="off"
           className="t-md min-w-0 flex-1 appearance-none border-0 bg-transparent outline-none placeholder:text-slate-600 [&::-webkit-search-cancel-button]:hidden" />
         <kbd className="t-mono rounded-[5px] border border-[#1e242f] px-[5px] py-px text-[11px] text-slate-600">/</kbd>
-      </label>
+      </label>}
       {!searchOnly && AREAS.map((area) => {
         const on = area.id === selected
         const count = pendingCounts[area.id] ?? 0

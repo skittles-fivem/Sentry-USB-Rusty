@@ -11,6 +11,7 @@ import { useDeviceTools, type DeviceTools } from "@/components/settings/areas/sy
 import {
   AdvancedGroup, AreaActions, RowButton, RowError, RowSwitch, SettingRow, SettingsBlock, SettingsGroup,
 } from "@/components/settings/rows/SettingsRows"
+import { useAreaScope } from "@/components/settings/rows/rowContext"
 import { useSetting, useTypedSetting } from "@/lib/settings/configDraft"
 import { useUnits } from "@/lib/units"
 import { useSettingsShell } from "../shellContext"
@@ -40,6 +41,7 @@ function TextSetting({ settingKey, label, placeholder, small, suffix }: {
 
 export default function SystemArea() {
   const { status, refreshStatus, version, hostname, runSetup, setupBusy } = useSettingsShell()
+  const { filter } = useAreaScope()
   const tools = useDeviceTools(status, refreshStatus)
   const { systemTempF } = useUnits()
   const postArchive = useSetting("TEMPERATURE_POSTARCHIVE")
@@ -55,6 +57,7 @@ export default function SystemArea() {
       <AreaActions>
         <RowButton onClick={tools.openHealth}>Health check</RowButton>
         <RestartButton tools={tools} />
+        {tools.restartNote && <p role="status" className="w-full text-[11.5px] text-amber-300">{tools.restartNote}</p>}
       </AreaActions>
 
       <SettingsGroup title="This Pi">
@@ -62,11 +65,14 @@ export default function SystemArea() {
           <PiFacts status={status} hostname={hostname} version={version} systemTempF={systemTempF} />
         </SettingRow>
         <SettingRow id="pi-tools" below={tools.error ? <RowError>{tools.error}</RowError>
+          : filter && tools.restartNote ? <p className="text-[11.5px] text-amber-300" role="status">{tools.restartNote}</p>
           : tools.confirmDisconnect && <p className="t-xs text-[11.5px]" role="status">The car can't record until you connect it again.</p>}>
           <div className="flex flex-wrap gap-2">
-            {/* Health check and Restart Pi are at the top of the page. */}
+            {/* Health check and Restart Pi are at the top of the page; search results have no top. */}
+            {filter && <RowButton onClick={tools.openHealth}>Health check</RowButton>}
             <RowButton onClick={tools.openSpeed}>Speed test</RowButton>
             <RowButton disabled={tools.toggling || !tools.usbReady} onClick={() => { void tools.toggleUsb() }}>{tools.usbLabel}</RowButton>
+            {filter && <RestartButton tools={tools} />}
           </div>
         </SettingRow>
         {/* Brings back the Wi-Fi firmware offer after "Don't ask again"

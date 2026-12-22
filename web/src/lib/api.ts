@@ -192,7 +192,17 @@ export interface WorkProgress {
   eta_seconds: number | null
 }
 
+/** How the last archive went and what the Pi waits for; absent when no archive is set up. */
+export interface ArchiveState {
+  wait: string
+  since: number
+  /** When it goes on by itself (unix seconds), for a retry or in Travel Mode. */
+  until: number | null
+  last: { result: string; finished_unix: number; files_archived: number; files_left: number | null } | null
+}
+
 export interface DriveStatus {
+  archive_state?: ArchiveState | null
   work?: WorkProgress | null
   running: boolean
   routes_count: number

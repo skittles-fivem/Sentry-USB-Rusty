@@ -3,6 +3,7 @@ import test from "node:test"
 import { act, createElement } from "react"
 import { Window } from "happy-dom"
 import type { PiStatus } from "../../../../lib/api.ts"
+import { restartNote } from "../../../../lib/restartNote.ts"
 import { useDeviceTools } from "./useDeviceTools.ts"
 
 function Tools({ active }: { active: "yes" | "no" | null }) {
@@ -47,4 +48,11 @@ test("the USB button sends the state it names, asks before disconnecting and sho
     for (const [key, descriptor] of saved) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
     win.close()
   }
+})
+
+test("a restart says what it interrupts", () => {
+  const general = "The car's drive disconnects for a few minutes."
+  assert.equal(restartNote({ archiving: false, cameraWroteSecs: 4000 }), general)
+  assert.equal(restartNote({ archiving: false, cameraWroteSecs: -1 }), general, "unknown is not recording")
+  assert.equal(restartNote({ archiving: true, cameraWroteSecs: 5 }), `${general} An archive is running and will be cut off. The car is recording now.`)
 })

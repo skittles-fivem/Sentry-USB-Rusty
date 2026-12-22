@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { act, createElement } from 'react'
+import { MemoryRouter } from 'react-router-dom'
 import { Window } from 'happy-dom'
 import { NotificationHistoryItem } from './NotificationHistoryItem.tsx'
 
@@ -22,15 +23,15 @@ test('history preserves full legacy/new details, delivery failures and dismissal
     providers: ['telegram'], results: { telegram: 'error: HTTP 400 chat not found' },
   }
   try {
-    await act(async () => root.render(createElement(NotificationHistoryItem, {
+    await act(async () => root.render(createElement(MemoryRouter, {}, createElement(NotificationHistoryItem, {
       event: legacy, onDismiss: id => { dismissed = id },
-    })))
+    }))))
     assert.ok(container.textContent.includes('exit code 23'))
     assert.ok(container.textContent.includes('HTTP 400 chat not found'))
     assert.equal(container.querySelector('script'), null)
     assert.ok(container.querySelector('time')?.getAttribute('dateTime'))
     const event = { ...legacy, summary: 'Archive interrupted.', provider_errors: { telegram: 'HTTP 429 retry later' } }
-    await act(async () => root.render(createElement(NotificationHistoryItem, { event, onDismiss: id => { dismissed = id } })))
+    await act(async () => root.render(createElement(MemoryRouter, {}, createElement(NotificationHistoryItem, { event, onDismiss: id => { dismissed = id } }))))
     assert.equal(container.querySelector('[data-notification-summary]')?.textContent, 'Archive interrupted.')
     const details = container.querySelector('details')!
     assert.ok(details)

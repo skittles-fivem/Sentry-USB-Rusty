@@ -26,6 +26,8 @@ export interface ShareSearch {
 export interface TestResult {
   success: boolean
   error?: string
+  /** What the tool behind the test said, when `error` puts it in plain words. */
+  detail?: string
 }
 
 export function useArchiveTest() {
@@ -33,6 +35,8 @@ export function useArchiveTest() {
   const [finding, setFinding] = useState(false)
   const [stage, setStage] = useState<string | null>(null)
   const [result, setResult] = useState<TestResult | null>(null)
+  /** The settings the last test ran with. */
+  const [tested, setTested] = useState<SetupFormData | null>(null)
   const [shareSearch, setShareSearch] = useState<ShareSearch | null>(null)
   const busy = testing || finding
 
@@ -54,6 +58,7 @@ export function useArchiveTest() {
     setTesting(true)
     setStage(null)
     setResult(null)
+    setTested(config)
     try {
       const response = await fetch("/api/setup/test-archive", {
         method: "POST",
@@ -97,7 +102,7 @@ export function useArchiveTest() {
   }
 
   return {
-    testing, finding, busy, stage, result, shareSearch, test, findShares,
+    testing, finding, busy, stage, result, tested, shareSearch, test, findShares,
     /** Forgets the last result, after a change that makes it stale. */
     clearResult: () => setResult(null),
     clearShares: () => setShareSearch(null),

@@ -3,7 +3,7 @@ import { useSearchParams } from "react-router-dom"
 import type { DriveSummary, RouteOverview } from "@/types/drives"
 import { fetchDrivePage, fetchVisibleRoutePreviews, invalidateDriveApiCache, type DrivePage } from "@/api/drives"
 import { computeFilteredStats, type DrivesFilteredStats } from "@/lib/drive-stats"
-import { rangeBounds, type DateRange, type DatePreset } from "@/lib/date-range"
+import { DATE_PRESETS, rangeBounds, type DateRange, type DatePreset } from "@/lib/date-range"
 export { rangeBounds } from "@/lib/date-range"
 export type { DateRange, DatePreset } from "@/lib/date-range"
 export type { DrivesFilteredStats }
@@ -15,10 +15,24 @@ const pages = new Map<string, { value: DrivePage; at: number }>()
 const previews = new Map<string, { points: RouteOverview["points"]; status: "ready" | "unavailable" }>()
 export interface DrivesFilters { tag?: string; minDistanceMi?: number }
 
+const RANGE_KEY = "drives-range"
+/** The range chosen last, for a visit that names none. A custom one is not kept: its dates go stale. */
+function rememberedPreset(): DatePreset {
+  try {
+    const saved = localStorage.getItem(RANGE_KEY)
+    const known = DATE_PRESETS.find((preset) => preset.value === saved)
+    if (known) return known.value
+  } catch { /* not remembered */ }
+  return "last7"
+}
+function rememberPreset(preset: DatePreset) {
+  try { localStorage.setItem(RANGE_KEY, preset) } catch { /* not remembered */ }
+}
+
 function readRange(params: URLSearchParams): DateRange {
   const start = params.get("start"), end = params.get("end")
   if (start && end) return { kind: "custom", start, end }
-  return { kind: "preset", preset: (params.get("range") as DatePreset) ?? "last7" }
+  return { kind: "preset", preset: (params.get("range") as DatePreset) ?? rememberedPreset() }
 }
 function localIso(date: Date) {
   const pad = (value: number) => String(value).padStart(2, "0")
@@ -160,12 +174,17 @@ export function useDrivesList() {
     setRange: (range: DateRange) => update((next) => {
       for (const name of ["page","start","end","range"]) next.delete(name)
       if (range.kind === "custom") { next.set("start",range.start); next.set("end",range.end) }
-      else if (range.preset !== "last7") next.set("range",range.preset)
+      else { next.set("range",range.preset); rememberPreset(range.preset) }
     }),
     setFilters: (filters: DrivesFilters) => update((next) => {
       for (const name of ["page","tag","minDist","origin","destination"]) next.delete(name)
       if (filters.tag) next.set("tag",filters.tag)
       if (filters.minDistanceMi !== undefined) next.set("minDist",String(filters.minDistanceMi))
+    }),
+    /** Every filter off, for all time, in one step: two changes in a row would undo each other. */
+    clearAll: () => update((next) => {
+      for (const name of ["page","tag","minDist","origin","destination","start","end"]) next.delete(name)
+      next.set("range","all")
     }),
     setSortDir: (sort: "asc" | "desc") => update((next) => { next.delete("page"); next.set("sort",sort) }),
     refresh, patchDriveTags, fetchMatching,

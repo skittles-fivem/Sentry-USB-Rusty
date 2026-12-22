@@ -1,5 +1,6 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { ChevronLeftIcon, DeleteIcon, MovieIcon, ProgressActivityIcon, VideocamIcon } from "@/components/icons"
+import { formatAgo, type Freshness } from "@/hooks/useClipsRefresh"
 import type { ClipEntry, ClipGroup } from "@/lib/api"
 import { eventCamera } from "@/lib/clipEvent"
 import { formatClipClock, formatClipListLabel, parseEventTime } from "@/lib/clipTime"
@@ -25,6 +26,47 @@ interface ClipsPanelProps {
   onSelect: (clip: ClipEntry) => void
   onDelete: (clip: ClipEntry) => void
   deleteError: string | null
+  /** The list could not be read; `onRetry` asks again. */
+  loadError?: string | null
+  onRetry: () => void
+  /** How new the newest snapshot is, and why a new one was not taken. */
+  fresh: Freshness | null
+  freshReadAt: number
+  freshNote: string | null
+  onGetNewest: () => void
+}
+
+const linkButton = "shrink-0 rounded-md bg-white/5 px-2 py-1 text-[11px] font-medium text-blue-300 transition-colors hover:bg-white/10 disabled:text-slate-500"
+
+// Clips show up here with the next snapshot of the car's drive, up to an hour
+// later. This says how far the list reaches, and takes a snapshot on a tap.
+function FreshLine({ fresh, readAt, note, onGetNewest }: { fresh: Freshness | null; readAt: number; note: string | null; onGetNewest: () => void }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 20_000)
+    return () => clearInterval(timer)
+  }, [])
+  if (!fresh) return null
+  // The Pi's clock, carried on from when it answered.
+  const piNow = fresh.server_ts + Math.max(0, now - readAt) / 1000
+  const wait = fresh.next_refresh_ts !== null && fresh.next_refresh_ts > piNow ? fresh.next_refresh_ts - piNow : null
+  return (
+    <div className="border-t border-white/5 px-2.5 py-1.5 text-[11px] text-slate-400">
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 flex-1">
+          {fresh.refreshing
+            ? "Getting the newest clips. This can take a minute or two."
+            : fresh.snapshot_ts === null
+              ? "No snapshot yet"
+              : `Up to ${new Date(fresh.snapshot_ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} (${formatAgo(piNow - fresh.snapshot_ts)} ago)`}
+        </span>
+        {fresh.refreshing
+          ? <ProgressActivityIcon className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-400" />
+          : <button className={linkButton} disabled={wait !== null} onClick={onGetNewest}>{wait !== null ? `Get newest (in ${formatAgo(wait)})` : "Get newest"}</button>}
+      </div>
+      {note && <p role="status" className="mt-1 text-amber-300">{note}</p>}
+    </div>
+  )
 }
 
 // The clip browser: a panel that floats over the cameras and folds away to a
@@ -32,6 +74,7 @@ interface ClipsPanelProps {
 // of the screen whether or not it is in use.
 export default function ClipsPanel({
   open, onOpenChange, groups, category, onCategory, loading, loadingMore, onLoadMore, selected, onSelect, onDelete, deleteError,
+  loadError = null, onRetry, fresh, freshReadAt, freshNote, onGetNewest,
 }: ClipsPanelProps) {
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null)
   const group = groups.find((g) => g.name === category)
@@ -91,6 +134,8 @@ export default function ClipsPanel({
           </button>
         ))}
       </div>
+
+      <FreshLine fresh={fresh} readAt={freshReadAt} note={freshNote} onGetNewest={onGetNewest} />
 
       {selected && event?.reason && <EventSummary event={event} />}
 
@@ -170,10 +215,16 @@ export default function ClipsPanel({
               </div>
             )
           })
+        ) : loadError ? (
+          <div role="alert" className="flex flex-col items-center gap-2 px-3 py-8 text-center text-xs text-red-300">
+            <p>{loadError}</p>
+            <button className={linkButton} onClick={onRetry}>Retry</button>
+          </div>
         ) : (
-          <div className="flex flex-col items-center justify-center py-8 text-center">
+          <div className="flex flex-col items-center justify-center px-3 py-8 text-center">
             <VideocamIcon className="mb-2 h-8 w-8 text-slate-600" />
-            <p className="text-xs text-slate-500">No {CATEGORY_LABELS[category]?.toLowerCase()} clips</p>
+            <p className="text-xs text-slate-400">No {CATEGORY_LABELS[category]?.toLowerCase()} clips</p>
+            <p className="mt-1 text-[11px] text-slate-500">New clips appear here after the next snapshot. Get newest takes one now.</p>
           </div>
         )}
         {group?.hasMore && (

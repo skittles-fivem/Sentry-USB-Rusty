@@ -2,16 +2,10 @@ import { useEffect, useId, useRef, useState } from "react"
 import { CalendarMonthIcon, CheckIcon, ExpandMoreIcon } from "@/components/icons"
 import { DROPDOWN_SURFACE, DROPDOWN_TRIGGER, DROPDOWN_OPTION } from "@/components/ui/dropdownStyles"
 import { DateRangeCalendar } from "./DateRangeCalendar"
-import { validDateRange, type DatePreset, type DateRange } from "@/lib/date-range"
+import { DATE_PRESETS as PRESETS, validDateRange, type DateRange } from "@/lib/date-range"
 import { cn } from "@/lib/utils"
 
 interface DatePopoverProps { range: DateRange; onChange: (range: DateRange) => void }
-const PRESETS: { value: DatePreset; label: string }[] = [
-  { value: "today", label: "Today" }, { value: "yesterday", label: "Yesterday" },
-  { value: "last7", label: "Last 7 days" }, { value: "last30", label: "Last 30 days" },
-  { value: "thisYear", label: "This year" }, { value: "lastYear", label: "Last year" },
-  { value: "all", label: "All time" },
-]
 function presetLabel(range: DateRange): string {
   return range.kind === "custom" ? `${range.start} – ${range.end}` : PRESETS.find((preset) => preset.value === range.preset)?.label ?? "Last 7 days"
 }

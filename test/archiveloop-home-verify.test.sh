@@ -21,6 +21,7 @@ failures=0
 fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
 LOG_FILE="$workdir/log"
 log() { echo "$*" >> "$LOG_FILE"; }
+archive_state_note() { :; }
 ARCHIVE_VERIFY_QUEUE="$workdir/queue"
 ARCHIVE_VERIFY_NOW_FLAG="$workdir/verify-now"
 SHARE_STATUS_DIR=.sentryusb SHARE_STATUS_NAME=archive-status.json

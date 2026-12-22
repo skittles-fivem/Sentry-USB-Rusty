@@ -1,5 +1,5 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { useSearchParams } from "react-router-dom"
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { Link, useSearchParams } from "react-router-dom"
 import { ChevronLeftIcon, CloseIcon, ProgressActivityIcon } from "@/components/icons"
 import { SectionErrorBoundary } from "@/components/ErrorBoundary"
 import { AreaScopeContext, type AreaScope } from "@/components/settings/rows/rowContext"
@@ -10,7 +10,7 @@ import { useVersion } from "@/hooks/useVersion"
 import { api, type PiStatus } from "@/lib/api"
 import { AREA_NAMES, DEFAULT_AREA, areaFromParams, wizardStepTarget, type AreaId } from "@/lib/settings/areas"
 import { draftNeedsRestart, pendingChanges, reviewDraft, reviewView, useConfigDraft, withErases } from "@/lib/settings/configDraft"
-import { searchRows, type AreaMatches } from "@/lib/settings/search"
+import { searchPages, searchRows, type AreaMatches } from "@/lib/settings/search"
 import { areaSummaries } from "@/lib/settings/summaries"
 import { useUnits } from "@/lib/units"
 import { cn } from "@/lib/utils"
@@ -142,7 +142,12 @@ export default function Settings() {
       query={query} onQuery={setQuery} onSelect={selectArea} searchRef={searchRef} searchOnly={!wide && searching} />
   )
   const body = searching
-    ? <SearchResults query={query} matches={matches} />
+    ? <SearchResults query={query} matches={matches} onClear={() => { setQuery(""); searchRef.current?.focus() }}
+        // A wide screen has the areas beside the results.
+        areas={!wide && (
+          <AreaNav selected={null} summaries={summaries} pendingCounts={pendingCounts} query="" onQuery={setQuery}
+            onSelect={selectArea} searchRef={searchRef} listOnly />
+        )} />
     : open && <AreaPane key={open} area={areaDef(open)} summary={summaries[open]} />
 
   return (
@@ -255,7 +260,9 @@ function AreaPane({ area, summary }: { area: AreaDef; summary: string }) {
 }
 
 /** Search results: the rows that match, under the name of the area they belong to. */
-function SearchResults({ query, matches }: { query: string; matches: AreaMatches[] }) {
+function SearchResults({ query, matches, onClear, areas }: {
+  query: string; matches: AreaMatches[]; onClear: () => void; areas: ReactNode
+}) {
   // Rows count themselves once drawn: a row its area is not showing right
   // now (a field of another archive type, say) is not a result.
   const [counts, setCounts] = useState<Partial<Record<AreaId, number>>>({})
@@ -274,13 +281,33 @@ function SearchResults({ query, matches }: { query: string; matches: AreaMatches
     return counter
   }
   const onLoaded = useCallback((area: AreaId) => setLoaded((current) => (current[area] ? current : { ...current, [area]: true })), [])
-  const total = matches.reduce((sum, match) => sum + (counts[match.area] ?? 0), 0)
+  const pages = searchPages(query)
+  const total = pages.length + matches.reduce((sum, match) => sum + (counts[match.area] ?? 0), 0)
   const loading = total === 0 && matches.some((match) => !loaded[match.area])
   return (
     <section aria-label="Search results">
       <h2 aria-live="polite" className="text-xl font-semibold tracking-[-0.01em] text-slate-100">
-        {loading ? "\u00a0" : `${total} result${total === 1 ? "" : "s"}`}
+        {loading ? "\u00a0" : total === 0 ? `Nothing found for “${query.trim()}”` : `${total} result${total === 1 ? "" : "s"}`}
       </h2>
+      {!loading && total === 0 && (
+        <div className="mt-2 space-y-4">
+          <RowButton onClick={onClear}>Clear search</RowButton>
+          {areas}
+        </div>
+      )}
+      {pages.length > 0 && (
+        <section aria-label="Pages">
+          <h3 className="section-label mb-1.5 mt-4">Pages</h3>
+          <div className="flex flex-wrap gap-2">
+            {pages.map((page) => (
+              <Link key={page.to} to={page.to}
+                className="inline-flex min-h-9 items-center rounded-lg border border-white/10 bg-white/5 px-3 text-xs font-medium text-slate-200 hover:bg-white/10">
+                {page.label}
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
       {matches.map((match) => (
         <AreaResults key={match.area} area={areaDef(match.area)} query={query} ids={match.ids}
           shown={(counts[match.area] ?? 0) > 0} countRow={counterFor(match.area)} onLoaded={onLoaded} />

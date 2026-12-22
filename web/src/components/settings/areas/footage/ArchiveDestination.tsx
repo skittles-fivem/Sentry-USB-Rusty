@@ -28,6 +28,14 @@ function required(data: SetupFormData, key: string, message: string): string | n
   return data[key]?.trim() ? null : message
 }
 
+/** What a test depends on: a change to one of these makes its result stale. */
+const TESTED_FIELDS: Record<string, string[]> = {
+  cifs: ["ARCHIVE_SERVER", "SHARE_NAME", "SHARE_USER", "SHARE_PASSWORD", "SHARE_DOMAIN", "CIFS_VERSION"],
+  nfs: ["ARCHIVE_SERVER", "SHARE_NAME", "NFS_VERSION"],
+  rsync: ["RSYNC_SERVER", "RSYNC_USER", "RSYNC_PATH", "RSYNC_SSH_PORT"],
+  rclone: ["RCLONE_DRIVE", "RCLONE_PATH"],
+}
+
 /** Whether Test connection can run, as the wizard decides it. */
 function canTest(system: string, data: SetupFormData): boolean {
   const has = (key: string) => !!data[key]?.trim()
@@ -172,19 +180,32 @@ function TestRow({ archive, draft, system, find, below }: {
   find?: ReactNode
   below?: ReactNode
 }) {
-  const result = archive.result
+  const { tested } = archive
+  const current = !!tested && (TESTED_FIELDS[system] ?? []).every((key) => (tested[key] ?? "") === (draft[key] ?? ""))
+  const result = current ? archive.result : null
   return (
-    <SettingRow id="archive-test" below={below}>
+    <SettingRow id="archive-test" below={result && !result.success ? (
+      <div className="space-y-2">
+        <div role="alert" className="text-xs text-red-300">
+          <p className="flex items-start gap-1.5"><CancelIcon className="mt-px h-3.5 w-3.5 shrink-0" /><span className="min-w-0 break-words">{result.error || "Connection failed"}</span></p>
+          {result.detail && (
+            <details className="ml-5 mt-1 text-slate-400">
+              <summary className="cursor-pointer select-none hover:text-slate-200">Details</summary>
+              <p className="t-mono mt-1 whitespace-pre-wrap break-words text-[11px]">{result.detail}</p>
+            </details>
+          )}
+        </div>
+        {below}
+      </div>
+    ) : below}>
       <div className="flex flex-wrap items-center gap-2">
         {find}
         <RowButton disabled={archive.busy || !canTest(system, draft)} onClick={() => void archive.test(draft)}>
           {archive.testing ? <><ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" />{archive.stage ?? "Testing..."}</> : "Test connection"}
         </RowButton>
-        {result && (
-          <span role="status" className={cn("flex min-w-0 items-center gap-1.5 text-xs", result.success ? "text-emerald-400" : "text-red-300")}>
-            {result.success
-              ? <><CheckCircleIcon className="h-3.5 w-3.5 shrink-0" />Connection successful</>
-              : <><CancelIcon className="h-3.5 w-3.5 shrink-0" /><span className="line-clamp-2">{result.error || "Connection failed"}</span></>}
+        {result?.success && (
+          <span role="status" className="flex min-w-0 items-center gap-1.5 text-xs text-emerald-400">
+            <CheckCircleIcon className="h-3.5 w-3.5 shrink-0" />Connection successful
           </span>
         )}
       </div>

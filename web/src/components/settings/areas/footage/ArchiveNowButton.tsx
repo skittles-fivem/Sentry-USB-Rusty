@@ -3,13 +3,17 @@ import { CachedIcon, ProgressActivityIcon } from "@/components/icons"
 import { RowButton, RowError } from "@/components/settings/rows/SettingsRows"
 import { useArchiving } from "@/hooks/useArchiving"
 
-/** Starts an archive run now, and says what the Pi answered. */
-export function ArchiveNowButton() {
+/**
+ * Starts an archive run now, and says what the Pi answered. `running` is for a
+ * page that already knows whether one runs; without it the button asks itself.
+ */
+export function ArchiveNowButton({ running }: { running?: boolean } = {}) {
   const [loading, setLoading] = useState(false)
   const [reply, setReply] = useState<{ text: string; failed: boolean } | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // An archive that is already running cannot be started again.
-  const { archiving } = useArchiving()
+  const own = useArchiving(running === undefined)
+  const archiving = running ?? own.archiving
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current) }, [])
 
   async function run() {

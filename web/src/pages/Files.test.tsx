@@ -322,3 +322,33 @@ test("removing clips says that the footage stays in its snapshots", async () => 
     globalThis.fetch = previous
   }
 })
+
+test("a tap on a file opens it, and one selected file downloads as itself", async () => {
+  const previous = globalThis.fetch
+  const file = "/mutable/TeslaCam/SavedClips/clip/2026-09-27_12-00-00-front.mp4"
+  globalThis.fetch = async (input) => String(input) === "/api/config"
+    ? Response.json({ has_cam: "yes" })
+    : Response.json({ entries: [entry("2026-09-27_12-00-00-front.mp4", file, false), entry("old", "/mutable/TeslaCam/SavedClips/old", true)] })
+  try {
+    await mount(async (container, win) => {
+      const links: string[] = []
+      win.document.addEventListener("click", (event) => {
+        const link = (event.target as unknown as HTMLElement).closest("a")
+        if (link) { event.preventDefault(); links.push(link.getAttribute("href")!) }
+      })
+      assert.equal(win.document.querySelector("video"), null, "nothing loads before the sheet opens")
+      await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent === "2026-09-27_12-00-00-front.mp4")!.click())
+      const sheet = win.document.querySelector('[role="dialog"]') as unknown as HTMLElement
+      assert.equal(sheet.querySelector("video")!.getAttribute("src"), "/TeslaCam/SavedClips/clip/2026-09-27_12-00-00-front.mp4")
+      assert.match(sheet.textContent!, /100 B/)
+      assert.equal(container.querySelector<HTMLInputElement>('[aria-label="Select 2026-09-27_12-00-00-front.mp4"]')!.checked, false)
+      await act(async () => [...sheet.querySelectorAll("button")].find((b) => b.textContent === "Download")!.click())
+      await act(async () => sheet.querySelector<HTMLElement>('[aria-label="Close"]')!.click())
+      await act(async () => container.querySelector<HTMLInputElement>('[aria-label="Select 2026-09-27_12-00-00-front.mp4"]')!.click())
+      await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent === "Download")!.click())
+      assert.deepEqual(links, [`/api/files/download?path=${encodeURIComponent(file)}`, `/api/files/download?path=${encodeURIComponent(file)}`])
+    })
+  } finally {
+    globalThis.fetch = previous
+  }
+})

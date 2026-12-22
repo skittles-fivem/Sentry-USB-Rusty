@@ -3,13 +3,15 @@ import type { ClipEntry, ClipTelemetry, TelemetryFrame } from "@/lib/api"
 import { useClipPlayer, type ClipSet } from "@/hooks/useClipPlayer"
 import { useTelemetry } from "@/hooks/useTelemetry"
 import { fitCameraGrid } from "@/lib/cameraGrid"
-import { eventCamera, eventPosition } from "@/lib/clipEvent"
-import { clipMomentMs, formatClipClock, formatClipDate, formatClipDay, parseEventTime } from "@/lib/clipTime"
+import { eventCamera, eventPosition, momentPosition, startBefore } from "@/lib/clipEvent"
+import { downloadFile, downloadZip } from "@/lib/downloads"
+import { clipMomentMs, estimateSegmentSeconds, formatClipClock, formatClipDate, formatClipDay, parseEventTime } from "@/lib/clipTime"
 import { useClockValue, type PlaybackClock } from "@/lib/playbackClock"
 import { cn } from "@/lib/utils"
 import CameraGrid from "./CameraGrid"
-import { formatEventReason } from "./clipEvents"
+import { CAMERA_LABELS, formatEventReason } from "./clipEvents"
 import ControlBar from "./ControlBar"
+import type { DownloadChoice } from "./DownloadMenu"
 import TelemetryOverlay from "./TelemetryOverlay"
 import ViewerNotice from "./ViewerNotice"
 
@@ -29,6 +31,11 @@ const CAMERAS_KEY = "viewer-cameras"
 // Telemetry waits for the cameras to have their pictures, but not for ever.
 const TELEMETRY_WAIT_MS = 1500
 const TELEMETRY_CHECK_MS = 80
+
+// A Sentry or Saved clip starts this long before its event.
+const EVENT_LEAD_SECONDS = 10
+// How long "Starts at the event" stays up.
+const START_NOTE_MS = 8000
 
 // Every camera at once is about 35 Mbit/s and six video decoders. Wide
 // screens start that way; phones start with the front camera and add the
@@ -94,8 +101,10 @@ interface ClipPlayerProps {
   clip: ClipEntry
   clipSets: ClipSet[]
   metric: boolean
-  /** Download the clip's folder; absent for clips that have none of their own. */
+  /** Download the clip's whole folder; absent for clips that have none of their own. */
   onDownload?: () => void
+  /** A clock time to start at (see lib/clipTime), when opened from a drive. */
+  startAtMs?: number | null
   /** The clip browser, which floats over the cameras. */
   panel: ReactNode
   /** Called when playback starts, so the clip browser can get out of the way. */
@@ -108,7 +117,7 @@ interface ClipPlayerProps {
 // The player for one clip: the cameras filling the space at their true
 // shape, cards floating over them, and one row of controls underneath.
 // Mounted afresh for each clip.
-export default function ClipPlayer({ clip, clipSets, metric, onDownload, panel, onPlay, archiving = null, onDismissArchiving }: ClipPlayerProps) {
+export default function ClipPlayer({ clip, clipSets, metric, onDownload, startAtMs = null, panel, onPlay, archiving = null, onDismissArchiving }: ClipPlayerProps) {
   const hasPillars = useMemo(
     () => clipSets.some((set) => "left_pillar" in set.cameras || "right_pillar" in set.cameras),
     [clipSets],
@@ -118,7 +127,22 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, panel, 
   const nearEnd = useRef<(next: number) => void>(() => {})
   const onNearEnd = useCallback((next: number) => nearEnd.current(next), [])
   const [startWithAll] = useState(startsWithAllCameras)
-  const player = useClipPlayer({ clipSets, cameras, startWithAll, onNearEnd })
+  // Where to start: the time asked for, else shortly before the event, else the beginning.
+  const [start] = useState(() => {
+    const names = clipSets.map((set) => set.timestamp)
+    const lengths = estimateSegmentSeconds(names)
+    if (startAtMs !== null) return { at: momentPosition(startAtMs, names, lengths), event: false }
+    const found = eventPosition(parseEventTime(clip.event?.timestamp), names, lengths)
+    const at = found && startBefore(found, EVENT_LEAD_SECONDS, lengths)
+    return { at, event: at !== null && (at.segment > 0 || at.offset > 0) }
+  })
+  const [startNote, setStartNote] = useState(start.event)
+  useEffect(() => {
+    if (!startNote) return
+    const timer = setTimeout(() => setStartNote(false), START_NOTE_MS)
+    return () => clearTimeout(timer)
+  }, [startNote])
+  const player = useClipPlayer({ clipSets, cameras, startWithAll, start: start.at, onNearEnd })
   const { clock, segment, focused, setFocused, skip, seekToGlobal, durations, playing } = player
   const playerToggle = player.togglePlay
   const togglePlay = useCallback(() => {
@@ -241,6 +265,14 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, panel, 
     try { localStorage.setItem(CAMERAS_KEY, all ? "all" : "front") } catch { /* not remembered */ }
     setAllCameras(all)
   }, [setAllCameras])
+  // What can be saved: the minute on screen, by camera or all of them, and the whole event.
+  const minute = currentSet?.cameras ?? {}
+  const oneCamera = focused && minute[focused] ? focused : minute.front ? "front" : Object.keys(minute)[0]
+  const downloads: DownloadChoice[] = []
+  if (oneCamera) downloads.push({ label: `This minute, ${CAMERA_LABELS[oneCamera]?.toLowerCase() ?? oneCamera} camera`, detail: "One video", run: () => downloadFile(minute[oneCamera]) })
+  if (Object.keys(minute).length > 1) downloads.push({ label: "This minute, all cameras", detail: `Zip, ${Object.keys(minute).length} videos`, run: () => downloadZip(Object.values(minute)) })
+  if (onDownload) downloads.push({ label: "Whole event", detail: `Zip, ${clip.files.length} videos`, run: onDownload })
+
   // The button's choice is remembered; the "connection is slow" notice's is not.
   const controls = { ...player, setAllCameras: chooseCameras, togglePlay }
 
@@ -267,6 +299,17 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, panel, 
           playing={playing}
           parkedClip={clip.path.includes("/SentryClips/")}
         />
+        {startNote && (
+          <div role="status" className="absolute left-1/2 top-2 z-20 flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-lg border border-white/10 bg-black/75 py-1 pl-2.5 pr-1 text-xs text-slate-200 backdrop-blur-md max-md:top-12">
+            Starts at the event
+            <button
+              onClick={() => { setStartNote(false); seekToGlobal(0) }}
+              className="rounded-md bg-white/10 px-2 py-1 font-medium text-blue-300 transition-colors hover:bg-white/20"
+            >
+              From the beginning
+            </button>
+          </div>
+        )}
         {panel}
       </div>
 
@@ -288,7 +331,7 @@ export default function ClipPlayer({ clip, clipSets, metric, onDownload, panel, 
         eventGlobal={eventGlobal}
         eventTitle={eventTitle}
         onJumpToEvent={jumpToEvent}
-        onDownload={onDownload}
+        downloads={downloads}
         fullscreen={fullscreen}
         onFullscreen={toggleFullscreen}
       />

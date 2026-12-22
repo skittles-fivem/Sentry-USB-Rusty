@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import {
   BoltIcon,
-  DownloadIcon,
   FullscreenExitIcon,
   FullscreenIcon,
   PauseIcon,
@@ -17,6 +16,7 @@ import { clipMomentIso, clipMomentMs, formatClipClock, formatClipDay, formatElap
 import { useClockValue, type PlaybackClock } from "@/lib/playbackClock"
 import { createSeekQueue } from "@/lib/seekQueue"
 import { cn } from "@/lib/utils"
+import DownloadMenu, { type DownloadChoice } from "./DownloadMenu"
 
 const SPEEDS = [0.5, 1, 1.5, 2, 4]
 // A day of Recent clips is hundreds of minutes; that many ticks is just noise.
@@ -185,7 +185,7 @@ interface ControlBarProps {
   eventGlobal: number | null
   eventTitle: string
   onJumpToEvent: () => void
-  onDownload?: () => void
+  downloads: DownloadChoice[]
   fullscreen: boolean
   onFullscreen: () => void
 }
@@ -193,7 +193,7 @@ interface ControlBarProps {
 // One slim row of controls, like Sentry Studio's. On a narrow player the
 // timeline and the clip time take a line each above the buttons.
 export default function ControlBar({
-  player, stamp, stamps, cameraCount, eventGlobal, eventTitle, onJumpToEvent, onDownload, fullscreen, onFullscreen,
+  player, stamp, stamps, cameraCount, eventGlobal, eventTitle, onJumpToEvent, downloads, fullscreen, onFullscreen,
 }: ControlBarProps) {
   const { clock, before, total, durations, playing, speed } = player
   const allCameras = player.active.size >= cameraCount
@@ -218,7 +218,7 @@ export default function ControlBar({
   )
 
   return (
-    <div className="glass-card @container shrink-0 px-2 py-1">
+    <div className="glass-card @container relative z-20 shrink-0 px-2 py-1">
       {seekBar("@3xl:hidden")}
       <ClipClock clock={clock} stamp={stamp} scrub={scrubMoment} className="mb-1 @3xl:hidden" />
 
@@ -290,11 +290,7 @@ export default function ControlBar({
           </button>
         )}
 
-        {onDownload && (
-          <button onClick={onDownload} className={iconButton} title="Download this clip's folder" aria-label="Download this clip's folder">
-            <DownloadIcon className="h-4 w-4" />
-          </button>
-        )}
+        {downloads.length > 0 && <DownloadMenu choices={downloads} className={iconButton} />}
 
         <button onClick={onFullscreen} className={iconButton} title="Fullscreen (F)" aria-label={fullscreen ? "Leave fullscreen" : "Fullscreen"}>
           {fullscreen ? <FullscreenExitIcon className="h-4 w-4" /> : <FullscreenIcon className="h-4 w-4" />}

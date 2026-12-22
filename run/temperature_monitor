@@ -33,7 +33,66 @@ function readable() {
   fi
 }
 
+# "74.3°C" for the log, "74°C" for a notification.
+function short_readable() {
+  if [ "$(system_temperature_unit)" = "F" ]; then
+    awk -v r="$1" 'BEGIN { printf "%.0f°F", r/1000 * 9/5 + 32 }'
+  else
+    awk -v r="$1" 'BEGIN { printf "%.0f°C", r/1000 }'
+  fi
+}
+
+# One minute's reading against the two levels: sends at most one message.
+# After a warning, one more says that the Pi has cooled down.
+function check_temperature_levels() {
+  local warned=0 text=""
+  if [[ -n "${TEMPERATURE_WARNING:-}" ]]
+  then
+    if [[ "$set_warning" -eq 1 ]] && [[ "$raw_temp" -gt "$warning_peak" ]]
+    then
+      warning_peak=$raw_temp
+    fi
+    if [[ "$raw_temp" -lt $((TEMPERATURE_WARNING - 5000)) ]] # Clear Warning flag if below threshold - 5 degrees (hysteresis)
+    then
+      if [[ "$set_warning" -eq 1 ]]
+      then
+        text="The Pi has cooled down to $(short_readable "$raw_temp") (peak $(short_readable "$warning_peak"))."
+      fi
+      set_warning=0
+    fi
+    if [[ ("$raw_temp" -gt "$TEMPERATURE_WARNING") && ("$set_warning" -eq 0) ]]
+    then
+      set_warning=1
+      warned=1
+      warning_peak=$raw_temp
+      text="The Pi is very hot: $(short_readable "$raw_temp") (warning at $(short_readable "$TEMPERATURE_WARNING")). Move it out of the sun or give it air."
+    fi
+  fi
+
+  if [[ -n "${TEMPERATURE_CAUTION:-}" ]]
+  then
+    if [[ "$raw_temp" -lt $((TEMPERATURE_CAUTION - 5000)) ]] # Clear Caution flag if below threshold - 5 degrees (hysteresis)
+    then
+      set_caution=0
+    fi
+    if [[ ("$raw_temp" -gt "$TEMPERATURE_CAUTION") && ("$set_caution" -eq 0) ]]
+    then
+      set_caution=1
+      # The warning of the same minute says it all.
+      if [[ "$warned" -eq 0 ]]
+      then
+        text="The Pi is getting warm: $(short_readable "$raw_temp") (caution at $(short_readable "$TEMPERATURE_CAUTION"))."
+      fi
+    fi
+  fi
+
+  [[ -n "$text" ]] || return 0
+  /root/bin/send-push-message "$NOTIFICATION_TITLE:" "Temperature Monitor: $text" "" temperature \
+    "$text" || log "Temperature Monitor: Failed to send push message; likely no internet connection presently."
+}
+
 counter=0
+warning_peak=0
 set_warning=0
 set_caution=0
 timestamp=$(date +"%Y-%m-%d %H:%M:%S")
@@ -57,37 +116,7 @@ do
     peak_time=$timestamp
   fi
 
-  # Log Warning threshold exceeded
-  if [[ ! ( -z "${TEMPERATURE_WARNING:+x}" ) ]]
-  then
-    if [[ "$raw_temp" -lt $((TEMPERATURE_WARNING - 5000)) ]] # Clear Warning flag if below threshold - 5 degrees (hysteresis)
-    then
-      set_warning=0
-    fi
-    if [[ ("$raw_temp" -gt "$TEMPERATURE_WARNING") && ("$set_warning" -eq 0) ]]
-    then
-      set_warning=1
-      message="Temperature Monitor: WARNING threshold exceeded ($(readable "$TEMPERATURE_WARNING"))!!!"
-      /root/bin/send-push-message "$NOTIFICATION_TITLE:" "$message" "" temperature \
-        "Device temperature above $(readable "$TEMPERATURE_WARNING"). Check cooling." || log "Temperature Monitor: Failed to send push message; likely no internet connection presently."
-    fi
-  fi
-
-  # Log Caution threshold exceeded
-  if [[ ! ( -z "${TEMPERATURE_CAUTION:+x}" ) ]]
-  then
-    if [[ "$raw_temp" -lt $((TEMPERATURE_CAUTION - 5000)) ]] # Clear Caution flag if below threshold - 5 degrees (hysteresis)
-    then
-      set_caution=0
-    fi
-    if [[ ("$raw_temp" -gt "$TEMPERATURE_CAUTION") && ("$set_caution" -eq 0) ]]
-    then
-      set_caution=1
-      message="Temperature Monitor: CAUTION threshold exceeded ($(readable "$TEMPERATURE_CAUTION"))!!!"
-      /root/bin/send-push-message "$NOTIFICATION_TITLE:" "$message" "" temperature \
-        "Device temperature above $(readable "$TEMPERATURE_CAUTION"). Check cooling." || log "Temperature Monitor: Failed to send push message; likely no internet connection presently."
-    fi
-  fi
+  check_temperature_levels
 
   # Log temperature at fixed interval
   if [[ ! ( -z "${TEMPERATURE_INTERVAL:+x}" ) ]]
