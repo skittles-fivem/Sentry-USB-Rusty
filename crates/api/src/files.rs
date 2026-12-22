@@ -331,10 +331,18 @@ pub async fn delete_file(State(_s): State<AppState>, Query(params): Query<Delete
         }
     }
 
+    // A large folder on a busy card takes a while: not on the async workers.
+    tokio::task::spawn_blocking(move || delete_blocking(&clean)).await.unwrap_or_else(|_| {
+        crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete")
+    })
+}
+
+fn delete_blocking(clean: &Path) -> (StatusCode, Json<serde_json::Value>) {
+    let clean_str = clean.to_str().unwrap_or("");
     let result = if clean.is_dir() {
-        std::fs::remove_dir_all(&clean)
+        std::fs::remove_dir_all(clean)
     } else {
-        std::fs::remove_file(&clean)
+        std::fs::remove_file(clean)
     };
 
     match result {
@@ -350,7 +358,7 @@ pub async fn delete_file(State(_s): State<AppState>, Query(params): Query<Delete
             }
             if clean_str.contains("/SavedClips/") || clean_str.contains("/SentryClips/") {
                 let path = clean_str.to_string();
-                tokio::spawn(async move { cleanup_snapshot_symlinks(&path); });
+                tokio::task::spawn_blocking(move || cleanup_snapshot_symlinks(&path));
             }
             crate::json_ok()
         }

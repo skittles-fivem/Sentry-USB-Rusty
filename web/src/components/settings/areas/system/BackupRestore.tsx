@@ -3,7 +3,7 @@ import { ProgressActivityIcon } from "@/components/icons"
 import { Callout, RowButton, RowError, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
 import { configDraft, useConfigDraft, usePref } from "@/lib/settings/configDraft"
-import { parseConfFile } from "@/lib/setup/confFile"
+import { importedSettings, parseConfFile } from "@/lib/setup/confFile"
 import { downloadConfFile } from "./confFile"
 import { SubItem } from "./parts"
 
@@ -26,9 +26,6 @@ type RestoreSource =
 
 const INLINE_CAP = 5
 
-/** Settings an imported file may not change: the root size is fixed at first setup. */
-const NOT_IMPORTED = new Set(["INCREASE_ROOT_SIZE"])
-
 function longDate(timestamp: string): string {
   return new Date(timestamp).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" })
 }
@@ -41,7 +38,7 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
   setupBusy?: boolean
 }) {
   const location = usePref("backup_location")
-  const { status: storeStatus, stageMany } = useConfigDraft()
+  const { status: storeStatus, stageMany, original } = useConfigDraft()
   const ready = storeStatus === "ready"
   const [backups, setBackups] = useState<BackupEntry[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -160,8 +157,7 @@ export function BackupRestore({ version, hostname, onRunSetup, setupBusy = false
       if (!text) return
       const parsed = parseConfFile(text)
       // Staged, not saved: the changes wait in the pending bar for review.
-      const changes = Object.fromEntries(Object.entries(parsed).filter(([key]) => !key.startsWith("_") && !NOT_IMPORTED.has(key)))
-      stageMany(changes)
+      stageMany(importedSettings(parsed, original))
       setUploadError(null)
       clearRestore()
       setImported({ fileName: file.name, count: Object.keys(parsed).length })

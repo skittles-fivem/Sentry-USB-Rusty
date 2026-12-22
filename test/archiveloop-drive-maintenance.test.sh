@@ -17,7 +17,7 @@ extract() {
 }
 for f in with_gadget_lock drive_down_work drive_move_to_sd_waiting clean_cam_mount copy_music_files \
          ensure_cam_file_is_mounted ensure_music_file_is_mounted cam_cleanup_stores cam_cleanup_owed \
-         cam_cleanup_is_elsewhere mark_cam_cleanup_pending clear_cam_cleanup_pending note_cycle_store \
+         cam_cleanup_is_elsewhere mark_cam_cleanup_pending clear_cam_cleanup_pending note_cycle_store cycle_snapshot_failed \
          snapshot_before_cleanup boot_clean_and_connect unmount_cam_file unmount_music_file
 do
   src=$(extract "$f")
@@ -151,6 +151,15 @@ reset sd
 mark_cam_cleanup_pending
 clean_cam_mount freespace || fail "the cleanup of the SD fallback failed"
 [[ "$(ops)" == "disconnect;snapshot --store=sd nofsck;mount "* ]] || fail "on the SD fallback: $(ops)"
+
+#    The same when this cycle's own snapshot failed.
+reset usb
+mark_cam_cleanup_pending
+cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit 1)"
+clean_cam_mount freespace || fail "the cleanup after a failed cycle snapshot failed"
+[[ "$(ops)" == "disconnect;snapshot --store=usb nofsck;mount "* ]] || fail "after a failed cycle snapshot: $(ops)"
+[ "$(grep -c '/root/bin/make_snapshot.sh || cycle_snapshot_failed "ERROR: ' "$script")" = "$(grep -c '^ *note_cycle_store$' "$script")" ] ||
+  fail "a cycle snapshot's failure is not noted everywhere"
 
 # 6. That snapshot fails: nothing is deleted and the cleanup stays owed.
 reset sd

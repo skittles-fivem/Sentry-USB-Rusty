@@ -282,8 +282,9 @@ fn set_config(changes: &[(&str, String)]) -> Result<()> {
 
 /// The store's identity must survive a settings save from a page that was
 /// opened before the drive was prepared, or from an imported older file:
-/// without it the prepared drive would never be recognised again. Keys the
-/// saved settings don't mention keep their current value.
+/// without it the prepared drive would never be recognised again. Only
+/// preparing a drive changes it; the mode keeps its current value when the
+/// saved settings don't mention it.
 pub fn keep_store_identity(body: &mut sentryusb_config::SetupConfig, current: &sentryusb_config::SetupConfig) {
     for key in [
         stores::KEY_REMOVABLE,
@@ -291,12 +292,26 @@ pub fn keep_store_identity(body: &mut sentryusb_config::SetupConfig, current: &s
         stores::KEY_USB_FS_UUID,
         stores::KEY_USB_STORE_ID,
     ] {
-        if !body.contains_key(key) {
+        if !body.contains_key(key) || (key != stores::KEY_REMOVABLE && prepared(current)) {
             if let Some(v) = current.get(key) {
                 body.insert(key.to_string(), v.clone());
             }
         }
     }
+}
+
+/// The config file a restored backup ends up with. The drive prepared on this Pi
+/// stays its drive, with the mode as it is now, whatever the backup knew: the
+/// only way back to a forgotten drive would be erasing it. With none prepared
+/// here the backup is taken as it is.
+pub fn restored_config(backup: &str, current: &sentryusb_config::SetupConfig) -> Result<String> {
+    if !prepared(current) {
+        return Ok(backup.to_string());
+    }
+    let mut c = sentryusb_config::parse_text(backup).0;
+    c.remove(stores::KEY_REMOVABLE);
+    keep_store_identity(&mut c, current);
+    sentryusb_config::with_config(backup, &c)
 }
 
 // ── GET /api/storage/drives ──────────────────────────────────────────────
@@ -463,7 +478,8 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
     if preparing() {
         return crate::json_error(StatusCode::CONFLICT, "A drive is being prepared.");
     }
-    let done = tokio::task::spawn_blocking(move || -> Result<()> {
+    // Whether the mode was turned on by this.
+    let done = tokio::task::spawn_blocking(move || -> Result<bool> {
         let c = read_config()?;
         if m.on {
             if let Some(why) = unsupported(&c) {
@@ -476,17 +492,24 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
         let _rw = WritableRoot::acquire();
         set_config(&[(stores::KEY_REMOVABLE, m.on.to_string())])?;
         if m.on {
-            return start_watching();
+            start_watching()?;
+            return Ok(!stores::removable_mode(&c));
         }
         // The watcher sees the setting within 20 s; this moves the car now.
         if let Err(e) = stores::write_atomic(Path::new(stores::DRIVE_MANUAL_REQUEST), b"sd\n") {
             tracing::warn!("[usb-store] could not ask for the move to the SD drive at once: {e}");
         }
-        Ok(())
+        Ok(false)
     })
     .await;
     match done {
-        Ok(Ok(())) => crate::json_ok(),
+        Ok(Ok(turned_on)) => {
+            if turned_on {
+                // The UAS check ends when it finds the mode off.
+                crate::uas_quirk::spawn_if_ended();
+            }
+            crate::json_ok()
+        }
         Ok(Err(e)) => crate::json_error(StatusCode::CONFLICT, &format!("{e:#}")),
         Err(_) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "The mode could not be changed."),
     }
@@ -498,14 +521,35 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
 /// holds the root writable.
 fn start_watching() -> Result<()> {
     std::fs::create_dir_all(stores::RUN_DIR)?;
-    // Left from turning the mode off: the drive may come back by itself.
-    let _ = std::fs::remove_file(stores::DRIVE_MANUAL_REQUEST);
-    let _ = std::fs::remove_file(Path::new(sentryusb_config::mutable_dir()).join(stores::USB_PARKED_FILE));
     stores::write_active_store_if_unset(Path::new(stores::ACTIVE_STORE_FILE), Store::Sd)
         .context("could not record the car's drive")?;
     sentryusb_setup::automount::ensure_usb_snapshot_map().context("could not install the snapshot map")?;
-    sentryusb_setup::system::install_drive_watch_blocking().context("could not start the drive watcher")?;
-    Ok(())
+    let systemctl = |verb: &str| {
+        let _ = std::process::Command::new("systemctl").args([verb, WATCH_UNIT]).status();
+    };
+    // Left from turning the mode off: the drive may come back by itself.
+    forget_parked(
+        || systemctl("stop"),
+        &[
+            PathBuf::from(stores::DRIVE_MANUAL_REQUEST),
+            Path::new(sentryusb_config::mutable_dir()).join(stores::USB_PARKED_FILE),
+        ],
+    );
+    let started = sentryusb_setup::system::install_drive_watch_blocking().context("could not start the drive watcher");
+    if started.is_err() {
+        // The car may still be on the USB drive: never leave it unwatched.
+        systemctl("start");
+    }
+    started.map(|_| ())
+}
+
+/// Remove what a watcher keeps while the drive is parked. A watcher still
+/// running writes it again every second, so it is stopped first.
+fn forget_parked(stop_watcher: impl FnOnce(), files: &[PathBuf]) {
+    stop_watcher();
+    for f in files {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 // ── preparing a drive ────────────────────────────────────────────────────
@@ -910,6 +954,50 @@ mod tests {
         // Said explicitly: taken.
         assert_eq!(body["REMOVABLE_USB_DRIVE"], "false");
         assert!(!body.contains_key("CAM_SIZE"));
+        // Another drive's identity, from an older file or page: not taken.
+        let mut body = sentryusb_config::SetupConfig::from(
+            [("USB_STORE_FS_UUID", "old"), ("USB_STORE_ID", "")].map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        keep_store_identity(&mut body, &current);
+        assert_eq!((body["USB_STORE_FS_UUID"].as_str(), body["USB_STORE_ID"].as_str()), ("u", "i"));
+        // Nothing prepared here: an imported drive is taken.
+        let mut body = sentryusb_config::SetupConfig::from([("USB_STORE_FS_UUID".to_string(), "old".to_string())]);
+        keep_store_identity(&mut body, &Default::default());
+        assert_eq!(body["USB_STORE_FS_UUID"], "old");
+    }
+
+    #[test]
+    fn a_restored_backup_keeps_the_prepared_drive() {
+        let current: sentryusb_config::SetupConfig = [
+            ("REMOVABLE_USB_DRIVE", "true"),
+            ("USB_CAM_SIZE", "1100G"),
+            ("USB_STORE_FS_UUID", "u"),
+            ("USB_STORE_ID", "i"),
+            ("CAM_SIZE", "40G"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        let restored = |text: &str| sentryusb_config::parse_text(&restored_config(text, &current).unwrap()).0;
+        // Made before the drive was prepared.
+        let c = restored("export CAM_SIZE=30G\n");
+        assert_eq!((c["USB_STORE_FS_UUID"].as_str(), c["USB_STORE_ID"].as_str()), ("u", "i"));
+        assert_eq!((c["REMOVABLE_USB_DRIVE"].as_str(), c["CAM_SIZE"].as_str()), ("true", "30G"));
+        // Made with another drive and the mode off.
+        let other = "export USB_STORE_FS_UUID=old\nexport USB_STORE_ID=old\nexport REMOVABLE_USB_DRIVE=false\n";
+        let c = restored(other);
+        assert_eq!((c["USB_STORE_FS_UUID"].as_str(), c["USB_STORE_ID"].as_str()), ("u", "i"));
+        assert_eq!(c["REMOVABLE_USB_DRIVE"], "true");
+        // A new SD card gets the backup's drive back.
+        assert_eq!(restored_config(other, &Default::default()).unwrap(), other);
+    }
+
+    #[test]
+    fn a_running_watcher_can_not_park_the_drive_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let parked = dir.path().join("parked");
+        // The watcher's last loop, just before it stops.
+        forget_parked(|| std::fs::write(&parked, "").unwrap(), std::slice::from_ref(&parked));
+        assert!(!parked.exists());
     }
 
     #[test]

@@ -74,6 +74,10 @@ pub const USB_PARKED_FILE: &str = "sentryusb_usb_drive_parked";
 /// On /mutable: the USB drive is not connected. The next boot then waits
 /// only briefly for it.
 pub const USB_AWAY_FILE: &str = "sentryusb_usb_drive_away";
+/// On /mutable: the USB drive with this filesystem id (first line) failed its
+/// check, for this reason (second line). It gets the car again only after a
+/// full check, also over a restart.
+pub const USB_FAILED_FILE: &str = "sentryusb_usb_drive_failed";
 
 /// Root of the USB store.
 pub const USB_ROOT: &str = "/backingfiles-usb";

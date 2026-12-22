@@ -339,6 +339,31 @@ sync_user_media_to_cam || {
   sync_test_failures=$((sync_test_failures + 1))
 }
 
+# Removable USB drive mode: a tombstone stays until both car drives lost the wrap.
+removable_mode() { return 0; }
+active_store() { echo "$ACTIVE_STORE"; }
+mkdir -p "$CAM_WRAPS_DELETED_PATH"
+: > "$CAM_WRAPS_DELETED_PATH/gone.png"
+for ACTIVE_STORE in usb usb
+do
+  # shellcheck disable=SC2218
+  sync_user_media_to_cam || sync_test_failures=$((sync_test_failures + 1))
+  [ -e "$CAM_WRAPS_DELETED_PATH/gone.png" ] || {
+    echo "a deleted wrap still on the SD drive lost its tombstone" >&2
+    sync_test_failures=$((sync_test_failures + 1))
+  }
+done
+ACTIVE_STORE=sd
+: > "$CAM_WRAPS_DELETED_PATH/again.png"
+# shellcheck disable=SC2218
+sync_user_media_to_cam || sync_test_failures=$((sync_test_failures + 1))
+[ ! -e "$CAM_WRAPS_DELETED_PATH/gone.png" ] && [ -e "$CAM_WRAPS_DELETED_PATH/again.png" ] || {
+  echo "tombstones after both drives: $(ls "$CAM_WRAPS_DELETED_PATH")" >&2
+  sync_test_failures=$((sync_test_failures + 1))
+}
+rm -rf "$CAM_WRAPS_DELETED_PATH"
+removable_mode() { return 1; }
+
 has_cam_disk() { return 1; }
 sync_rsync_calls=0
 # shellcheck disable=SC2218

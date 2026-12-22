@@ -350,7 +350,9 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   size and boot sector checked, return snapshot, `fsck -p` of the image, then stable for 60 s
   (10 min after a 2nd dropout in an hour; held for a quiet hour after a 3rd; only by hand after 6
   in 24 h; not while hotter than `USB_DRIVE_HOT_C`), then the first 10 s without car writes or
-  after 15 min. A drive that fails a check is unmounted and left as it is.
+  after 15 min. A drive that fails a check is unmounted and left as it is; that is kept in
+  `/mutable/sentryusb_usb_drive_failed`, so a restart starts the car on the SD card too, until a full
+  check passes.
 - **Snapshots** are per store. USB ones are `usb/snap-NNNNNN` in lists and the snapshot log, and
   are automounted under `/tmp/snapshots-usb` (`auto.sentryusb-usb` is a link to the same map
   script, which looks at its own name). Link sweeps, space management and the verify ledger never
@@ -364,7 +366,8 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   `mkfs`. It mounts at `/run/sentryusb/prepare-usb`, so archiveloop leaves it alone. Setup never
   touches the USB store, and keeps the existing SD car drive whatever `CAM_SIZE` says
   (it sets `CAM_SIZE` back to the real size, so turning the mode off recreates nothing).
-  A settings save that does not mention the store's keys keeps them.
+  Only preparing a drive changes the store's keys: a settings save, an imported `.conf` or a restored
+  backup leaves those of a prepared drive alone.
 - **Setup re-runs** (`crates/setup/src/markers.rs`): a finished setup whose `DATA_DRIVE` is
   missing or not ours stops, on every attempt and after a restart in the middle: the boot
   partition's `SETUP_FINISHED_ONCE` stays when `SENTRYUSB_SETUP_FINISHED` goes. The refusal puts
@@ -375,6 +378,9 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   success. `ARCHIVE_TWO_DRIVES=no` turns it off. rclone goes one after the other. The CIFS
   dual-link pass (both Wi-Fi links) runs first when it is on and still takes both drives' clips
   from one queue.
+- **Clips archived while the car was writing them** (every install): `/mutable/sentry_files_sent_sizes`
+  has the size each file was sent with; when a newer snapshot's file list has a larger one, the file is
+  sent again.
 - **Legacy bash** make/release/manage scripts and the bash setup know nothing of this mode: it
   needs the Rust install.
 

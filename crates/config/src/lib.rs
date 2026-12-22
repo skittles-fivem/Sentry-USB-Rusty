@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -162,7 +162,11 @@ pub fn validate_nfs_version(config: &SetupConfig) -> std::result::Result<NfsVers
 pub fn parse_file(path: &str) -> Result<(SetupConfig, SetupConfig)> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("failed to open config file: {}", path))?;
+    Ok(parse_text(&content))
+}
 
+/// [`parse_file`] for a file's text.
+pub fn parse_text(content: &str) -> (SetupConfig, SetupConfig) {
     let mut active = SetupConfig::new();
     let mut commented = SetupConfig::new();
 
@@ -174,13 +178,21 @@ pub fn parse_file(path: &str) -> Result<(SetupConfig, SetupConfig)> {
         }
     }
 
-    Ok((active, commented))
+    (active, commented)
 }
 
 /// Writes the configuration back to the file, preserving comments and structure.
 /// Variables in `new_config` will be written as active exports. Variables not in
 /// `new_config` that were previously active will be commented out.
 pub fn write_file(path: &str, new_config: &SetupConfig) -> Result<()> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("failed to open config file: {}", path))?;
+    write_text(path, &with_config(&content, new_config)?)
+}
+
+/// The text of a config file with the settings of `new_config`, as
+/// [`write_file`] writes it.
+pub fn with_config(content: &str, new_config: &SetupConfig) -> Result<String> {
     // Keys are written into `export KEY=...` lines unquoted. `quote()`
     // neutralizes hostile *values*, but a hostile *key* — e.g. one
     // containing a newline or `=` — would inject an extra export line
@@ -201,9 +213,6 @@ pub fn write_file(path: &str, new_config: &SetupConfig) -> Result<()> {
     if let Some((k, _)) = new_config.iter().find(|(_, v)| v.contains(['\n', '\r'])) {
         anyhow::bail!("refusing to write config: value for {:?} contains a newline", k);
     }
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("failed to open config file: {}", path))?;
-
     let mut seen = HashMap::new();
     let mut output = Vec::new();
 
@@ -235,6 +244,11 @@ pub fn write_file(path: &str, new_config: &SetupConfig) -> Result<()> {
         }
     }
 
+    Ok(output.iter().map(|line| format!("{line}\n")).collect())
+}
+
+/// Replace the config file with `text`, whole or not at all.
+pub fn write_text(path: &str, text: &str) -> Result<()> {
     // Atomic write: tmp + fsync + rename. A direct `fs::File::create`
     // followed by streaming writes is vulnerable to a torn file on power
     // cut mid-write, which on a Pi that loses power the instant the
@@ -246,16 +260,9 @@ pub fn write_file(path: &str, new_config: &SetupConfig) -> Result<()> {
     {
         let mut file = fs::File::create(&tmp)
             .with_context(|| format!("failed to write config tmp file: {}", tmp))?;
-        {
-            let mut writer = io::BufWriter::new(&mut file);
-            for line in &output {
-                writeln!(writer, "{}", line)?;
-            }
-            writer.flush()?;
-        }
-        // Drop the writer above, then fsync the underlying file so the
-        // rename below doesn't expose an empty-but-renamed file after
-        // a crash.
+        file.write_all(text.as_bytes())?;
+        // Fsync the file so the rename below doesn't expose an
+        // empty-but-renamed file after a crash.
         let _ = file.sync_all();
     }
     if let Err(e) = fs::rename(&tmp, path) {

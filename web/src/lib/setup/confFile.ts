@@ -58,6 +58,23 @@ function migrateLegacyKeys(parsed: Record<string, string>): Record<string, strin
   return out
 }
 
+/** Settings an imported file may not change: the root size is fixed at first setup. */
+const NOT_IMPORTED = new Set(["INCREASE_ROOT_SIZE"])
+
+/** What ties the Pi to its prepared USB drive (keep_store_identity in crates/api/src/usb_store.rs). */
+const PREPARED_DRIVE = new Set(["REMOVABLE_USB_DRIVE", "USB_CAM_SIZE", "USB_STORE_FS_UUID", "USB_STORE_ID"])
+
+/**
+ * The settings Settings' "Import .conf" stages out of a file, given those on
+ * the Pi. A prepared USB drive stays the Pi's: an older file knows another
+ * one, or none, and a drive the Pi no longer knows could only be erased.
+ */
+export function importedSettings(parsed: Record<string, string>, saved: Record<string, string | undefined>): Record<string, string> {
+  const prepared = !!saved.USB_STORE_FS_UUID && !!saved.USB_STORE_ID
+  return Object.fromEntries(Object.entries(parsed).filter(([key]) =>
+    !key.startsWith("_") && !NOT_IMPORTED.has(key) && !(prepared && PREPARED_DRIVE.has(key))))
+}
+
 /** The settings in a sentryusb.conf file: its `export KEY=VALUE` lines. */
 export function parseConfFile(text: string): Record<string, string> {
   const result: Record<string, string> = {}

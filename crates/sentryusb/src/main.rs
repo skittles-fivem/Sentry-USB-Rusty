@@ -848,13 +848,20 @@ async fn run_gadget(action: GadgetAction) -> i32 {
     }
 }
 
-/// Whether `FLOCKED` names make_snapshot.sh, the way the bash script marks
-/// a run whose caller already holds the snapshots-dir lock.
-fn flocked_names_make_snapshot(flocked: Option<&str>) -> bool {
+/// Whether `FLOCKED` names `script`, the way the bash scripts mark a run
+/// whose caller already holds the snapshots-dir lock.
+fn flocked_names(flocked: Option<&str>, script: &str) -> bool {
     flocked
         .map(std::path::Path::new)
         .and_then(|p| p.file_name())
-        .is_some_and(|name| name == "make_snapshot.sh")
+        .is_some_and(|name| name == script)
+}
+
+/// Whether the caller of this run of `script` holds the snapshots-dir lock of
+/// the current store: it says so, and somebody holds it.
+fn caller_holds_snapshots_lock(script: &str) -> bool {
+    flocked_names(std::env::var("FLOCKED").ok().as_deref(), script)
+        && sentryusb_gadget::snapshot::snapshots_dir_busy()
 }
 
 async fn run_snapshot(action: SnapshotAction) -> i32 {
@@ -878,8 +885,7 @@ async fn run_snapshot(action: SnapshotAction) -> i32 {
                 }
             };
             sentryusb_gadget::snapshot::set_store(store);
-            let caller_holds_lock = flocked_names_make_snapshot(std::env::var("FLOCKED").ok().as_deref())
-                && sentryusb_gadget::snapshot::snapshots_dir_busy();
+            let caller_holds_lock = caller_holds_snapshots_lock("make_snapshot.sh");
             let made = sentryusb_gadget::snapshot::make_snapshot_with(skip_fsck, caller_holds_lock).await;
             // Every snapshot of the SD drive in removable mode is of the
             // fallback drive: what the car records there is archived too.
@@ -914,7 +920,10 @@ async fn run_snapshot(action: SnapshotAction) -> i32 {
         }
         SnapshotAction::Release { name } => {
             sentryusb_gadget::snapshot::set_store(sentryusb_gadget::snapshot::store_of_snapshot_arg(&name));
-            match sentryusb_gadget::snapshot::release_snapshot(&name).await {
+            // Same contract as Make: archiveloop's auto-delete holds the lock
+            // over its last look at the snapshot and the release.
+            let caller_holds_lock = caller_holds_snapshots_lock("release_snapshot.sh");
+            match sentryusb_gadget::snapshot::release_snapshot_with(&name, caller_holds_lock).await {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("snapshot release {}: {}", name, e);
@@ -1030,10 +1039,13 @@ mod space_exit_tests {
 
 #[cfg(test)]
 mod snapshot_lock_tests {
-    use super::flocked_names_make_snapshot;
+    use super::flocked_names;
 
     #[test]
-    fn only_a_make_snapshot_flocked_counts() {
+    fn only_flocked_with_the_scripts_own_name_counts() {
+        let flocked_names_make_snapshot = |f| flocked_names(f, "make_snapshot.sh");
+        assert!(flocked_names(Some("/root/bin/release_snapshot.sh"), "release_snapshot.sh"));
+        assert!(!flocked_names(Some("/root/bin/archiveloop"), "release_snapshot.sh"));
         assert!(flocked_names_make_snapshot(Some("/root/bin/make_snapshot.sh")));
         assert!(flocked_names_make_snapshot(Some("make_snapshot.sh")));
         assert!(!flocked_names_make_snapshot(None));

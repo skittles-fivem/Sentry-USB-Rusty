@@ -33,7 +33,7 @@
 use sentryusb_config::stores;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -805,10 +805,39 @@ async fn apply(drive: UsbDrive, why: String, started: Instant) {
     }
 }
 
-/// Start the check. Called once at server start (not in dev mode).
+/// Counts the checks that are running.
+struct Running(&'static AtomicUsize);
+
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+impl Running {
+    fn start(count: &'static AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Running(count)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Start the check again if it has ended: the removable USB drive was turned
+/// on, and a check that found no data drive ended long ago.
+pub fn spawn_if_ended() {
+    if RUNNING.load(Ordering::SeqCst) == 0 {
+        spawn();
+    }
+}
+
+/// Start the check. Called once at server start (not in dev mode), and for a
+/// newly prepared removable USB drive.
 pub fn spawn() {
+    let running = Running::start(&RUNNING);
     let started = Instant::now();
     tokio::spawn(async move {
+        let _running = running;
         let drive = loop {
             match resolve().await {
                 Ok(d) => break d,
@@ -889,6 +918,17 @@ mod tests {
         assert_eq!(removable_disk(Some("sdb".into()), Some("/dev/sda1".into())), Ok("sdb".into()));
         assert_eq!(removable_disk(None, Some("/dev/sdb1".into())), Ok("sdb".into()));
         assert!(removable_disk(None, None).is_err());
+    }
+
+    #[test]
+    fn a_check_counts_as_running_until_it_ends() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let first = Running::start(&COUNT);
+        let second = Running::start(&COUNT);
+        drop(first);
+        assert_eq!(COUNT.load(Ordering::SeqCst), 1);
+        drop(second);
+        assert_eq!(COUNT.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -539,6 +539,31 @@ function sync_user_media_to_cam () {
   fi
 }
 
+# The wraps deleted in the web UI are gone from the car drive just synced, so
+# their tombstones are no longer needed. In removable USB drive mode the other
+# car drive still has them: a tombstone names the drive that is done, and goes
+# once both are. (Deleting the wrap again empties it.)
+function wraps_deletions_synced () {
+  local f
+  if ! removable_mode
+  then
+    rm -rf "$CAM_WRAPS_DELETED_PATH" 2>/dev/null || true
+    return 0
+  fi
+  # The car moves to the other drive now: which one was synced is unclear.
+  [ "$(active_store)" = "$ACTIVE_STORE" ] || return 0
+  for f in "$CAM_WRAPS_DELETED_PATH"/*
+  do
+    [ -f "$f" ] || continue
+    if grep -qvx "$ACTIVE_STORE" "$f"
+    then
+      rm -f "$f"
+    else
+      printf '%s\n' "$ACTIVE_STORE" 2>/dev/null > "$f" || true
+    fi
+  done
+}
+
 # The body of sync_user_media_to_cam, for a mounted $CAM_MOUNT (left
 # mounted). Fails when a Wraps or LicensePlate copy failed.
 function sync_user_media_to_cam_mounted () {
@@ -549,8 +574,7 @@ function sync_user_media_to_cam_mounted () {
     mkdir -p "$CAM_MOUNT/Wraps"
     if rsync -a --delete "$CAM_WRAPS_PATH/" "$CAM_MOUNT/Wraps/" >> "$LOG_FILE" 2>&1
     then
-      # Forward-sync propagated deletions to disk; tombstones no longer needed.
-      rm -rf "$CAM_WRAPS_DELETED_PATH" 2>/dev/null || true
+      wraps_deletions_synced
     else
       log "Failed to sync Wraps to cam drive"
       sync_ok=false
@@ -1453,6 +1477,12 @@ function note_cycle_store () {
   load_active_store
   ARCHIVE_CYCLE_STORE=$ACTIVE_STORE
   ARCHIVE_CYCLE_SWITCH=$(cat "$DRIVE_SWITCH_DONE" 2>/dev/null || true)
+}
+
+# This cycle's snapshot failed ($1, for the log): the cleanup takes its own.
+function cycle_snapshot_failed () {
+  log "$1"
+  unset ARCHIVE_CYCLE_SWITCH
 }
 
 # Removable USB drive mode, with the car's drive down and before its cleanup
@@ -4083,7 +4113,8 @@ function auto_delete_verified_snapshots_in () {
       case "$verdict" in
         yes\ *)
           log "Auto-delete: releasing ${dir##*/}; all ${verdict#yes } clip(s) in it are verified twice on the archive server"
-          if /root/bin/release_snapshot.sh "$dir"
+          # FLOCKED: this shell holds the lock that a release takes.
+          if FLOCKED=/root/bin/release_snapshot.sh /root/bin/release_snapshot.sh "$dir"
           then
             released=$((released + 1))
           else
@@ -5381,6 +5412,76 @@ function archive_list_hold_away_store () {
   rm -f "$list.away"
 }
 
+# What each archived file's size was when it was sent:
+#   "<path in the archive>\t<snapshot last compared with, or ->\t<size>"
+ARCHIVE_SENT_SIZES=/mutable/sentry_files_sent_sizes
+
+# Note the sizes ($2: "<path>\t<size>") of the files just archived ($1).
+function record_sent_sizes () {
+  awk -F'\t' -v sizes="$2" '
+    FILENAME == sizes { s[$1] = $2; next }
+    $0 in s { print $0 "\t-\t" s[$0] }' "$2" "$1" >> "$ARCHIVE_SENT_SIZES" ||
+    log "WARNING: could not note the sizes of the archived files"
+}
+
+# Snapshots are taken while the car records, so a clip it was still writing is
+# archived cut short, and its name is on the archived list. Once a newer
+# snapshot holds more of it, take it off that list ($2), so it is sent again
+# whole. Only a file whose link in the link farm ($1) moved to another snapshot
+# is looked at, in that snapshot's file list: no snapshot is mounted for this.
+function archive_requeue_grown_files () {
+  local lower=$1 archived=$2 grown=/tmp/archive_grown_files n
+  [ -s "$ARCHIVE_SENT_SIZES" ] && [ -s "$archived" ] || return 0
+  : > "$grown"
+  (cd "$lower" && find . -type l -printf '%P\t%l\n' 2>/dev/null) |
+    awk -F'\t' -v archived="$archived" -v sizes="$ARCHIVE_SENT_SIZES" -v grown="$grown" \
+        -v a1="$SD_AUTOFS_ROOT/" -v s1="$SD_STORE_ROOT/snapshots/" \
+        -v a2="$USB_AUTOFS_ROOT/" -v s2="$USB_STORE_ROOT/snapshots/" '
+      BEGIN {
+        while ((getline l < archived) > 0) done[l] = 1
+        while ((getline l < sizes) > 0)
+          if (split(l, f, "\t") == 3 && (f[1] in done)) { snap[f[1]] = f[2]; size[f[1]] = f[3] }
+      }
+      !($1 in size) { next }
+      {
+        if (index($2, a2) == 1)      { root = s2; p = substr($2, length(a2) + 1) }
+        else if (index($2, a1) == 1) { root = s1; p = substr($2, length(a1) + 1) }
+        else if (index($2, s2) == 1) { root = s2; p = substr($2, length(s2) + 1); sub(/\/mnt\//, "/", p) }
+        else if (index($2, s1) == 1) { root = s1; p = substr($2, length(s1) + 1); sub(/\/mnt\//, "/", p) }
+        else next
+        i = index(p, "/")
+        dir = root substr(p, 1, i - 1)
+        if (i < 2 || dir == snap[$1]) next
+        # Two links can lead to one file (a gap-fill).
+        k = dir "\t" substr(p, i + 1)
+        if (k in want) want[k] = want[k] "\t" $1
+        else want[k] = $1
+        dirs[dir] = 1
+      }
+      END {
+        for (dir in dirs) {
+          toc = dir "/snap.bin.toc"
+          while ((getline l < toc) > 0) {
+            i = index(l, " ")
+            k = dir "\t" substr(l, i + 1)
+            if (i < 2 || !(k in want)) continue
+            n = split(want[k], rels, "\t")
+            for (j = 1; j <= n; j++) {
+              # A grown file keeps its line until it was sent again.
+              if (substr(l, 1, i - 1) + 0 > size[rels[j]] + 0) print rels[j] > grown
+              else snap[rels[j]] = dir
+            }
+          }
+          close(toc)
+        }
+        for (r in size) print r "\t" snap[r] "\t" size[r]
+      }' > "$ARCHIVE_SENT_SIZES.new" && mv "$ARCHIVE_SENT_SIZES.new" "$ARCHIVE_SENT_SIZES" || return 0
+  [ -s "$grown" ] || return 0
+  n=$(wc -l < "$grown")
+  prunefile "$archived" "$grown"
+  log "$n file(s) were archived while the car was still writing them; sending them again"
+}
+
 function archive_teslacam_clips () {
   # Which clips to archive, as saved now: a change needs no restart.
   refresh_saved_settings ARCHIVE_SAVEDCLIPS ARCHIVE_SENTRYCLIPS ARCHIVE_TRACKMODECLIPS \
@@ -5445,6 +5546,8 @@ function archive_teslacam_clips () {
   # "previously archived" list, so the list doesn't keep growing.
   intersect "${sentrylist_archived}" "${sentrylist}"
 
+  archive_requeue_grown_files "$overlaylower" "${sentrylist_archived}"
+
   # Remove previously-archived files from the archive candidate list
   prunefile "${sentrylist}" "${sentrylist_archived}"
   # Removable USB drive mode: nothing on an away USB drive this time.
@@ -5463,12 +5566,15 @@ function archive_teslacam_clips () {
   # remainder is re-checked one by one below, since a failed stat alone
   # does not prove the source is gone.
   local -r presentlist=/tmp/present_files
+  local -r sizelist=/tmp/present_file_sizes
+  true > "${sizelist}"
   if [ -s "${sentrylist}" ]
   then
     (cd "$overlaymerged"; xargs -a "${sentrylist}" -d '\n' stat -L --format='%s %n' 2>/dev/null) \
-      | awk -v ignore="${ignorelist}" -v present="${presentlist}" '
+      | awk -v ignore="${ignorelist}" -v present="${presentlist}" -v sizes="${sizelist}" '
           BEGIN { printf "" > ignore; printf "" > present }
           { line = $0; sub(/^[0-9]+ /, "", line); print line > present
+            print line "\t" $1 > sizes
             if ($1 < 100000 && line ~ /\.mp4$/) print line > ignore }'
   else
     true > "${ignorelist}"
@@ -5720,6 +5826,9 @@ function archive_teslacam_clips () {
 
     # Queue what actually moved this cycle for SHA-256 verification.
     queue_archived_for_verification "$newly_archived" "$linktargets" "$overlaylower"
+
+    # Before the list below: a file on it without a size is never sent again.
+    record_sent_sizes "$newly_archived" "$sizelist"
 
     # copy the list of archived files back to /mutable if it has changed
     if ! diff -q -N "${sentrylist_archived}" "${sentrylist_previously_archived}" > /dev/null
@@ -10524,7 +10633,7 @@ then
     # the live image — same as every mid-loop snapshot while the car records
     note_cycle_store
     snapshot_space_guard || true
-    /root/bin/make_snapshot.sh || log "ERROR: make_snapshot.sh failed (exit $?)"
+    /root/bin/make_snapshot.sh || cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit $?)"
   fi
 else
   # Cleanup/connect below check images only after successful USB teardown.
@@ -10552,7 +10661,7 @@ else
     # power-loss boundary anyway.
     note_cycle_store
     snapshot_space_guard || true
-    /root/bin/make_snapshot.sh || log "ERROR: boot make_snapshot.sh failed (exit $?)"
+    /root/bin/make_snapshot.sh || cycle_snapshot_failed "ERROR: boot make_snapshot.sh failed (exit $?)"
     save_clock_checkpoint || true
     # Once per boot (its marker lives in /tmp); after the boot snapshot.
     recover_snapshot_toc_at_low_priority
@@ -10644,9 +10753,7 @@ do
   then
     note_cycle_store
     snapshot_space_guard || true
-    if ! /root/bin/make_snapshot.sh; then
-      log "ERROR: make_snapshot.sh failed (exit $?)"
-    fi
+    /root/bin/make_snapshot.sh || cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit $?)"
   fi
 
   run_archive_cycle

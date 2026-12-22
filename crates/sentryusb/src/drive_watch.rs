@@ -180,12 +180,31 @@ pub fn gate(d1h: usize, d24h: usize) -> Gate {
 }
 
 /// Whether the car may get the USB drive right at a boot. Not while the owner
-/// parked it, nor while it is held after too many dropouts: then the car
-/// starts on the SD card and the drive returns through the normal checks and
-/// gate (or Switch back now). `returned` says that the car went back to the
-/// drive after its last dropout, which ended any hold.
-pub fn usb_allowed_at_boot(parked: bool, (d1h, d24h): (usize, usize), returned: bool) -> bool {
-    !parked && (returned || matches!(gate(d1h, d24h), Gate::Wait(_)))
+/// parked it, nor while it is held after too many dropouts, nor when its last
+/// check `failed` (the boot itself checks less): then the car starts on the SD
+/// card and the drive returns through the normal checks and gate (or Switch
+/// back now). `returned` says that the car went back to the drive after its
+/// last dropout, which ended any hold.
+pub fn usb_allowed_at_boot(parked: bool, failed: bool, (d1h, d24h): (usize, usize), returned: bool) -> bool {
+    !parked && !failed && (returned || matches!(gate(d1h, d24h), Gate::Wait(_)))
+}
+
+/// Why the drive `uuid` failed its last check, from [`stores::USB_FAILED_FILE`].
+pub fn failed_reason(text: &str, uuid: &str) -> Option<String> {
+    let (id, why) = text.split_once('\n')?;
+    id.trim().eq_ignore_ascii_case(uuid).then(|| why.trim().to_string())
+}
+
+/// What the note about a failed check says from now on, given what it says
+/// (`noted`): a failed check is noted, and only a full check that passed (the
+/// car may go back to the drive) ends it. Unplugging does not: the drive may
+/// be plugged in again while the Pi is off.
+pub fn failed_note(noted: Option<String>, state: State, reason: &str) -> Option<String> {
+    match state {
+        State::NeedsAttention => Some(reason.to_string()),
+        State::Returning | State::Held => None,
+        State::UsbActive | State::Away => noted,
+    }
 }
 
 /// How long a boot waits for the drive before the car starts on the SD card:
@@ -960,6 +979,35 @@ fn parse_smart_temp(json: &[u8]) -> Option<i32> {
     (1..=120).contains(&t).then_some(t)
 }
 
+/// A drive that answered before gets this many failed reads in a row before it
+/// is not asked again.
+const TEMP_TRIES: u32 = 5;
+
+/// How the temperature reads went. Some USB bridges misbehave on SMART
+/// passthrough and are asked only once; one that worked before may just have
+/// dropped out or been reset.
+#[derive(Default)]
+struct TempReads {
+    worked: bool,
+    failed: u32,
+}
+
+impl TempReads {
+    /// Note a read. When to ask again, or None: never.
+    fn next(&mut self, got: Option<i32>, present: bool) -> Option<Duration> {
+        if got.is_some() {
+            *self = TempReads { worked: true, failed: 0 };
+            return Some(Duration::from_secs(300));
+        }
+        // The drive went away under the read: that says nothing about it.
+        if present {
+            self.failed += 1;
+        }
+        let tries = if self.worked { TEMP_TRIES } else { 1 };
+        (self.failed < tries).then_some(Duration::from_secs(60))
+    }
+}
+
 /// The last good SSD temperature, read by a thread of its own: a bridge that
 /// hangs on SMART must never keep the main loop from seeing a dropout.
 #[derive(Default)]
@@ -975,6 +1023,7 @@ struct Temp {
 fn spawn_temp(temp: Arc<Temp>, ident: Arc<Mutex<Ident>>) {
     std::thread::spawn(move || {
         let mut next = Instant::now();
+        let mut reads = TempReads::default();
         loop {
             std::thread::sleep(Duration::from_secs(1));
             if temp.off.load(Ordering::SeqCst) {
@@ -988,11 +1037,13 @@ fn spawn_temp(temp: Arc<Temp>, ident: Arc<Mutex<Ident>>) {
             if disk.is_empty() || !Path::new("/sys/block").join(&disk).exists() {
                 continue;
             }
-            next = Instant::now() + Duration::from_secs(300);
-            match smart_temp(&disk) {
-                Some(t) => temp.c.store(t, Ordering::SeqCst),
+            let got = smart_temp(&disk);
+            // Unknown after a failed read: an old value would keep the car off
+            // a drive that has long cooled down.
+            temp.c.store(got.unwrap_or(0), Ordering::SeqCst);
+            match reads.next(got, Path::new("/sys/block").join(&disk).exists()) {
+                Some(wait) => next = Instant::now() + wait,
                 None => {
-                    // Some USB bridges misbehave on SMART passthrough: stop asking.
                     log("SSD temperature unreadable through this USB bridge; not asking again");
                     return;
                 }
@@ -1163,6 +1214,8 @@ fn still_there(uuid: &str) -> bool {
 /// and the image check: archiveloop checks the image itself before the car
 /// gets it, and nothing may hold the boot up. `mounted` runs right after the
 /// mount (the drive may have a new name).
+///
+/// Not for a drive whose last check failed: that one gets the full check.
 fn mount_and_check(s: &Settings, at_boot: bool, mut mounted: impl FnMut()) -> Check {
     let dev = by_uuid(&s.uuid);
     let dev_s = dev.to_string_lossy().into_owned();
@@ -1177,6 +1230,12 @@ fn mount_and_check(s: &Settings, at_boot: bool, mut mounted: impl FnMut()) -> Ch
     if stores::is_mounted(Store::Usb) {
         // Left from before the dropout: never trust an old mount.
         unmount_usb();
+    }
+    if let Some(p) = part_name(&dev).filter(|p| xfs_alive(p)) {
+        // The mount is gone, but a loop device on it may hold it.
+        if let Ok(n) = std::fs::read_to_string(Path::new("/sys/class/block").join(&p).join("dev")) {
+            detach_loops_on(n.trim());
+        }
     }
     if part_name(&dev).is_some_and(|p| xfs_alive(&p)) {
         // Mounting it now would only bring back the old, shut down mount.
@@ -1236,6 +1295,31 @@ fn mount_and_check(s: &Settings, at_boot: bool, mut mounted: impl FnMut()) -> Ch
     if still_there(&s.uuid) { Check::Good } else { Check::Gone }
 }
 
+/// The loop devices whose file is on the filesystem `majmin` (`8:1`), from
+/// `losetup -l -n -O NAME,BACK-MAJ:MIN,AUTOCLEAR`. Not those that go by
+/// themselves with their last user (a snapshot's mount).
+pub fn loops_on(list: &str, majmin: &str) -> Vec<String> {
+    list.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let name = f.next()?;
+            (f.next() == Some(majmin) && f.next() == Some("0")).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// Detach what a check that was cut off (this service restarted) left on the
+/// USB store. A loop that is still mounted or read goes once it no longer is.
+fn detach_loops_on(majmin: &str) {
+    let list = run_cmd("losetup", &["-l", "-n", "-O", "NAME,BACK-MAJ:MIN,AUTOCLEAR"], Duration::from_secs(10)).unwrap_or_default();
+    for dev in loops_on(&list, majmin) {
+        match run_cmd("losetup", &["-d", &dev], Duration::from_secs(10)) {
+            Ok(_) => log(&format!("detached {dev}, left on the USB drive")),
+            Err(e) => log(&format!("could not detach {dev}, left on the USB drive: {e}")),
+        }
+    }
+}
+
 fn unmount_usb() {
     // autofs snapshot mounts of the store first, then a loop on it, then it.
     if let Ok(m) = std::fs::read_to_string("/proc/self/mounts") {
@@ -1247,6 +1331,10 @@ fn unmount_usb() {
         }
     }
     if stores::is_mounted(Store::Usb) {
+        let mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        if let Some((majmin, _)) = mountinfo_source(&mi, stores::USB_ROOT) {
+            detach_loops_on(&majmin);
+        }
         if run_cmd("umount", &[stores::USB_ROOT], Duration::from_secs(30)).is_err() {
             let _ = run_cmd("umount", &["-l", stores::USB_ROOT], Duration::from_secs(10));
         }
@@ -1540,14 +1628,21 @@ pub fn run() -> i32 {
     if parked {
         m.restore_parked();
     }
+    let mut failed = std::fs::read_to_string(mutable_file(stores::USB_FAILED_FILE))
+        .ok()
+        .and_then(|t| failed_reason(&t, &ex.settings.uuid));
     let mut boot = false;
     match resumed {
-        None if !usb_allowed_at_boot(parked, m.counts(base), returned_since_loss(&history)) => {
+        None if !usb_allowed_at_boot(parked, failed.is_some(), m.counts(base), returned_since_loss(&history)) => {
             // At once: the car need not wait for a drive it won't get.
             boot = true;
             first_word(Store::Sd);
-            let why = if parked { "switched to SD by you" } else { "held after too many dropouts" };
-            m.reason = why.into();
+            let why = match &failed {
+                _ if parked => "switched to SD by you".to_string(),
+                Some(why) => format!("its last check failed: {why}"),
+                None => "held after too many dropouts".to_string(),
+            };
+            m.reason = why.clone();
             log(&format!("boot: the car starts on the SD card ({why})"));
         }
         None => {
@@ -1760,6 +1855,23 @@ pub fn run() -> i32 {
         if !mode_off {
             set_flag(stores::USB_PARKED_FILE, m.parked());
         }
+        let note = failed_note(failed.clone(), m.state, &m.reason);
+        if note != failed {
+            let path = mutable_file(stores::USB_FAILED_FILE);
+            let done = match &note {
+                Some(why) => stores::write_atomic(&path, format!("{}\n{}\n", ex.settings.uuid, clean(why)).as_bytes()),
+                None => std::fs::remove_file(&path),
+            };
+            match done {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => log(&format!("could not update {}: {e}", path.display())),
+                _ => {}
+            }
+            failed = note;
+        }
+        // Gone: what it measured last says nothing about the drive when it is back.
+        if m.state == State::Away && !seen {
+            ex.temp.c.store(0, Ordering::SeqCst);
+        }
         if m.state != last_state {
             log(&format!("state {} -> {} {}", last_state.as_str(), m.state.as_str(), m.reason));
             last_state = m.state;
@@ -1783,8 +1895,9 @@ mod tests {
         let allowed = |parked: bool, text: &str| {
             let mut m = Machine::new(State::Away, 65);
             m.restore_dropouts(recent_losses(text, n).into_iter().map(|t| t * 1000));
-            usb_allowed_at_boot(parked, m.counts(n * 1000), returned_since_loss(text))
+            usb_allowed_at_boot(parked, false, m.counts(n * 1000), returned_since_loss(text))
         };
+        assert!(!usb_allowed_at_boot(false, true, (0, 0), true));
         assert!(allowed(false, ""));
         assert!(allowed(false, &history(2)));
         assert!(!allowed(false, &history(3)));
@@ -1816,6 +1929,56 @@ mod tests {
         m.step(&Obs { seen: false, mounted_alive: false, ..obs(200) });
         assert!(!m.parked());
         assert!(has(&m.step(&Obs { mounted_alive: false, ..obs(210) }), &Action::MountAndCheck));
+    }
+
+    #[test]
+    fn a_failed_check_is_remembered_until_a_full_check_passes() {
+        let mut m = Machine::new(State::Away, 65);
+        let mut note = None;
+        let mut look = |m: &Machine| {
+            note = failed_note(note.clone(), m.state, &m.reason);
+            note.clone()
+        };
+        m.step(&Obs { mounted_alive: false, ..obs(100) });
+        assert_eq!(look(&m), None);
+        m.checked(101_000, Check::Bad("image damaged".into()));
+        assert_eq!(look(&m).as_deref(), Some("image damaged"));
+        // Unplugged, and plugged in again: still.
+        m.step(&Obs { seen: false, mounted_alive: false, ..obs(110) });
+        assert_eq!(m.state, State::Away);
+        assert_eq!(look(&m).as_deref(), Some("image damaged"));
+        m.step(&Obs { mounted_alive: false, ..obs(120) });
+        m.checked(121_000, Check::Good);
+        assert_eq!(look(&m), None);
+        // Only for the drive it is about.
+        assert_eq!(failed_reason("AB-1\nimage damaged\n", "ab-1").as_deref(), Some("image damaged"));
+        assert_eq!(failed_reason("AB-1\nimage damaged\n", "cd-2"), None);
+        assert_eq!(failed_reason("", "ab-1"), None);
+    }
+
+    #[test]
+    fn a_failed_temperature_read_does_not_end_the_reads_of_a_drive_that_answered() {
+        // A bridge that never answers is asked once.
+        assert_eq!(TempReads::default().next(None, true), None);
+        let mut r = TempReads::default();
+        // Gone under the read: not its fault.
+        assert!(r.next(None, false).is_some());
+        assert!(r.next(Some(66), true).is_some());
+        for _ in 1..TEMP_TRIES {
+            assert!(r.next(None, true).is_some());
+        }
+        assert_eq!(r.next(None, true), None);
+        let mut r = TempReads { worked: true, failed: TEMP_TRIES - 1 };
+        r.next(Some(40), true);
+        assert!(r.next(None, true).is_some());
+    }
+
+    #[test]
+    fn loops_left_on_the_usb_store_are_found_by_its_device() {
+        let list = "/dev/loop0   179:3         0\n/dev/loop1     8:1         0\n/dev/loop12    8:17         0\n\
+                    /dev/loop3\n/dev/loop4     8:1         0\n/dev/loop5     8:1         1\n";
+        assert_eq!(loops_on(list, "8:1"), ["/dev/loop1", "/dev/loop4"]);
+        assert!(loops_on("", "8:1").is_empty());
     }
 
     #[test]

@@ -28,7 +28,7 @@ for fn in sortfile prunefile archive_conf_value archive_verify_enabled archive_a
   archive_stream_is_reencoded archive_local_is_reencoded archive_remote_is_reencoded archive_manager_original_sums archive_manager_record_present \
   queue_unverified_archived queue_archive_rechecks snapshot_verified_twice auto_delete_verified_snapshots auto_delete_verified_snapshots_in verify_archived_clips \
   json_string json_int json_bool snapshot_log_json build_share_status_json plan_share_transfer record_archive_throughput \
-  write_share_status
+  write_share_status record_sent_sizes archive_requeue_grown_files
 do
   src=$(extract "$fn")
   [ -n "$src" ] || { echo "function $fn not found in $script" >&2; exit 1; }
@@ -52,6 +52,9 @@ uptime_seconds() { echo "$CLOCK"; }
 : > "$workdir/released"
 # Like release_snapshot.sh: remove the snapshot and the links into it.
 fake_release() {
+  # The real one takes the snapshots lock unless FLOCKED says its caller has it.
+  [ "${FLOCKED:-}" = fake_release ] || return 1
+  ! flock -n "$workdir/backingfiles/snapshots" true || return 1
   echo "${1##*/}" >> "$workdir/released"
   rm -rf "$1"
   find "$workdir/mutable/TeslaCam" -lname "*/${1##*/}/*" -delete
@@ -857,6 +860,58 @@ logs=""
 verify_archived_clips || true
 [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "a Verify now request with auto-delete off should still be cleared"
 ! grep -q "Verify now: checking" <<< "$logs" || fail "Verify now must do nothing with auto-delete off"
+
+# --- a clip archived while the car was still writing it ------------------------
+ARCHIVE_SENT_SIZES="$workdir/mutable/sent_sizes"
+gfarm="$workdir/grown-farm" gdone="$workdir/grown-archived" gsizes="$workdir/grown-present"
+gday=RecentClips/2026-12-02 gcut=2026-12-02_08-01-00-front.mp4 gwhole=2026-12-02_08-00-00-front.mp4
+mkdir -p "$gfarm/$gday" "$snaps/snap-000901" "$snaps/snap-000902"
+printf '%s\n' "300000 TeslaCam/RecentClips/$gwhole" "150000 TeslaCam/RecentClips/$gcut" > "$snaps/snap-000901/snap.bin.toc"
+printf '%s\n' "300000 TeslaCam/RecentClips/$gwhole" "310000 TeslaCam/RecentClips/$gcut" > "$snaps/snap-000902/snap.bin.toc"
+point_at() { local c; for c in "$gwhole" "$gcut"; do ln -sfn "$1/TeslaCam/RecentClips/$c" "$gfarm/$gday/$c"; done; }
+point_at "$snaps/snap-000901/mnt"
+printf '%s\n' "$gday/$gwhole" "$gday/$gcut" > "$gdone"
+archive_requeue_grown_files "$gfarm" "$gdone"
+[ "$(wc -l < "$gdone")" = 2 ] || fail "clips of unknown size were taken off the archived list"
+printf '%s\t%s\n' "$gday/$gwhole" 300000 "$gday/$gcut" 150000 "$gday/not-sent.mp4" 5 > "$gsizes"
+record_sent_sizes "$gdone" "$gsizes"
+[ "$(wc -l < "$ARCHIVE_SENT_SIZES")" = 2 ] || fail "sent sizes: $(cat "$ARCHIVE_SENT_SIZES")"
+logs=""
+archive_requeue_grown_files "$gfarm" "$gdone"
+[ "$(wc -l < "$gdone")" = 2 ] && [ -z "$logs" ] || fail "a clip was sent again without having grown: $logs"
+grep -q "snap-000901"$'\t'"150000" "$ARCHIVE_SENT_SIZES" || fail "compared snapshot not noted: $(cat "$ARCHIVE_SENT_SIZES")"
+# The next snapshot (through its autofs path) holds the whole clip. Until it
+# was sent, every cycle finds it again: this one may be cut off.
+SD_AUTOFS_ROOT="$workdir/autofs"
+point_at "$SD_AUTOFS_ROOT/snap-000902"
+for _ in 1 2; do
+  printf '%s\n' "$gday/$gwhole" "$gday/$gcut" > "$gdone"
+  logs=""
+  archive_requeue_grown_files "$gfarm" "$gdone"
+  [ "$(cat "$gdone")" = "$gday/$gwhole" ] || fail "the clip that grew is still marked archived: $(cat "$gdone")"
+  grep -q '^1 file(s) were archived while the car' <<< "$logs" || fail "grown clip not logged: $logs"
+done
+printf '%s\t%s\n' "$gday/$gcut" 310000 > "$gsizes"
+echo "$gday/$gcut" > "$workdir/grown-new"
+record_sent_sizes "$workdir/grown-new" "$gsizes"
+echo "$gday/$gcut" >> "$gdone"
+archive_requeue_grown_files "$gfarm" "$gdone"
+[ "$(wc -l < "$gdone")" = 2 ] || fail "the whole clip is sent over and over"
+[ "$(wc -l < "$ARCHIVE_SENT_SIZES")" = 2 ] || fail "sent sizes kept twice: $(cat "$ARCHIVE_SENT_SIZES")"
+# Its snapshot is out of reach (drive away): nothing is known, nothing changes.
+point_at "$workdir/no-usb/snapshots/snap-000007/mnt"
+archive_requeue_grown_files "$gfarm" "$gdone"
+[ "$(wc -l < "$gdone")" = 2 ] || fail "a clip on a drive that is away was taken off the archived list"
+# The archive step uses both: before the send list is pruned, and before the
+# archived list is saved.
+steps=$(awk '/^function archive_teslacam_clips / { on = 1 } on && /^}/ { exit }
+  on && /^ *archive_requeue_grown_files / { print "requeue" }
+  on && /^ *prunefile "\$\{sentrylist\}" "\$\{sentrylist_archived\}"/ { print "prune" }
+  on && /^ *record_sent_sizes / { print "sizes" }
+  on && /^ *mv "\$\{sentrylist_previously_archived\}.new"/ { print "list" }' "$script" | paste -sd' ')
+[ "$steps" = "requeue prune sizes list" ] || fail "archive step order: $steps"
+SD_AUTOFS_ROOT=/tmp/snapshots
+rm -rf "$snaps/snap-000901" "$snaps/snap-000902"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)" >&2

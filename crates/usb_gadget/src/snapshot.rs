@@ -512,7 +512,14 @@ fn snapshot_copy_args<'a>(src: &'a str, dst: &'a str) -> [&'a str; 8] {
 /// Release (delete) a snapshot. Accepts a bare `snap-NNNNNN` name or a full
 /// path under the snapshots dir (see [`normalize_snap_name`]).
 pub async fn release_snapshot(snap_name: &str) -> Result<()> {
-    let _lock = lock_snapshots_dir()?;
+    release_snapshot_with(snap_name, false).await
+}
+
+/// [`release_snapshot`]; with `caller_holds_lock` the process that runs this
+/// one holds the snapshots-dir lock, and taking it again would only wait for
+/// that process.
+pub async fn release_snapshot_with(snap_name: &str, caller_holds_lock: bool) -> Result<()> {
+    let _lock = if caller_holds_lock { None } else { Some(lock_snapshots_dir()?) };
     release_snapshot_locked(snap_name).await
 }
 

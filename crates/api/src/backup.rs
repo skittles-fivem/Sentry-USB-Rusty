@@ -778,6 +778,9 @@ fn restored_preferences(src:&HashMap<String,String>)->anyhow::Result<serde_json:
                 anyhow::ensure!(parsed.is_object() || parsed.is_null(),"Invalid saved charging rate plans");
                 parsed
             }
+        } else if key=="analytics_opt_in" && matches!(value.as_str(),"true"|"false") {
+            // Read as a boolean only: as text it would count as not opted in.
+            serde_json::Value::Bool(value=="true")
         } else {serde_json::Value::String(value.clone())};
         Ok((key.clone(),restored))
     }).collect()
@@ -828,7 +831,10 @@ pub async fn restore_backup(
     let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
 
     let config_path = sentryusb_config::find_config_path();
-    if let Err(e) = std::fs::write(config_path, &backup.config) {
+    let current = sentryusb_config::parse_file(config_path).map(|(active, _)| active).unwrap_or_default();
+    let written = crate::usb_store::restored_config(&backup.config, &current)
+        .and_then(|text| sentryusb_config::write_text(config_path, &text));
+    if let Err(e) = written {
         return crate::json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("Failed to write config: {}", e),
@@ -942,6 +948,13 @@ mod restored_preference_tests {
         let restored=restored_preferences(&source).unwrap();
         assert_eq!(restored["charging_tag_rates"],plans);assert_eq!(restored["charging_currency"],"CAD");
         assert_eq!(restored["notify_update"],json!("true"));assert_eq!(restored["plain_text"],"{keep this text}");
+    }
+    #[test]
+    fn device_counting_comes_back_as_it_was() {
+        for on in [true,false] {
+            let restored=restored_preferences(&HashMap::from([("analytics_opt_in".into(),on.to_string())])).unwrap();
+            assert_eq!(restored["analytics_opt_in"],json!(on));
+        }
     }
     #[test]
     fn malformed_rate_plans_fail_validation_instead_of_silently_losing_prices() {
