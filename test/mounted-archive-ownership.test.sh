@@ -26,7 +26,7 @@ for variant in ['cifs', 'nfs']:
     assert f'\n# MOUNTED_ARCHIVE_VARIANT={variant}\n' in text, f'{variant} variant marker missing'
     assert 'MOUNTED_ARCHIVE_CLIPS_V2' in text
     rsync = [l for l in text.splitlines() if ' rsync -avhRL ' in l]
-    assert len(rsync) == 1 and all(f in rsync[0] for f in ['--no-o', '--no-g', '--no-perms']), f'{variant} rsync must skip owner, group and permissions'
+    assert len(rsync) == 2 and all(f in line for line in rsync for f in ['--no-o', '--no-g', '--no-perms']), f'{variant} rsync must skip owner, group and permissions'
 
 start = patcher.index('apply_mounted_archive_watchdog() {')
 end = patcher.index('\n}\n', patcher.index('archive-clips.sh refreshed', start)) + 3

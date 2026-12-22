@@ -179,6 +179,19 @@ pub fn drives_in(root: &Path) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// The car's drives now: the dashcam drive it records on (the removable USB
+/// drive's in that mode), the others always on `/backingfiles`.
+fn drives_present() -> Vec<(String, u64)> {
+    use sentryusb_config::stores::{self, Store};
+    let mut drives = drives_in(Path::new(BACKING_DIR));
+    if stores::active_store() == Store::Usb {
+        drives.retain(|(name, _)| name != "cam");
+        let cam = drives_in(Path::new(stores::USB_ROOT)).into_iter().find(|(name, _)| name == "cam");
+        drives.splice(0..0, cam);
+    }
+    drives
+}
+
 /// True when `path` is a mounted SMB or NFS share in /proc/mounts.
 pub fn share_mounted(mounts: &str, path: &str) -> bool {
     mounts.lines().any(|line| {
@@ -252,7 +265,7 @@ async fn collect(router: &axum::Router) -> Facts {
         let cpu = std::fs::read_to_string(CPU_TEMP_PATH)
             .ok()
             .and_then(|raw| parse_cpu_temp(&raw));
-        (storage, drives_in(Path::new(BACKING_DIR)), cpu)
+        (storage, drives_present(), cpu)
     })
     .await;
     let (storage, drives, cpu_temp_c) = local.unwrap_or_default();

@@ -3,6 +3,7 @@ import { Outlet, useLocation } from "react-router-dom"
 import { MenuIcon } from "@/components/icons"
 import { Sidebar } from "./Sidebar"
 import { MobileNav } from "./MobileNav"
+import { UsbDriveBanner } from "@/components/layout/UsbDriveBanner"
 import { ConnectionBanner } from "./ConnectionBanner"
 import { HolidayLights, HolidayTheme } from "./Holiday"
 import { cn } from "@/lib/utils"
@@ -113,6 +114,7 @@ export function AppShell() {
                 less whatever the connection banner needs while it is up. */}
             <div className={cn("w-full", fullBleed ? "pb-safe mx-auto flex min-h-0 flex-1 flex-col p-2 md:p-3" : "pb-page max-w-[1280px] p-4 md:p-6")}>
               <ConnectionBanner />
+              <UsbDriveBanner />
               <Outlet />
             </div>
           </main>

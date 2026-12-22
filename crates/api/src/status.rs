@@ -1,5 +1,6 @@
 //! Status, storage, config, and WiFi API handlers.
 
+use sentryusb_config::stores;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -298,9 +299,11 @@ pub fn managed_storage_health() -> ManagedStorageHealth {
 fn read_managed_storage_health() -> ManagedStorageHealth {
     let mut health = ManagedStorageHealth::unknown();
     let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else { return health; };
-    let mounted = mount_writable(&mounts, "/backingfiles");
+    // Removable USB drive mode: the drive the car records on now.
+    let store = stores::active_store();
+    let mounted = mount_writable(&mounts, stores::store_root(store));
     // Never mistake the root filesystem beneath a missing mount for recording storage.
-    let (total, free) = if mounted.is_some() { statvfs_backing_files().unwrap_or_default() } else { (0, 0) };
+    let (total, free) = if mounted.is_some() { statvfs_of(stores::store_root(store)).unwrap_or_default() } else { (0, 0) };
     if let Some(value) = std::fs::read_to_string("/run/sentryusb_storage_cleanup.json").ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) {
         health.cleanup_sampled_at = value["sampled_at"].as_u64();
@@ -316,16 +319,16 @@ fn read_managed_storage_health() -> ManagedStorageHealth {
     health.free_bytes = free;
     health.reserve_bytes = (10 * 1024 * 1024 * 1024u64).saturating_add(total / 33);
     if total > 0 {
-        let base = std::path::Path::new("/backingfiles");
+        let base = std::path::Path::new(stores::store_root(store));
         health.snapshot_bytes = snapshot_bytes(total, free, images_allocated(base));
-        health.snapshot_count = snapshot_count() as u64;
+        health.snapshot_count = scan_snapshots(std::path::Path::new(stores::snapshots_dir(store))).count as u64;
     }
     health
 }
 
 /// Returns total and free bytes from `statvfs` without spawning `stat`.
-fn statvfs_backing_files() -> Option<(u64, u64)> {
-    let path = std::ffi::CString::new("/backingfiles/.").ok()?;
+pub(crate) fn statvfs_of(root: &str) -> Option<(u64, u64)> {
+    let path = std::ffi::CString::new(format!("{root}/.")).ok()?;
     // SAFETY: `statvfs` initializes this zeroed struct on a successful return.
     let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
     let r = unsafe { libc::statvfs(path.as_ptr(), &mut buf) };
@@ -708,6 +711,70 @@ struct StorageBreakdown {
     total_space: i64,
     free_space: i64,
     storage_health: ManagedStorageHealth,
+    /// Removable USB drive mode: every drive, the figures above being those
+    /// of the active one. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stores: Option<Vec<StoreUsage>>,
+}
+
+/// One drive's bar in removable USB drive mode.
+#[derive(Serialize)]
+struct StoreUsage {
+    store: &'static str,
+    /// The car records on this one now.
+    active: bool,
+    /// False while the USB drive is away; the figures are then 0.
+    mounted: bool,
+    cam_size: i64,
+    music_size: i64,
+    lightshow_size: i64,
+    boombox_size: i64,
+    snapshots_size: i64,
+    total_space: i64,
+    free_space: i64,
+}
+
+async fn store_usage(store: stores::Store) -> StoreUsage {
+    let root = stores::store_root(store);
+    let (mounted, total, free) = tokio::task::spawn_blocking(move || {
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        match mount_writable(&mounts, root).and_then(|_| statvfs_of(root)) {
+            Some((total, free)) => (true, total as i64, free as i64),
+            None => (false, 0, 0),
+        }
+    })
+    .await
+    .unwrap_or_default();
+    let mut u = StoreUsage {
+        store: store.as_str(),
+        active: stores::active_store() == store,
+        mounted,
+        cam_size: 0,
+        music_size: 0,
+        lightshow_size: 0,
+        boombox_size: 0,
+        snapshots_size: 0,
+        total_space: total,
+        free_space: free,
+    };
+    if mounted {
+        u.cam_size = disk_usage(stores::cam_image(store)).await;
+        if store == stores::Store::Sd {
+            (u.music_size, u.lightshow_size, u.boombox_size) = media_usage().await;
+        }
+        let images = u.cam_size + u.music_size + u.lightshow_size + u.boombox_size;
+        u.snapshots_size = (total - free - images).max(0);
+    }
+    u
+}
+
+/// The media images, always on `/backingfiles`: (music, lightshow, boombox).
+async fn media_usage() -> (i64, i64, i64) {
+    tokio::join!(
+        disk_usage("/backingfiles/music_disk.bin"),
+        disk_usage("/backingfiles/lightshow_disk.bin"),
+        disk_usage("/backingfiles/boombox_disk.bin"),
+    )
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -719,12 +786,16 @@ struct CarDownloads {
 pub async fn get_storage_breakdown(
     State(_state): State<AppState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let (cam, music, lightshow, boombox) = tokio::join!(
-        disk_usage("/backingfiles/cam_disk.bin"),
-        disk_usage("/backingfiles/music_disk.bin"),
-        disk_usage("/backingfiles/lightshow_disk.bin"),
-        disk_usage("/backingfiles/boombox_disk.bin"),
-    );
+    let active = stores::active_store();
+    let (cam, media) = tokio::join!(disk_usage(stores::cam_image(active)), media_usage());
+    // The media images are on the SD drive: no part of the USB drive's bar.
+    let (music, lightshow, boombox) = if active == stores::Store::Sd { media } else { (0, 0, 0) };
+    let per_store = if removable_mode_cached() {
+        let (sd, usb) = tokio::join!(store_usage(stores::Store::Sd), store_usage(stores::Store::Usb));
+        Some(vec![sd, usb])
+    } else {
+        None
+    };
     let health = tokio::task::spawn_blocking(managed_storage_health).await.unwrap_or_else(|_| ManagedStorageHealth::unknown());
     let by_service = tokio::task::spawn_blocking(car_downloads).await.unwrap_or_default();
     let car_downloads = by_service.iter().map(|d| d.size).sum::<i64>().min(cam.max(0));
@@ -739,6 +810,7 @@ pub async fn get_storage_breakdown(
         total_space: health.total_bytes as i64,
         free_space: health.free_bytes as i64,
         storage_health: health,
+        stores: per_store,
     };
 
     // Reflink clones make `du` unsuitable; derive snapshot usage by subtraction.
@@ -768,7 +840,7 @@ pub async fn get_config(
     };
 
     (StatusCode::OK, Json(serde_json::json!({
-        "has_cam": has("/backingfiles/cam_disk.bin"),
+        "has_cam": has(stores::active_cam_image()),
         "has_music": has("/backingfiles/music_disk.bin"),
         "has_lightshow": has("/backingfiles/lightshow_disk.bin"),
         "has_boombox": has("/backingfiles/boombox_disk.bin"),
@@ -886,14 +958,33 @@ fn cached_snapshot_scan() -> SnapshotScan {
     if let Some((scan, at)) = &*cache {
         if at.elapsed() < Duration::from_secs(15) { return scan.clone(); }
     }
-    let scan = scan_snapshots(std::path::Path::new("/backingfiles/snapshots"));
+    // Both drives' in removable USB drive mode (the USB one's folder does
+    // not exist otherwise, or while it is away).
+    let mut scan = scan_snapshots(std::path::Path::new(stores::snapshots_dir(stores::Store::Sd)));
+    let usb = scan_snapshots(std::path::Path::new(stores::snapshots_dir(stores::Store::Usb)));
+    scan.count += usb.count;
+    scan.oldest_unix = scan.oldest_unix.into_iter().chain(usb.oldest_unix).min();
+    scan.newest_unix = scan.newest_unix.max(usb.newest_unix);
     *cache = Some((scan.clone(), Instant::now()));
     scan
 }
 
-/// Snapshots on the footage drive, from the same cached scan as `/api/status`.
+/// Snapshots on every drive, from the same cached scan as `/api/status`.
 pub(crate) fn snapshot_count() -> usize {
     cached_snapshot_scan().count
+}
+
+/// Removable USB drive mode, for the polled endpoints: the config is read at
+/// most every 5 s.
+pub(crate) fn removable_mode_cached() -> bool {
+    static MODE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+    let mut cache = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((on, at)) = *cache {
+        if at.elapsed() < Duration::from_secs(5) { return on; }
+    }
+    let on = stores::removable_mode_configured();
+    *cache = Some((on, Instant::now()));
+    on
 }
 
 /// Scans only top-level numeric snapshot directories, avoiding autofs symlinks.
@@ -1130,7 +1221,7 @@ pub(crate) fn read_udc_state() -> String {
 
 /// Seconds since the last write to cam_disk.bin, -1 when unknown.
 fn cam_last_write_secs() -> i64 {
-    let Ok(meta) = std::fs::metadata("/backingfiles/cam_disk.bin") else {
+    let Ok(meta) = std::fs::metadata(stores::active_cam_image()) else {
         return -1;
     };
     meta.modified()
@@ -1239,9 +1330,6 @@ fn iface_is_up(dev: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Snapshots of the dashcam drive, mounted on access by autofs.
-const SNAPSHOT_MOUNTS: &str = "/tmp/snapshots";
-const SNAPSHOT_DIRS: &str = "/backingfiles/snapshots";
 /// Where the car keeps what it downloads to the drive itself.
 const CAR_DOWNLOADS_DIR: &str = "TeslaMedia";
 
@@ -1251,17 +1339,20 @@ const CAR_DOWNLOADS_DIR: &str = "TeslaMedia";
 /// for a storage bar. Walked again only when a newer snapshot appears.
 fn car_downloads() -> Vec<CarDownloads> {
     static CACHE: Mutex<Option<(String, Vec<CarDownloads>)>> = Mutex::new(None);
-    let Some(newest) = newest_snapshot_name(Path::new(SNAPSHOT_DIRS)) else { return Vec::new() };
+    // The snapshots of the drive the car is on, mounted on access by autofs.
+    let store = stores::active_store();
+    let Some(newest) = newest_snapshot_name(Path::new(stores::snapshots_dir(store))) else { return Vec::new() };
+    let key = format!("{}{newest}", stores::log_prefix(store));
     if let Ok(cache) = CACHE.lock() {
         if let Some((name, list)) = cache.as_ref() {
-            if *name == newest {
+            if *name == key {
                 return list.clone();
             }
         }
     }
-    let list = downloads_by_service(&Path::new(SNAPSHOT_MOUNTS).join(&newest).join(CAR_DOWNLOADS_DIR));
+    let list = downloads_by_service(&Path::new(stores::autofs_root(store)).join(&newest).join(CAR_DOWNLOADS_DIR));
     if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((newest, list.clone()));
+        *cache = Some((key, list.clone()));
     }
     list
 }

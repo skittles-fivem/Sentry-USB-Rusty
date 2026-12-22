@@ -23,7 +23,6 @@ use chrono::Local;
 
 use crate::router::AppState;
 
-const CAM_DISK_PATH: &str = "/backingfiles/cam_disk.bin";
 const HISTORY_PATH: &str = "/mutable/sentryusb-ble.log";
 
 pub async fn get_ble_debug(State(s): State<AppState>) -> Response {
@@ -188,7 +187,7 @@ fn write_observation(out: &mut String, now: i64) {
     // Source of truth: mtime of /backingfiles/cam_disk.bin (the
     // gadget LUN backing file). Tesla writes to it every ~60s while
     // the car is on (driving OR Sentry OR charging triggers).
-    let mtime = std::fs::metadata(CAM_DISK_PATH)
+    let mtime = std::fs::metadata(sentryusb_config::stores::active_cam_image())
         .and_then(|m| m.modified())
         .ok();
     match mtime {
@@ -224,7 +223,7 @@ fn write_observation(out: &mut String, now: i64) {
             out.push_str(&format!(
                 "cam_disk.bin missing or unreadable ({}). \
                  Sampler treats this as Asleep.\n",
-                CAM_DISK_PATH
+                sentryusb_config::stores::active_cam_image()
             ));
         }
     }

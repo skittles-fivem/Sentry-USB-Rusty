@@ -60,6 +60,7 @@ A few settings recreate one of the drives the car sees, which erases what's on t
 | **Music**, **LightShow** or **Boombox** size | Only that drive is recreated |
 | **Use ExFAT filesystem** | Every drive is recreated with the other filesystem (exFAT or FAT32). Snapshots are kept |
 | **External data drive** | The drive you select is wiped. A drive it replaces is left as it is |
+| **Removable USB drive → Set up a USB drive** | The USB drive you choose is erased, at once, after you type `ERASE`. The SD card is left as it is |
 
 **Use ExFAT filesystem** is off when it was never set, because the Pi then uses FAT32. Turning it on recreates the drives. If the Pi's system can't use exFAT, setup makes FAT32 drives instead.
 
@@ -83,6 +84,20 @@ With Tesla software 2026.14 or later, the car keeps up to 24 hours of recent cli
 When a dashcam drive of 512 GB or more is made or enlarged, setup also keeps room free for snapshots: the cleanup reserve (10 GB + 3% of the drive) plus about 4 hours of the car's writes (~42 GB an hour). If that doesn't fit, setup stops before changing anything. A dashcam drive that stays the same size isn't checked again, so you can still change the other drives. A drive can be at most 2047 GB. Sizes can be typed in TB, GB or MB, with decimals.
 
 How snapshots are released: a snapshot is kept until its space is needed (or you delete it, or the opt-in `ARCHIVE_AUTO_DELETE_VERIFIED=true` setting removes it once its clips are verified archived). Before every snapshot, and every 30 seconds, the Pi checks free space on the data drive; below the cleanup reserve it releases the oldest snapshots, never the newest and never the car's own drive, waiting for the space of each to come back before releasing another. Snapshots go strictly oldest first: if the oldest one is being read (an archive copy, the viewer), the Pi waits and tries again 30 seconds later rather than releasing newer footage, unless free space is critically low (2 GB + 0.5% of the drive): then the others go first and, if that's not enough, the one being read too, because the car's recording comes first. Each release is written to `archiveloop.log`, and the Dashboard's storage details show how much the snapshots hold.
+
+### A USB drive you can unplug
+
+With **Removable USB drive** the car records on a USB drive (for example a 2 TB SSD), and on the SD card whenever that drive isn't there. You can unplug it to use it for something else, and nothing has to be set up again. Settings, keys, history, music and light shows stay on the SD card.
+
+**Set it up:** the Pi must be set up on its SD card (**External data drive** on *None*). Plug the drive into a blue USB 3 port, then open **Settings → Footage & Archive → Removable USB drive → Set up a USB drive**. It shows what is on the drive now and erases it once you type `ERASE`. 1100 GB for the car's drive gives [24-hour recording](#24-hour-recording); the rest holds snapshots. The SD card keeps its own car drive and footage. A drive that holds a Sentry USB data drive is refused.
+
+**Unplugging it:** press **Switch to SD now** and wait for *safe to unplug*. If you just pull it, or it drops out (heat, power, cable), the car gets the SD card's drive within seconds instead. The clip being written at that moment is cut short, and up to about the last 30 seconds before a sudden dropout can be missing.
+
+**When it comes back:** the Pi checks the drive, waits until it has been stable for a minute, and moves the car back at a quiet moment, after 15 minutes at the latest. A drive that keeps dropping out stays off: 10 minutes after the second time in an hour, and until an hour without dropouts after the third. **Switch back now** skips the wait. After 6 dropouts in a day only that button brings it back. The history shows each dropout with its reason and temperature.
+
+**Your footage:** clips on both drives are archived, from both at the same time when both have some. Clips on an unplugged drive wait until it is back. Recent clips recorded on the SD card meanwhile are archived too, even if **Recent clips** is off (**Advanced → Archive recent clips from the SD card**).
+
+A drive that doesn't look like the one you set up, or whose contents are damaged, is never erased or repaired by itself: the car stays on the SD card and a message tells you.
 
 ## Keeping the car awake
 

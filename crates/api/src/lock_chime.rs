@@ -1,3 +1,4 @@
+use sentryusb_config::stores;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::Duration;
@@ -31,7 +32,6 @@ const LOCK_CHIME_ACTIVE_GAIN_FILE: &str = "/mutable/LockChime/.active_gain";
 const ASS_CHIME_ACTIVE_GAIN_FILE: &str = "/mutable/LockChime/.ass_active_gain";
 pub(crate) const LOCK_CHIME_GAIN_MIN_DB: f32 = -12.0;
 pub(crate) const LOCK_CHIME_GAIN_MAX_DB: f32 = 12.0;
-const CAM_DISK_IMAGE: &str = "/backingfiles/cam_disk.bin";
 const CAM_MOUNT_POINT: &str = "/mnt/cam";
 const GADGET_CONFIG_DIR: &str = "/sys/kernel/config/usb_gadget/sentryusb";
 
@@ -191,6 +191,21 @@ fn is_mount_point_active(mount_point: &str) -> bool {
 // Cam disk sync operations
 // ---------------------------------------------------------------------------
 
+/// Mount the car's drive for a sync: the fstab line names the SD image, so
+/// the removable USB drive's is mounted with the same helper by name.
+async fn mount_cam_disk() -> anyhow::Result<String> {
+    let limit = Duration::from_secs(10);
+    if stores::active_store() == stores::Store::Usb {
+        return sentryusb_shell::run_with_timeout(
+            limit,
+            "/root/bin/mountimage",
+            &[stores::active_cam_image(), CAM_MOUNT_POINT, "-o", "rw"],
+        )
+        .await;
+    }
+    sentryusb_shell::run_with_timeout(limit, "mount", &[CAM_MOUNT_POINT]).await
+}
+
 async fn copy_chime_to_cam_mount(
     staged_target: &'static str,
     usb_filename: &'static str,
@@ -200,7 +215,7 @@ async fn copy_chime_to_cam_mount(
         Err(_) => return Ok(()),
     };
 
-    if !Path::new(CAM_DISK_IMAGE).exists() {
+    if !Path::new(stores::active_cam_image()).exists() {
         info!("lockchime: cam disk image not found, skipping cam sync");
         return Ok(());
     }
@@ -210,7 +225,7 @@ async fn copy_chime_to_cam_mount(
         return Ok(());
     }
 
-    sentryusb_shell::run_with_timeout(Duration::from_secs(10), "mount", &[CAM_MOUNT_POINT])
+    mount_cam_disk()
         .await
         .map_err(|e| format!("mount cam disk: {}", e))?;
 
@@ -247,7 +262,7 @@ async fn sync_chime_to_cam_disk(
     let _cycle = acquire_gadget_cycle_lock().await?;
     let _guard = CAM_DISK_MU.lock().await;
 
-    if !Path::new(CAM_DISK_IMAGE).exists() {
+    if !Path::new(stores::active_cam_image()).exists() {
         info!("lockchime: cam disk image not found, skipping cam sync");
         return Ok(());
     }
@@ -279,7 +294,7 @@ async fn clear_chimes_from_cam_disk(usb_filenames: Vec<&'static str>) -> Result<
     let _cycle = acquire_gadget_cycle_lock().await?;
     let _guard = CAM_DISK_MU.lock().await;
 
-    if !Path::new(CAM_DISK_IMAGE).exists() {
+    if !Path::new(stores::active_cam_image()).exists() {
         return Ok(());
     }
 
@@ -293,7 +308,7 @@ async fn clear_chimes_from_cam_disk(usb_filenames: Vec<&'static str>) -> Result<
     }
 
     if let Err(e) =
-        sentryusb_shell::run_with_timeout(Duration::from_secs(10), "mount", &[CAM_MOUNT_POINT]).await
+        mount_cam_disk().await
     {
         if gadget_was_active {
             let _ = gadget_enable().await;

@@ -67,45 +67,14 @@ const DISABLE_GADGET: &str = r#"#!/bin/bash -eu
 sentryusb gadget disable "$@"
 "#;
 
-/// autofs map script for `/tmp/snapshots` — resolves snap-NNN names to the
-/// right disk image + fstype for on-demand read-only mounts.
-const AUTO_SENTRYUSB: &str = r#"#!/bin/dash
+/// autofs map script for `/tmp/snapshots` (and, through the symlink
+/// `auto.sentryusb-usb`, `/tmp/snapshots-usb`) — resolves snap-NNN names to
+/// the right disk image + fstype for on-demand read-only mounts.
+const AUTO_SENTRYUSB: &str = include_str!("../../../run/auto.sentryusb");
 
-diskimage="/backingfiles/snapshots/$1/snap.bin"
-mountpoint="/backingfiles/snapshots/$1/mnt"
-optfile="${diskimage}.opts"
-
-case $1 in
-  snap-*)
-    ;;
-  *)
-    exit 1
-    ;;
-esac
-
-if [ ! -r "$diskimage" ]
-then
-  /root/bin/release_snapshot.sh "$1"
-  exit 1
-fi
-
-if [ ! -L "$mountpoint" ] && [ -d "$mountpoint" ]
-then
-  rmdir "$mountpoint"
-  ln -s "/tmp/snapshots/$1" "$mountpoint"
-fi
-
-if [ ! -f "$optfile" ]
-then
-  rm -rf "$optfile"
-  /root/bin/mountoptsforimage "${diskimage}" | {
-    read -r fstype opts
-    echo "-fstype=${fstype},ro,${opts} :${diskimage}" > "$optfile"
-  }
-fi
-
-cat "$optfile"
-"#;
+/// Store paths shared by archiveloop (sourced): twin of
+/// `sentryusb_config::stores`.
+const STORES_SH: &str = include_str!("../../../run/stores.sh");
 
 /// autofs map script for `/var/www/html/fs` — resolves Music/LightShow/Boombox
 /// to the corresponding backing disk image with an rw mount, and refuses while
@@ -149,6 +118,7 @@ pub(crate) fn archive_runtime_scripts() -> &'static [(&'static str, &'static str
         ("temperature_monitor", TEMPERATURE_MONITOR),
         ("waitforidle", WAITFORIDLE),
         ("wifi-keeper", WIFI_KEEPER),
+        ("stores.sh", STORES_SH),
         ("archiveloop", ARCHIVELOOP),
     ]
 }
@@ -173,6 +143,7 @@ pub async fn install_runtime_scripts(emitter: &crate::SetupEmitter) -> Result<bo
         ("disable_gadget.sh", DISABLE_GADGET),
         ("auto.sentryusb", AUTO_SENTRYUSB),
         ("auto.www", AUTO_WWW),
+        ("stores.sh", STORES_SH),
         // Archive flow — these are the universal scripts that don't depend
         // on which archive system the user picked. The per-system variants
         // (archive-clips.sh, archive-is-reachable.sh, connect-archive.sh,

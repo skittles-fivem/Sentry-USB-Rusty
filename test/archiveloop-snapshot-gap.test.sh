@@ -8,11 +8,15 @@ set -euo pipefail
 script=${1:-run/archiveloop}
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
+# The car-drive stores with only the SD one, as without a removable USB drive.
+# shellcheck source=run/stores.sh
+STORES_RUN_DIR="$workdir/no-stores" SD_STORE_ROOT="$workdir/backingfiles" SD_AUTOFS_ROOT="/tmp/snapshots" USB_STORE_ROOT="$workdir/no-usb"
+source "$(dirname "$0")/../run/stores.sh"
 
 extract() {
   awk -v f="$1" '$0 ~ "^function " f "[ (]" {keep=1} keep {print} keep && /^}/ {exit}' "$script"
 }
-for fn in newest_snapshot_unix snapshot_gap_check
+for fn in newest_snapshot_toc newest_snapshot_unix snapshot_gap_check
 do
   src=$(extract "$fn")
   [ -n "$src" ] || { echo "function $fn not found in $script" >&2; exit 1; }

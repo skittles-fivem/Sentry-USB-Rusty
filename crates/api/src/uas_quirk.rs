@@ -30,6 +30,7 @@
 //! changed. Non-USB data drives (NVMe, SD) and drives already on
 //! usb-storage are left alone.
 
+use sentryusb_config::stores;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -676,7 +677,28 @@ fn configured_data_drive() -> String {
         .unwrap_or_default()
 }
 
+/// Removable USB drive mode: the disk that holds `/backingfiles-usb`, or the
+/// one with its filesystem UUID while it is not mounted.
+fn removable_disk(mounted: Option<String>, by_uuid: Option<String>) -> Result<String, NotApplicable> {
+    mounted
+        .or(by_uuid)
+        .map(|d| crate::storage_repair::disk_of(d.rsplit('/').next().unwrap_or(&d)))
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| NotApplicable::Unreadable("the removable USB drive is away".into()))
+}
+
 async fn resolve() -> Result<UsbDrive, NotApplicable> {
+    if stores::removable_mode_configured() {
+        let uuid = sentryusb_config::parse_file(sentryusb_config::find_config_path())
+            .ok()
+            .and_then(|(c, _)| c.get(stores::KEY_USB_FS_UUID).cloned())
+            .filter(|u| !u.trim().is_empty());
+        let by_uuid = uuid
+            .and_then(|u| std::fs::canonicalize(format!("/dev/disk/by-uuid/{}", u.trim())).ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        let disk = removable_disk(crate::storage_health::disk_wear::disk_for_mount(stores::USB_ROOT), by_uuid)?;
+        return resolve_usb_drive(Path::new(SYS), &disk);
+    }
     let data_drive = configured_data_drive();
     let backing = crate::storage_repair::backing_device().await;
     let backing_disk = backing.as_deref().map(|d| {
@@ -787,12 +809,18 @@ async fn apply(drive: UsbDrive, why: String, started: Instant) {
 pub fn spawn() {
     let started = Instant::now();
     tokio::spawn(async move {
-        let drive = match resolve().await {
-            Ok(d) => d,
-            Err(why) => {
-                tracing::info!("[uas-quirk] nothing to do: {why}");
-                set_target(None);
-                return;
+        let drive = loop {
+            match resolve().await {
+                Ok(d) => break d,
+                // Away now: look again until it is plugged in.
+                Err(_) if stores::removable_mode_configured() => {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                Err(why) => {
+                    tracing::info!("[uas-quirk] nothing to do: {why}");
+                    set_target(None);
+                    return;
+                }
             }
         };
         if drive.driver != "uas" {
@@ -855,6 +883,13 @@ mod tests {
     use std::rc::Rc;
 
     // ── data drive and sysfs ────────────────────────────────────────────────
+
+    #[test]
+    fn removable_mode_watches_the_usb_drives_own_disk() {
+        assert_eq!(removable_disk(Some("sdb".into()), Some("/dev/sda1".into())), Ok("sdb".into()));
+        assert_eq!(removable_disk(None, Some("/dev/sdb1".into())), Ok("sdb".into()));
+        assert!(removable_disk(None, None).is_err());
+    }
 
     #[test]
     fn data_disk_must_be_the_backingfiles_disk() {

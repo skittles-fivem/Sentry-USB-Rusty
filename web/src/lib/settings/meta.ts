@@ -110,6 +110,11 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   ARCHIVE_SAVEDCLIPS: live("footage", "Saved clips", { values: ON_OFF }),
   ARCHIVE_SENTRYCLIPS: live("footage", "Sentry clips", { values: ON_OFF }),
   ARCHIVE_TRACKMODECLIPS: live("footage", "Track Mode clips", { values: ON_OFF }),
+  // Removable USB drive: the archive loop and the drive watcher re-read these.
+  ARCHIVE_FALLBACK_RECENTCLIPS: live("footage", "Archive recent clips from the SD card", { values: ON_OFF }),
+  USB_DRIVE_HOT_C: live("footage", "USB drive too hot at"),
+  USB_DRIVE_SMART: live("footage", "Read the USB drive's temperature", { values: ON_OFF }),
+  USB_DRIVE_BOOT_WAIT: live("footage", "Wait for the USB drive at start"),
   SNAPSHOT_INTERVAL: live("footage", "Snapshot interval"),
   ARCHIVE_DELAY: live("footage", "Archive delay"),
   DRIVE_MAP_WHILE_AWAY: live("footage", "Map drives while away", { values: ON_OFF }),

@@ -25,6 +25,18 @@ struct ClipEntry {
     files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     event: Option<EventMeta>,
+    /// Its videos are on the removable USB drive, which is away: they play
+    /// again once it is back.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    usb_away: bool,
+}
+
+/// Whether this clip folder's videos point into the USB store. One link is
+/// read; a folder's clips are linked from one snapshot.
+fn links_into_usb(dir: &Path, files: &[String]) -> bool {
+    use sentryusb_config::stores::{store_of_link_target, Store};
+    files.first().and_then(|f| std::fs::read_link(dir.join(f)).ok())
+        .is_some_and(|t| store_of_link_target(&t.to_string_lossy()) == Some(Store::Usb))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +103,9 @@ fn list_clips_in(
     let has_more = event_dirs.len() > limit;
     event_dirs.truncate(limit);
 
+    // Outside removable mode nothing links there, and nothing is checked.
+    let usb_is_away = Path::new(sentryusb_config::stores::ACTIVE_STORE_FILE).exists()
+        && !sentryusb_config::stores::is_mounted(sentryusb_config::stores::Store::Usb);
     let mut entries = Vec::with_capacity(event_dirs.len());
     for dir_name in event_dirs {
         let dir_path = base.join(&dir_name);
@@ -112,6 +127,7 @@ fn list_clips_in(
         entries.push(ClipEntry {
             date: dir_name.clone(),
             path: format!("/TeslaCam/{}/{}", category, dir_name),
+            usb_away: usb_is_away && links_into_usb(&dir_path, &files),
             files,
             event,
         });
@@ -350,6 +366,20 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_clip_on_the_usb_drive_is_recognised_by_its_link() {
+        let dir = TempDir::new().unwrap();
+        let link = |name: &str, to: &str| {
+            std::os::unix::fs::symlink(to, dir.path().join(name)).unwrap();
+            vec![name.to_string()]
+        };
+        let usb = link("a.mp4", "/tmp/snapshots-usb/snap-000001/mnt/TeslaCam/SentryClips/x/a.mp4");
+        let sd = link("b.mp4", "/tmp/snapshots/snap-000001/mnt/TeslaCam/SentryClips/x/b.mp4");
+        assert!(super::links_into_usb(dir.path(), &usb));
+        assert!(!super::links_into_usb(dir.path(), &sd));
+        assert!(!super::links_into_usb(dir.path(), &[]));
+    }
 
     #[test]
     fn enumerate_event_dirs_returns_subfolders_newest_first() {

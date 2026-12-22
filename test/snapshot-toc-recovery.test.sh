@@ -38,6 +38,10 @@ log () { echo "$*" >> "$LOG"; }
 # archiveloop exports these to make_snapshot.sh.
 losetup_find_show () { echo /dev/fakeloop; }
 export -f log losetup_find_show
+# The car-drive stores with only the SD one, as without a removable USB drive.
+# shellcheck source=run/stores.sh
+STORES_RUN_DIR="$work/no-stores" SD_STORE_ROOT="$work" SD_AUTOFS_ROOT="$autofs" USB_STORE_ROOT="$work/no-usb"
+source "$(dirname "$0")/../run/stores.sh"
 
 paths < "$root/run/make_snapshot.sh" > "$work/make_snapshot.sh"
 run_snapshot () {

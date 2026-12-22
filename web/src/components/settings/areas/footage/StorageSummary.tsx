@@ -121,7 +121,7 @@ export function StorageSummary({ status }: { status: PiStatus | null }) {
               <div key={drive.device} className="w-full text-right">
                 {disk.drives.length > 1 && (
                   <div className="text-[10.5px] uppercase tracking-wide text-slate-500">
-                    {drive.roles.includes("footage") ? (drive.roles.includes("system") ? "Footage & system drive" : "Footage drive") : "System drive"}
+                    {drive.roles.includes("usb") ? "USB car drive" : drive.roles.includes("footage") ? (drive.roles.includes("system") ? "Footage & system drive" : "Footage drive") : "System drive"}
                   </div>
                 )}
                 <DriveHealthLine drive={drive} tool={disk.tool} alignEnd />

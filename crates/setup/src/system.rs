@@ -579,6 +579,68 @@ OOMScoreAdjust=-900
 WantedBy=multi-user.target
 "#;
 
+/// Removable USB drive mode's watcher (`sentryusb drive-watch`,
+/// crates/sentryusb/src/drive_watch.rs). Installed and enabled only in
+/// removable mode, by the prepare action and by setup. No `After=` on
+/// anything slow: it starts with the boot and waits for the drive itself (at
+/// most USB_DRIVE_BOOT_WAIT). Before archiveloop's connect, which waits for
+/// the active-store file it writes.
+pub const DRIVE_WATCH_SERVICE: &str = r#"[Unit]
+Description=Sentry USB removable drive watcher (records on SD while the USB drive is away)
+DefaultDependencies=no
+After=local-fs.target
+Before=sentryusb-archive.service shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/opt/sentryusb/sentryusb
+
+[Service]
+Type=simple
+ExecStart=/opt/sentryusb/sentryusb drive-watch
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+Nice=-5
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target
+"#;
+
+/// Path of the watcher's unit.
+pub const DRIVE_WATCH_UNIT: &str = "/etc/systemd/system/sentryusb-drive-watch.service";
+
+/// Whether the installed unit is this version's.
+pub fn drive_watch_unit_current() -> bool {
+    std::fs::read_to_string(DRIVE_WATCH_UNIT).ok().as_deref() == Some(DRIVE_WATCH_SERVICE)
+}
+
+/// Write the watcher's unit when it is not this version's (the caller holds
+/// the root writable). Returns whether it changed.
+pub fn write_drive_watch_unit() -> Result<bool> {
+    if drive_watch_unit_current() {
+        return Ok(false);
+    }
+    std::fs::write(DRIVE_WATCH_UNIT, DRIVE_WATCH_SERVICE)?;
+    let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
+    Ok(true)
+}
+
+/// Write, enable and (re)start the watcher (the caller holds the root
+/// writable). A restart picks up where it was: the active store and any
+/// outstanding switch are read back.
+pub fn install_drive_watch_blocking() -> Result<bool> {
+    let changed = write_drive_watch_unit()?;
+    for args in [["enable", DRIVE_WATCH_NAME], ["restart", DRIVE_WATCH_NAME]] {
+        let status = std::process::Command::new("systemctl").args(args).status()?;
+        if !status.success() {
+            anyhow::bail!("systemctl {} {} failed ({status})", args[0], args[1]);
+        }
+    }
+    Ok(changed)
+}
+
+const DRIVE_WATCH_NAME: &str = "sentryusb-drive-watch.service";
+
 /// Rejoins saved Wi-Fi networks by itself (run/wifi-keeper), whatever state
 /// the archive loop and the web server are in. apply_wifi_keeper in
 /// setup/pi/apply-runtime-patches.sh and setup/pi/configure.sh write the same
@@ -1520,6 +1582,18 @@ mod wifi_keeper_service_tests {
         }
         // The script it runs is installed by setup and by every update.
         assert!(crate::scripts::archive_runtime_scripts().iter().any(|(name, text)| *name == "wifi-keeper" && text.contains("tick()")));
+    }
+}
+
+#[cfg(test)]
+mod drive_watch_service_tests {
+    #[test]
+    fn the_watcher_restarts_quickly_and_waits_for_nothing_slow() {
+        let unit = super::DRIVE_WATCH_SERVICE;
+        assert!(unit.contains("ExecStart=/opt/sentryusb/sentryusb drive-watch"));
+        assert!(unit.contains("Restart=always") && unit.contains("RestartSec=2"));
+        assert!(unit.contains("Before=sentryusb-archive.service"));
+        assert!(!unit.contains("network") && !unit.contains("backingfiles.mount"));
     }
 }
 

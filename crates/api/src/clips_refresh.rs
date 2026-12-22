@@ -12,6 +12,7 @@
 //!
 //! Both answer 200 with the same JSON, over HTTP and the BLE proxy alike.
 
+use sentryusb_config::stores;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -21,7 +22,10 @@ use axum::http::StatusCode;
 use serde::Serialize;
 use tracing::{info, warn};
 
-const SNAPSHOTS_DIR: &str = "/backingfiles/snapshots";
+/// The snapshots of the drive the car is on now (removable USB drive mode).
+fn snapshots_dir() -> &'static str {
+    stores::snapshots_dir(stores::active_store())
+}
 
 /// Minimum time between snapshots started here, counted from the newest
 /// snapshot of any producer and from the last on-demand attempt.
@@ -142,12 +146,14 @@ if [ -n "${cycle%%:*}" ] && [ -d "/proc/${cycle%%:*}" ]; then
   log "Clips refresh: an archive cycle started; leaving the snapshot to it"
   exit 3
 fi
-mkdir -p /backingfiles/snapshots
-exec 9< /backingfiles/snapshots
+snap_dir=${CLIPS_SNAP_DIR:-/backingfiles/snapshots}
+# The USB drive's folder only exists while the drive is mounted.
+if [ "$snap_dir" = /backingfiles/snapshots ]; then mkdir -p "$snap_dir"; fi
+exec 9< "$snap_dir"
 flock -E 99 9 || { echo "failed to lock snapshots dir" >&2; exit 99; }
 before_committed=$(committed_snaps)
 before_marks=$(uncommitted_marks)
-FLOCKED=/root/bin/make_snapshot.sh /root/bin/make_snapshot.sh > /dev/null || exit $?
+FLOCKED=/root/bin/make_snapshot.sh /root/bin/make_snapshot.sh ${CLIPS_STORE:+"--store=$CLIPS_STORE"} > /dev/null || exit $?
 new_snapshot "$before_committed" "$before_marks"
 "#
 );
@@ -258,8 +264,8 @@ fn current_conditions() -> Conditions {
         || sentryusb_drives::archive_control::ArchiveControl::default().active_cycle().is_some();
     Conditions {
         archive_running,
-        snapshot_busy: sentryusb_gadget::snapshot::snapshots_dir_busy(),
-        space_ok: sentryusb_gadget::space::meets_default_reserve().unwrap_or_else(|e| {
+        snapshot_busy: sentryusb_gadget::snapshot::snapshots_dir_busy_for(stores::active_store()),
+        space_ok: sentryusb_gadget::space::meets_default_reserve_for(stores::active_store()).unwrap_or_else(|e| {
             warn!("Clips refresh: could not read backing-files space: {e:#}");
             false
         }),
@@ -277,7 +283,14 @@ impl Drop for RefreshingGuard {
 
 async fn run_refresh() {
     let _guard = RefreshingGuard;
-    match sentryusb_shell::run_with_timeout(REFRESH_TIMEOUT, "bash", &["-c", REFRESH_SCRIPT]).await {
+    let store = stores::active_store();
+    // One drive for the whole run, even if the car changes drives meanwhile.
+    let script = if Path::new(stores::ACTIVE_STORE_FILE).exists() {
+        format!("export CLIPS_STORE={store} CLIPS_SNAP_DIR={}\n{REFRESH_SCRIPT}", stores::snapshots_dir(store))
+    } else {
+        REFRESH_SCRIPT.to_string()
+    };
+    match sentryusb_shell::run_with_timeout(REFRESH_TIMEOUT, "bash", &["-c", &script]).await {
         Ok(out) => {
             // A new snapshot or an identical, discarded one: either way the
             // cam disk was compared. Recorded before `refreshing` clears.
@@ -293,7 +306,7 @@ async fn run_refresh() {
 }
 
 async fn read_freshness() -> Freshness {
-    let snapshot_ts = tokio::task::spawn_blocking(|| latest_snapshot_ts(Path::new(SNAPSHOTS_DIR)))
+    let snapshot_ts = tokio::task::spawn_blocking(|| latest_snapshot_ts(Path::new(snapshots_dir())))
         .await
         .unwrap_or(None);
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -309,7 +322,7 @@ pub async fn get_freshness() -> (StatusCode, Json<Freshness>) {
 /// archive state, snapshot lock and space reserve allow, then answers with
 /// the current freshness without waiting for it.
 pub async fn post_refresh() -> (StatusCode, Json<Freshness>) {
-    let snapshot_ts = tokio::task::spawn_blocking(|| latest_snapshot_ts(Path::new(SNAPSHOTS_DIR)))
+    let snapshot_ts = tokio::task::spawn_blocking(|| latest_snapshot_ts(Path::new(snapshots_dir())))
         .await
         .unwrap_or(None);
     let conditions = tokio::task::spawn_blocking(current_conditions).await.unwrap_or_default();

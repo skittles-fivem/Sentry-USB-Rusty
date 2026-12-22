@@ -18,13 +18,23 @@ const GADGET_NAME: &str = "sentryusb";
 const LANG: &str = "0x409";
 const CFG: &str = "c";
 
-/// Disk images that can be exposed as USB mass storage LUNs.
-const DISK_IMAGES: &[(&str, &str)] = &[
-    ("/backingfiles/cam_disk.bin", "CAM"),
-    ("/backingfiles/music_disk.bin", "MUSIC"),
-    ("/backingfiles/lightshow_disk.bin", "LIGHTSHOW"),
-    ("/backingfiles/boombox_disk.bin", "BOOMBOX"),
-];
+use sentryusb_config::stores::{self, Store};
+
+/// Number of disk images that can be exposed as LUNs.
+const DISK_IMAGE_COUNT: usize = 4;
+
+/// Disk images that can be exposed as USB mass storage LUNs, in LUN order.
+/// LUN 0 is the active store's car drive (`/backingfiles/cam_disk.bin`
+/// unless removable-drive mode made the USB store active); the media images
+/// always stay on `/backingfiles`.
+fn disk_images(active: Store) -> [(&'static str, &'static str); DISK_IMAGE_COUNT] {
+    [
+        (stores::cam_image(active), "CAM"),
+        ("/backingfiles/music_disk.bin", "MUSIC"),
+        ("/backingfiles/lightshow_disk.bin", "LIGHTSHOW"),
+        ("/backingfiles/boombox_disk.bin", "BOOMBOX"),
+    ]
+}
 
 /// Find the configfs root mount point.
 fn find_configfs_root() -> Result<PathBuf> {
@@ -116,7 +126,40 @@ pub fn validate_storage() -> Result<()> {
         .context("cannot check recording storage mount")?;
     let require_cam = sentryusb_config::parse_file(sentryusb_config::find_config_path())
         .map(|(config, _)| camera_required(&config)).unwrap_or(true);
-    validate_storage_at(&mounts, Path::new("/backingfiles"), require_cam)
+    validate_active_storage(&mounts, stores::active_store(), require_cam)
+}
+
+/// [`validate_storage_at`] for the SD store, plus, when the USB store is
+/// active, a read/write mount of `/backingfiles-usb` holding its car drive.
+fn validate_active_storage(mounts: &str, active: Store, require_cam: bool) -> Result<()> {
+    match active {
+        Store::Sd => validate_storage_at(mounts, Path::new("/backingfiles"), require_cam),
+        Store::Usb => {
+            // The media images stay on the SD store; its car drive is not
+            // presented while the USB one is.
+            validate_storage_at(mounts, Path::new("/backingfiles"), false)?;
+            validate_usb_store_at(mounts, Path::new(stores::USB_ROOT))
+        }
+    }
+}
+
+fn validate_usb_store_at(mounts: &str, root: &Path) -> Result<()> {
+    let mounted_rw = mounts.lines().any(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        fields.get(1).copied() == root.to_str()
+            && fields.get(3).is_some_and(|options| options.split(',').any(|s| s == "rw"))
+    });
+    if !mounted_rw {
+        bail!("the USB car drive store is not mounted read/write at {}", root.display());
+    }
+    let path = root.join("cam_disk.bin");
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        _ => bail!("the USB car drive image is missing or empty: {}", path.display()),
+    }
+    fs::OpenOptions::new().read(true).write(true).open(&path)
+        .with_context(|| format!("USB car drive image is not readable/writable: {}", path.display()))?;
+    Ok(())
 }
 
 fn camera_required(config: &sentryusb_config::SetupConfig) -> bool {
@@ -139,7 +182,7 @@ fn validate_storage_at(mounts: &str, root: &Path, require_cam: bool) -> Result<(
         bail!("configured camera disk is unavailable; refusing to present only optional media");
     }
     let mut found = false;
-    for (image, _) in DISK_IMAGES {
+    for (image, _) in disk_images(Store::Sd) {
         let path = root.join(Path::new(image).file_name().unwrap());
         match fs::metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -175,12 +218,15 @@ pub fn enable() -> Result<()> {
     // Rebind complete configurations; rebuild incomplete ones so the device
     // cannot enumerate without a LUN.
     if gadget.exists() {
-        if gadget_dir_is_complete(&gadget) {
+        // A gadget left with another store's car drive on LUN 0 (a switch
+        // whose disconnect was cut short) is rebuilt, never rebound.
+        let lun0 = fs::read_to_string(gadget.join("functions/mass_storage.0/lun.0/file")).unwrap_or_default();
+        if gadget_dir_is_complete(&gadget) && lun0_matches_active(lun0.trim(), stores::active_store()) {
             // Kernel 6.18+ closes LUN backing files on UDC unbind. Rewrite each
             // current path before rebinding; compact LUN numbering means it
-            // cannot be reconstructed positionally from DISK_IMAGES.
+            // cannot be reconstructed positionally from the image list.
             let func_dir = gadget.join("functions/mass_storage.0");
-            for i in 0..DISK_IMAGES.len() {
+            for i in 0..DISK_IMAGE_COUNT {
                 let lun_file = func_dir.join(format!("lun.{}/file", i));
                 let current = match fs::read_to_string(&lun_file) {
                     Ok(s) => s.trim().to_string(),
@@ -242,7 +288,11 @@ pub fn enable() -> Result<()> {
         .with_context(|| format!("failed to create {}", func_dir.display()))?;
 
     let mut lun = 0;
-    for (image_path, label) in DISK_IMAGES {
+    let active = stores::active_store();
+    if active == Store::Usb {
+        info!("USB gadget: the car drive is the removable USB drive's ({})", stores::cam_image(active));
+    }
+    for (image_path, label) in disk_images(active) {
         if Path::new(image_path).exists() {
             let lun_dir = func_dir.join(format!("lun.{}", lun));
             // Some kernels do not create lun.0 with the function node.
@@ -454,6 +504,17 @@ pub fn is_active() -> bool {
     gadget_dir_is_complete(root)
 }
 
+/// Whether LUN 0's backing file (as configfs reports it) is the active
+/// store's car drive. A LUN 0 that is a media image (no car drive configured)
+/// is left to the existing completeness check.
+fn lun0_matches_active(lun0: &str, active: Store) -> bool {
+    let other = match active {
+        Store::Sd => Store::Usb,
+        Store::Usb => Store::Sd,
+    };
+    lun0 != stores::cam_image(other)
+}
+
 /// Find the first available UDC (USB Device Controller).
 fn find_udc() -> Result<String> {
     let udc_dir = Path::new("/sys/class/udc");
@@ -556,6 +617,32 @@ mod tests {
         fs::write(root.join("music_disk.bin"), b"music image").unwrap();
         assert!(validate_storage_at(&rw, root, true).is_err(), "music cannot stand in for missing camera disk");
         validate_storage_at(&rw, root, false).unwrap();
+    }
+
+    #[test]
+    fn lun0_is_the_active_stores_car_drive_and_media_stay_on_sd() {
+        let sd = disk_images(Store::Sd);
+        let usb = disk_images(Store::Usb);
+        assert_eq!(sd[0], ("/backingfiles/cam_disk.bin", "CAM"));
+        assert_eq!(usb[0], ("/backingfiles-usb/cam_disk.bin", "CAM"));
+        assert_eq!(sd[1..], usb[1..], "media images never switch");
+        assert!(usb[1..].iter().all(|(p, _)| p.starts_with("/backingfiles/")));
+        assert!(lun0_matches_active("/backingfiles/cam_disk.bin", Store::Sd));
+        assert!(!lun0_matches_active("/backingfiles-usb/cam_disk.bin", Store::Sd));
+        assert!(!lun0_matches_active("/backingfiles/cam_disk.bin", Store::Usb));
+        assert!(lun0_matches_active("/backingfiles/music_disk.bin", Store::Usb));
+    }
+
+    #[test]
+    fn the_usb_store_must_be_mounted_rw_with_its_car_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rw = format!("disk {} xfs rw,noatime 0 0\n", root.display());
+        assert!(validate_usb_store_at("", root).is_err(), "not mounted");
+        assert!(validate_usb_store_at(&rw, root).is_err(), "no image");
+        fs::write(root.join("cam_disk.bin"), b"x").unwrap();
+        validate_usb_store_at(&rw, root).unwrap();
+        assert!(validate_usb_store_at(&rw.replace("rw,", "ro,"), root).is_err(), "read-only");
     }
 
     #[test]

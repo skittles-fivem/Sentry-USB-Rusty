@@ -183,6 +183,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/storage/health", get(crate::storage_repair::storage_health))
         .route("/api/storage/health/dismiss", post(crate::storage_health::dismiss))
         .route("/api/storage/repair", get(crate::storage_repair::repair_status).post(crate::storage_repair::storage_repair))
+        // Removable USB car drive
+        .route("/api/storage/drives", get(crate::usb_store::drives))
+        .route("/api/storage/usb/prepare", post(crate::usb_store::prepare))
+        .route("/api/storage/usb/mode", post(crate::usb_store::set_mode))
+        .route("/api/storage/usb/switch-to-sd", post(crate::usb_store::switch_to_sd))
+        .route("/api/storage/usb/switch-back", post(crate::usb_store::switch_back))
         // Preferences
         .route("/api/config/preference", get(crate::preferences::get_preference).put(crate::preferences::set_preference))
         // Notifications

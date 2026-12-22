@@ -243,6 +243,10 @@ pub async fn save_setup_config(
     let hostname = hostname_to_apply(&body, is_setup_finished());
     let config_path = sentryusb_config::find_config_path();
     let written = tokio::task::spawn_blocking(move || {
+        let mut body = body;
+        if let Ok((current, _)) = sentryusb_config::parse_file(config_path) {
+            crate::usb_store::keep_store_identity(&mut body, &current);
+        }
         let _change = sentryusb_setup::disk_images::lock_filesystem_change()?;
         let recorded = record_filesystem_change(config_path, &body)?;
         let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
@@ -350,6 +354,11 @@ fn mirror_archive_server(
 fn spawn_setup(hub: sentryusb_ws::Hub) {
     if SETUP_RUNNING.swap(true, Ordering::SeqCst) {
         info!("[setup] Setup already running, skipping duplicate spawn");
+        return;
+    }
+    if crate::usb_store::preparing() {
+        SETUP_RUNNING.store(false, Ordering::SeqCst);
+        info!("[setup] Not starting: a USB drive is being prepared");
         return;
     }
 
@@ -464,6 +473,9 @@ fn dedup_phases(ledger: &str) -> Vec<serde_json::Value> {
 pub async fn run_setup(State(s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     if SETUP_RUNNING.load(Ordering::SeqCst) {
         return crate::json_error(StatusCode::CONFLICT, "Setup is already running");
+    }
+    if crate::usb_store::preparing() {
+        return crate::json_error(StatusCode::CONFLICT, "A USB drive is being prepared. Try again when it is done.");
     }
 
     spawn_setup(s.hub.clone());
@@ -1391,8 +1403,17 @@ fn fresh_backingfiles_kb(drive_bytes: u64) -> u64 {
 /// setup time and bail with the same message if sizes don't fit.
 pub async fn preflight(
     State(_s): State<AppState>,
-    Json(body): Json<std::collections::HashMap<String, String>>,
+    Json(mut body): Json<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    // Removable-drive mode: setup keeps an existing SD car drive at the size
+    // it has, whatever CAM_SIZE says.
+    let removable = sentryusb_config::stores::removable_mode(&body);
+    if removable {
+        let sd_image = std::path::Path::new(sentryusb_config::stores::cam_image(sentryusb_config::stores::Store::Sd));
+        if let Some(kb) = sentryusb_setup::disk_images::existing_image_kb(sd_image) {
+            body.insert("CAM_SIZE".to_string(), format!("{kb}K"));
+        }
+    }
     const SIZE_KEYS: &[&str] = &[
         "CAM_SIZE",
         "MUSIC_SIZE",
@@ -1520,7 +1541,12 @@ pub async fn preflight(
 
     // The check setup itself makes (capacity, the 2 TB cap, and for a
     // large dashcam drive the space kept free for snapshots).
-    if let Some(problem) = sentryusb_setup::disk_images::space_shortfall(total_kb, &images, existing_cam_kb) {
+    let problem = sentryusb_setup::disk_images::space_shortfall(total_kb, &images, existing_cam_kb).or_else(|| {
+        // The fallback drive must leave the cleanup reserve free.
+        let images_kb = images.iter().map(|(_, kb)| kb).sum();
+        removable.then(|| sentryusb_setup::disk_images::store_reserve_problem("SD", total_kb, images_kb)).flatten()
+    });
+    if let Some(problem) = problem {
         return (StatusCode::OK, Json(serde_json::json!({
             "ok": false,
             "checked": true,

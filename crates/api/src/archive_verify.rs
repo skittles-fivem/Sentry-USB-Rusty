@@ -356,6 +356,16 @@ pub fn coverage_for(snapshots_dir: &Path, ids: &[String]) -> Option<HashMap<Stri
     coverage_with(snapshots_dir, Path::new(LEDGER), Path::new(QUEUE), Path::new(ARCHIVED), ids, settings)
 }
 
+/// The TOC of snapshot `id`; `usb/snap-NNNNNN` is on the removable USB drive.
+fn toc_path(snapshots_dir: &Path, id: &str) -> PathBuf {
+    use sentryusb_config::stores::{self, Store};
+    match id.strip_prefix(stores::log_prefix(Store::Usb)) {
+        Some(name) => Path::new(stores::snapshots_dir(Store::Usb)).join(name),
+        None => snapshots_dir.join(id),
+    }
+    .join("snap.bin.toc")
+}
+
 fn coverage_with(
     snapshots_dir: &Path,
     ledger_path: &Path,
@@ -367,7 +377,7 @@ fn coverage_with(
     if !settings.verifying() {
         return None;
     }
-    let mut files: Vec<PathBuf> = ids.iter().map(|id| snapshots_dir.join(id).join("snap.bin.toc")).collect();
+    let mut files: Vec<PathBuf> = ids.iter().map(|id| toc_path(snapshots_dir, id)).collect();
     files.push(ledger_path.to_path_buf());
     files.push(queue_path.to_path_buf());
     files.push(archived_path.to_path_buf());
@@ -386,7 +396,7 @@ fn coverage_with(
     let mut out = HashMap::new();
     for id in ids {
         // No TOC: the snapshot isn't complete (or is being made); say nothing.
-        if let Ok(toc) = std::fs::read_to_string(snapshots_dir.join(id).join("snap.bin.toc")) {
+        if let Ok(toc) = std::fs::read_to_string(toc_path(snapshots_dir, id)) {
             out.insert(id.clone(), coverage(&toc, &ledger, &queue, &archived, &settings));
         }
     }

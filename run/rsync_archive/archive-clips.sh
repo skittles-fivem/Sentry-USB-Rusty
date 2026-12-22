@@ -104,6 +104,16 @@ connectionmonitor $$ &
 
 while [ -n "${1+x}" ]
 do
+  # Clips on both drives (removable USB drive): a first pass copies from both
+  # at once; the pass below copies whatever it left, as always.
+  if [ -r /root/bin/archive-two-drives.sh ]
+  then
+    ( . /root/bin/archive-two-drives.sh && two_drives_prepass "$1" "$RSYNC_USER@$RSYNC_SERVER:$RSYNC_PATH" "$2" \
+        ionice -c2 -n7 nice -n19 rsync -avhRL --timeout=600 --remove-source-files --no-perms --omit-dir-times \
+        ${RSYNC_EXTRA[@]+"${RSYNC_EXTRA[@]}"} ${RSYNC_SSH_ARGS[@]+"${RSYNC_SSH_ARGS[@]}"} \
+        ${RSYNC_OWNER_ARGS[@]+"${RSYNC_OWNER_ARGS[@]}"} \
+        --stats --log-file=/tmp/archive-rsync-cmd.log --ignore-missing-args ) || true
+  fi
   # Low I/O + CPU priority: the archive reads tens of GB from the same disk
   # the car is writing dashcam footage to through the USB gadget. At default
   # priority those reads compete head-to-head with the car's writes and can

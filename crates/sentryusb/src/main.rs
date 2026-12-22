@@ -18,6 +18,7 @@ use tracing::info;
 mod embed;
 mod https;
 mod migrate;
+mod drive_watch;
 mod stuck_guard;
 mod update_trace;
 
@@ -64,6 +65,10 @@ enum Command {
     /// Restart the Pi when it is powered but has stopped working (a dead
     /// card, hung services). Runs as sentryusb-stuck-guard.service.
     StuckGuard,
+    /// Removable USB drive mode: watch the USB car drive and move the car
+    /// to the SD fallback drive while it is away, and back when it returns.
+    /// Runs as sentryusb-drive-watch.service.
+    DriveWatch,
     /// Ask time servers all at once, for 2.5 s at most, and print those that
     /// have the time as "answered SERVER", in the order given, then those that
     /// have another time than the others as "wrong SERVER". When no two agree,
@@ -147,9 +152,11 @@ enum GadgetAction {
 
 #[derive(Subcommand)]
 enum SnapshotAction {
-    /// Create a new reflink snapshot of `/backingfiles/cam_disk.bin`.
+    /// Create a new reflink snapshot of the active store's `cam_disk.bin`.
     Make {
-        /// Reserved for future compat (e.g. `nofsck`); ignored for now.
+        /// `nofsck` skips the image check. `--store=sd|usb` snapshots that
+        /// store instead of the active one; `--fallback` marks the snapshot
+        /// as taken of the SD fallback drive (removable-drive mode).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -170,6 +177,11 @@ enum SnapshotAction {
 enum SpaceAction {
     /// Delete old snapshots until `/backingfiles` has enough free space.
     Manage {
+        /// The store to manage: `sd` (/backingfiles, the default) or `usb`
+        /// (/backingfiles-usb, removable-drive mode). Only that store's
+        /// snapshots are ever released.
+        #[arg(long, default_value = "sd")]
+        store: String,
         /// Free-space target in BYTES, as archiveloop's freespacemanager
         /// computes it and the manage_free_space.sh wrapper forwards.
         /// Omitted: use the same `10 GiB + total/33` formula. Parsed
@@ -747,6 +759,7 @@ async fn run_subcommand(cmd: Command) -> i32 {
         }
         Command::StatusLedRestore => { sentryusb_status_led::restore(); 0 }
         Command::StuckGuard => stuck_guard::run(),
+        Command::DriveWatch => tokio::task::block_in_place(drive_watch::run),
         Command::AskTimeServers { servers } => {
             let round = sentryusb_api::time_sync::ask_all(&servers, 123, sentryusb_api::time_sync::Floor::read(built())).await;
             let lists = [
@@ -857,11 +870,32 @@ async fn run_snapshot(action: SnapshotAction) -> i32 {
             // the snapshots-dir lock. Trust it only while someone holds the
             // lock. That shows the lock is taken, not who took it; nothing
             // here sets FLOCKED to this name except Clips refresh.
+            let (store, fallback) = match snapshot_make_options(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("snapshot make: {e}");
+                    return 2;
+                }
+            };
+            sentryusb_gadget::snapshot::set_store(store);
             let caller_holds_lock = flocked_names_make_snapshot(std::env::var("FLOCKED").ok().as_deref())
                 && sentryusb_gadget::snapshot::snapshots_dir_busy();
-            match sentryusb_gadget::snapshot::make_snapshot_with(skip_fsck, caller_holds_lock).await {
+            let made = sentryusb_gadget::snapshot::make_snapshot_with(skip_fsck, caller_holds_lock).await;
+            // Every snapshot of the SD drive in removable mode is of the
+            // fallback drive: what the car records there is archived too.
+            let new_sd_snapshot = store == sentryusb_config::stores::Store::Sd
+                && matches!(made, Ok(Some(_)))
+                && sentryusb_config::stores::removable_mode_configured();
+            if fallback || new_sd_snapshot {
+                if let Ok(name) = &made {
+                    if let Err(e) = sentryusb_gadget::snapshot::mark_fallback(name.as_deref()) {
+                        eprintln!("snapshot make: could not mark the fallback snapshot: {e}");
+                    }
+                }
+            }
+            match made {
                 Ok(Some(name)) => {
-                    println!("{}", name);
+                    println!("{}{}", sentryusb_config::stores::log_prefix(store), name);
                     0
                 }
                 Ok(None) => {
@@ -879,6 +913,7 @@ async fn run_snapshot(action: SnapshotAction) -> i32 {
             }
         }
         SnapshotAction::Release { name } => {
+            sentryusb_gadget::snapshot::set_store(sentryusb_gadget::snapshot::store_of_snapshot_arg(&name));
             match sentryusb_gadget::snapshot::release_snapshot(&name).await {
                 Ok(()) => 0,
                 Err(e) => {
@@ -912,7 +947,12 @@ async fn run_snapshot(action: SnapshotAction) -> i32 {
 
 async fn run_space(action: SpaceAction) -> i32 {
     match action {
-        SpaceAction::Manage { reserve_bytes, allow_busy } => {
+        SpaceAction::Manage { store, reserve_bytes, allow_busy } => {
+            let Some(store) = sentryusb_config::stores::Store::parse(&store) else {
+                eprintln!("space manage: --store must be sd or usb");
+                return 2;
+            };
+            sentryusb_gadget::snapshot::set_store(store);
             let allow_busy =
                 allow_busy || std::env::var("SENTRYUSB_SPACE_ALLOW_BUSY").is_ok_and(|v| v == "1");
             let opts = sentryusb_gadget::space::ManageOptions { reserve_bytes, allow_busy };
@@ -922,6 +962,32 @@ async fn run_space(action: SpaceAction) -> i32 {
             space_exit_code(result)
         }
     }
+}
+
+/// `sentryusb snapshot make` options from the wrapper's pass-through
+/// arguments: the store (`--store=X` or `--store X`; default the active
+/// store) and `--fallback`.
+fn snapshot_make_options(args: &[String]) -> Result<(sentryusb_config::stores::Store, bool), String> {
+    use sentryusb_config::stores::{self, Store};
+    let mut store = None;
+    let mut fallback = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let value = if let Some(v) = a.strip_prefix("--store=") {
+            Some(v.to_string())
+        } else if a == "--store" {
+            Some(it.next().cloned().unwrap_or_default())
+        } else {
+            if a == "--fallback" {
+                fallback = true;
+            }
+            None
+        };
+        if let Some(v) = value {
+            store = Some(Store::parse(&v).ok_or_else(|| format!("--store must be sd or usb, got {v:?}"))?);
+        }
+    }
+    Ok((store.unwrap_or_else(stores::active_store), fallback))
 }
 
 fn space_exit_code(result: anyhow::Result<()>) -> i32 {
@@ -943,6 +1009,15 @@ fn space_exit_code(result: anyhow::Result<()>) -> i32 {
 #[cfg(test)]
 mod space_exit_tests {
     use super::*;
+
+    #[test]
+    fn snapshot_make_reads_store_and_fallback() {
+        use sentryusb_config::stores::Store;
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(snapshot_make_options(&v(&["nofsck", "--store=usb"])), Ok((Store::Usb, false)));
+        assert_eq!(snapshot_make_options(&v(&["--store", "sd", "--fallback"])), Ok((Store::Sd, true)));
+        assert!(snapshot_make_options(&v(&["--store=x"])).is_err());
+    }
 
     #[test]
     fn lock_busy_exits_75_and_other_errors_1() {

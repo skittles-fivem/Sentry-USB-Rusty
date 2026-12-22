@@ -23,7 +23,6 @@ use tracing::{debug, warn};
 use crate::usb_watch::{CarState, observe_path};
 
 const LOG_PATH: &str = "/mutable/sentryusb-ble.log";
-const CAM_DISK_PATH: &str = "/backingfiles/cam_disk.bin";
 /// One line per minute.
 const TICK: Duration = Duration::from_secs(60);
 /// Rotation threshold; only the newest half is retained.
@@ -79,8 +78,8 @@ fn build_line(db_path: &Path) -> Result<String> {
         .unwrap_or(0);
 
     // Match the sampler phase machine's disk-activity signal.
-    let car = observe_path(Path::new(CAM_DISK_PATH));
-    let cam_age_secs: i64 = std::fs::metadata(CAM_DISK_PATH)
+    let car = observe_path(Path::new(sentryusb_config::stores::active_cam_image()));
+    let cam_age_secs: i64 = std::fs::metadata(sentryusb_config::stores::active_cam_image())
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())

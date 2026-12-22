@@ -28,15 +28,22 @@ export function CarDrives() {
   const backingGiB = estimateBackingGiB(chosen?.size_gb, Number(status?.total_space) || undefined)
   const otherGiB = otherDrivesGiB(draft)
   const cam = draft.CAM_SIZE ?? ""
+  // With a removable USB drive, this drive is the one on the SD card.
+  const removable = ["true", "yes", "1", "on"].includes((draft.REMOVABLE_USB_DRIVE ?? "").toLowerCase()) && !draft.DATA_DRIVE
   return (
     <>
-      <Recording24hRow backingGiB={backingGiB} otherGiB={otherGiB} />
-      <SizeRow settingKey="CAM_SIZE" label="Dashcam" defaultVal="40" warning={camWarning(cam) ?? largeFat32Warning(cam, draft.USE_EXFAT)}
+      {!removable && <Recording24hRow backingGiB={backingGiB} otherGiB={otherGiB} />}
+      <SizeRow settingKey="CAM_SIZE" label={removable ? "SD fallback size" : "Dashcam"} defaultVal="40" warning={camWarning(cam) ?? largeFat32Warning(cam, draft.USE_EXFAT)}
         note={recording24hNote(cam, backingGiB, otherGiB)} error={storageError(draft)} />
       <SizeRow settingKey="MUSIC_SIZE" label="Music" defaultVal="" placeholder="Off" />
       {music && <InputRow settingKey="MUSIC_SHARE_NAME" label="Music share" placeholder={rsync ? "/mnt/user/music" : "Music"} />}
       <SizeRow settingKey="LIGHTSHOW_SIZE" label="LightShow" defaultVal="" placeholder="Off" />
       <SizeRow settingKey="BOOMBOX_SIZE" label="Boombox" defaultVal="" placeholder="Off" />
+      {removable && (
+        <p className="border-t border-white/[0.06] px-3.5 py-2 text-[11.5px] text-slate-500">
+          Used while the removable USB drive is away. Setup keeps the SD drive you have; it is not resized.
+        </p>
+      )}
       <DataDriveRow devices={devices} />
       <SwitchRow settingKey="USE_EXFAT" label="Use ExFAT filesystem" fallback="false" />
     </>

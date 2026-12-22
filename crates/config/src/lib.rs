@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 
 pub mod health_hold;
 pub mod rootfs;
+pub mod stores;
 
 /// Configuration variables as key-value pairs.
 pub type SetupConfig = HashMap<String, String>;

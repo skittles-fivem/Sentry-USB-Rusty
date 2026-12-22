@@ -5,7 +5,12 @@
 use anyhow::Result;
 use tracing::{info, warn};
 
-const BACKINGFILES: &str = "/backingfiles";
+/// The store this run manages (see [`crate::snapshot::set_store`]): only its
+/// own snapshots are ever released, never an image, and never another
+/// store's snapshots.
+fn backingfiles() -> &'static str {
+    sentryusb_config::stores::store_root(crate::snapshot::current_store())
+}
 const MUTABLE: &str = "/mutable";
 
 /// /mutable inode-headroom target: `min(max(20000, table/20), table/4)`.
@@ -192,8 +197,8 @@ fn halt_inode_eviction(free_inodes: Option<u64>) {
 /// A standing inode stall latch counts as not met. Optional snapshots (the
 /// Clips refresh) start only when this holds, so they never push the Pi
 /// into cleanup; archiveloop's freespacemanager keeps enforcing the rest.
-pub fn meets_default_reserve() -> Result<bool> {
-    let (total, free) = get_space(BACKINGFILES)?;
+pub fn meets_default_reserve_for(store: sentryusb_config::stores::Store) -> Result<bool> {
+    let (total, free) = get_space(sentryusb_config::stores::store_root(store))?;
     let mutable_inodes = if mutable_rw_mounted() { get_inodes(MUTABLE).ok() } else { None };
     let ireserve = mutable_inodes.map_or(0, |(t, _)| inode_reserve(t));
     let stalled = std::path::Path::new(INODE_STALL_LATCH).exists();
@@ -248,7 +253,7 @@ pub async fn manage_free_space_with(opts: ManageOptions, report: &mut dyn FnMut(
     // (`SnapshotLockBusy`): the CLI exits 75 for it, a retry, not a failure.
     let _lock = super::snapshot::lock_snapshots_dir()?;
 
-    let (total, free) = get_space(BACKINGFILES)?;
+    let (total, free) = get_space(backingfiles())?;
 
     let (reserve, source) = match opts.reserve_bytes {
         Some(r) => (r, "arg"),
@@ -405,7 +410,7 @@ struct SystemOps {
 
 impl ReleaseOps for SystemOps {
     fn free_bytes(&mut self) -> Result<u64> {
-        Ok(get_space(BACKINGFILES)?.1)
+        Ok(get_space(backingfiles())?.1)
     }
     fn free_inodes(&mut self) -> Option<u64> {
         if self.inode_policy_on { get_inodes(MUTABLE).ok().map(|(_, f)| f) } else { None }

@@ -242,7 +242,7 @@ fn physical_disk(sys: &Path, depth: u8) -> Option<String> {
     Some(name)
 }
 
-fn disk_for_mount(mountpoint: &str) -> Option<String> {
+pub(crate) fn disk_for_mount(mountpoint: &str) -> Option<String> {
     let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     let id = mountinfo_dev(&info, mountpoint)?;
     disk_of_sys(Path::new(&format!("/sys/dev/block/{id}")))
@@ -832,6 +832,15 @@ fn refresh_lock() -> &'static tokio::sync::Mutex<()> {
     L.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// `USB_DRIVE_SMART=false` stops SMART reads of the removable USB drive.
+fn usb_smart_allowed() -> bool {
+    use sentryusb_config::stores::KEY_SMART;
+    sentryusb_config::parse_file(sentryusb_config::find_config_path())
+        .ok()
+        .and_then(|(c, _)| c.get(KEY_SMART).cloned())
+        .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "no" | "0" | "off"))
+}
+
 /// The drives to check: (disk, roles).
 async fn drives_to_check() -> Vec<(String, Vec<String>)> {
     let footage = match disk_for_mount("/backingfiles") {
@@ -841,8 +850,10 @@ async fn drives_to_check() -> Vec<(String, Vec<String>)> {
             .and_then(|p| disk_for_partition(&p)),
     };
     let system = disk_for_mount("/");
+    // Removable USB drive mode; not when its SMART reads are turned off.
+    let usb = disk_for_mount(sentryusb_config::stores::USB_ROOT).filter(|_| usb_smart_allowed());
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    for (disk, role) in [(footage, "footage"), (system, "system")] {
+    for (disk, role) in [(footage, "footage"), (system, "system"), (usb, "usb")] {
         let Some(disk) = disk else { continue };
         match out.iter_mut().find(|(d, _)| *d == disk) {
             Some((_, roles)) => roles.push(role.into()),

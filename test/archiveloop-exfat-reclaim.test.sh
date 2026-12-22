@@ -20,6 +20,10 @@ eval "${fix_errors_in_image_source//\/sbin\/fsck/test_fsck}"
 
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
+# The car-drive stores with only the SD one, as without a removable USB drive.
+# shellcheck source=run/stores.sh
+STORES_RUN_DIR="$workdir/no-stores" SD_STORE_ROOT="$workdir/backingfiles" SD_AUTOFS_ROOT="/tmp/snapshots" USB_STORE_ROOT="$workdir/no-usb"
+source "$(dirname "$0")/../run/stores.sh"
 LOG_FILE="$workdir/log"
 : > "$LOG_FILE"
 EXFAT_RECLAIM_MOUNT="$workdir/exfat-reclaim"

@@ -16,6 +16,9 @@ for prefix in ['/root/bin', '/backingfiles', '/sys', '/etc/machine-id']:
     enable = enable.replace(prefix, str(scratch)+prefix)
 (scratch/'enable.sh').write_text(enable)
 PY
+# shellcheck source=run/stores.sh
+STORES_RUN_DIR="$scratch/no-stores" SD_STORE_ROOT="$scratch/backingfiles" USB_STORE_ROOT="$scratch/no-usb"
+source "$root/run/stores.sh"
 source "$scratch/helpers.sh"
 mkdir -p "$scratch/backingfiles" "$scratch/root/bin" "$scratch/etc"
 printf 'fixture-machine\n' > "$scratch/etc/machine-id"

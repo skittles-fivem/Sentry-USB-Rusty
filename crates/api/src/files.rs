@@ -944,8 +944,10 @@ fn cleanup_snapshot_symlinks(deleted_path: &str) {
 
     info!("[files] Cleaning up snapshot symlinks for {}/{}", clip_type, event_name);
 
-    let snapshots_base = Path::new("/backingfiles/snapshots");
-    if let Ok(entries) = std::fs::read_dir(snapshots_base) {
+    // Both drives' in removable USB drive mode; a missing folder is skipped.
+    for store in sentryusb_config::stores::Store::ALL {
+        let snapshots_base = Path::new(sentryusb_config::stores::snapshots_dir(store));
+        let Ok(entries) = std::fs::read_dir(snapshots_base) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();

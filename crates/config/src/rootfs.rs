@@ -340,7 +340,7 @@ impl Drop for WritableRoot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -410,7 +410,7 @@ mod tests {
     /// Each test removes its own directory when its thread ends.
     /// A spawned process briefly inherits every open descriptor, so another
     /// test's holder lock could look held; these tests take turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     struct TempDir(PathBuf, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
     impl Drop for TempDir {

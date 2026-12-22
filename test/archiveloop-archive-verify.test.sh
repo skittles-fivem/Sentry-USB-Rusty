@@ -8,6 +8,10 @@ set -euo pipefail
 script=${1:-run/archiveloop}
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
+# The car-drive stores with only the SD one, as without a removable USB drive.
+# shellcheck source=run/stores.sh
+STORES_RUN_DIR="$workdir/no-stores" SD_STORE_ROOT="$workdir/backingfiles" SD_AUTOFS_ROOT="/tmp/snapshots" USB_STORE_ROOT="$workdir/no-usb"
+source "$(dirname "$0")/../run/stores.sh"
 
 extract() {
   awk -v f="$1" '$0 ~ "^function " f "[ (]" {keep=1} keep {print} keep && /^}/ {exit}' "$script"
@@ -22,7 +26,7 @@ for fn in sortfile prunefile archive_conf_value archive_verify_enabled archive_a
   archive_work_progress archive_work_done archive_verify_methods archive_verify_gone_through \
   requeue_unconfirmed_for_basic_rule archive_basic_describe archive_current_source archive_resolve_batch_sources requeue_nosource_with_copy archive_verify_parallel archive_remote_quick_fingerprints archive_lowprio_fn archive_verify_basic_mode archive_basic_fingerprints archive_basic_result verify_archive_batch_basic archive_verify_finish_batch \
   archive_stream_is_reencoded archive_local_is_reencoded archive_remote_is_reencoded archive_manager_original_sums archive_manager_record_present \
-  queue_unverified_archived queue_archive_rechecks snapshot_verified_twice auto_delete_verified_snapshots verify_archived_clips \
+  queue_unverified_archived queue_archive_rechecks snapshot_verified_twice auto_delete_verified_snapshots auto_delete_verified_snapshots_in verify_archived_clips \
   json_string json_int json_bool snapshot_log_json build_share_status_json plan_share_transfer record_archive_throughput \
   write_share_status
 do

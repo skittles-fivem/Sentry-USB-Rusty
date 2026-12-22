@@ -221,6 +221,28 @@ source /root/bin/archive-control.sh
 boot_uptime_probe archive_control_sourced
 source /root/bin/system-temperature.sh
 boot_uptime_probe system_temperature_sourced
+# Car-drive stores (removable USB drive mode). Without the file (an older
+# install) every path is the SD store's, as always.
+if [ -r "${STORES_SH:-/root/bin/stores.sh}" ]
+then
+  source "${STORES_SH:-/root/bin/stores.sh}"
+else
+  ACTIVE_STORE_FILE=${ACTIVE_STORE_FILE:-/run/sentryusb/active-store}
+  DRIVE_SWITCH_REQUEST=${DRIVE_SWITCH_REQUEST:-/run/sentryusb/drive-switch-request}
+  DRIVE_SWITCH_DONE=${DRIVE_SWITCH_DONE:-/run/sentryusb/drive-switch-done}
+  SD_STORE_ROOT=/backingfiles USB_STORE_ROOT=/backingfiles-usb
+  SD_AUTOFS_ROOT=/tmp/snapshots USB_AUTOFS_ROOT=/tmp/snapshots-usb
+  function load_active_store () { ACTIVE_STORE=sd; ACTIVE_CAM_IMAGE=/backingfiles/cam_disk.bin; }
+  function removable_mode () { return 1; }
+  function store_is_mounted () { [ "${1:-sd}" = sd ] && findmnt -n --mountpoint /backingfiles > /dev/null 2>&1; }
+  function mounted_stores () { echo sd; }
+  function store_root () { echo /backingfiles; }
+  function store_cam_image () { echo /backingfiles/cam_disk.bin; }
+  function store_snapshots_dir () { echo /backingfiles/snapshots; }
+  function store_autofs_root () { echo /tmp/snapshots; }
+  function image_checked () { return 1; }
+fi
+load_active_store
 
 # Make sure awake_stop runs no matter how this script exits — set -e
 # is on (bash -eu above), so any unhandled error in archive_clips or
@@ -586,7 +608,8 @@ function sync_disk_media_to_host () {
 
   # Reverse-sync Wraps & LicensePlate from the cam drive (the only place
   # they live now — no dedicated wraps partition).
-  if [ -e /backingfiles/cam_disk.bin ]
+  load_active_store
+  if [ -e "$ACTIVE_CAM_IMAGE" ]
   then
     if ensure_mountpoint_is_mounted "$CAM_MOUNT"
     then
@@ -822,7 +845,11 @@ function recover_one_snapshot_toc () {
   [ ! -e "$TOC_RECOVERY_DONE" ] || return 0
   : > "$TOC_RECOVERY_DONE"
   local snapdir="" d
-  for d in $(ls -d /backingfiles/snapshots/snap-* 2>/dev/null | LC_ALL=C sort -r)
+  # The drive the car is on now; the other one's snapshots only age.
+  load_active_store
+  local snaps=${ACTIVE_CAM_IMAGE%/*}/snapshots autofs
+  autofs=$(store_autofs_root "$ACTIVE_STORE")
+  for d in $(ls -d "$snaps"/snap-* 2>/dev/null | LC_ALL=C sort -r)
   do
     [ -e "$d/snap.bin" ] || continue
     # Three failed attempts: leave it to normal retention.
@@ -838,13 +865,13 @@ function recover_one_snapshot_toc () {
   done
   [ -n "$snapdir" ] || return 0
   local name=${snapdir##*/}
-  if grep -q " /tmp/snapshots/$name " /proc/mounts 2>/dev/null
+  if grep -q " $autofs/$name " /proc/mounts 2>/dev/null
   then
     log "snapshot TOC recovery: $name is mounted, skipping this boot"
     return 0
   fi
   local lockfd
-  exec {lockfd}</backingfiles/snapshots || return 0
+  exec {lockfd}< "$snaps" || return 0
   if ! flock -n "$lockfd"
   then
     log "snapshot TOC recovery: snapshots are busy, skipping this boot"
@@ -1948,6 +1975,17 @@ function ensure_mountpoint_is_mounted () {
   if findmnt --mountpoint "$mount_point" > /dev/null
   then
     log "$mount_point is already mounted."
+  elif [ "$mount_point" = "$CAM_MOUNT" ] && load_active_store && [ "$ACTIVE_STORE" = usb ]
+  then
+    # The fstab line names the SD image: mount the USB drive's explicitly
+    # (the same helper the fstab line uses).
+    if timeout 10 /root/bin/mountimage "$ACTIVE_CAM_IMAGE" "$mount_point" -o rw >> "$LOG_FILE" 2>&1
+    then
+      log "Mounted $mount_point ($ACTIVE_CAM_IMAGE)."
+    else
+      log "Failed to mount $mount_point."
+      return 1
+    fi
   else
     if extra=$(archive_mount_extra_options "$mount_point") &&
        timeout 10 mount -o "$extra" "$mount_point" >> "$LOG_FILE" 2>&1
@@ -2130,22 +2168,35 @@ function fsck_parallel_fits_memory () {
 }
 
 function fix_errors_in_images () {
-  local rc i img fsck_dir
-  local -a images=() pids=()
+  local rc i img fsck_dir n
+  local -a images=() paths=() pids=()
+  # The car drive is the active store's (removable USB drive mode); the
+  # media images are always on /backingfiles.
+  load_active_store
   for i in cam music boombox lightshow wraps
   do
     img="/backingfiles/${i}_disk.bin"
-    [ ! -e "$img" ] || images+=("$i")
+    if [ "$i" = cam ]
+    then
+      img=$ACTIVE_CAM_IMAGE
+      # Checked while the car was on the other drive, and not written since.
+      if removable_mode && image_checked "$ACTIVE_STORE"
+      then
+        log "$img was checked already and not written since; skipping its fsck"
+        continue
+      fi
+    fi
+    [ ! -e "$img" ] || { images+=("$i"); paths+=("$img"); }
   done
   [ "${#images[@]}" -gt 0 ] || return 0
   if [ "${SENTRYUSB_SERIAL_FSCK:-0}" = 1 ] || [ "${#images[@]}" -eq 1 ] ||
      ! fsck_parallel_fits_memory ||
      ! fsck_dir=$(mktemp -d "${FSCK_WORK_PREFIX}XXXXXX" 2>/dev/null)
   then
-    for i in "${images[@]}"
+    for img in "${paths[@]}"
     do
       rc=0
-      fix_errors_in_image "/backingfiles/${i}_disk.bin" || rc=$?
+      fix_errors_in_image "$img" || rc=$?
       [ "$rc" -ne "$IMAGE_STILL_MOUNTED" ] || return "$IMAGE_STILL_MOUNTED"
     done
     return 0
@@ -2157,19 +2208,21 @@ function fix_errors_in_images () {
     return "$IMAGE_STILL_MOUNTED"
   fi
   exfat_fsck_supports_rescue || true
-  for i in "${images[@]}"
+  for n in "${!images[@]}"
   do
+    i=${images[$n]}
+    img=${paths[$n]}
     (
       LOG_FILE="$fsck_dir/$i.log"
       FSCK_SKIP_RECLAIM_RELEASE=1
       FSCK_ATTACH_LOCK="$fsck_dir/attach.lock"
       rc=0
-      fix_errors_in_image "/backingfiles/${i}_disk.bin" || rc=$?
+      fix_errors_in_image "$img" || rc=$?
       exit "$rc"
     ) &
     pids+=("$!")
   done
-  local status=0 n
+  local status=0
   for n in "${!images[@]}"
   do
     rc=0
@@ -2436,7 +2489,7 @@ function classify_missing_entries () {
   local -r listfile="$1"
   local -r outfile="$2"
   local -r root="$3"
-  local entry err target snap
+  local entry err target snap snaps
   local checked=0
   true > "$outfile"
   # A stale directory under an unmounted /backingfiles would look like proof
@@ -2468,21 +2521,32 @@ function classify_missing_entries () {
     then
       target=$(readlink "${root}/${entry}" || true)
     fi
+    snaps=/backingfiles/snapshots
     case "$target" in
-      /backingfiles/snapshots/snap-*|/tmp/snapshots/snap-*)
-        snap=${target#/backingfiles/snapshots/}
-        snap=${snap#/tmp/snapshots/}
-        snap=${snap%%/*}
-        if [ ! -d "/backingfiles/snapshots/${snap}" ]
+      /backingfiles-usb/snapshots/snap-*|/tmp/snapshots-usb/snap-*)
+        # The USB drive proves nothing while it is away, and it can go at any
+        # moment: its own mount must hold before and after each look.
+        store_is_mounted usb || continue
+        snaps=/backingfiles-usb/snapshots
+        ;;
+    esac
+    case "$target" in
+      /backingfiles/snapshots/snap-*|/tmp/snapshots/snap-*|\
+      /backingfiles-usb/snapshots/snap-*|/tmp/snapshots-usb/snap-*)
+        snap=${target#*/snap-}
+        snap=snap-${snap%%/*}
+        if [ ! -d "$snaps/${snap}" ]
         then
           # The mount is proven above, so an absent snapshot dir is real.
+          [ "$snaps" = /backingfiles/snapshots ] || store_is_mounted usb || continue
           echo "$entry" >> "$outfile"
-        elif [ -d "/backingfiles/snapshots/${snap}/mnt/TeslaCam" ]
+        elif [ -d "$snaps/${snap}/mnt/TeslaCam" ]
         then
           # That probe triggers the autofs mount, so the first stat may have
           # failed only because it had not mounted yet. Re-stat the clip and
           # drop it only if it is still absent.
           err=$(LC_ALL=C stat -L --format='%s' "${root}/${entry}" 2>&1 >/dev/null) && continue
+          [ "$snaps" = /backingfiles/snapshots ] || store_is_mounted usb || continue
           case "${err##*: }" in
             "No such file or directory"*) echo "$entry" >> "$outfile" ;;
           esac
@@ -3663,9 +3727,20 @@ function archive_verify_finish_batch () {
 # the Pi still holds, so the ledger never outgrows the snapshots it explains.
 function prune_archive_verify_ledger () {
   [ -s "$ARCHIVE_VERIFY_LEDGER" ] || return 0
-  local -a tocs=(/backingfiles/snapshots/snap-*/snap.bin.toc)
+  local -a tocs=()
+  local store toc
+  # Removable USB drive mode: with the drive away its snapshots can't be
+  # looked at, so nothing is known to be gone.
+  if removable_mode && ! store_is_mounted usb; then return 0; fi
+  for store in $(mounted_stores)
+  do
+    for toc in "$(store_snapshots_dir "$store")"/snap-*/snap.bin.toc
+    do
+      if [ -e "$toc" ]; then tocs+=("$toc"); fi
+    done
+  done
   # No TOCs at all (drive not mounted?) proves nothing: keep everything.
-  [ -e "${tocs[0]}" ] || return 0
+  [ "${#tocs[@]}" -gt 0 ] || return 0
   awk -F'\t' -v ledger="$ARCHIVE_VERIFY_LEDGER" '
     function key(p,   n, a) {
       sub(/^TeslaCam\//, "", p)
@@ -3775,9 +3850,21 @@ function snapshot_verified_twice () {
 # Never released: the newest snapshot (by slot and by time, the one the
 # next snapshot is compared against), a snapshot still owed links
 # (snap.bin.relink_pending), and any snapshot without a TOC.
+# Each drive on its own: its snapshots, its lock, its newest snapshot.
 function auto_delete_verified_snapshots () {
   archive_auto_delete_enabled || return 0
   [ -s "$ARCHIVE_VERIFY_LEDGER" ] || return 0
+  local store failed=0
+  for store in $(mounted_stores)
+  do
+    auto_delete_verified_snapshots_in "$(store_snapshots_dir "$store")" || failed=1
+  done
+  return "$failed"
+}
+
+function auto_delete_verified_snapshots_in () {
+  local snaps=$1
+  [ -d "$snaps" ] || return 0
   (
     if ! flock -x -w 60 9
     then
@@ -3787,7 +3874,7 @@ function auto_delete_verified_snapshots () {
     local newest_slot="" newest_time="" dir verdict released=0
     local -a dirs=()
     # Slot names are zero-padded, so glob order is slot order.
-    for dir in /backingfiles/snapshots/snap-*
+    for dir in "$snaps"/snap-*
     do
       [ -d "$dir" ] || continue
       dirs+=("$dir")
@@ -3817,7 +3904,7 @@ function auto_delete_verified_snapshots () {
       esac
     done
     [ "$released" = 0 ] || log "Auto-delete: released $released snapshot(s) verified twice on the archive server"
-  ) 9< "$SNAPSHOT_LOCK_DIR"
+  ) 9< "$snaps"
 }
 
 # Where the Pi holds a clip now: the file the link farm's link for $1
@@ -4320,10 +4407,12 @@ function car_files_daily_summary () {
 # record them. The copy is private to this pass (it never touches the
 # snapshots or the car's own image) and is removed at once.
 function car_file_inventory_once () {
-  local img=/backingfiles/.car-inventory.bin mnt=/tmp/car-inventory list=/tmp/car-inventory.list rc=0
+  load_active_store
+  # The copy must be on the car drive's own filesystem (a reflink).
+  local img=${ACTIVE_CAM_IMAGE%/*}/.car-inventory.bin mnt=/tmp/car-inventory list=/tmp/car-inventory.list rc=0
   rm -f "$img"
   mkdir -p "$mnt" || return 1
-  ionice -c2 -n7 nice -n19 cp --reflink=always /backingfiles/cam_disk.bin "$img" 2>/dev/null || { rm -f "$img"; return 1; }
+  ionice -c2 -n7 nice -n19 cp --reflink=always "$ACTIVE_CAM_IMAGE" "$img" 2>/dev/null || { rm -f "$img"; return 1; }
   if ! /root/bin/mountimage "$img" "$mnt" -o ro 2>/dev/null
   then
     rm -f "$img"
@@ -4349,6 +4438,20 @@ function car_file_inventory_once () {
 SNAPSHOT_HEALTH_FILE=/mutable/snapshot_health
 SNAPSHOT_HEALTH_ALERTED=/mutable/snapshot_health_alerted
 
+# The newest committed snapshot TOC on any mounted drive (the newest slot of
+# each drive, then the later of the two), or nothing.
+function newest_snapshot_toc () {
+  local store toc best=""
+  for store in $(mounted_stores)
+  do
+    toc=$(LC_ALL=C find "$(store_snapshots_dir "$store")" -mindepth 2 -maxdepth 2 -path '*/snap-[0-9]*/snap.bin.toc' 2>/dev/null |
+      LC_ALL=C sort | tail -1 || true)
+    [ -n "$toc" ] || continue
+    if [ -z "$best" ] || [ "$toc" -nt "$best" ]; then best=$toc; fi
+  done
+  printf '%s' "$best"
+}
+
 # $1: now (unix). Uses SNAPSHOT_LOG, CAR_FILES_LOG and the newest kept TOC.
 function snapshot_health_check () {
   local now=$1 interval last_run toc kept=0 state=ok missed=0 example="" counted
@@ -4356,8 +4459,7 @@ function snapshot_health_check () {
   [[ "$interval" =~ ^[0-9]+$ ]] && [ "$interval" -gt 0 ] || interval=3480
   last_run=$(awk -F'\t' '$2 ~ /^[0-9]+$/ && $2 + 0 > m { m = $2 + 0 } END { if (m) print m }' "$SNAPSHOT_LOG" 2>/dev/null || true)
   [ -n "$last_run" ] || return 0
-  toc=$(LC_ALL=C find /backingfiles/snapshots -mindepth 2 -maxdepth 2 -path '*/snap-[0-9]*/snap.bin.toc' 2>/dev/null |
-    LC_ALL=C sort | tail -1 || true)
+  toc=$(newest_snapshot_toc)
   [ -z "$toc" ] || kept=$(stat -c %Y "$toc" 2>/dev/null || echo 0)
   if [ $((now - last_run)) -gt $((2 * interval + 300)) ]
   then
@@ -4441,11 +4543,12 @@ SNAPSHOT_LOG=/mutable/snapshot_log.tsv
 # identical: {"started_unix", "kept": false}.
 function snapshot_log_json () {
   local toc dir name taken
-  for toc in /backingfiles/snapshots/snap-[0-9]*/snap.bin.toc
+  for toc in /backingfiles/snapshots/snap-[0-9]*/snap.bin.toc /backingfiles-usb/snapshots/snap-[0-9]*/snap.bin.toc
   do
     [ -e "$toc" ] || continue
     dir=${toc%/snap.bin.toc}
     name=${dir##*/}
+    case "$dir" in /backingfiles-usb/*) name=usb/$name ;; esac
     grep -q "^$name"$'\t' "$SNAPSHOT_LOG" 2>/dev/null && continue
     taken=$(stat -c %Y "$dir/snap.bin" 2>/dev/null || stat -c %Y "$toc" 2>/dev/null) || continue
     printf '%s\t%s\t1\n' "$name" "$taken" >> "$SNAPSHOT_LOG" 2>/dev/null || true
@@ -4459,7 +4562,7 @@ function snapshot_log_json () {
   fi
   { cat "$SNAPSHOT_LOG" 2>/dev/null || true; } |
     awk -F'\t' -v cut=$((now - 7 * 86400)) '
-      ($1 ~ /^snap-[0-9]+$/ || ($1 == "-" && $3 == "0")) && $2 ~ /^[0-9]+$/ && $2 + 0 >= cut &&
+      ($1 ~ /^(usb\/)?snap-[0-9]+$/ || ($1 == "-" && $3 == "0")) && $2 ~ /^[0-9]+$/ && $2 + 0 >= cut &&
       !seen[$1 "\t" $2]++ { print $2 "\t" $1 "\t" ($1 == "-" ? 0 : 1) }' |
     sort -n | tail -n 1000 |
     awk -F'\t' 'BEGIN { printf "[" }
@@ -5005,10 +5108,64 @@ function soc_temperature () {
   fi
 }
 
+# Removable USB drive mode, archive list: RecentClips held by snapshots of
+# the SD fallback drive taken when the car went back to the USB drive
+# (marked "fallback") are added when ARCHIVE_FALLBACK_RECENTCLIPS is on (the
+# default) and RecentClips are not archived anyway. Args: LOWER LIST.
+function archive_list_add_fallback_recents () {
+  local lower=$1 list=$2 fb="" d
+  removable_mode || return 0
+  [ "${ARCHIVE_RECENTCLIPS:-false}" != true ] || return 0
+  [ "${ARCHIVE_FALLBACK_RECENTCLIPS:-true}" = true ] || return 0
+  for d in "$SD_STORE_ROOT"/snapshots/snap-*/fallback
+  do
+    [ -e "$d" ] || continue
+    d=${d%/fallback}
+    fb+="${d##*/} "
+  done
+  [ -n "$fb" ] || return 0
+  (cd "$lower" && find . -path './RecentClips/*' -type l -printf '%P\t%l\n' 2>/dev/null) |
+    awk -F'\t' -v fb="$fb" -v auto="$SD_AUTOFS_ROOT/" -v snaps="$SD_STORE_ROOT/snapshots/" '
+      BEGIN { n = split(fb, a, " "); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
+      { t = $2; s = ""
+        if (index(t, auto) == 1) s = substr(t, length(auto) + 1)
+        else if (index(t, snaps) == 1) s = substr(t, length(snaps) + 1)
+        else next
+        sub(/\/.*/, "", s)
+        if (s in ok) print $1 }' >> "$list"
+}
+
+# Removable USB drive mode, archive list: while the USB drive is away, links
+# into its store can't be read. They are left out of this run (never marked
+# archived or verified, never counted as failures) and counted in
+# ARCHIVE_WAITING_FOR_USB. Args: LOWER LIST.
+function archive_list_hold_away_store () {
+  local lower=$1 list=$2 n
+  ARCHIVE_WAITING_FOR_USB=0
+  removable_mode || return 0
+  # Shown on the Storage page (GET /api/storage/drives).
+  rm -f "$STORES_RUN_DIR/waiting-for-usb" 2>/dev/null || true
+  store_is_mounted usb && return 0
+  [ -s "$list" ] || return 0
+  (cd "$lower" && find . -type l -printf '%P\t%l\n' 2>/dev/null) |
+    awk -F'\t' -v auto="$USB_AUTOFS_ROOT/" -v snaps="$USB_STORE_ROOT/snapshots/" -v list="$list" '
+      BEGIN { while ((getline l < list) > 0) want[l] = 1 }
+      ($1 in want) && (index($2, auto) == 1 || index($2, snaps) == 1) { print $1 }' > "$list.away"
+  n=$(wc -l < "$list.away")
+  if [ "$n" -gt 0 ]
+  then
+    prunefile "$list" "$list.away"
+    ARCHIVE_WAITING_FOR_USB=$n
+    echo "$n" 2>/dev/null > "$STORES_RUN_DIR/waiting-for-usb" || true
+    log "Waiting for the USB drive: $n file(s) on it are archived when it is back"
+  fi
+  rm -f "$list.away"
+}
+
 function archive_teslacam_clips () {
   # Which clips to archive, as saved now: a change needs no restart.
   refresh_saved_settings ARCHIVE_SAVEDCLIPS ARCHIVE_SENTRYCLIPS ARCHIVE_TRACKMODECLIPS \
-    ARCHIVE_RECENTCLIPS ARCHIVE_RECENTCLIPS_DRIVING_ONLY RSYNC_CHOWN
+    ARCHIVE_RECENTCLIPS ARCHIVE_RECENTCLIPS_DRIVING_ONLY RSYNC_CHOWN ARCHIVE_FALLBACK_RECENTCLIPS
 
   log "Checking saved folder count..."
 
@@ -5057,6 +5214,7 @@ function archive_teslacam_clips () {
   fi
   (cd "$overlaylower"; find . \( \( "${savedclipsopt[@]}" "${sentryclipsopt[@]}" "${trackmodeclipsopt[@]}" "${recentclipsopt[@]}" \) -type l \) \
         -a -fprintf "$sentrylist" '%P\n')
+  archive_list_add_fallback_recents "$overlaylower" "$sentrylist"
 
   # Copy lists of previously-archived files from /mutable
   if [ -r "${sentrylist_previously_archived}" ]
@@ -5070,6 +5228,8 @@ function archive_teslacam_clips () {
 
   # Remove previously-archived files from the archive candidate list
   prunefile "${sentrylist}" "${sentrylist_archived}"
+  # Removable USB drive mode: nothing on an away USB drive this time.
+  archive_list_hold_away_store "$overlaylower" "${sentrylist}"
 
   # ${sentrylist} is now a list of files that haven't been archived yet.
   # Remove short recordings (.mp4 under 100000 bytes) from this list.
@@ -5508,22 +5668,32 @@ function copy_music_files () {
 }
 
 function has_cam_disk () {
-  [ -f /backingfiles/cam_disk.bin ]
+  load_active_store
+  [ -f "$ACTIVE_CAM_IMAGE" ]
 }
 
 # Local recording readiness is independent of the archive destination.
 # Keep optional music-only layouts working, but never publish zero media.
 function usb_storage_ready () {
   findmnt -n --mountpoint /backingfiles -O rw >/dev/null 2>&1 || return 1
-  if [[ ! "${CAM_SIZE:-0}" =~ ^0+([.]0+)?([kKmMgGtT][bB]?)?$ ]]; then
-    [ -s /backingfiles/cam_disk.bin ] || return 1
+  load_active_store
+  if [ "$ACTIVE_STORE" = usb ]
+  then
+    # Removable USB drive mode with the car on the USB drive: its store
+    # must be mounted read/write with a usable car drive image.
+    findmnt -n --mountpoint "$USB_STORE_ROOT" -O rw >/dev/null 2>&1 || return 1
+    [ -f "$ACTIVE_CAM_IMAGE" ] && [ -s "$ACTIVE_CAM_IMAGE" ] &&
+      [ -r "$ACTIVE_CAM_IMAGE" ] && [ -w "$ACTIVE_CAM_IMAGE" ]
+    return
   fi
-  local image
+  if [[ ! "${CAM_SIZE:-0}" =~ ^0+([.]0+)?([kKmMgGtT][bB]?)?$ ]]; then
+    [ -s "$ACTIVE_CAM_IMAGE" ] || return 1
+  fi
+  local image path
   for image in cam music lightshow boombox; do
-    if [ -f "/backingfiles/${image}_disk.bin" ] &&
-       [ -s "/backingfiles/${image}_disk.bin" ] &&
-       [ -r "/backingfiles/${image}_disk.bin" ] &&
-       [ -w "/backingfiles/${image}_disk.bin" ]; then
+    path="/backingfiles/${image}_disk.bin"
+    [ "$image" != cam ] || path=$ACTIVE_CAM_IMAGE
+    if [ -f "$path" ] && [ -s "$path" ] && [ -r "$path" ] && [ -w "$path" ]; then
       return 0
     fi
   done
@@ -5558,6 +5728,261 @@ function connect_usb_at_startup () {
       log "USB startup binding verified after retry"
       return 0
     fi
+  done
+}
+
+# ── Removable USB drive mode: the car's drive moves between stores ──────
+#
+# `sentryusb drive-watch` decides which store's car drive the car gets and
+# writes it to ACTIVE_STORE_FILE ("sd" or "usb"); this loop carries out each
+# move through the same disconnect/connect code as every archive cycle,
+# under the gadget lock. Protocol in crates/sentryusb/src/drive_watch.rs.
+
+# Boot: wait up to ACTIVE_STORE_WAIT seconds for the watcher's first word.
+# Without it the car gets the SD drive, and that is written down: the first
+# word stands (hard link, so whoever is second fails), or the watcher could
+# name the USB drive just after the car got the SD one.
+ACTIVE_STORE_WAIT=${ACTIVE_STORE_WAIT:-20}
+function wait_for_active_store () {
+  removable_mode || return 0
+  local waited=0
+  while [ ! -e "$ACTIVE_STORE_FILE" ] && [ "$waited" -lt $((ACTIVE_STORE_WAIT * 4)) ]
+  do
+    sleep 0.25
+    waited=$((waited + 1))
+  done
+  if [ ! -e "$ACTIVE_STORE_FILE" ]
+  then
+    mkdir -p "${ACTIVE_STORE_FILE%/*}" 2>/dev/null || true
+    if { echo sd > "$ACTIVE_STORE_FILE.boot" && ln "$ACTIVE_STORE_FILE.boot" "$ACTIVE_STORE_FILE"; } 2>/dev/null
+    then
+      log "Removable USB drive mode: the drive watcher gave no answer in ${ACTIVE_STORE_WAIT} s; using the SD drive"
+    fi
+    rm -f "$ACTIVE_STORE_FILE.boot"
+  fi
+  load_active_store
+  log "Removable USB drive mode: the car's drive is the $ACTIVE_STORE drive"
+}
+
+# Milliseconds since boot, fork-free.
+function uptime_ms () {
+  local up
+  read -r up _ < /proc/uptime
+  echo $(( ${up%.*} * 1000 + 10#${up#*.} * 10 ))
+}
+
+# Lazily unmount everything that sits on the USB store, in order: its
+# autofs snapshot mounts, the cam mount if its loop is on the store, then
+# the store itself (cleanly when it still answers).
+function release_usb_store_mounts () {
+  local src target _rest back loop
+  while read -r src target _rest
+  do
+    case "$target" in
+      "$USB_AUTOFS_ROOT"/*) umount -l "$target" >> "$LOG_FILE" 2>&1 || true ;;
+    esac
+  done < <(cat "${PROC_MOUNTS:-/proc/self/mounts}" 2>/dev/null)
+  loop=$(findmnt -n -o SOURCE --mountpoint "$CAM_MOUNT" 2>/dev/null || true)
+  case "$loop" in
+    /dev/loop*)
+      loop=${loop%p1}
+      back=$(losetup -n -O BACK-FILE "$loop" 2>/dev/null | tr -d ' ' || true)
+      case "$back" in
+        "$USB_STORE_ROOT"/*)
+          umount -l "$CAM_MOUNT" >> "$LOG_FILE" 2>&1 || true
+          losetup -d "$loop" >> "$LOG_FILE" 2>&1 || true
+          ;;
+      esac
+      ;;
+  esac
+  if store_is_mounted usb
+  then
+    umount "$USB_STORE_ROOT" >> "$LOG_FILE" 2>&1 || umount -l "$USB_STORE_ROOT" >> "$LOG_FILE" 2>&1 || true
+  fi
+}
+
+# release_usb_store_mounts, waiting at most USB_RELEASE_WAIT seconds: an
+# unmount of a drive that hangs can block for minutes, and the car must not
+# wait for that without a drive. It goes on in the background then (without
+# the gadget lock's fd).
+USB_RELEASE_WAIT=${USB_RELEASE_WAIT:-3}
+function release_usb_store_mounts_bounded () {
+  local pid tries=0
+  release_usb_store_mounts 209>&- &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null
+  do
+    if [ "$tries" -ge $((USB_RELEASE_WAIT * 10)) ]
+    then
+      log "Drive switch: the USB drive is slow to let go; giving the car its drive meanwhile"
+      return 0
+    fi
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  wait "$pid" 2>/dev/null || true
+}
+
+# Exists from the moment the car records on the SD fallback until a snapshot
+# (marked "fallback") kept what it recorded there. On /mutable: it outlives a
+# power cut or a restart with the USB drive back.
+SD_FALLBACK_UNSAVED=${SD_FALLBACK_UNSAVED:-/mutable/sentryusb_sd_fallback_unsaved}
+
+function note_sd_fallback_in_use () {
+  [ -e "$SD_FALLBACK_UNSAVED" ] || : > "$SD_FALLBACK_UNSAVED" 2>/dev/null || true
+}
+
+# The file on LUN 0 when the car has a drive.
+function presented_cam_image () {
+  usb_gadget_is_active || return 1
+  cat /sys/kernel/config/usb_gadget/sentryusb/configs/c.1/mass_storage.0/lun.0/file 2>/dev/null
+}
+
+# With the car on the USB drive: check the SD drive once, so a dropout has
+# nothing to check before the car gets it. Under the gadget lock: the SD
+# drive must not go to the car meanwhile. Skipped when the car went back.
+function check_sd_fallback_locked () {
+  [ -f "$SD_STORE_ROOT/cam_disk.bin" ] || return 0
+  [ "$(presented_cam_image || true)" = "$USB_STORE_ROOT/cam_disk.bin" ] || return 1
+  image_checked sd && return 0
+  local rc=0
+  fix_errors_in_image "$SD_STORE_ROOT/cam_disk.bin" || rc=$?
+  # The reclaim stamp is about the image of the current car-less period; the
+  # USB drive's own next check must not skip its reclaim for this one.
+  rm -f "$EXFAT_RECLAIM_STAMP"
+  if [ "$rc" = 0 ]; then record_image_checked sd; else log "Drive switch: the SD drive check reported a problem (exit $rc)"; fi
+  return "$rc"
+}
+
+# Background, after the car went to the USB drive (or booted with it): make
+# the SD fallback ready again and keep what the car recorded on it. The car
+# is already recording on the USB drive, so none of this costs it anything.
+function tidy_sd_fallback () {
+  local rc=0
+  (
+    flock -n 9 || exit 0
+    with_gadget_lock check_sd_fallback_locked || rc=$?
+    [ "$rc" = 0 ] || exit 0
+    [ -e "$SD_FALLBACK_UNSAVED" ] || exit 0
+    snapshot_space_guard sd || true
+    if /root/bin/make_snapshot.sh --store=sd --fallback nofsck >> "$LOG_FILE" 2>&1
+    then
+      log "Drive switch: kept what the car recorded on the SD drive in a snapshot"
+      load_active_store
+      # Back on SD meanwhile: there is new footage to keep.
+      [ "$ACTIVE_STORE" = sd ] || rm -f "$SD_FALLBACK_UNSAVED"
+    else
+      log "ERROR: Drive switch: the snapshot of the SD drive failed (exit $?); trying again at the next switch or restart"
+    fi
+  ) 9> "$STORES_RUN_DIR/tidy-sd.lock"
+}
+
+# Tell the watcher how request $1 ended. Args: REQ RESULT KEY=MS...
+function drive_switch_answer () {
+  local req=$1 result=$2
+  shift 2
+  load_active_store
+  { printf '%s %s %s req=%s %s\n' "$ACTIVE_STORE" "$(date +%s)" "$result" "$req" "$*" > "$DRIVE_SWITCH_DONE.tmp" &&
+      mv -f "$DRIVE_SWITCH_DONE.tmp" "$DRIVE_SWITCH_DONE"; } 2>/dev/null || true
+}
+
+# One switch, holding the gadget lock: disconnect, leave the old store,
+# connect the active store's car drive. Records the result for the watcher.
+# Arg: the request's id.
+function drive_switch_locked () {
+  local req=${1:-0} to t0 t_detach t_bind result=ok
+  load_active_store
+  to=$ACTIVE_STORE
+  # An archive cycle or the start-up connect got there first.
+  if [ "$(presented_cam_image || true)" = "$ACTIVE_CAM_IMAGE" ]
+  then
+    log "Drive switch: the car already has the $to drive"
+    if [ "$to" = sd ]
+    then
+      note_sd_fallback_in_use
+      release_usb_store_mounts_bounded
+    fi
+    drive_switch_answer "$req" ok detach_ms=0 reconnect_ms=0 car_gap_ms=0
+    return 0
+  fi
+  t0=$(uptime_ms)
+  log "Drive switch: moving the car to the $to drive"
+  status_led_archive working 2>/dev/null || true
+  IMAGES_CHECKED_GADGET_DOWN=0
+  BOOT_MEDIA_SYNCED=0
+  # Leaving a USB drive that may be gone: the car is taken off it at once.
+  # (The connect below waits for the web UI's media mounts either way.)
+  if [ "$to" = usb ]
+  then
+    if ! release_www_media_mounts
+    then
+      log "ERROR: Drive switch: a web UI media mount is busy; retrying"
+      return 1
+    fi
+    wait_out_min_bound_time
+  fi
+  if ! /root/bin/disable_gadget.sh >> "$LOG_FILE" 2>&1
+  then
+    log "ERROR: Drive switch: could not unplug the car's drive; retrying"
+    return 1
+  fi
+  t_detach=$(uptime_ms)
+  if [ "$to" = sd ]
+  then
+    # Never check or write the drive the car leaves, only let go of it.
+    release_usb_store_mounts_bounded
+    note_sd_fallback_in_use
+  fi
+  if connect_usb_drives_to_host_locked
+  then
+    result=ok
+  elif [ "$to" = usb ]
+  then
+    # The USB drive's image could not be checked or presented: the car
+    # goes back to the SD drive and the watcher marks the drive for
+    # attention. Nothing on the USB drive is touched further.
+    log "ERROR: Drive switch: the USB drive's car drive could not be presented; the car stays on the SD drive"
+    result=failed
+    { printf 'sd\n' > "$ACTIVE_STORE_FILE.tmp" && mv -f "$ACTIVE_STORE_FILE.tmp" "$ACTIVE_STORE_FILE"; } 2>/dev/null || true
+    connect_usb_drives_to_host_locked || connect_usb_at_startup
+  else
+    result=failed
+    log "ERROR: Drive switch: the SD drive could not be presented; retrying until the car has it"
+    connect_usb_at_startup
+  fi
+  t_bind=$(uptime_ms)
+  drive_switch_answer "$req" "$result" detach_ms=$((t_detach - t0)) reconnect_ms=$((t_bind - t_detach)) car_gap_ms=$((t_bind - t0))
+  log "Drive switch: the car is on the $ACTIVE_STORE drive ($result; without a drive for $(( (t_bind - t0) / 1000 )) s)"
+}
+
+# Background: carry out the watcher's requests within a second. Outside
+# removable mode it only looks now and then whether the mode was turned on
+# (the watcher's active-store file), so turning it on needs no restart.
+function drive_switch_watcher () {
+  echo -n driveswitch > /proc/self/comm 2>/dev/null || true
+  local request
+  while [ ! -e "$ACTIVE_STORE_FILE" ]
+  do
+    sleep "${DRIVE_SWITCH_IDLE_POLL:-10}"
+  done
+  load_active_store
+  if [ "$ACTIVE_STORE" = sd ]; then note_sd_fallback_in_use; else tidy_sd_fallback & fi
+  while true
+  do
+    if [ -e "$DRIVE_SWITCH_REQUEST" ]
+    then
+      request=$(cat "$DRIVE_SWITCH_REQUEST" 2>/dev/null || true)
+      if with_gadget_lock drive_switch_locked "${request#* }"
+      then
+        # Only the request just carried out: a newer one waits its turn.
+        [ "$(cat "$DRIVE_SWITCH_REQUEST" 2>/dev/null || true)" != "$request" ] || rm -f "$DRIVE_SWITCH_REQUEST"
+        load_active_store
+        [ "$ACTIVE_STORE" != usb ] || tidy_sd_fallback &
+      else
+        sleep 2
+      fi
+    fi
+    sleep "${DRIVE_SWITCH_POLL:-1}"
   done
 }
 
@@ -6111,8 +6536,7 @@ SNAPSHOT_GAP_MARKER=/mutable/snapshot_gap_reported
 # or nothing when there is none.
 function newest_snapshot_unix () {
   local toc
-  toc=$(LC_ALL=C find /backingfiles/snapshots -mindepth 2 -maxdepth 2 -path '*/snap-[0-9]*/snap.bin.toc' 2>/dev/null |
-    LC_ALL=C sort | tail -1)
+  toc=$(newest_snapshot_toc)
   [ -n "$toc" ] || return 1
   stat -c %Y "$toc"
 }
@@ -6139,7 +6563,8 @@ function snapshot_gap_check () {
   fi
   # Once per gap (the newest snapshot's time identifies it).
   [ "$(cat "$SNAPSHOT_GAP_MARKER" 2>/dev/null)" != "$last" ] || return 0
-  cam=$(stat -c %Y /backingfiles/cam_disk.bin 2>/dev/null || echo 0)
+  load_active_store
+  cam=$(stat -c %Y "$ACTIVE_CAM_IMAGE" 2>/dev/null || echo 0)
   udc=$(snapshot_gap_udc_state)
   local awake=unknown
   if car_is_awake_via_ble; then awake=yes; fi
@@ -6285,7 +6710,8 @@ function dump_gadget_stall_evidence () {
       echo "$l: $(cat "$l" 2>/dev/null)"
     done
     echo "--- cam_disk.bin ---"
-    stat /backingfiles/cam_disk.bin 2>/dev/null
+    load_active_store
+    stat "$ACTIVE_CAM_IMAGE" 2>/dev/null
     echo "--- file-storage kernel thread io ---"
     for p in $(pgrep -f file-storage 2>/dev/null); do
       echo "pid $p:"; cat "/proc/$p/io" 2>/dev/null
@@ -6373,7 +6799,7 @@ function gadget_absent_check () {
 
 function gadget_stall_watchdog () {
   echo -n gadgetwatchdog > /proc/self/comm
-  local cam=/backingfiles/cam_disk.bin
+  local cam
   local stall_secs="${GADGET_STALL_SECS:-180}"
   # One cooldown between recovery cycles plus a hard per-boot cap: a real
   # stall needs one cycle; anything repeating is a deeper problem where
@@ -6403,6 +6829,10 @@ function gadget_stall_watchdog () {
     fi
     GADGET_PRESENTED_ONCE=1 GADGET_ABSENT_SINCE=0 GADGET_ABSENT_ALERTED=0
     rm -f "$DRIVES_USER_OFF_MARKER" 2>/dev/null || true
+    # The active store's car drive (removable USB drive mode). A USB drive
+    # that vanished is detached by the drive watcher before this matters.
+    load_active_store
+    cam=$ACTIVE_CAM_IMAGE
     [ -f "$cam" ] || continue
 
     local now mtime age reason=""
@@ -6545,9 +6975,13 @@ function write_storage_cleanup_status () {
 
 # /backingfiles capacity and free space in bytes, "TOTAL FREE". Fails when
 # the filesystem can't be read (not mounted yet).
+# Removable USB drive mode: the drive the car is on, or the store in $1.
 function backingfiles_space {
-  local b s f
-  read -r b s f < <(stat --file-system --format="%b %S %f" /backingfiles/cam_disk.bin 2>/dev/null) || return 1
+  local b s f img
+  load_active_store
+  img=$ACTIVE_CAM_IMAGE
+  [ -z "${1:-}" ] || img=$(store_cam_image "$1")
+  read -r b s f < <(stat --file-system --format="%b %S %f" "$img" 2>/dev/null) || return 1
   [[ "$b" =~ ^[0-9]+$ && "$s" =~ ^[0-9]+$ && "$f" =~ ^[0-9]+$ ]] || return 1
   echo "$((b * s)) $((f * s))"
 }
@@ -6588,7 +7022,12 @@ SPACE_MANAGER_LAST_AT=0
 function run_space_manager {
   local reserve=$1 total=$2 free=$3 why=$4 out rc=0 allow_busy=0 now space line
   local -a args=()
-  [ -n "$reserve" ] && args=("$reserve")
+  # Removable USB drive mode: one drive's snapshots per run, those of the
+  # drive the car is on unless $5 names a store.
+  load_active_store
+  local store=${5:-$ACTIVE_STORE}
+  [ "$store" = sd ] || args=("--store=$store")
+  [ -n "$reserve" ] && args+=("$reserve")
   # Emergency mode only for a measured shortage of space, never for inode
   # (clip index) pressure or an unreadable filesystem.
   if [ -n "$free" ] && [ "${total:-0}" -gt 0 ] &&
@@ -6603,12 +7042,12 @@ function run_space_manager {
   out=$(RUST_LOG=off NO_COLOR=1 SENTRYUSB_SPACE_ALLOW_BUSY=$allow_busy \
         /root/bin/manage_free_space.sh "${args[@]}" 2>&1) || rc=$?
   now=$(date +%s)
-  if [ "$rc" != 0 ] && [ "$rc:$out" = "$SPACE_MANAGER_LAST_OUT" ] &&
+  if [ "$rc" != 0 ] && [ "$store:$rc:$out" = "$SPACE_MANAGER_LAST_OUT" ] &&
      [ $(( now - SPACE_MANAGER_LAST_AT )) -lt 600 ]
   then
     return "$rc"
   fi
-  SPACE_MANAGER_LAST_OUT="$rc:$out"
+  SPACE_MANAGER_LAST_OUT="$store:$rc:$out"
   SPACE_MANAGER_LAST_AT=$now
   if [ -n "$free" ] && [ -n "$reserve" ] && [ "$free" -lt "$reserve" ]
   then
@@ -6629,7 +7068,7 @@ function run_space_manager {
     75|99) log "Snapshot space: cleanup will retry in 30 s" ;;
     *) log "Snapshot space: ERROR: cleanup did not restore the reserve (exit $rc)" ;;
   esac
-  if space=$(backingfiles_space)
+  if space=$(backingfiles_space "$store")
   then
     log "Snapshot space: now $(space_gb "${space#* }") free${reserve:+ (reserve $(space_gb "$reserve"))}"
   fi
@@ -6642,13 +7081,14 @@ function run_space_manager {
 # rewrites about 1 TB a day). Runs outside make_snapshot's lock: the legacy
 # make_snapshot.sh holds it for its whole run, and a cleanup nested in it
 # would deadlock. A no-op when free space is above the reserve. Never fails.
+# Arg: the store to look at (default: the drive the car is on).
 function snapshot_space_guard {
   local space total free reserve
-  space=$(backingfiles_space) || return 0
+  space=$(backingfiles_space "${1:-}") || return 0
   read -r total free <<< "$space"
   reserve=$(snapshot_reserve_bytes "$total")
   [ "$free" -lt "$reserve" ] || return 0
-  run_space_manager "$reserve" "$total" "$free" "before a snapshot" || true
+  run_space_manager "$reserve" "$total" "$free" "before a snapshot" ${1:+"$1"} || true
 }
 
 # One pass of freespacemanager. Sets FREESPACE_BACKOFF=true when cleanup
@@ -6794,11 +7234,28 @@ function freespace_pass {
   fi
 }
 
+# Removable USB drive mode: the drive the car is not on now still holds
+# snapshots, and gets no car writes. Keep its reserve too, so it can take the
+# car at any moment.
+function freespace_pass_other_store {
+  local store space total free reserve
+  removable_mode || return 0
+  load_active_store
+  if [ "$ACTIVE_STORE" = usb ]; then store=sd; else store=usb; fi
+  store_is_mounted "$store" || return 0
+  space=$(backingfiles_space "$store") || return 0
+  read -r total free <<< "$space"
+  reserve=$(snapshot_reserve_bytes "$total")
+  [ "$free" -lt "$reserve" ] || return 0
+  run_space_manager "$reserve" "$total" "$free" "$store drive, not in use by the car" "$store" || true
+}
+
 function freespacemanager {
   echo -n freespacemanager > /proc/self/comm
   while true
   do
     freespace_pass
+    freespace_pass_other_store || true
     if [ "$FREESPACE_BACKOFF" = "true" ]
     then
       sleep 30
@@ -9737,11 +10194,18 @@ keep_running wifilivechecker &
 timesyncloop &
 kmsgmirror &
 
+# Removable USB drive mode: which store's car drive the car gets.
+wait_for_active_store
+
 # Mount ordering does not guarantee a successful mount. Keep the web/API
 # available while storage is missing; the archive worker waits here and
 # resumes automatically if the mount/image becomes available later.
 wait_for_usb_storage
 boot_mark storage_ready
+
+# Removable USB drive mode: moves of the car's drive, from now on (under the
+# gadget lock, so never in the middle of the start-up below).
+drive_switch_watcher &
 
 # Travel Mode crash-restart guard: the service runs with Restart=always, so
 # any archiveloop crash re-enters this startup path with the system still in

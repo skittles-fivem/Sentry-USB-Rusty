@@ -28,6 +28,8 @@ export interface ArchiveCoverage {
 }
 interface SnapshotEntry {
   id: string
+  /** Removable USB drive mode: the drive this snapshot is on. */
+  store?: "sd" | "usb"
   // Reclaim is cumulative: this snapshot and every older holder of shared blocks.
   cumulative_reclaim_bytes: number | null
   older_count: number
@@ -404,11 +406,15 @@ export default function Snapshots() {
       [...snapshots].sort((a, b) => a.created_unix - b.created_unix),
     [snapshots],
   )
+  const bothDrives = snapshots.some((s) => s.store === "usb")
   const visible = sort === "oldest" ? oldest : [...oldest].reverse()
 
   function selectionFor(snapshot: SnapshotEntry, through: boolean): Deletion {
-    const index = oldest.findIndex((s) => s.id === snapshot.id)
-    const entries = through ? oldest.slice(0, index + 1) : [snapshot]
+    // Only this drive's snapshots: they share blocks with each other, and
+    // "older" on the other drive frees nothing here.
+    const onDrive = oldest.filter((s) => s.store === snapshot.store)
+    const index = onDrive.findIndex((s) => s.id === snapshot.id)
+    const entries = through ? onDrive.slice(0, index + 1) : [snapshot]
     return {
       entries,
       estimate: through || index === 0 ? snapshot.cumulative_reclaim_bytes : null,
@@ -576,6 +582,9 @@ export default function Snapshots() {
               <div className="min-w-48 flex-1">
                 <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-200">
                   {formatDate(s.created_unix)}
+                  {bothDrives && (
+                    <span className={`${tagClass} border-white/10 bg-white/5 text-slate-400`}>{s.store === "usb" ? "USB drive" : "SD card"}</span>
+                  )}
                   <ArchiveTag archive={s.archive} />
                   {s.archive?.ready_to_delete && (
                     <span className={`${tagClass} border-white/10 bg-white/5 text-slate-400`}

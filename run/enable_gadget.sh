@@ -2,18 +2,30 @@
 
 source /root/bin/envsetup.sh
 
+# The car's drive: the SD one, or the removable USB drive's while the car is
+# on that (stores.sh; without it always the SD one, as before).
+cam_disk=/backingfiles/cam_disk.bin
+stores_sh=${STORES_SH:-/root/bin/stores.sh}
+if [ -r "$stores_sh" ]
+then
+  # shellcheck source=run/stores.sh
+  source "$stores_sh"
+  cam_disk=$(active_cam_image)
+fi
+
 # Never bind an empty gadget after a recording mount failed to come up.
 findmnt -n --mountpoint /backingfiles -O rw >/dev/null || {
   echo "error: recording storage is not mounted read/write"
   exit 1
 }
-if [[ ! "${CAM_SIZE:-0}" =~ ^0+([.]0+)?([kKmMgGtT][bB]?)?$ ]] && [ ! -s /backingfiles/cam_disk.bin ]; then
+if [[ ! "${CAM_SIZE:-0}" =~ ^0+([.]0+)?([kKmMgGtT][bB]?)?$ ]] && [ ! -s "$cam_disk" ]; then
   echo "error: configured camera disk is unavailable"
   exit 1
 fi
 images=0
 for image in cam music lightshow boombox; do
   path="/backingfiles/${image}_disk.bin"
+  [ "$image" != cam ] || path=$cam_disk
   [ -e "$path" ] || continue
   if [ ! -f "$path" ] || [ ! -s "$path" ] || [ ! -r "$path" ] || [ ! -w "$path" ]; then
     echo "error: USB disk image is not a usable writable file: $path"
@@ -21,6 +33,13 @@ for image in cam music lightshow boombox; do
   fi
   images=$((images + 1))
 done
+# Never the USB drive's image once its mount is gone.
+if [ "$cam_disk" != /backingfiles/cam_disk.bin ]; then
+  findmnt -n --mountpoint "${cam_disk%/*}" -O rw >/dev/null || {
+    echo "error: the USB drive is not mounted read/write"
+    exit 1
+  }
+fi
 [ "$images" -gt 0 ] || { echo "error: no USB disk images available"; exit 1; }
 
 if ! configfs_root=$(findmnt -o TARGET -n configfs)
@@ -92,11 +111,11 @@ lun=0
 # nofua=1 on every LUN: Tesla issues FUA writes, which mass_storage honors as
 # synchronous flushes; one slow flush under disk contention can exceed the
 # car's SCSI timeout and it drops the drive until re-plugged.
-if [ -e "/backingfiles/cam_disk.bin" ]
+if [ -e "$cam_disk" ]
 then
   echo 1 > "$gadget_root/functions/mass_storage.0/lun.${lun}/nofua" || true
-  echo "/backingfiles/cam_disk.bin" > "$gadget_root/functions/mass_storage.0/lun.${lun}/file"
-  echo "SentryUSB CAM $(du -h /backingfiles/cam_disk.bin | awk '{print $1}')" > "$gadget_root/functions/mass_storage.0/lun.${lun}/inquiry_string"
+  echo "$cam_disk" > "$gadget_root/functions/mass_storage.0/lun.${lun}/file"
+  echo "SentryUSB CAM $(du -h "$cam_disk" | awk '{print $1}')" > "$gadget_root/functions/mass_storage.0/lun.${lun}/inquiry_string"
   ((++lun))
 fi
 

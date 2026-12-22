@@ -15,6 +15,9 @@ pub struct Paths {
     pub gadget: PathBuf,
     pub udcs: PathBuf,
     pub camera: PathBuf,
+    /// The removable USB drive's image, presented instead of `camera` while
+    /// the car is on that drive.
+    pub usb_camera: PathBuf,
     pub cycle_lock: PathBuf,
     pub archive_script: PathBuf,
 }
@@ -28,6 +31,7 @@ impl Default for Paths {
             gadget: "/sys/kernel/config/usb_gadget/sentryusb".into(),
             udcs: "/sys/class/udc".into(),
             camera: "/backingfiles/cam_disk.bin".into(),
+            usb_camera: "/backingfiles-usb/cam_disk.bin".into(),
             cycle_lock: "/tmp/sentryusb_gadget_cycle.lock".into(),
             archive_script: "/root/bin/archiveloop".into(),
         }
@@ -254,10 +258,11 @@ impl Paths {
         for n in 0..8 {
             let lun = function.join(format!("lun.{n}"));
             let file = fs::read_to_string(lun.join("file")).unwrap_or_default();
-            if Path::new(file.trim()) == self.camera
+            let image = Path::new(file.trim());
+            if (image == self.camera || image == self.usb_camera)
                 && fs::read_to_string(lun.join("ro")).is_ok_and(|s| s.trim() == "0")
             {
-                o.camera = fs::metadata(&self.camera)
+                o.camera = fs::metadata(image)
                     .ok()
                     .filter(|m| m.is_file() && m.len() > 0)
                     .map(|m| CameraStamp {
@@ -301,6 +306,7 @@ mod tests {
             gadget: r.join("gadget"),
             udcs: r.join("udcs"),
             camera: r.join("camera.bin"),
+            usb_camera: r.join("usb-camera.bin"),
             cycle_lock: r.join("cycle.lock"),
             archive_script: r.join("archiveloop"),
         };

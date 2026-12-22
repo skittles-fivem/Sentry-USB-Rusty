@@ -8,13 +8,57 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use tracing::{info, warn};
 
+use sentryusb_config::stores::{self, Store};
+
+/// The store this process works on: `sd` (`/backingfiles`, the default and
+/// all a non-removable install has) unless a subcommand chose `usb`. Every
+/// path below follows it. Set once, at the start of a `sentryusb snapshot` or
+/// `sentryusb space` run; the long-running server never changes it.
+static STORE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Choose the store for the rest of this process (CLI only).
+pub fn set_store(store: Store) {
+    STORE.store(matches!(store, Store::Usb) as u8, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The store this process works on.
+pub fn current_store() -> Store {
+    if STORE.load(std::sync::atomic::Ordering::SeqCst) == 1 { Store::Usb } else { Store::Sd }
+}
+
 /// Snapshot filesystem; link sweeps fail closed unless it is mounted.
-const BACKINGFILES: &str = "/backingfiles";
-const SNAPSHOTS_DIR: &str = "/backingfiles/snapshots";
+fn backingfiles() -> &'static str {
+    stores::store_root(current_store())
+}
+
+fn snapshots_dir() -> &'static str {
+    stores::snapshots_dir(current_store())
+}
 
 /// autofs root targeted by each snapshot's stable `mnt` symlink.
-const AUTOFS_SNAPSHOTS: &str = "/tmp/snapshots";
-const CAM_DISK: &str = "/backingfiles/cam_disk.bin";
+fn autofs_snapshots() -> &'static str {
+    stores::autofs_root(current_store())
+}
+
+fn cam_disk() -> &'static str {
+    stores::cam_image(current_store())
+}
+
+/// Empty file in a snapshot's directory: it was taken of the SD fallback car
+/// drive when the car went back to the USB drive, so it holds what the car
+/// recorded while the USB drive was away. archiveloop archives its
+/// RecentClips when `ARCHIVE_FALLBACK_RECENTCLIPS` is on.
+pub const FALLBACK_MARKER: &str = "fallback";
+
+/// Which store a snapshot name or path given on the command line belongs to:
+/// `usb/snap-N` or a path under `/backingfiles-usb` is the USB store's.
+pub fn store_of_snapshot_arg(arg: &str) -> Store {
+    if arg.starts_with("usb/") || arg.starts_with(stores::USB_ROOT) && arg[stores::USB_ROOT.len()..].starts_with('/') {
+        Store::Usb
+    } else {
+        Store::Sd
+    }
+}
 /// One line per snapshot run, "<name>\t<unix time it was taken>\t<kept 1|0>":
 /// a committed snapshot, or a run discarded as identical to the previous one
 /// (name "-", kept 0). Lines outlive the snapshot. archiveloop reads it for the
@@ -25,10 +69,17 @@ const SNAPSHOT_LOG: &str = "/mutable/snapshot_log.tsv";
 /// Append a snapshot run to [`SNAPSHOT_LOG`]: `Some(name)` for a committed
 /// snapshot, `None` for a run discarded as identical (best effort).
 fn record_snapshot_taken(log: &Path, name: Option<&str>, started_unix: u64) -> std::io::Result<()> {
+    record_snapshot_taken_for(log, current_store(), name, started_unix)
+}
+
+/// [`record_snapshot_taken`] for a given store: the USB store's names are
+/// logged as `usb/snap-NNNNNN`, the SD store's as before.
+fn record_snapshot_taken_for(log: &Path, store: Store, name: Option<&str>, started_unix: u64) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let prefix = stores::log_prefix(store);
     let line = match name {
-        Some(n) => format!("{n}\t{started_unix}\t1\n"),
+        Some(n) => format!("{prefix}{n}\t{started_unix}\t1\n"),
         None => format!("-\t{started_unix}\t0\n"),
     };
     // One write per line, so concurrent appends can't interleave.
@@ -83,16 +134,16 @@ pub async fn make_snapshot_with(skip_fsck: bool, caller_holds_lock: bool) -> Res
     // Serialize all snapshot producers and sweeps.
     let _lock = if caller_holds_lock { None } else { Some(lock_snapshots_dir()?) };
 
-    if !Path::new(CAM_DISK).exists() {
-        bail!("cam disk image not found at {}", CAM_DISK);
+    if !Path::new(cam_disk()).exists() {
+        bail!("cam disk image not found at {}", cam_disk());
     }
 
     // Reuse an unmounted prior slot when no TOC was committed.
     let (snap_num, prev_toc) = pick_next_snapshot_slot()?;
     let snap_name = format!("snap-{:06}", snap_num);
-    let snap_dir = format!("{}/{}", SNAPSHOTS_DIR, snap_name);
+    let snap_dir = format!("{}/{}", snapshots_dir(), snap_name);
     let snap_file = format!("{}/snap.bin", snap_dir);
-    let snap_mnt = format!("/tmp/snapshots/{}", snap_name);
+    let snap_mnt = format!("{}/{}", autofs_snapshots(), snap_name);
     let snap_mnt_link = format!("{}/mnt", snap_dir);
 
     std::fs::create_dir_all(&snap_dir)?;
@@ -116,7 +167,7 @@ pub async fn make_snapshot_with(skip_fsck: bool, caller_holds_lock: bool) -> Res
     let cp_result = sentryusb_shell::run_with_timeout(
         Duration::from_secs(600),
         "ionice",
-        &snapshot_copy_args(CAM_DISK, &snap_file),
+        &snapshot_copy_args(cam_disk(), &snap_file),
     )
     .await;
     if let Err(e) = cp_result {
@@ -248,6 +299,20 @@ pub async fn make_snapshot_with(skip_fsck: bool, caller_holds_lock: bool) -> Res
     Ok(Some(snap_name))
 }
 
+/// Mark the snapshot `name` (or, when the run was discarded as identical,
+/// the newest committed one, which then holds the same footage) of the
+/// current store as taken of the SD fallback drive.
+pub fn mark_fallback(name: Option<&str>) -> Result<String> {
+    let name = match name {
+        Some(n) => n.to_string(),
+        None => newest_committed_snapshot_in(Path::new(snapshots_dir()))
+            .ok_or_else(|| anyhow::anyhow!("no committed snapshot to mark as fallback"))?,
+    };
+    std::fs::write(Path::new(snapshots_dir()).join(&name).join(FALLBACK_MARKER), b"")?;
+    info!("Marked {} as the SD fallback drive's snapshot", name);
+    Ok(name)
+}
+
 /// Marker for a committed snapshot that still owes links: its producer wrote
 /// it before linking, or the boot-time TOC rebuild recovered the snapshot.
 const RELINK_PENDING_SUFFIX: &str = "snap.bin.relink_pending";
@@ -336,7 +401,7 @@ fn pending_relinks_in(base: &Path, failed_this_boot: &HashSet<String>) -> Vec<(S
 /// Runs after the new capture so footage on the live image is copied first,
 /// and at low I/O priority because it walks snapshot images.
 fn relink_pending_snapshot() {
-    let base = Path::new(SNAPSHOTS_DIR);
+    let base = Path::new(snapshots_dir());
     if !Path::new(RELINK_BOOT_MARKED).exists() {
         mark_relinks_for_boot_in(base);
         let _ = std::fs::write(RELINK_BOOT_MARKED, b"");
@@ -358,7 +423,7 @@ fn relink_snapshot(base: &Path, name: &str, fill_only: bool) {
         if fill_only { "Filling in missing" } else { "Re-making" },
         name
     );
-    let autofs_mnt = format!("{}/{}", AUTOFS_SNAPSHOTS, name);
+    let autofs_mnt = format!("{}/{}", autofs_snapshots(), name);
     let mnt_link = dir.join("mnt");
     let result = {
         let _io = LowIoPriority::enter();
@@ -458,14 +523,14 @@ pub(crate) async fn release_snapshot_locked(snap_name: &str) -> Result<()> {
         None => bail!("invalid snapshot name: {}", snap_name),
     };
 
-    let snap_dir = format!("{}/{}", SNAPSHOTS_DIR, name);
+    let snap_dir = format!("{}/{}", snapshots_dir(), name);
     if std::fs::symlink_metadata(&snap_dir).is_err() {
         bail!("snapshot not found: {}", name);
     }
 
     // Check the mount table rather than probing `snap-X/mnt`: that symlink
     // leads into autofs, and any lookup through it mounts the image.
-    let autofs_mnt = format!("{}/{}", AUTOFS_SNAPSHOTS, name);
+    let autofs_mnt = format!("{}/{}", autofs_snapshots(), name);
     if is_mounted(Path::new(&autofs_mnt)) {
         let _ = sentryusb_shell::run("umount", &[&autofs_mnt]).await;
     }
@@ -480,8 +545,8 @@ pub(crate) async fn release_snapshot_locked(snap_name: &str) -> Result<()> {
 /// and cancelling the caller can't stop it halfway with the lock released.
 fn release_snapshot_files(name: &str, snap_dir: &str) -> Result<()> {
     let _io = LowIoPriority::enter();
-    let snapshots = Path::new(SNAPSHOTS_DIR);
-    let autofs = Path::new(AUTOFS_SNAPSHOTS);
+    let snapshots = Path::new(snapshots_dir());
+    let autofs = Path::new(autofs_snapshots());
 
     // Plan re-points from the surviving snapshots' TOCs before this snapshot
     // goes, so clips another snapshot still holds aren't orphaned.
@@ -763,15 +828,15 @@ fn apply_relinks(links: &[(std::path::PathBuf, std::path::PathBuf)]) -> usize {
 /// Remove link-farm symlinks whose stored target names this snapshot, without
 /// resolving them through autofs.
 fn prune_links_into(snap_name: &str) -> usize {
-    let snapshots = Path::new(SNAPSHOTS_DIR);
-    let autofs = Path::new(AUTOFS_SNAPSHOTS);
+    let snapshots = Path::new(snapshots_dir());
+    let autofs = Path::new(autofs_snapshots());
     let dead = |_: &Path, target: &str| released_link_is_dead(target, snap_name, snapshots, autofs);
     let (removed, aborted) =
         prune_farm_links(Path::new(TESLACAM), &dead, &backingfiles_mounted, false);
     if aborted {
         warn!(
             "{} unmounted during prune of {} — aborted after {} link(s)",
-            BACKINGFILES, snap_name, removed
+            backingfiles(), snap_name, removed
         );
     }
     removed
@@ -785,7 +850,7 @@ fn released_link_is_dead(target: &str, snap_name: &str, snapshots: &Path, autofs
 
 /// Re-prove the snapshot filesystem is mounted throughout pruning.
 fn backingfiles_mounted() -> bool {
-    is_mounted(Path::new(BACKINGFILES))
+    is_mounted(Path::new(backingfiles()))
 }
 
 /// Depth-capped link-farm prune with guard checks per directory and unlink.
@@ -854,22 +919,51 @@ fn unlink_if_still_dead(link: &Path, target: &str, dead: &dyn Fn(&Path, &str) ->
 
 /// Delete producer-shaped links to snapshots proven absent, without resolving
 /// targets. Dry-run returns the prospective count.
+///
+/// Runs once per store that is mounted, each with its own snapshots dir and
+/// autofs root: a link is only ever judged against the store its target
+/// names, and a store that is away (the USB drive unplugged) is never swept,
+/// so its links are never judged gone.
 pub fn sweep_dangling_links(dry_run: bool) -> Result<usize> {
+    let mut total = 0;
+    for store in stores_to_sweep(&|s| is_mounted(Path::new(stores::store_root(s)))) {
+        match sweep_store(store, dry_run) {
+            Ok(n) => total += n,
+            // The SD store keeps today's contract: its failure is the result.
+            Err(e) if store == Store::Sd => return Err(e),
+            Err(e) => info!("Dangling-link sweep of the {} store skipped: {}", store, e),
+        }
+    }
+    Ok(total)
+}
+
+/// The stores a sweep looks at: always the SD store (it fails closed itself
+/// when unmounted), and the USB store only while it is mounted.
+fn stores_to_sweep(mounted: &dyn Fn(Store) -> bool) -> Vec<Store> {
+    let mut out = vec![Store::Sd];
+    if mounted(Store::Usb) {
+        out.push(Store::Usb);
+    }
+    out
+}
+
+fn sweep_store(store: Store, dry_run: bool) -> Result<usize> {
+    let root = stores::store_root(store);
     // An unmounted backingfiles path can contain misleading stale directories.
-    if !is_mounted(Path::new(BACKINGFILES)) {
-        bail!("{} is not a mount point — sweep skipped", BACKINGFILES);
+    if !is_mounted(Path::new(root)) {
+        bail!("{} is not a mount point — sweep skipped", root);
     }
     // Share the producer flock to narrow relink/unlink races.
-    let _lock = lock_snapshots_dir()?;
+    let _lock = lock_snapshots_dir_of(store)?;
     // Never mutate an active overlay's lower directory.
     if archive_overlay_active() {
         bail!("archive overlay is mounted — sweep skipped");
     }
     sweep_dangling_links_in(
         Path::new(TESLACAM),
-        Path::new(SNAPSHOTS_DIR),
-        Path::new(AUTOFS_SNAPSHOTS),
-        &backingfiles_mounted,
+        Path::new(stores::snapshots_dir(store)),
+        Path::new(stores::autofs_root(store)),
+        &|| is_mounted(Path::new(root)),
         dry_run,
     )
 }
@@ -1009,8 +1103,18 @@ impl std::error::Error for SnapshotInUse {}
 
 /// Bounded advisory flock shared by bash/Rust producers and the sweep.
 pub(crate) fn lock_snapshots_dir() -> Result<std::fs::File> {
-    let _ = std::fs::create_dir_all(SNAPSHOTS_DIR);
-    let file = std::fs::File::open(SNAPSHOTS_DIR)?;
+    lock_snapshots_dir_of(current_store())
+}
+
+/// [`lock_snapshots_dir`] of a given store. Never creates the directory on
+/// a store that is not mounted (it would land on the root filesystem).
+pub(crate) fn lock_snapshots_dir_of(store: Store) -> Result<std::fs::File> {
+    let dir = stores::snapshots_dir(store);
+    if store == Store::Usb && !is_mounted(Path::new(stores::store_root(store))) {
+        bail!("{} is not mounted", stores::store_root(store));
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let file = std::fs::File::open(dir)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         if crate::cycle_lock::try_flock_exclusive(&file)? {
@@ -1026,7 +1130,12 @@ pub(crate) fn lock_snapshots_dir() -> Result<std::fs::File> {
 /// Whether a snapshot producer, release or sweep holds the snapshots-dir
 /// lock right now. Probes without waiting; an unreadable lock counts as busy.
 pub fn snapshots_dir_busy() -> bool {
-    let Ok(file) = std::fs::File::open(SNAPSHOTS_DIR) else { return false };
+    snapshots_dir_busy_for(current_store())
+}
+
+/// [`snapshots_dir_busy`] for a given store.
+pub fn snapshots_dir_busy_for(store: Store) -> bool {
+    let Ok(file) = std::fs::File::open(stores::snapshots_dir(store)) else { return false };
     !crate::cycle_lock::try_flock_exclusive(&file).unwrap_or(false)
 }
 
@@ -1041,7 +1150,7 @@ fn archive_overlay_active() -> bool {
 /// List all snapshots.
 pub fn list_snapshots() -> Vec<String> {
     let mut snaps = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(SNAPSHOTS_DIR) {
+    if let Ok(entries) = std::fs::read_dir(snapshots_dir()) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("snap-") && entry.path().is_dir() {
@@ -1067,7 +1176,7 @@ pub fn list_snapshots() -> Vec<String> {
 /// day's footage first. Slot names are not used for age either: they can
 /// restart beneath a leftover after a reflash. Ties break on the name.
 pub fn list_snapshots_by_age() -> Vec<String> {
-    list_snapshots_by_age_in(Path::new(SNAPSHOTS_DIR))
+    list_snapshots_by_age_in(Path::new(snapshots_dir()))
 }
 
 fn list_snapshots_by_age_in(base: &Path) -> Vec<String> {
@@ -1173,7 +1282,7 @@ fn parse_clip_stamp(b: &[u8]) -> Option<i64> {
 /// Find the next slot, reusing an unmounted incomplete snapshot. Return its
 /// number and the preceding completed TOC, if any.
 fn pick_next_snapshot_slot() -> Result<(u32, Option<String>)> {
-    pick_next_snapshot_slot_in(Path::new(SNAPSHOTS_DIR))
+    pick_next_snapshot_slot_in(Path::new(snapshots_dir()))
 }
 
 /// Check nested and autofs mounts for a snapshot using prefix matching.
@@ -1190,7 +1299,7 @@ fn snapshot_slot_has_mounts(base: &Path, name: &str) -> bool {
 /// Deepest first, the order to unmount them in.
 fn slot_mount_points(mounts: &str, base: &Path, name: &str) -> Vec<String> {
     let under = format!("{}/{}/", base.to_string_lossy(), name);
-    let autofs = format!("{}/{}", AUTOFS_SNAPSHOTS, name);
+    let autofs = format!("{}/{}", autofs_snapshots(), name);
     let autofs_under = format!("{}/", autofs);
     let mut found: Vec<String> = mounts
         .lines()
@@ -1210,7 +1319,7 @@ fn slot_mount_points(mounts: &str, base: &Path, name: &str) -> Vec<String> {
 /// still present afterwards counts. Unreadable /proc/mounts counts as not in
 /// use, as releases always treated it.
 pub(crate) async fn snapshot_in_use(name: &str) -> bool {
-    let base = Path::new(SNAPSHOTS_DIR);
+    let base = Path::new(snapshots_dir());
     let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else { return false };
     let points = slot_mount_points(&mounts, base, name);
     if points.is_empty() {
@@ -1229,7 +1338,7 @@ pub(crate) async fn snapshot_in_use(name: &str) -> bool {
 /// once the last open file on it closes.
 pub(crate) async fn detach_snapshot_mounts(name: &str) {
     let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else { return };
-    for mp in slot_mount_points(&mounts, Path::new(SNAPSHOTS_DIR), name) {
+    for mp in slot_mount_points(&mounts, Path::new(snapshots_dir()), name) {
         let _ = sentryusb_shell::run("umount", &["-l", &mp]).await;
     }
 }
@@ -1711,8 +1820,8 @@ pub fn backfill_gapfill_links() -> Result<()> {
     let (made, skipped_dead, retry) =
         backfill_gapfill_links_in(
             Path::new(TESLACAM),
-            Path::new(SNAPSHOTS_DIR),
-            Path::new(AUTOFS_SNAPSHOTS),
+            Path::new(snapshots_dir()),
+            Path::new(autofs_snapshots()),
             &gapfill,
         );
     // Mark only after a determinate pass so crashes/errors remain retryable.
@@ -1931,7 +2040,7 @@ fn looks_like_dated_clip(name: &str) -> bool {
 /// Rebuild missing link-farm entries from completed snapshots.
 pub fn rebuild_all_snapshot_links() -> Result<()> {
     let mut rebuilt = 0usize;
-    let entries = match std::fs::read_dir(SNAPSHOTS_DIR) {
+    let entries = match std::fs::read_dir(snapshots_dir()) {
         Ok(e) => e,
         Err(_) => return Ok(()),
     };
@@ -1949,7 +2058,7 @@ pub fn rebuild_all_snapshot_links() -> Result<()> {
         if !toc.exists() || !bin.exists() {
             continue;
         }
-        let snap_mnt = format!("/tmp/snapshots/{}", snap_name);
+        let snap_mnt = format!("{}/{}", autofs_snapshots(), snap_name);
         let snap_mnt_link = snap_dir_path.join("mnt");
 
         if !snap_mnt_link.exists() {
@@ -3073,6 +3182,67 @@ auto.snapshots /tmp/snapshots autofs rw 0 0
         assert_eq!(num, 12, "must append past the image, not reuse its slot");
         assert!(kept, "the image without a TOC must survive");
         assert!(toc.as_deref().is_some_and(|t| t.contains("snap-000010")));
+    }
+
+    #[test]
+    fn usb_store_snapshots_are_logged_with_their_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("snapshot_log.tsv");
+        super::record_snapshot_taken_for(&log, super::Store::Sd, Some("snap-000011"), 1).unwrap();
+        super::record_snapshot_taken_for(&log, super::Store::Usb, Some("snap-000011"), 2).unwrap();
+        super::record_snapshot_taken_for(&log, super::Store::Usb, None, 3).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "snap-000011\t1\t1\nusb/snap-000011\t2\t1\n-\t3\t0\n"
+        );
+        assert_eq!(super::store_of_snapshot_arg("usb/snap-000001"), super::Store::Usb);
+        assert_eq!(super::store_of_snapshot_arg("/backingfiles-usb/snapshots/snap-000001"), super::Store::Usb);
+        assert_eq!(super::store_of_snapshot_arg("/backingfiles/snapshots/snap-000001"), super::Store::Sd);
+        assert_eq!(super::store_of_snapshot_arg("snap-000001"), super::Store::Sd);
+        assert_eq!(super::store_of_snapshot_arg("/backingfiles-usbX/snap-000001"), super::Store::Sd);
+    }
+
+    #[test]
+    fn an_away_usb_store_is_never_swept() {
+        assert_eq!(super::stores_to_sweep(&|_| false), vec![super::Store::Sd]);
+        assert_eq!(super::stores_to_sweep(&|_| true), vec![super::Store::Sd, super::Store::Usb]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_store_sweep_leaves_the_other_stores_links_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let farm = tmp.path().join("TeslaCam");
+        let sd_snaps = tmp.path().join("sd/snapshots");
+        let usb_snaps = tmp.path().join("usb/snapshots");
+        let sd_autofs = tmp.path().join("snapshots");
+        let usb_autofs = tmp.path().join("snapshots-usb");
+        std::fs::create_dir_all(sd_snaps.join("snap-000001")).unwrap();
+        std::fs::create_dir_all(usb_snaps.join("snap-000001")).unwrap();
+        let day = farm.join("RecentClips/2026-06-27");
+        std::fs::create_dir_all(&day).unwrap();
+        // Same slot numbers in both stores; snap-000002 exists in neither.
+        let link = |name: &str, autofs: &Path, snap: &str| {
+            let p = day.join(name);
+            std::os::unix::fs::symlink(autofs.join(snap).join("RecentClips/x.mp4"), &p).unwrap();
+            p
+        };
+        let sd_live = link("a.mp4", &sd_autofs, "snap-000001");
+        let sd_dead = link("b.mp4", &sd_autofs, "snap-000002");
+        let usb_live = link("c.mp4", &usb_autofs, "snap-000001");
+        let usb_dead = link("d.mp4", &usb_autofs, "snap-000002");
+
+        // The SD sweep removes only its own dead link.
+        assert_eq!(sweep_dangling_links_in(&farm, &sd_snaps, &sd_autofs, &|| true, false).unwrap(), 1);
+        assert!(std::fs::symlink_metadata(&sd_dead).is_err());
+        for p in [&sd_live, &usb_live, &usb_dead] {
+            assert!(std::fs::symlink_metadata(p).is_ok(), "sd sweep touched {}", p.display());
+        }
+        // The USB sweep removes only its own dead link.
+        assert_eq!(sweep_dangling_links_in(&farm, &usb_snaps, &usb_autofs, &|| true, false).unwrap(), 1);
+        assert!(std::fs::symlink_metadata(&usb_dead).is_err());
+        assert!(std::fs::symlink_metadata(&sd_live).is_ok());
+        assert!(std::fs::symlink_metadata(&usb_live).is_ok());
     }
 
     #[test]

@@ -247,6 +247,32 @@ pub fn classify(msg: &str, part: &str, disk: &str) -> Option<(Severity, &'static
     None
 }
 
+/// Damage XFS found on the removable USB drive's filesystem. Only that: a
+/// drive that drops out also gives I/O errors and a shutdown, and those are
+/// the drive watcher's to report, with the switch to the SD drive.
+fn usb_store_damage(msg: &str) -> Option<&'static str> {
+    if !msg.contains("XFS (") {
+        return None;
+    }
+    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+    let source = mounts.lines().find_map(|l| {
+        let mut f = l.split_whitespace();
+        let (src, target) = (f.next()?, f.next()?);
+        (target == sentryusb_config::stores::USB_ROOT).then(|| src.to_string())
+    })?;
+    let part = source.rsplit('/').next().unwrap_or_default();
+    is_xfs_damage(msg, part).then_some("XFS reported damage on the removable USB drive")
+}
+
+fn is_xfs_damage(msg: &str, part: &str) -> bool {
+    let l = msg.to_ascii_lowercase();
+    !part.is_empty()
+        && l.contains(&format!("xfs ({part})"))
+        && !l.contains("i/o error")
+        && !l.contains("shut")
+        && (l.contains("crc error") || l.contains("corrupt") || l.contains("run xfs_repair"))
+}
+
 /// `pri,seq,usec,flags;message` → (seq, message). Continuation lines
 /// (starting with a space) carry key=value metadata and are skipped.
 pub fn parse_kmsg(record: &str) -> Option<(u64, &str)> {
@@ -463,6 +489,9 @@ fn watch_kmsg(part: &str, disk: &str) {
             let seen = state().lock().map(|h| h.kmsg_seq).unwrap_or(0);
             if seq <= seen && seen != 0 {
                 continue;
+            }
+            if let Some(reason) = usb_store_damage(msg) {
+                report(Severity::Warning, reason, msg);
             }
             if let Some((sev, reason)) = classify(msg, part, disk) {
                 if let Ok(mut h) = state().lock() {

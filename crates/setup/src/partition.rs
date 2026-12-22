@@ -63,7 +63,7 @@ fn partition_prefix(device: &str) -> &'static str {
 }
 
 /// Create partitions on an external DATA_DRIVE. Returns true if any work was performed.
-pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter) -> Result<bool> {
+pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter, already_finished: bool) -> Result<bool> {
     let data_drive = env.data_drive.as_deref()
         .context("DATA_DRIVE not set")?;
 
@@ -98,7 +98,10 @@ pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter) -> Result<
     // right answer over silently destroying their data. They can
     // delete the marker manually and re-run setup if they really
     // mean to wipe.
-    let setup_finished = std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
+    // `already_finished` is the runner's reading, taken before it removed
+    // the FINISHED marker for this run (the marker itself is gone by now).
+    let setup_finished = already_finished
+        || std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
         || std::path::Path::new("/boot/firmware/SENTRYUSB_SETUP_FINISHED").exists()
         || std::path::Path::new("/boot/SENTRYUSB_SETUP_FINISHED").exists();
 
@@ -245,7 +248,7 @@ pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter) -> Result<
 }
 
 /// Create partitions on the SD card (after the root partition). Returns true if work was done.
-pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter) -> Result<bool> {
+pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter, already_finished: bool) -> Result<bool> {
     let boot_disk = env.boot_disk.as_deref()
         .context("Could not detect boot disk")?;
 
@@ -260,7 +263,10 @@ pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
     // never be carving fresh partitions on the SD card. Bail with a
     // clear error rather than running sfdisk against a working
     // install. Same reasoning as the data-drive path above.
-    let setup_finished = std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
+    // `already_finished` is the runner's reading, taken before it removed
+    // the FINISHED marker for this run (the marker itself is gone by now).
+    let setup_finished = already_finished
+        || std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
         || std::path::Path::new("/boot/firmware/SENTRYUSB_SETUP_FINISHED").exists()
         || std::path::Path::new("/boot/SENTRYUSB_SETUP_FINISHED").exists();
     if setup_finished {

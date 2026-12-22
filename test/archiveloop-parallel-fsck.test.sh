@@ -19,6 +19,10 @@ set -euo pipefail
 script=${1:-run/archiveloop}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# The car-drive stores with only the SD one, as without a removable USB drive.
+# shellcheck source=run/stores.sh
+STORES_RUN_DIR="$work/no-stores" SD_STORE_ROOT="$work/backingfiles" SD_AUTOFS_ROOT="/tmp/snapshots" USB_STORE_ROOT="$work/no-usb"
+source "$(dirname "$0")/../run/stores.sh"
 
 extract() {
   awk -v f="$1" '$0 ~ "^function " f "[ (]" {keep=1} keep {print} keep && /^}/ {exit}' "$script"

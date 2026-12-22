@@ -8,6 +8,10 @@ set -euo pipefail
 script=${1:-run/archiveloop}
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
+# The car-drive stores with only the SD one, as without a removable USB drive.
+# shellcheck source=run/stores.sh
+STORES_RUN_DIR="$workdir/no-stores" SD_STORE_ROOT="/backingfiles" SD_AUTOFS_ROOT="/tmp/snapshots" USB_STORE_ROOT="$workdir/no-usb"
+source "$(dirname "$0")/../run/stores.sh"
 
 extract() {
   awk -v f="$1" '$0 ~ "^function " f "[ (]" {keep=1} keep {print} keep && /^}/ {exit}' "$script"
@@ -180,7 +184,7 @@ freespace_pass
 
 # 13. Every snapshot archiveloop takes runs the guard right before it.
 sites=$(grep -c '/root/bin/make_snapshot.sh' <(grep -v '^ *#' "$script"))
-guarded=$(grep -v '^ *#' "$script" | grep -B1 '/root/bin/make_snapshot.sh' | grep -c '^ *snapshot_space_guard || true$')
+guarded=$(grep -v '^ *#' "$script" | grep -B1 '/root/bin/make_snapshot.sh' | grep -c '^ *snapshot_space_guard\( sd\)\? || true$')
 [ "$sites" -ge 4 ] || fail "expected at least 4 snapshot call sites, found $sites"
 [ "$sites" = "$guarded" ] || fail "$guarded of $sites snapshot call sites run snapshot_space_guard first"
 grep -q '^    freespace_pass$' "$script" || fail "freespacemanager does not run freespace_pass"

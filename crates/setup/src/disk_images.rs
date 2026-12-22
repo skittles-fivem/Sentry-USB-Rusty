@@ -181,6 +181,40 @@ pub fn space_shortfall(total_kb: u64, images: &[(&str, u64)], existing_cam_kb: O
     ))
 }
 
+/// Removable-drive mode: why a store's images (total `images_kb`) leave no
+/// room for the runtime cleanup reserve (10 GiB + 3%) on a filesystem of
+/// `total_kb`, or `None` when they fit. Used for the SD fallback (`CAM_SIZE`
+/// plus the media images) and for `USB_CAM_SIZE` on the SSD at prepare time.
+pub fn store_reserve_problem(store: &str, total_kb: u64, images_kb: u64) -> Option<String> {
+    let reserve_kb = sentryusb_gadget::space::default_reserve_bytes(total_kb.saturating_mul(1024)) / 1024;
+    if images_kb.saturating_add(reserve_kb) <= total_kb {
+        return None;
+    }
+    let gb = |kb: u64| kb.div_ceil(GIB_KB);
+    Some(format!(
+        "The {store} drive images need {} GB plus {} GB kept free for snapshots and cleanup, \
+         but the {store} store has only {} GB. Choose a smaller size.",
+        gb(images_kb), gb(reserve_kb), total_kb / GIB_KB,
+    ))
+}
+
+/// Removable-drive mode never recreates an existing SD car drive because
+/// `CAM_SIZE` asks for another size: the request becomes the size it has, so
+/// the fallback drive and its footage stay (resizing it is a deliberate
+/// action of its own). Returns the kept size in KB when it changed anything.
+fn keep_existing_cam_size(images: &mut [RequestedImage], removable: bool) -> Option<u64> {
+    if !removable {
+        return None;
+    }
+    let (_, _, kb, file) = images.iter_mut().find(|(name, _, _, _)| *name == "cam")?;
+    let existing = existing_image_kb(file)?;
+    if image_matches(file, *kb, None) {
+        return None;
+    }
+    *kb = existing;
+    Some(existing)
+}
+
 /// The filesystem inside a drive image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FsType {
@@ -503,7 +537,20 @@ async fn create_drive(
     use_exfat: bool,
     emitter: &SetupEmitter,
 ) -> Result<()> {
-    let filename = format!("{}/{}_disk.bin", BACKINGFILES, name);
+    create_drive_in(Path::new(BACKINGFILES), name, label, size_kb, use_exfat, emitter).await
+}
+
+/// [`create_drive`] in another store directory (the removable USB store's
+/// `/backingfiles-usb`).
+pub async fn create_drive_in(
+    dir: &Path,
+    name: &str,
+    label: &str,
+    size_kb: u64,
+    use_exfat: bool,
+    emitter: &SetupEmitter,
+) -> Result<()> {
+    let filename = format!("{}/{}_disk.bin", dir.display(), name);
     let mountpoint = format!("/mnt/{}", name);
 
     if size_kb == 0 {
@@ -593,7 +640,7 @@ async fn release_all_images() {
 }
 
 /// Ensure exfat tools are available if needed.
-async fn ensure_exfat_tools(use_exfat: bool, emitter: &SetupEmitter) -> Result<bool> {
+pub async fn ensure_exfat_tools(use_exfat: bool, emitter: &SetupEmitter) -> Result<bool> {
     if !use_exfat {
         return Ok(false);
     }
@@ -651,7 +698,15 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
 
     // Calculate requested sizes first (before any heavy work) so we can
     // short-circuit when everything already matches.
-    let sizes = requested_images(Path::new(BACKINGFILES), |key| env.get(key, "0"))?;
+    let mut sizes = requested_images(Path::new(BACKINGFILES), |key| env.get(key, "0"))?;
+    let removable = sentryusb_config::stores::removable_mode(&env.config);
+    if let Some(kept) = keep_existing_cam_size(&mut sizes, removable) {
+        emitter.progress(&format!(
+            "Removable USB drive mode: keeping the SD fallback car drive at its size ({} GB); \
+             CAM_SIZE is not applied to an existing drive.",
+            kept.div_ceil(GIB_KB),
+        ));
+    }
 
     // Reclaim the 4 GB the dedicated wraps disk used to occupy. Runs before
     // the all-match early exit so a pre-migration install gets cleaned up
@@ -728,6 +783,12 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
     let existing_cam_kb = existing_image_kb(&Path::new(BACKINGFILES).join("cam_disk.bin"));
     if let Some(problem) = space_shortfall(total_kb, &named, existing_cam_kb) {
         bail!("{}", problem);
+    }
+    if removable {
+        let images_kb: u64 = named.iter().map(|(_, kb)| kb).sum();
+        if let Some(problem) = store_reserve_problem("SD", total_kb, images_kb) {
+            bail!("{}", problem);
+        }
     }
 
     // Release everything that might be using the images
@@ -807,6 +868,34 @@ mod tests {
 
     fn cam(size: &'static str) -> impl Fn(&str) -> String {
         move |key: &str| if key == "CAM_SIZE" { size.to_string() } else { String::new() }
+    }
+
+    #[test]
+    fn removable_mode_never_recreates_the_sd_car_drive_for_a_new_size() {
+        let dir = scratch("keep-cam");
+        image(&dir, "cam_disk.bin", 64);
+        let mut sizes = requested_images(&dir, |k| if k == "CAM_SIZE" { "1100G".into() } else { "0".into() }).unwrap();
+        // Not removable: today's behaviour (the image would be recreated).
+        assert_eq!(keep_existing_cam_size(&mut sizes.clone(), false), None);
+        // Removable: the request becomes the size the image has.
+        assert_eq!(keep_existing_cam_size(&mut sizes, true), Some(64 * 1024));
+        assert!(all_images_match(&sizes, None));
+        // No image yet: nothing to keep, it is made as requested.
+        std::fs::remove_file(dir.join("cam_disk.bin")).unwrap();
+        let mut fresh = requested_images(&dir, |k| if k == "CAM_SIZE" { "1G".into() } else { "0".into() }).unwrap();
+        assert_eq!(keep_existing_cam_size(&mut fresh, true), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_fallback_size_check_keeps_the_reserve() {
+        let gib = 1024 * 1024;
+        // 400 GiB store: reserve is 10 GiB + ~12 GiB.
+        assert!(store_reserve_problem("SD", 400 * gib, 40 * gib).is_none());
+        assert!(store_reserve_problem("SD", 400 * gib, 380 * gib).is_some_and(|m| m.contains("SD")));
+        // 1.8 TiB SSD with a 1100 GiB image fits; 1800 GiB does not.
+        assert!(store_reserve_problem("USB", 1863 * gib, 1100 * gib).is_none());
+        assert!(store_reserve_problem("USB", 1863 * gib, 1850 * gib).is_some());
     }
 
     #[test]

@@ -102,6 +102,7 @@ pub fn build_degraded_router(state: DegradedState) -> Router {
         .route("/api/logs/{name}/tail", get(crate::logs::get_log_delta))
         .route("/api/storage/health", get(crate::storage_repair::storage_health))
         .route("/api/storage/health/dismiss", post(crate::storage_health::dismiss))
+        .route("/api/storage/drives", get(crate::usb_store::drives))
         .route("/api/storage/repair", get(crate::storage_repair::repair_status).post(crate::storage_repair::storage_repair))
         .route("/api/ws", get(crate::router::ws_handler))
         // The share's device-status file (archiveloop asks for it each cycle).

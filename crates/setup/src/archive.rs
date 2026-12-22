@@ -461,6 +461,11 @@ fn copy_tree_no_clobber(src: &std::path::Path, dst: &std::path::Path) -> Result<
 // Shared by CIFS and NFS clip archival.
 const MOUNTED_ARCHIVE_MONITOR: &str = include_str!("../../../run/mounted-archive-monitor.sh");
 
+// Clips on the USB drive and on the SD card copied at the same time
+// (removable USB drive); sourced by the CIFS, NFS and rsync archive-clips.sh,
+// which work the same without it.
+const ARCHIVE_TWO_DRIVES: &str = include_str!("../../../run/archive-two-drives.sh");
+
 const CIFS_ARCHIVE_CLIPS: &str = include_str!("../../../run/cifs_archive/archive-clips.sh");
 const CIFS_ARCHIVE_IS_REACHABLE: &str = include_str!("../../../run/cifs_archive/archive-is-reachable.sh");
 const CIFS_CONNECT_ARCHIVE: &str = include_str!("../../../run/cifs_archive/connect-archive.sh");
@@ -501,6 +506,7 @@ pub(crate) fn archive_scripts(system: ArchiveSystem) -> &'static [(&'static str,
     match system {
         ArchiveSystem::Cifs => &[
             ("archive-clips.sh", CIFS_ARCHIVE_CLIPS),
+            ("archive-two-drives.sh", ARCHIVE_TWO_DRIVES),
             ("mounted-archive-monitor.sh", MOUNTED_ARCHIVE_MONITOR),
             ("archive-dual-link.sh", CIFS_ARCHIVE_DUAL_LINK),
             ("archive-is-reachable.sh", CIFS_ARCHIVE_IS_REACHABLE),
@@ -511,6 +517,7 @@ pub(crate) fn archive_scripts(system: ArchiveSystem) -> &'static [(&'static str,
         ],
         ArchiveSystem::Nfs => &[
             ("archive-clips.sh", NFS_ARCHIVE_CLIPS),
+            ("archive-two-drives.sh", ARCHIVE_TWO_DRIVES),
             ("mounted-archive-monitor.sh", MOUNTED_ARCHIVE_MONITOR),
             ("archive-is-reachable.sh", NFS_ARCHIVE_IS_REACHABLE),
             ("connect-archive.sh", NFS_CONNECT_ARCHIVE),
@@ -520,6 +527,7 @@ pub(crate) fn archive_scripts(system: ArchiveSystem) -> &'static [(&'static str,
         ],
         ArchiveSystem::Rsync => &[
             ("archive-clips.sh", RSYNC_ARCHIVE_CLIPS),
+            ("archive-two-drives.sh", ARCHIVE_TWO_DRIVES),
             ("archive-is-reachable.sh", RSYNC_ARCHIVE_IS_REACHABLE),
             ("connect-archive.sh", RSYNC_CONNECT_ARCHIVE),
             ("copy-music.sh", RSYNC_COPY_MUSIC),

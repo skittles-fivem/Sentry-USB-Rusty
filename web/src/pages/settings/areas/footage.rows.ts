@@ -4,6 +4,7 @@ const SAVED = "What gets saved"
 const WHERE = "Where it goes"
 const VERIFY = "Archive verification"
 const DRIVES = "Drives the car sees"
+const USB = "Removable USB drive"
 const STORAGE = "Storage"
 const ADVANCED = "Advanced"
 
@@ -49,6 +50,10 @@ export const rows: SearchRow[] = [
   { id: "DATA_DRIVE", label: "External data drive", group: DRIVES, keywords: "ssd nvme usb" },
   { id: "USE_EXFAT", label: "Use ExFAT filesystem", group: DRIVES },
 
+  { id: "usb-drive", label: "Removable USB drive", hint: "Record on a USB drive you can unplug, and on the SD card while it is away", group: USB, keywords: "ssd unplug remove failover fallback erase prepare external" },
+  { id: "usb-drive-state", label: "The car records on", group: USB, keywords: "switch to sd now switch back safe to unplug usb ssd active" },
+  { id: "usb-drive-history", label: "USB drive history", group: USB, keywords: "dropout reset disconnect temperature log" },
+
   { id: "storage-space", label: "Space", group: STORAGE, keywords: "free used full disk" },
   { id: "storage-snapshots", label: "Snapshots", group: STORAGE },
   { id: "storage-health", label: "Health", group: STORAGE, keywords: "storage xfs" },
@@ -59,6 +64,10 @@ export const rows: SearchRow[] = [
   { id: "ARCHIVE_DELAY", label: "Archive delay", group: ADVANCED },
   { id: "DRIVE_MAP_ENABLED", label: "Map drives after archive", group: ADVANCED, keywords: "drive map" },
   { id: "DRIVE_MAP_WHILE_AWAY", label: "Map drives while away", hint: "Turn off if the Pi overheats", group: ADVANCED },
+  { id: "ARCHIVE_FALLBACK_RECENTCLIPS", label: "Archive recent clips from the SD card", hint: "Recorded while the USB drive was away", group: ADVANCED, keywords: "removable usb drive fallback" },
+  { id: "USB_DRIVE_HOT_C", label: "USB drive too hot at", group: ADVANCED, keywords: "removable ssd temperature" },
+  { id: "USB_DRIVE_SMART", label: "Read the USB drive's temperature", group: ADVANCED, keywords: "removable ssd smart" },
+  { id: "USB_DRIVE_BOOT_WAIT", label: "Wait for the USB drive at start", group: ADVANCED, keywords: "removable ssd boot" },
   { id: "SHARE_DOMAIN", label: "Domain", group: ADVANCED, keywords: "smb cifs" },
   { id: "CIFS_VERSION", label: "SMB version", group: ADVANCED, keywords: "cifs" },
   { id: "CIFS_NOSERVERINO", label: "Unraid SMB compatibility", hint: "For Unraid shares reporting “Stale file handle”", group: ADVANCED, keywords: "cifs noserverino" },

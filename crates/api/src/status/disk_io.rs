@@ -22,7 +22,6 @@ const MIN_INTERVAL: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(30);
 const FRESH_WINDOW: Duration = Duration::from_millis(250);
 const DEVICE_TTL: Duration = Duration::from_secs(300);
-const MOUNT_POINT: &str = "/backingfiles";
 /// `/proc/diskstats` always counts 512-byte sectors, whatever the device's
 /// real sector size.
 const SECTOR_BYTES: u64 = 512;
@@ -63,7 +62,9 @@ struct Sample {
 }
 
 static SAMPLE: Mutex<Option<Sample>> = Mutex::new(None);
-static DEVICE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// (mount point, device, when resolved): the drive the car is on can change in
+/// removable USB drive mode.
+static DEVICE: Mutex<Option<(&'static str, String, Instant)>> = Mutex::new(None);
 
 /// One parsed `/proc/diskstats` line.
 #[derive(Debug, PartialEq, Eq)]
@@ -96,9 +97,9 @@ fn parse_line(line: &str) -> Option<Line<'_>> {
     })
 }
 
-/// The `/backingfiles` mount from mountinfo: (major, minor, source basename).
+/// The mount at `root` from mountinfo: (major, minor, source basename).
 /// The last matching line wins, as that is the mount on top.
-fn backing_mount(mountinfo: &str) -> Option<(u32, u32, String)> {
+fn backing_mount(mountinfo: &str, root: &str) -> Option<(u32, u32, String)> {
     mountinfo
         .lines()
         .rev()
@@ -106,7 +107,7 @@ fn backing_mount(mountinfo: &str) -> Option<(u32, u32, String)> {
             let mut f = line.split_whitespace();
             let dev = f.nth(2)?;
             let _root = f.next()?;
-            if f.next()? != MOUNT_POINT {
+            if f.next()? != root {
                 return None;
             }
             let (major, minor) = dev.split_once(':')?;
@@ -147,14 +148,15 @@ fn parent_disk_name(name: &str) -> Option<&str> {
     (lettered && stem.chars().all(|c| c.is_ascii_lowercase())).then_some(stem)
 }
 
-/// The diskstats name to measure for the `/backingfiles` mount: the line with
+/// The diskstats name to measure for the mount at `root`: the line with
 /// the mount's major:minor, else one named like its source, else the parent disk.
 fn resolve_device(
+    root: &str,
     mountinfo: &str,
     diskstats: &str,
     parent: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let (major, minor, source) = backing_mount(mountinfo)?;
+    let (major, minor, source) = backing_mount(mountinfo, root)?;
     let lines: Vec<&str> = diskstats.lines().collect();
     let any_line = |want: &dyn Fn(&str, u32, u32) -> bool| {
         lines.iter().find_map(|l| {
@@ -187,17 +189,20 @@ fn rates(prev: Counters, cur: Counters, elapsed_ms: f64) -> Option<Rates> {
 }
 
 fn device() -> Option<String> {
+    use sentryusb_config::stores;
+    let root = stores::store_root(stores::active_store());
     if let Ok(cached) = DEVICE.lock()
-        && let Some((name, at)) = cached.as_ref()
+        && let Some((mount, name, at)) = cached.as_ref()
+        && *mount == root
         && at.elapsed() < DEVICE_TTL
     {
         return Some(name.clone());
     }
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     let diskstats = std::fs::read_to_string("/proc/diskstats").ok()?;
-    let name = resolve_device(&mountinfo, &diskstats, parent_disk)?;
+    let name = resolve_device(root, &mountinfo, &diskstats, parent_disk)?;
     if let Ok(mut cached) = DEVICE.lock() {
-        *cached = Some((name.clone(), Instant::now()));
+        *cached = Some((root, name.clone(), Instant::now()));
     }
     Some(name)
 }
@@ -218,7 +223,7 @@ fn output(device: String, counters: Counters, rates: Rates) -> DiskIo {
     }
 }
 
-/// Current throughput of the `/backingfiles` device, or `None` when it isn't
+/// Current throughput of the recording drive, or `None` when it isn't
 /// mounted or `/proc/diskstats` can't be read.
 pub async fn get() -> Option<DiskIo> {
     let device = device()?;
@@ -298,29 +303,29 @@ mod tests {
 
     #[test]
     fn resolves_the_backingfiles_mount() {
-        assert_eq!(backing_mount(MOUNTINFO), Some((179, 3, "mmcblk0p3".into())));
-        assert_eq!(resolve_device(MOUNTINFO, DISKSTATS, guess).as_deref(), Some("mmcblk0p3"));
-        assert_eq!(backing_mount("27 1 179:2 / / rw - ext4 /dev/root rw\n"), None, "not mounted");
+        assert_eq!(backing_mount(MOUNTINFO, "/backingfiles"), Some((179, 3, "mmcblk0p3".into())));
+        assert_eq!(resolve_device("/backingfiles", MOUNTINFO, DISKSTATS, guess).as_deref(), Some("mmcblk0p3"));
+        assert_eq!(backing_mount("27 1 179:2 / / rw - ext4 /dev/root rw\n", "/backingfiles"), None, "not mounted");
         let stacked = format!("{MOUNTINFO}50 31 8:1 / /backingfiles rw - xfs /dev/sda1 rw\n");
-        assert_eq!(backing_mount(&stacked), Some((8, 1, "sda1".into())), "the mount on top wins");
+        assert_eq!(backing_mount(&stacked, "/backingfiles"), Some((8, 1, "sda1".into())), "the mount on top wins");
         // /backingfiles2 must not match.
-        assert_eq!(backing_mount("31 27 8:1 / /backingfiles2 rw - xfs /dev/sda1 rw\n"), None);
+        assert_eq!(backing_mount("31 27 8:1 / /backingfiles2 rw - xfs /dev/sda1 rw\n", "/backingfiles"), None);
     }
 
     #[test]
     fn matches_by_number_when_the_source_name_differs() {
         let info = "31 27 179:3 / /backingfiles rw - xfs /dev/disk/by-uuid/abcd rw\n";
-        assert_eq!(resolve_device(info, DISKSTATS, guess).as_deref(), Some("mmcblk0p3"));
+        assert_eq!(resolve_device("/backingfiles", info, DISKSTATS, guess).as_deref(), Some("mmcblk0p3"));
         let info = "31 27 0:99 / /backingfiles rw - xfs /dev/mmcblk0p3 rw\n";
-        assert_eq!(resolve_device(info, DISKSTATS, guess).as_deref(), Some("mmcblk0p3"), "falls back to the source name");
+        assert_eq!(resolve_device("/backingfiles", info, DISKSTATS, guess).as_deref(), Some("mmcblk0p3"), "falls back to the source name");
     }
 
     #[test]
     fn falls_back_to_the_parent_disk() {
         let info = "31 27 8:1 / /backingfiles rw - xfs /dev/sda1 rw\n";
-        assert_eq!(resolve_device(info, DISKSTATS, guess).as_deref(), Some("sda"));
+        assert_eq!(resolve_device("/backingfiles", info, DISKSTATS, guess).as_deref(), Some("sda"));
         let info = "31 27 9:9 / /backingfiles rw - xfs /dev/nvme0n1p1 rw\n";
-        assert_eq!(resolve_device(info, DISKSTATS, guess), None, "nothing in diskstats at all");
+        assert_eq!(resolve_device("/backingfiles", info, DISKSTATS, guess), None, "nothing in diskstats at all");
     }
 
     #[test]

@@ -838,6 +838,31 @@ function NetworkTile({ status }: { status: PiStatus }) {
   )
 }
 
+/** Removable USB drive mode: a bar per drive, and which one the car is on. */
+function StoreBars({ stores }: { stores: NonNullable<StorageBreakdown["stores"]> }) {
+  return (
+    <div className="mt-2 space-y-1.5">
+      {stores.map((s) => {
+        const used = s.total_space - s.free_space
+        return (
+          <div key={s.store}>
+            <p className="flex justify-between gap-2 text-[10px] text-slate-400">
+              <span>
+                {s.store === "usb" ? "USB drive" : "SD card"}
+                {s.active && <span className="ml-1 text-emerald-300">· car records here</span>}
+              </span>
+              <span>{s.mounted && s.total_space > 0 ? `${formatBytes(used)} / ${formatBytes(s.total_space)}` : "away"}</span>
+            </p>
+            {s.mounted && s.total_space > 0 && (
+              <div className="bar"><div className="bg-blue-400" style={{ width: `${(used / s.total_space) * 100}%` }} /></div>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 /** The car's downloads, one slice per service (Tidal first today). */
 const DOWNLOAD_COLORS = ["#14b8a6", "#84cc16", "#f97316", "#e11d48"]
 
@@ -953,6 +978,7 @@ function StorageTile({
           />
         </div>
       )}
+      {breakdown?.stores && <StoreBars stores={breakdown.stores} />}
       <TileDivider />
       <Row
         icon={<PhotoCameraIcon className="h-3.5 w-3.5" />}

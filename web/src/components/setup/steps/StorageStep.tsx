@@ -177,6 +177,12 @@ export function StorageStep({ data, onChange }: StepProps) {
           Optional. Use an external USB or NVMe drive instead of the SD card.
           <span className="font-medium text-amber-400"> WARNING: The selected drive will be wiped.</span>
         </p>
+        {!data.DATA_DRIVE && (
+          <p className="mt-1 text-xs text-slate-600">
+            Want a USB drive you can unplug any time? Leave this on None. When setup is done, open Settings, Footage &amp; archive,
+            Removable USB drive. The car then records on the USB drive, and on the SD card while it is away.
+          </p>
+        )}
       </div>
 
       {/* ExFAT toggle */}

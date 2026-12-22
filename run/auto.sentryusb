@@ -1,7 +1,23 @@
 #!/bin/dash
 
-diskimage="/backingfiles/snapshots/$1/snap.bin"
-mountpoint="/backingfiles/snapshots/$1/mnt"
+# autofs map for the snapshots of one store. Installed as
+# /root/bin/auto.sentryusb (/tmp/snapshots, the SD store /backingfiles) and,
+# in removable-drive mode, as the symlink /root/bin/auto.sentryusb-usb
+# (/tmp/snapshots-usb, the USB store /backingfiles-usb): the name it was
+# called by picks the store. Twin of run/stores.sh.
+case $0 in
+  *-usb)
+    storeroot=${SENTRYUSB_USB_STORE_ROOT:-/backingfiles-usb}
+    autofsroot=/tmp/snapshots-usb
+    ;;
+  *)
+    storeroot=${SENTRYUSB_SD_STORE_ROOT:-/backingfiles}
+    autofsroot=/tmp/snapshots
+    ;;
+esac
+
+diskimage="$storeroot/snapshots/$1/snap.bin"
+mountpoint="$storeroot/snapshots/$1/mnt"
 optfile="${diskimage}.opts"
 
 case $1 in
@@ -14,14 +30,19 @@ esac
 
 if [ ! -r "$diskimage" ]
 then
-  /root/bin/release_snapshot.sh "$1"
+  # A store whose root is not mounted (the USB drive is away) shows no
+  # images: never release anything for that.
+  if grep -q " $storeroot " /proc/mounts 2>/dev/null
+  then
+    /root/bin/release_snapshot.sh "$storeroot/snapshots/$1"
+  fi
   exit 1
 fi
 
 if [ ! -L "$mountpoint" ] && [ -d "$mountpoint" ]
 then
   rmdir "$mountpoint"
-  ln -s "/tmp/snapshots/$1" "$mountpoint"
+  ln -s "$autofsroot/$1" "$mountpoint"
 fi
 
 if [ ! -f "$optfile" ]

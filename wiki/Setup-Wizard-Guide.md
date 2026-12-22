@@ -46,7 +46,7 @@ Pick how much of the SD card each "virtual USB drive" gets. The remainder is use
 - **24-hour recording** (shown with a data drive of about 1.5 TB or more) — Tesla software 2026.14 or later keeps up to 24 hours of recent clips on a drive of 1 TB or more. Ticking it sets **Dashcam Size** to 1100 GB (just over 1 TB) and turns on exFAT; the rest of the data drive holds snapshots, and the Pi releases the oldest when space runs low. Sizes can be given in TB, GB or MB, with decimals (for example 1.2 TB).
 - **Music** (optional) — separate partition for Tesla's music drive. Leave empty if you don't need it. If you set a size, you can also point it at a folder on your archive server to auto-sync.
 - **LightShow** / **Boombox** (optional) — same idea, for custom light shows and boombox sounds.
-- **External Data Drive** (optional) — point Sentry USB at a USB or NVMe drive instead of the SD card. Best for heavy users. **The selected drive will be wiped.**
+- **External Data Drive** (optional) — point Sentry USB at a USB or NVMe drive instead of the SD card. Best for heavy users. **The selected drive will be wiped.** To be able to unplug the drive later, leave this on *None* and see [Settings → A USB drive you can unplug](Settings#a-usb-drive-you-can-unplug).
 - **Use ExFAT filesystem** — on by default in the wizard. Leave it on unless you have a specific reason to use FAT32. With it off, the drives are FAT32.
 
 ### Changing storage later

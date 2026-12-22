@@ -229,24 +229,44 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
         .trim()
         .to_string();
     let current_drive = env.data_drive.clone().unwrap_or_default();
-    let data_drive_unchanged = last_drive == current_drive;
-    let skip_partitioning = already_finished
-        && data_drive_unchanged
-        && crate::partition::partitions_exist().await;
-
-    if skip_partitioning {
-        info!(
+    let partitions_present = crate::partition::partitions_exist().await;
+    match partition_plan(already_finished, &last_drive, &current_drive, partitions_present) {
+        PartitionPlan::Skip => info!(
             "[setup] Skipping partition phase: setup already finished, DATA_DRIVE unchanged ({}), partitions present.",
             if current_drive.is_empty() { "SD card" } else { current_drive.as_str() }
-        );
-    } else if env.data_drive.is_some() {
-        crate::partition::setup_data_drive(&env, &emitter).await?;
-    } else {
-        crate::partition::setup_sd_card(&env, &emitter).await?;
+        ),
+        PartitionPlan::Stop(why) => bail!("{why}"),
+        PartitionPlan::Run => {
+            // Removable-drive mode needs DATA_DRIVE unset, so it always
+            // takes the SD path: the USB store is never partitioned here.
+            if env.data_drive.is_some() {
+                crate::partition::setup_data_drive(&env, &emitter, already_finished).await?;
+            } else {
+                crate::partition::setup_sd_card(&env, &emitter, already_finished).await?;
+            }
+        }
+    }
+    if sentryusb_config::stores::removable_mode(&env.config) {
+        if sentryusb_config::stores::is_mounted(sentryusb_config::stores::Store::Usb) {
+            emitter.progress("Removable USB drive: present; setup leaves it as it is.");
+        } else {
+            emitter.progress("Removable USB drive: away, skipped. Setup never touches it.");
+        }
     }
 
     // Mount partitions (helper phase with its own idempotency).
     mount_partitions(&emitter).await?;
+
+    // Removable USB drive mode: its watcher and the second snapshot map.
+    // Setup never prepares, partitions or resizes the USB store itself.
+    if sentryusb_config::stores::removable_mode(&env.config) {
+        if let Err(e) = crate::system::install_drive_watch_blocking() {
+            emitter.progress(&format!("WARNING: could not install the removable drive watcher: {e:#}"));
+        }
+        if let Err(e) = crate::automount::ensure_usb_snapshot_map() {
+            emitter.progress(&format!("WARNING: could not set up the USB drive's snapshot map: {e:#}"));
+        }
+    }
 
     // Disk images.
     crate::disk_images::create_disk_images(&env, &emitter).await?;
@@ -1142,6 +1162,41 @@ async fn mount_partitions(emitter: &SetupEmitter) -> Result<()> {
     Ok(())
 }
 
+/// What the partition phase may do.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PartitionPlan {
+    /// Finished before, same DATA_DRIVE, partitions present: nothing to do.
+    Skip,
+    /// Never erase: finished before with this same DATA_DRIVE, but its
+    /// partitions are missing or not ours (unplugged, renamed, another disk
+    /// at that /dev name).
+    Stop(String),
+    /// First setup, or a deliberate change of DATA_DRIVE (warned as before).
+    Run,
+}
+
+/// The partition phase's decision. `already_finished` is read before the
+/// FINISHED marker is removed for this run, so a re-run of a finished setup
+/// can never reach a wipe because its drive is missing.
+pub(crate) fn partition_plan(
+    already_finished: bool,
+    last_drive: &str,
+    current_drive: &str,
+    partitions_present: bool,
+) -> PartitionPlan {
+    if !already_finished || last_drive != current_drive {
+        return PartitionPlan::Run;
+    }
+    if partitions_present {
+        return PartitionPlan::Skip;
+    }
+    let what = if current_drive.is_empty() { "SD card data partitions".to_string() } else { format!("data drive {current_drive}") };
+    PartitionPlan::Stop(format!(
+        "Setup finished before on this Pi, but the {what} are missing or not ours; not erasing anything. \
+         Plug the drive back in (or restart to let it settle) and run setup again."
+    ))
+}
+
 /// Update fstab with sentryusb mount entries for disk image files.
 async fn update_image_fstab_entries() -> Result<()> {
     let images = [
@@ -1222,6 +1277,20 @@ async fn initialize_drive_directories() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::strip_auto_expand_tokens;
+    use super::{partition_plan, PartitionPlan};
+
+    #[test]
+    fn finished_setup_with_its_drive_missing_stops_instead_of_wiping() {
+        // Finished, same DATA_DRIVE, drive missing or not ours: STOP.
+        assert!(matches!(partition_plan(true, "/dev/sda", "/dev/sda", false), PartitionPlan::Stop(m) if m.contains("not erasing")));
+        // The SD-only layout the same way.
+        assert!(matches!(partition_plan(true, "", "", false), PartitionPlan::Stop(_)));
+        // Present: skip, never re-run the partition phase.
+        assert_eq!(partition_plan(true, "/dev/sda", "/dev/sda", true), PartitionPlan::Skip);
+        // First setup, or a deliberate DATA_DRIVE change: today's path.
+        assert_eq!(partition_plan(false, "", "/dev/sda", false), PartitionPlan::Run);
+        assert_eq!(partition_plan(true, "/dev/sda", "/dev/sdb", false), PartitionPlan::Run);
+    }
 
     #[test]
     fn strips_firstboot_init_token() {

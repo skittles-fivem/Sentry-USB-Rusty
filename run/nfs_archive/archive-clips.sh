@@ -26,6 +26,14 @@ mkdir -p "$ARCHIVE_MOUNT/$rsynctmp"
 
 while [ -n "${1+x}" ]
 do
+  # Clips on both drives (removable USB drive): a first pass copies from both
+  # at once; the pass below copies whatever it left, as always.
+  if [ -r /root/bin/archive-two-drives.sh ]
+  then
+    ( . /root/bin/archive-two-drives.sh && two_drives_prepass "$1" "$ARCHIVE_MOUNT" "$2" \
+        ionice -c2 -n7 nice -n19 rsync -avhRL --no-o --no-g --remove-source-files --temp-dir="$rsynctmp" --no-perms --omit-dir-times --stats \
+        --log-file=/tmp/archive-rsync-cmd.log --log-file-format='%i %b %n%L' --ignore-missing-args ) || true
+  fi
   # Low I/O + CPU priority so the archive reads never starve the car's
   # dashcam writes on the same disk (see run/rsync_archive/archive-clips.sh
   # for the full rationale; -c2 -n7 not -c3 so progress is guaranteed).

@@ -17,17 +17,39 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 
 use crate::router::AppState;
+use sentryusb_config::stores::{self, Store};
 
-const SNAPSHOTS_DIR: &str = "/backingfiles/snapshots";
 const RELEASE_SNAPSHOT_SCRIPT: &str = "/root/bin/release_snapshot.sh";
-/// The live image retains shared extents independently of snapshots.
-const CAM_DISK: &str = "/backingfiles/cam_disk.bin";
+
+/// The drive a listed snapshot is on: `usb/snap-NNNNNN` is on the removable
+/// USB drive, a bare name on `/backingfiles`.
+fn store_of(id: &str) -> Store {
+    if id.starts_with(stores::log_prefix(Store::Usb)) { Store::Usb } else { Store::Sd }
+}
+
+/// The snapshot's directory. Only for ids that passed [`valid_id`] or were
+/// built from a directory listing.
+fn snapshot_dir(id: &str) -> std::path::PathBuf {
+    let store = store_of(id);
+    let name = id.strip_prefix(stores::log_prefix(store)).unwrap_or(id);
+    std::path::Path::new(stores::snapshots_dir(store)).join(name)
+}
+
+/// `snap-...`, or `usb/snap-...` for the removable USB drive; nothing else.
+fn valid_id(id: &str) -> bool {
+    let name = id.strip_prefix(stores::log_prefix(Store::Usb)).unwrap_or(id);
+    name.starts_with("snap-") && !name.contains('/') && !name.contains("..")
+}
 
 /// One snapshot entry in the listing response.
 #[derive(serde::Serialize)]
 struct SnapshotEntry {
-    /// `snap-<id>` directory name. Used as the path parameter for delete.
+    /// `snap-<id>` directory name (`usb/snap-<id>` on the removable USB
+    /// drive). Used as the path parameter for delete.
     id: String,
+    /// `sd` or `usb`. "Older" and the reclaim figure below only ever mean
+    /// snapshots on the same drive.
+    store: &'static str,
     /// Estimated bytes freed by deleting THIS snapshot **and every older
     /// one**, not this snapshot alone.
     ///
@@ -78,8 +100,8 @@ impl Drop for RefreshGuard {
 /// Measure every snapshot off the request path.
 ///
 /// Extent-map walks run off the request path, one refresh at a time.
-/// `ids` must be OLDEST-FIRST: the cumulative figure for a snapshot is
-/// "delete this and everything older", so the prefix order is the meaning.
+/// `ids` must be OLDEST-FIRST per drive: the cumulative figure for a snapshot
+/// is "delete this and everything older", so the prefix order is the meaning.
 fn spawn_size_refresh(ids: Vec<String>, generation: u64) {
     use std::sync::atomic::Ordering;
     if REFRESH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
@@ -88,57 +110,18 @@ fn spawn_size_refresh(ids: Vec<String>, generation: u64) {
     tokio::task::spawn_blocking(move || {
         let _guard = RefreshGuard;
 
-        // One missing extent map invalidates every later cumulative value.
-        let mut maps: Vec<Vec<sentryusb_gadget::reflink::PhysicalRange>> =
-            Vec::with_capacity(ids.len());
-        let mut idents = Vec::with_capacity(ids.len());
-        let mut failed: Option<(String, String)> = None;
-        for id in &ids {
-            let bin = format!("{}/{}/snap.bin", SNAPSHOTS_DIR, id);
-            let p = std::path::Path::new(&bin);
-            match sentryusb_gadget::reflink::extent_map(p)
-                .and_then(|m| Ok((m, sentryusb_gadget::reflink::file_identity(p)?)))
-            {
-                Ok((m, ident)) => {
-                    maps.push(m);
-                    idents.push(ident);
-                }
-                Err(e) => {
-                    failed = Some((id.clone(), e.to_string()));
-                    break;
-                }
+        // Blocks are only shared on one drive, so each is measured alone.
+        let mut entries: Measured = Vec::new();
+        for store in Store::ALL {
+            let on_store: Vec<&String> = ids.iter().filter(|id| store_of(id) == store).collect();
+            if on_store.is_empty() {
+                continue;
+            }
+            match measure_store(store, &on_store) {
+                Ok(measured) => entries.extend(measured),
+                Err((what, e)) => tracing::warn!("cumulative snapshot sizing failed at {what}: {e}"),
             }
         }
-
-        // Extents retained by the live image are not reclaimable.
-        let external = if failed.is_none() {
-            match sentryusb_gadget::reflink::extent_map(std::path::Path::new(CAM_DISK)) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    failed = Some((CAM_DISK.to_string(), e.to_string()));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let entries = match (failed, external) {
-            (None, Some(external)) => {
-                let curve = sentryusb_gadget::reflink::cumulative_reclaim(&maps, &external);
-                ids.iter()
-                    .zip(curve)
-                    .zip(idents)
-                    .map(|((id, bytes), ident)| (id.clone(), (bytes, ident)))
-                    .collect()
-            }
-            (failed, _) => {
-                if let Some((id, e)) = failed {
-                    tracing::warn!("cumulative snapshot sizing failed at {}: {}", id, e);
-                }
-                Vec::new()
-            }
-        };
 
         if let Ok(mut cache) = size_cache().lock() {
             // Do not republish values invalidated by a concurrent deletion.
@@ -149,25 +132,32 @@ fn spawn_size_refresh(ids: Vec<String>, generation: u64) {
     });
 }
 
-/// GET /api/snapshots
-///
-/// Returns the list of snapshot directories under `/backingfiles/snapshots/`.
-/// Sorted oldest-first so callers can default to that ordering — the
-/// user typically wants to delete the oldest to free space.
-pub async fn list_snapshots(
-    State(_s): State<AppState>,
-) -> (StatusCode, Json<serde_json::Value>) {
+type Measured = Vec<(String, (u64, sentryusb_gadget::reflink::FileIdentity))>;
+
+/// The cumulative reclaim of one drive's snapshots, oldest first. One missing
+/// extent map invalidates every later value, so it fails them all.
+fn measure_store(store: Store, ids: &[&String]) -> Result<Measured, (String, String)> {
+    use sentryusb_gadget::reflink;
+    let mut maps = Vec::with_capacity(ids.len());
+    let mut idents = Vec::with_capacity(ids.len());
+    for id in ids {
+        let bin = snapshot_dir(id).join("snap.bin");
+        let read = reflink::extent_map(&bin).and_then(|m| Ok((m, reflink::file_identity(&bin)?)));
+        let (map, ident) = read.map_err(|e| (id.to_string(), e.to_string()))?;
+        maps.push(map);
+        idents.push(ident);
+    }
+    // Extents retained by the live image are not reclaimable.
+    let image = stores::cam_image(store);
+    let external = reflink::extent_map(std::path::Path::new(image)).map_err(|e| (image.to_string(), e.to_string()))?;
+    let curve = reflink::cumulative_reclaim(&maps, &external);
+    Ok(ids.iter().zip(curve).zip(idents).map(|((id, bytes), ident)| (id.to_string(), (bytes, ident))).collect())
+}
+
+/// Every snapshot of one drive, oldest first; none while it is away.
+fn read_store(store: Store) -> Vec<SnapshotEntry> {
     let mut entries: Vec<SnapshotEntry> = Vec::new();
-
-    let dir = match std::fs::read_dir(SNAPSHOTS_DIR) {
-        Ok(d) => d,
-        Err(_) => {
-            return (StatusCode::OK, Json(serde_json::json!({
-                "snapshots": entries,
-            })));
-        }
-    };
-
+    let Ok(dir) = std::fs::read_dir(stores::snapshots_dir(store)) else { return entries };
     for entry in dir.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.starts_with("snap-") {
@@ -189,7 +179,8 @@ pub async fn list_snapshots(
             .unwrap_or(0);
 
         entries.push(SnapshotEntry {
-            id: name,
+            id: format!("{}{name}", stores::log_prefix(store)),
+            store: store.as_str(),
             // Filled from the extent-map cache below.
             cumulative_reclaim_bytes: None,
             older_count: 0,
@@ -203,20 +194,54 @@ pub async fn list_snapshots(
     for (i, e) in entries.iter_mut().enumerate() {
         e.older_count = i;
     }
+    entries
+}
+
+/// `du` double-counts reflinked files. Derive the aggregate exclusive
+/// footprint as filesystem-used bytes minus non-snapshot file usage.
+async fn snapshot_footprint(store: Store) -> u64 {
+    let root = format!("{}/", stores::store_root(store));
+    let df_out = sentryusb_shell::run("df", &["--output=used", "--block-size=1", &root]).await.unwrap_or_default();
+    let used_bytes: u64 = df_out
+        .lines()
+        .last()
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let non_snap_out =
+        sentryusb_shell::run("du", &["-sB1", "--exclude=snapshots", &root]).await.unwrap_or_default();
+    let non_snap_bytes: u64 =
+        non_snap_out.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    used_bytes.saturating_sub(non_snap_bytes)
+}
+
+/// GET /api/snapshots
+///
+/// Returns the list of snapshot directories under `/backingfiles/snapshots/`.
+/// Sorted oldest-first so callers can default to that ordering — the
+/// user typically wants to delete the oldest to free space.
+pub async fn list_snapshots(
+    State(_s): State<AppState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    // Each drive's own list, oldest first (the USB one's only in removable
+    // USB drive mode, and only while it is there).
+    let mut entries = read_store(Store::Sd);
+    entries.extend(read_store(Store::Usb));
 
     // Archive verification status. Auto-delete never releases the newest
     // snapshot (by slot or by time), so never mark that one as ready.
     let ids_for_coverage: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
     if let Ok(Some(mut coverage)) = tokio::task::spawn_blocking(move || {
-        crate::archive_verify::coverage_for(std::path::Path::new(SNAPSHOTS_DIR), &ids_for_coverage)
+        crate::archive_verify::coverage_for(std::path::Path::new(stores::snapshots_dir(Store::Sd)), &ids_for_coverage)
     })
     .await
     {
-        let newest_slot = entries.iter().map(|e| e.id.clone()).max();
-        let newest_time = entries.last().map(|e| e.id.clone());
-        for id in [newest_slot, newest_time].into_iter().flatten() {
-            if let Some(c) = coverage.get_mut(&id) {
-                c.ready_to_delete = false;
+        for store in Store::ALL {
+            let on_store = || entries.iter().filter(move |e| e.store == store.as_str()).map(|e| e.id.clone());
+            for id in [on_store().max(), on_store().next_back()].into_iter().flatten() {
+                if let Some(c) = coverage.get_mut(&id) {
+                    c.ready_to_delete = false;
+                }
             }
         }
         for e in entries.iter_mut() {
@@ -233,9 +258,9 @@ pub async fn list_snapshots(
             if current {
                 for e in entries.iter_mut() {
                     // Verify the file is still the one that was measured.
-                    let bin = format!("{}/{}/snap.bin", SNAPSHOTS_DIR, e.id);
+                    let bin = snapshot_dir(&e.id).join("snap.bin");
                     e.cumulative_reclaim_bytes =
-                        sentryusb_gadget::reflink::file_identity(std::path::Path::new(&bin))
+                        sentryusb_gadget::reflink::file_identity(&bin)
                             .ok()
                             .and_then(|ident| cache.get_if_same(&e.id, ident));
                 }
@@ -251,44 +276,20 @@ pub async fn list_snapshots(
     // Failed measurements still count as completed attempts.
     let pending = !current && !entries.is_empty();
 
-    // `du` double-counts reflinked files. Derive the aggregate exclusive
-    // footprint as filesystem-used bytes minus non-snapshot file usage.
-    let total_allocated_bytes: u64 = if entries.is_empty() {
-        0
-    } else {
-        let df_out = sentryusb_shell::run(
-            "df", &["--output=used", "--block-size=1", "/backingfiles/"],
-        ).await.unwrap_or_default();
-        let used_bytes: u64 = df_out
-            .lines()
-            .last()
-            .and_then(|l| l.split_whitespace().next())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        let non_snap_out = sentryusb_shell::run(
-            "du", &["-sB1", "--exclude=snapshots", "/backingfiles/"],
-        ).await.unwrap_or_default();
-        let non_snap_bytes: u64 = non_snap_out
-            .split_whitespace()
-            .next()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        used_bytes.saturating_sub(non_snap_bytes)
-    };
-
-    // Cross-check FIEMAP attribution against the independent df-minus-du total.
-    if let Some(last) = entries.last().and_then(|e| e.cumulative_reclaim_bytes) {
-        let hi = total_allocated_bytes.max(last);
-        let lo = total_allocated_bytes.min(last);
+    let mut total_allocated_bytes: u64 = 0;
+    for store in Store::ALL {
+        let Some(last) = entries.iter().rfind(|e| e.store == store.as_str()) else { continue };
+        let footprint = snapshot_footprint(store).await;
+        total_allocated_bytes += footprint;
+        // Cross-check FIEMAP attribution against the independent df-minus-du total.
+        let Some(last) = last.cumulative_reclaim_bytes else { continue };
+        let hi = footprint.max(last);
+        let lo = footprint.min(last);
         // Allow metadata, journal, and in-flight-write noise.
         if hi > 0 && (hi - lo) * 10 > hi * 3 {
             tracing::warn!(
-                "snapshot accounting disagreement: cumulative curve ends at {} bytes but \
-                 df-based total is {} — one of these is wrong",
-                last,
-                total_allocated_bytes
+                "snapshot accounting disagreement on the {store} drive: cumulative curve ends at {last} bytes but \
+                 df-based total is {footprint} — one of these is wrong",
             );
         }
     }
@@ -323,14 +324,14 @@ pub async fn delete_snapshot(
     State(_s): State<AppState>,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    if !id.starts_with("snap-") || id.contains('/') || id.contains("..") {
+    if !valid_id(&id) {
         return crate::json_error(
             StatusCode::BAD_REQUEST,
             "Invalid snapshot id (expected snap-<digits>)",
         );
     }
 
-    let path = format!("{}/{}", SNAPSHOTS_DIR, id);
+    let path = snapshot_dir(&id).to_string_lossy().into_owned();
     if !std::path::Path::new(&path).is_dir() {
         return crate::json_error(StatusCode::NOT_FOUND, "Snapshot not found");
     }
@@ -434,7 +435,7 @@ fn live_status(cam_disk: &std::path::Path, next_file: &std::path::Path, now: i64
 pub async fn get_live() -> (StatusCode, Json<LiveStatus>) {
     let now = now_secs() as i64;
     let status = tokio::task::spawn_blocking(move || {
-        live_status(std::path::Path::new(CAM_DISK), std::path::Path::new(NEXT_SNAPSHOT_FILE), now)
+        live_status(std::path::Path::new(stores::active_cam_image()), std::path::Path::new(NEXT_SNAPSHOT_FILE), now)
     })
     .await
     .unwrap_or(LiveStatus { car_last_write_ts: None, next_scheduled_ts: None, server_ts: now });
@@ -465,6 +466,18 @@ pub async fn get_free_space(
 #[cfg(test)]
 mod live_tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_id_names_its_drive_and_nothing_else() {
+        assert_eq!(snapshot_dir("snap-000001"), std::path::Path::new("/backingfiles/snapshots/snap-000001"));
+        assert_eq!(snapshot_dir("usb/snap-000001"), std::path::Path::new("/backingfiles-usb/snapshots/snap-000001"));
+        for ok in ["snap-000001", "usb/snap-000001"] {
+            assert!(valid_id(ok), "{ok}");
+        }
+        for bad in ["", "usb/", "usb/../snap-1", "sd/snap-1", "snap-1/..", "usb/snap-1/x", "usb/usb/snap-1", "/snap-1", "x"] {
+            assert!(!valid_id(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn live_status_reads_the_car_write_time_and_a_current_schedule() {

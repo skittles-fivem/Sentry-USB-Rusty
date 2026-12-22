@@ -6,11 +6,6 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-/// Path to the dashcam disk image — same constant used by the
-/// `usb_gadget` crate. The car writes to this file via the USB
-/// mass-storage gadget any time it's recording.
-pub const CAM_DISK_PATH: &str = "/backingfiles/cam_disk.bin";
-
 /// "Awake" threshold. Tesla writes a new clip ~every minute, so any
 /// modification within the last ~90 s is a strong "car is recording"
 /// signal. Tuned to tolerate one missed write without bouncing
@@ -42,7 +37,9 @@ pub enum CarState {
 /// Missing file is treated as `Asleep` so the daemon doesn't crash
 /// in dev / unconfigured Pis.
 pub fn observe() -> CarState {
-    observe_path(Path::new(CAM_DISK_PATH))
+    // The image the car records on now (the USB drive's in removable USB
+    // drive mode), via the mass-storage gadget.
+    observe_path(Path::new(sentryusb_config::stores::active_cam_image()))
 }
 
 pub fn observe_path(path: &Path) -> CarState {

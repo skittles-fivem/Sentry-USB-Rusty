@@ -245,7 +245,7 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
 
     let disks: &[(&str, &str, Option<&str>)] = &[
         // The cam disk is mandatory.
-        ("/backingfiles/cam_disk.bin", "cam disk image", None),
+        (sentryusb_config::stores::active_cam_image(), "cam disk image", None),
         ("/backingfiles/music_disk.bin", "music disk image", Some("MUSIC_SIZE")),
         ("/backingfiles/lightshow_disk.bin", "lightshow disk image", Some("LIGHTSHOW_SIZE")),
         ("/backingfiles/boombox_disk.bin", "boombox disk image", Some("BOOMBOX_SIZE")),
@@ -262,6 +262,18 @@ pub async fn health_check(State(_s): State<AppState>) -> (StatusCode, Json<serde
             // Missing configured auxiliary disks warn; the cam disk fails.
             let status = if size_key.is_none() { "fail" } else { "warn" };
             st.push(item(label, status, Some("missing".to_string())));
+        }
+    }
+    // Removable USB drive mode: which drives are there.
+    if sentryusb_config::stores::removable_mode_configured() {
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        st.push(match crate::status::mount_writable(&mounts, sentryusb_config::stores::USB_ROOT) {
+            Some(true) => item("USB drive", "pass", Some("mounted".to_string())),
+            Some(false) => item("USB drive", "warn", Some("mounted read-only".to_string())),
+            None => item("USB drive", "warn", Some("away: the car records on the SD card".to_string())),
+        });
+        if !std::path::Path::new(sentryusb_config::stores::cam_image(sentryusb_config::stores::Store::Sd)).exists() {
+            st.push(item("SD fallback drive", "fail", Some("missing".to_string())));
         }
     }
     // `/mutable/TeslaCam` backs the web and Samba content mounts.
@@ -683,6 +695,7 @@ const DIAGNOSTICS_SCRIPT: &str = r#"{
       done
     done
     cam=/backingfiles/cam_disk.bin
+    [ "$(cat /run/sentryusb/active-store 2>/dev/null)" != usb ] || cam=/backingfiles-usb/cam_disk.bin
     if sample=$(timeout 2 stat -c 'size_bytes=%s mtime_epoch=%Y modified=%y' "$cam" 2>/dev/null); then
       echo "$cam: $sample"
       mtime=${sample#*mtime_epoch=}; mtime=${mtime%% *}
@@ -727,6 +740,17 @@ const DIAGNOSTICS_SCRIPT: &str = r#"{
     fi
   done
   echo ""
+
+  if [ -e /run/sentryusb/active-store ] || [ -e /mutable/drive-events.tsv ]; then
+    echo "====== removable USB drive ======"
+    echo "the car is on: $(cat /run/sentryusb/active-store 2>/dev/null)"
+    cat /run/sentryusb/drive-state.json 2>/dev/null; echo
+    timeout 3 df -h /backingfiles-usb 2>&1 || true
+    echo "--- drive events (last 200) ---"
+    timeout 2 tail -200 /mutable/drive-events.tsv 2>/dev/null
+    timeout 3 journalctl -u sentryusb-drive-watch -n 100 --no-pager 2>&1 || true
+    echo ""
+  fi
 
   echo "====== gadget stall evidence (latest 3, up to 200 lines each) ======"
   # Generated filenames sort chronologically; never scan unrelated files.

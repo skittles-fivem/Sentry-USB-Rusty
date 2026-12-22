@@ -2841,6 +2841,7 @@ dependencies = [
  "sentryusb-status-led",
  "sentryusb-tls",
  "sentryusb-ws",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",

@@ -238,6 +238,8 @@ export interface ClipEntry {
   path: string
   files: string[]
   event?: EventMeta
+  /** On the removable USB drive, which is away: it plays once it is back. */
+  usb_away?: boolean
 }
 
 export interface StorageBreakdown {
@@ -253,6 +255,8 @@ export interface StorageBreakdown {
   total_space: number
   free_space: number
   storage_health?: ManagedStorageHealth
+  /** Removable USB drive mode only: the space on each drive. */
+  stores?: { store: "sd" | "usb"; active: boolean; mounted: boolean; total_space: number; free_space: number }[]
 }
 
 interface FSDDayStats {

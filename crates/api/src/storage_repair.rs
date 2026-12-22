@@ -602,7 +602,7 @@ pub(crate) async fn backing_device() -> Option<String> {
 }
 
 /// The disk a partition is on, e.g. `mmcblk0` for `mmcblk0p3`.
-pub(crate) fn disk_of(part: &str) -> String {
+pub fn disk_of(part: &str) -> String {
     parent_disk(part)
 }
 

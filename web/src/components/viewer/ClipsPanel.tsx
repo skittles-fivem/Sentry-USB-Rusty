@@ -115,6 +115,11 @@ export default function ClipsPanel({
                   <div className="text-xs font-medium">{formatClipListLabel(clip.date)}</div>
                   <div className="mt-0.5 flex items-center gap-1.5">
                     <span className="text-[10px] text-slate-500">{clip.files.length} files</span>
+                    {clip.usb_away && (
+                      <span className="rounded bg-blue-400/15 px-1 py-0.5 text-[9px] font-medium text-blue-300" title="It plays again once the USB drive is back.">
+                        On USB drive (away)
+                      </span>
+                    )}
                     {reason && (
                       <span className={cn(
                         "rounded px-1 py-0.5 text-[9px] font-medium",

@@ -3,6 +3,7 @@ import { ArchiveNowButton } from "@/components/settings/areas/footage/ArchiveNow
 import { CarDrives } from "@/components/settings/areas/footage/CarDrives"
 import { InputRow, SwitchRow } from "@/components/settings/areas/footage/controls"
 import { StorageSummary } from "@/components/settings/areas/footage/StorageSummary"
+import { UsbDrive } from "@/components/settings/areas/footage/UsbDrive"
 import { useArchiveTest } from "@/components/settings/areas/footage/useArchiveTest"
 import { AdvancedGroup, AreaActions, SettingsBlock, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { StorageRepairCard } from "@/components/settings/sections/StorageRepairCard"
@@ -17,6 +18,7 @@ export default function FootageArea() {
   const archive = useArchiveTest()
   const recent = useSetting("ARCHIVE_RECENTCLIPS")
   const map = useSetting("DRIVE_MAP_ENABLED")
+  const removable = looselyOn(useSetting("REMOVABLE_USB_DRIVE").value)
   const system = useSetting("ARCHIVE_SYSTEM").value || "none"
 
   return (
@@ -47,6 +49,10 @@ export default function FootageArea() {
         <CarDrives />
       </SettingsGroup>
 
+      <SettingsGroup title="Removable USB drive">
+        <UsbDrive />
+      </SettingsGroup>
+
       <SettingsGroup title="Storage">
         <StorageSummary status={status} />
         <SettingsBlock id="repair-storage">
@@ -61,6 +67,17 @@ export default function FootageArea() {
         <SwitchRow settingKey="DRIVE_MAP_ENABLED" label="Map drives after archive" fallback="true" />
         {(map.value || "true") === "true" && (
           <SwitchRow settingKey="DRIVE_MAP_WHILE_AWAY" label="Map drives while away" fallback="true" hint="Turn off if the Pi overheats" />
+        )}
+        {removable && (
+          <>
+            <SwitchRow settingKey="ARCHIVE_FALLBACK_RECENTCLIPS" label="Archive recent clips from the SD card" fallback="true"
+              hint="Recorded while the USB drive was away, even when Recent clips are not archived" />
+            <InputRow settingKey="USB_DRIVE_HOT_C" label="USB drive too hot at" placeholder="65" small suffix="°C"
+              hint="The car returns to the drive once it is 5 °C cooler" />
+            <SwitchRow settingKey="USB_DRIVE_SMART" label="Read the USB drive's temperature" fallback="true"
+              hint="Turn off if the drive drops out when it is read" />
+            <InputRow settingKey="USB_DRIVE_BOOT_WAIT" label="Wait for the USB drive at start" placeholder="10" small suffix="s" />
+          </>
         )}
         {system === "cifs" && (
           <>

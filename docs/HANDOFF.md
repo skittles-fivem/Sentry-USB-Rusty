@@ -308,6 +308,75 @@ usb-storage instead of UAS. Some USB SSDs reset, stall or give I/O errors under 
   Removing the entry entirely lets setup (for a listed drive) or the error trigger add it back.
 - If errors go on under usb-storage, suspect power (a Pi 4's USB ports share 1.2 A).
 
+## Removable USB car drive with SD fallback (branch `removable-drive`, not run on a Pi yet)
+
+The owner wants to unplug the 2 TB SSD for other things without the Pi breaking. Opt-in
+(`REMOVABLE_USB_DRIVE=true`), only without `DATA_DRIVE`: settings, keys, logs, the database and the
+media images stay on the SD card; the car records on the USB drive and, while that is away, on
+the SD card's own `cam_disk.bin`. Without the mode nothing changes.
+
+- **Stores.** `sd` = `/backingfiles` as always. `usb` = `/backingfiles-usb`: one XFS partition,
+  label `backingusb` (never `backingfiles`: label lookups and fstab checks match that), holding
+  `cam_disk.bin`, `snapshots/` and the marker `.sentryusb-store.json`. It is not in fstab (no boot
+  wait, no systemd remount) and is mounted `nouuid` (a drive that dropped off leaves its old
+  superblock alive). Paths: `crates/config/src/stores.rs` and its shell twin `run/stores.sh`.
+- **Which drive the car is on** is one word in `/run/sentryusb/active-store`. No file means `sd`.
+- **`sentryusb drive-watch`** (`crates/sentryusb/src/drive_watch.rs`, unit
+  `sentryusb-drive-watch.service`, installed only in this mode) decides. It polls every second,
+  follows `/dev/kmsg`, and reads the image with `O_DIRECT` every 5 s (EIO, or 20 s without an
+  answer, counts as lost). archiveloop's `drive_switch_watcher` carries out a switch through its
+  usual disconnect/connect code under the gadget lock. If it does not within 15 s and the drive
+  is gone, the watcher unplugs the gadget itself.
+  - Request `/run/sentryusb/drive-switch-request` (`<store> <id>`), answer `drive-switch-done`,
+    button presses `drive-manual-request` (`sd`/`usb`), state for the web `drive-state.json`,
+    log `/mutable/drive-events.tsv` (last 2000 lines: reason, temperatures, throttling, how long
+    the car had no drive).
+- **Return:** by-uuid link seen, label/fstype/uuid checked, mounted (log replay), marker, image
+  size and boot sector checked, return snapshot, `fsck -p` of the image, then stable for 60 s
+  (10 min after a 2nd dropout in an hour; held for a quiet hour after a 3rd; only by hand after 6
+  in 24 h; not while hotter than `USB_DRIVE_HOT_C`), then the first 10 s without car writes or
+  after 15 min. A drive that fails a check is unmounted and left as it is.
+- **Snapshots** are per store. USB ones are `usb/snap-NNNNNN` in lists and the snapshot log, and
+  are automounted under `/tmp/snapshots-usb` (`auto.sentryusb-usb` is a link to the same map
+  script, which looks at its own name). Link sweeps, space management and the verify ledger never
+  touch the store that is away. SD snapshots made in this mode carry an empty `fallback` file:
+  their RecentClips are archived even with `ARCHIVE_RECENTCLIPS=false`
+  (`ARCHIVE_FALLBACK_RECENTCLIPS`, default on). Clips on an away drive are left out of the archive
+  list and counted in `/run/sentryusb/waiting-for-usb`.
+- **Erasing** happens only in `POST /api/storage/usb/prepare` (`crates/api/src/usb_store.rs`):
+  typed `ERASE`, USB only, nothing mounted, not the system disk, no `backingfiles`/`mutable`
+  label, and by-id name, serial and size read again right before `wipefs`, and again before
+  `mkfs`. It mounts at `/run/sentryusb/prepare-usb`, so archiveloop leaves it alone. Setup never
+  touches the USB store, and keeps the existing SD car drive whatever `CAM_SIZE` says.
+  A settings save that does not mention the store's keys keeps them.
+- **Setup re-runs:** a finished setup whose `DATA_DRIVE` is missing or not ours now stops ("not
+  erasing"). Before, the FINISHED marker was removed first and the drive at that name was wiped.
+- **Archive from both drives at once** (`run/archive-two-drives.sh`, cifs/nfs/rsync): a first pass
+  with one rsync per drive, then the usual pass for whatever is left; only the usual pass decides
+  success. `ARCHIVE_TWO_DRIVES=no` turns it off. rclone goes one after the other. The CIFS
+  dual-link pass (both Wi-Fi links) runs first when it is on and still takes both drives' clips
+  from one queue.
+- **Legacy bash** make/release/manage scripts and the bash setup know nothing of this mode: it
+  needs the Rust install.
+
+Not built: a RAM tier, a write-through RAM journal, a dirty-page cap for the SSD, turning a
+`DATA_DRIVE` install into this one without a wipe, resizing the SD car drive, repairing the USB
+store from the web, media images on the USB drive, preparing the drive from the setup wizard (it
+points to Settings instead), a udev rule, switching by LUN media change.
+
+### To check on the Pi and in the car
+
+- `lsusb -t`, then Settings, Footage & Archive, Removable USB drive: prepare the E30 (1100G). How
+  long it takes, and that the SD card's 40 GB drive and snapshots are untouched.
+- Start with and without the SSD; how long the car waits for a drive.
+- Pull the SSD while the car records: `drive-events.tsv` should show a `car_gap_ms` of a few
+  seconds. Does the car record on the SD drive by itself, and what does it say on screen?
+- Plug it back in: a new `sdb`, the `nouuid` mount, the check, the switch back.
+- Unplug it 4 times in 10 minutes: it should be held on SD.
+- Footage from the dropout reaches the share; both drives' clips copy at once
+  (`grep 'both drives at once' /mutable/archiveloop.log`).
+- Does the car go back to 24 hours of RecentClips after a switch?
+
 ## Wi-Fi "Both": live backup and archiving over both links (branch `wifi-hot-standby-wip`, not run on a Pi yet)
 
 Settings > Network > Preferred Wi-Fi adapter has a fourth choice, **Both**
