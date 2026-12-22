@@ -41,6 +41,26 @@ log() {
     fi
 }
 
+# The system drive is normally read-only, and a card moved to another board
+# needs its links changed. Opens it only once a write has failed, and closes
+# it again when this script ends.
+ROOT_OPENED=0
+open_root() {
+    [ "$ROOT_OPENED" = 0 ] || return 0
+    mount -o remount,rw / 2>/dev/null || return 1
+    ROOT_OPENED=1
+    trap close_root EXIT
+}
+close_root() {
+    local try
+    sync -f "$INSTALL_DIR" 2>/dev/null || true
+    for try in 1 2 3; do
+        if mount -o remount,ro / 2>/dev/null; then return 0; fi
+        [ "$try" = 3 ] || sleep 0.3
+    done
+    log "WARNING: the system drive could not be made read-only again; it will be after the next restart"
+}
+
 ensure_symlink() {
     local target="$1"
     local link="$2"
@@ -54,7 +74,8 @@ ensure_symlink() {
         return 0
     fi
 
-    ln -sfn "$target" "$link"
+    ln -sfn "$target" "$link" 2>/dev/null && return 0
+    open_root && ln -sfn "$target" "$link"
 }
 
 detect_variant() {
@@ -148,6 +169,25 @@ DETECTED="$(detect_variant)"
 PICKED="$DETECTED"
 PICKED_PATH="${INSTALL_DIR}/sentryusb-${PICKED}"
 
+# Updates replace only the running board's program. After a card moves to
+# another board, that board's own program can be the one from the first
+# install. Then run the newer a72 or a53 one, which works on every aarch64
+# board, until the next update brings this board's own. A day apart: one
+# install writes them all within minutes.
+case "$DETECTED" in linux-arm64-*)
+    if [ -x "$PICKED_PATH" ]; then
+        for newer in linux-arm64-a72 linux-arm64-a53; do
+            newer_path="${INSTALL_DIR}/sentryusb-${newer}"
+            if [ "$newer" != "$DETECTED" ] && [ -x "$newer_path" ] && [ "$newer_path" -nt "$PICKED_PATH" ] \
+                && [ $(( $(stat -c %Y "$newer_path") - $(stat -c %Y "$PICKED_PATH") )) -gt 86400 ]; then
+                log "${DETECTED} is from an older install; using the newer ${newer} until the next update"
+                PICKED="$newer"
+                PICKED_PATH="$newer_path"
+            fi
+        done
+    fi ;;
+esac
+
 # Fallback chain — if the preferred variant isn't on disk, walk back through
 # safer choices. Last resort is the unsuffixed legacy filename in case the
 # image was built before this scheme.
@@ -179,8 +219,19 @@ fi
 # completes, so a concurrent systemd ExecStart wouldn't dereference a
 # half-written link.
 if ! ensure_symlink "$PICKED_PATH" "$CURRENT_LINK"; then
-    log "FATAL: could not link ${CURRENT_LINK} -> ${PICKED_PATH}"
-    exit 1
+    # Better the program linked now than no web page, when this CPU can run
+    # it: a72 and a53 builds run on every aarch64 board, a76 only on its own.
+    linked=$(readlink "$CURRENT_LINK" 2>/dev/null || true)
+    case "$DETECTED:${linked##*/sentryusb-}" in
+        linux-arm64-*:linux-arm64-a72|linux-arm64-*:linux-arm64-a53)
+            [ -x "$CURRENT_LINK" ] || { log "FATAL: could not link ${CURRENT_LINK} -> ${PICKED_PATH}"; exit 1; }
+            log "ERROR: could not link ${CURRENT_LINK} -> ${PICKED_PATH}; staying on ${linked}"
+            PICKED="${linked##*/sentryusb-}"
+            PICKED_PATH="$linked" ;;
+        *)
+            log "FATAL: could not link ${CURRENT_LINK} -> ${PICKED_PATH}"
+            exit 1 ;;
+    esac
 fi
 
 # Record what this CPU NEEDS (the detected variant) — NOT what we ended
@@ -194,7 +245,8 @@ fi
 # just falls back to re-detection on its own.
 if [ -n "$DETECTED" ] \
     && [ "$(cat "$ACTIVE_FILE" 2>/dev/null || true)" != "$DETECTED" ]; then
-    if ! printf '%s\n' "$DETECTED" > "$ACTIVE_FILE" 2>/dev/null; then
+    if ! { printf '%s\n' "$DETECTED" > "$ACTIVE_FILE"; } 2>/dev/null \
+        && ! { open_root && printf '%s\n' "$DETECTED" > "$ACTIVE_FILE"; } 2>/dev/null; then
         log "WARNING: could not update ${ACTIVE_FILE}; keeping existing value"
     fi
 fi

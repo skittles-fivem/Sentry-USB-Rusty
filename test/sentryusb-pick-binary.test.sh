@@ -118,4 +118,64 @@ JOURNAL_STREAM=8:1234 PATH="$tmp:$PATH" SENTRYUSB_INSTALL_DIR="$install" SENTRYU
 [ ! -e "$tmp/logger-ran" ]
 grep -q 'sentryusb-pick-binary: selected variant=' "$tmp/journal.out"
 
+# A card moved from a Pi 4 to a Pi 5 with a read-only system drive. ln fails
+# until the stub mount has made it writable.
+real_ln=$(command -v ln)
+stub="$tmp/stub"; mkdir -p "$stub"
+cat > "$stub/ln" <<EOF
+#!/bin/sh
+[ -e "$tmp/rw" ] || { echo "ln: Read-only file system" >&2; exit 1; }
+exec "$real_ln" "\$@"
+EOF
+cat > "$stub/mount" <<EOF
+#!/bin/sh
+echo "\$*" >> "$tmp/mounts"
+[ ! -e "$tmp/stuck" ] || exit 1
+case "\$*" in *remount,rw*) touch "$tmp/rw" ;; *remount,ro*) rm -f "$tmp/rw" ;; esac
+EOF
+chmod +x "$stub/ln" "$stub/mount"
+moved() { # cpuinfo-fixture, variant linked now, old variants...
+  rm -f "$tmp/rw" "$tmp/mounts"
+  local n v
+  for n in sentryusb sentryusb-tesla-telemetry sentryusb-ble-action; do
+    for v in linux-arm64-a76 linux-arm64-a72 linux-arm64-a53; do make_executable "$install/$n-$v"; done
+  done
+  "$real_ln" -sfn "$install/sentryusb-$2" "$install/sentryusb-current"
+  "$real_ln" -sfn "$install/sentryusb-tesla-telemetry-$2" "$root_bin/sentryusb-tesla-telemetry"
+  "$real_ln" -sfn "$install/sentryusb-ble-action-$2" "$root_bin/sentryusb-ble-action"
+  echo "$2" > "$install/active-variant"
+  for v in "${@:3}"; do touch -d '30 days ago' "$install/sentryusb-$v"; done
+  PATH="$stub:$PATH" SENTRYUSB_UNAME_M=aarch64 SENTRYUSB_CPUINFO="$fx/$1" run_picker >"$tmp/moved.out" 2>&1
+}
+current() { readlink "$install/sentryusb-current"; }
+
+moved pi5 linux-arm64-a72
+[ "$(current)" = "$install/sentryusb-linux-arm64-a76" ]
+[ "$(readlink "$root_bin/sentryusb-tesla-telemetry")" = "$install/sentryusb-tesla-telemetry-linux-arm64-a76" ]
+[ "$(cat "$tmp/mounts")" = "$(printf '%s\n' '-o remount,rw /' '-o remount,ro /')" ]   # opened once, closed again
+[ ! -e "$tmp/rw" ]
+
+# Nothing to change: the drive is never opened.
+moved pi4 linux-arm64-a72
+[ ! -e "$tmp/mounts" ]
+
+# The Pi 5 program is from the first install, the a72 one from the last update.
+moved pi5 linux-arm64-a72 linux-arm64-a76
+[ "$(current)" = "$install/sentryusb-linux-arm64-a72" ]
+[ "$(cat "$install/active-variant")" = linux-arm64-a76 ]   # the next update fetches the right one
+grep -q 'using the newer linux-arm64-a72' "$tmp/moved.out"
+
+# A Pi 4 never takes a newer Pi 5 program.
+moved pi4 linux-arm64-a76 linux-arm64-a72 linux-arm64-a53
+[ "$(current)" = "$install/sentryusb-linux-arm64-a72" ]
+
+# The drive stays read-only: keep what this CPU can run, refuse what it cannot.
+touch "$tmp/stuck"
+moved pi5 linux-arm64-a72
+[ "$(current)" = "$install/sentryusb-linux-arm64-a72" ]
+grep -q 'staying on' "$tmp/moved.out"
+if moved pi4 linux-arm64-a76; then echo "a Pi 4 was started on the Pi 5 program" >&2; exit 1; fi
+grep -q FATAL "$tmp/moved.out"
+rm -f "$tmp/stuck"
+
 echo "sentryusb picker auxiliary-link tests passed"
