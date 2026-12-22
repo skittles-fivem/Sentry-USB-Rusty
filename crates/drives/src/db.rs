@@ -2603,10 +2603,19 @@ impl DriveStore {
         path: &str,
         on_progress: F,
     ) -> Result<crate::json_compat::ImportStats> {
+        self.import_json(path, false, on_progress)
+    }
+
+    fn import_json<F: Fn(usize)>(
+        &self,
+        path: &str,
+        only_missing: bool,
+        on_progress: F,
+    ) -> Result<crate::json_compat::ImportStats> {
         let existing_before = self.route_count.load(Ordering::Relaxed);
         let (stats, diag) = {
             let mut conn = self.conn.lock().unwrap();
-            let s = crate::json_compat::import_json(&mut conn, path, on_progress)?;
+            let s = crate::json_compat::import_json_with(&mut conn, path, only_missing, on_progress)?;
             // Imported telemetry carries historical timestamps, which sit
             // below the charge sweep's cursor — those sessions would never
             // be swept again. Propagated: a failed delete here means the
@@ -2744,12 +2753,7 @@ impl DriveStore {
         cache: &str,
         mount_guard: Option<&str>,
     ) -> Result<()> {
-        // Reflash recovery first: an empty store with an archive copy means
-        // the Pi (or its backing drive) was wiped — pull the backup down for
-        // the next-boot importer instead of pushing an empty export over it.
-        if self.restore_from_archive_at(archive, mirror)? {
-            return Ok(());
-        }
+        self.take_over_archive_history(archive, mirror)?;
 
         let routes_now = self.route_count();
         if routes_now == 0 {
@@ -2816,48 +2820,55 @@ impl DriveStore {
         Ok(())
     }
 
-    /// Copy `/mnt/archive/drive-data.json` to `/backingfiles/drive-data.json`
-    /// so the next `Load()` picks it up via the one-shot importer.
-    /// Useful after reflashing a Pi that still has an archive backup.
-    /// Returns `true` if a restore happened.
-    pub fn restore_from_archive(&self) -> Result<bool> {
-        self.restore_from_archive_at(ARCHIVE_DATA_PATH, DEFAULT_JSON_MIRROR_PATH)
-    }
-
-    /// Path-parameterized core of [`restore_from_archive`] (testable off-Pi).
-    fn restore_from_archive_at(&self, archive: &str, mirror: &str) -> Result<bool> {
-        if !Path::new(archive).exists() {
-            return Ok(false);
-        }
-        // Don't restore if we already have local data — the importer
-        // would skip it anyway, and we'd rather not churn disk.
-        if Path::new(mirror).exists() {
-            return Ok(false);
-        }
-        // Only restore into an empty store. A populated store with a
-        // missing mirror just hasn't exported yet; copying a stale archive
-        // snapshot over would feed old data to the next-boot importer.
-        if self.route_count() > 0 {
-            return Ok(false);
+    /// A store that never synced to this share (a reflashed Pi, a replaced
+    /// drive) first takes over the history in the share's copy: the drives it
+    /// lacks are added, the ones it has stay as they are. The export that
+    /// follows then holds both, so the copy is never replaced by less.
+    ///
+    /// Imported here, not left for the next start: the one-shot importer has
+    /// already marked such a store as a fresh install, and by the next cycle
+    /// the first new drives would have replaced the share's copy.
+    ///
+    /// Any error leaves the share's copy alone, to try again next cycle.
+    fn take_over_archive_history(&self, archive: &str, mirror: &str) -> Result<()> {
+        let synced = self.with_locked_conn(|conn| {
+            schema::meta_get(conn, ARCHIVE_SYNC_ROUTE_COUNT_KEY)
+        })?;
+        // try_exists: a share that can't be read is an error, not "no copy".
+        if synced.is_some() || !Path::new(archive).try_exists()? {
+            return Ok(());
         }
         if let Some(dir) = Path::new(mirror).parent() {
             if !dir.as_os_str().is_empty() && dir != Path::new("/") {
                 std::fs::create_dir_all(dir)?;
             }
         }
-        // Stream the copy (tmp + rename for atomicity) — the archive JSON
-        // can be hundreds of MB; never buffer it in RAM.
-        let tmp = format!("{}.tmp", mirror);
-        let copied = std::fs::copy(archive, &tmp)?;
-        if let Err(e) = std::fs::rename(&tmp, mirror) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
+        // A local copy first, so the import (which holds the writer) never
+        // waits on the network. Streamed: it can be hundreds of MB.
+        let local = format!("{}.restore", mirror);
+        let result = std::fs::copy(archive, &local)
+            .context("copy drive-data.json from the archive")
+            .and_then(|bytes| {
+                info!("[drives] Taking over drive-data.json from the archive ({} bytes)", bytes);
+                match self.import_json(&local, true, |_| {}) {
+                    Ok(_) => Ok(true),
+                    // Readable JSON: the trouble is on this side.
+                    Err(e) if is_json(&local) => Err(e),
+                    Err(e) => {
+                        warn!("[drives] The archive's drive-data.json is damaged: {:#}", e);
+                        Ok(false)
+                    }
+                }
+            });
+        let _ = std::fs::remove_file(&local);
+        if !result? && self.route_count() > 0 {
+            // An export follows: keep the damaged copy beside it.
+            let aside = format!("{}.damaged-{}", archive, now_unix());
+            std::fs::rename(archive, &aside)
+                .with_context(|| format!("keep the damaged archive copy as {}", aside))?;
+            warn!("[drives] Kept it as {}", aside);
         }
-        info!(
-            "[drives] Restored drive-data.json from archive ({} bytes); next Load() will import it",
-            copied
-        );
-        Ok(true)
+        Ok(())
     }
 
     /// Rebuild the drive caches while holding the connection lock only for
@@ -5022,6 +5033,13 @@ fn run_one_shot_import(conn: &mut Connection, candidates: &[&str]) -> Result<()>
     Ok(())
 }
 
+/// Whether `path` holds complete JSON, whatever is in it.
+fn is_json(path: &str) -> bool {
+    std::fs::File::open(path).is_ok_and(|f| {
+        serde_json::from_reader::<_, serde::de::IgnoredAny>(std::io::BufReader::new(f)).is_ok()
+    })
+}
+
 fn rand_suffix4() -> u16 {
     // Simple xorshift on a nanosecond clock — not security-sensitive.
     let mut t = std::time::SystemTime::now()
@@ -7021,7 +7039,7 @@ mod tests {
         assert!(store.is_processed("new.mp4").unwrap());
     }
 
-    // -- sync_to_archive_at / restore_from_archive_at ------------------------
+    // -- sync_to_archive_at --------------------------------------------------
 
     /// Unique temp directory cleaned up on drop (same no-tempfile-dep
     /// pattern as syncguard's tests).
@@ -7145,23 +7163,123 @@ mod tests {
         assert!(!Path::new(&mirror).exists(), "empty store must not export a mirror");
     }
 
+    /// A store as after a reflash: opened without any local JSON, so the
+    /// one-shot importer has marked it as a fresh install.
+    fn reflashed_store() -> DriveStore {
+        let store = DriveStore::open_memory().unwrap();
+        store.load_locked(&[]).unwrap();
+        store
+    }
+
+    fn route_files(store: &DriveStore) -> Vec<String> {
+        store.with_locked_conn(|conn| {
+            conn.prepare("SELECT file FROM routes ORDER BY file")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        })
+    }
+
     #[test]
-    fn archive_sync_restores_into_empty_store_without_clobbering() {
+    fn archive_sync_restores_history_after_a_reflash() {
         let dir = TmpDir::new("restore");
         let (mirror, archive, cache) =
             (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
-        let store = DriveStore::open_memory().unwrap();
+        let old = DriveStore::open_memory().unwrap();
+        add_test_route(&old, "2025-01-15/2025-01-15_10-00-00-front.mp4");
+        add_test_route(&old, "2025-01-15/2025-01-15_11-00-00-front.mp4");
+        old.export_json_to_file(&archive).unwrap();
+
+        // Also when an earlier version left its restored copy as the mirror.
+        for leftover in [false, true] {
+            let _ = std::fs::remove_file(&mirror);
+            if leftover {
+                std::fs::copy(&archive, &mirror).unwrap();
+            }
+            let store = reflashed_store();
+            store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
+            assert_eq!(store.route_count(), 2);
+            assert_eq!(route_files(&store), route_files(&old));
+            let copy = std::fs::read_to_string(&archive).unwrap();
+            assert!(copy.contains("10-00-00") && copy.contains("11-00-00"));
+            assert!(!Path::new(&format!("{mirror}.restore")).exists());
+
+            // Taken over once: drives cleared later do not come back, and
+            // the empty store leaves the share's copy alone.
+            store.clear_all_drives().unwrap();
+            store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
+            assert_eq!(store.route_count(), 0);
+            assert_eq!(std::fs::read_to_string(&archive).unwrap(), copy);
+        }
+    }
+
+    /// New drives are usually mapped before the first sync after a reflash.
+    #[test]
+    fn archive_sync_adds_history_without_touching_existing_drives() {
+        let dir = TmpDir::new("merge");
+        let (mirror, archive, cache) =
+            (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
+        let both = "2025-01-15/2025-01-15_11-00-00-front.mp4";
+        let old = DriveStore::open_memory().unwrap();
+        add_test_route(&old, "2025-01-15/2025-01-15_10-00-00-front.mp4");
+        add_test_route(&old, both);
+        old.with_locked_conn(|c| c.execute("UPDATE routes SET source = 'old'", []).unwrap());
+        old.export_json_to_file(&archive).unwrap();
+
+        let store = reflashed_store();
+        add_test_route(&store, both);
+        add_test_route(&store, "2025-01-16/2025-01-16_09-00-00-front.mp4");
+        let row = |s: &DriveStore| -> (Option<String>, i64, Vec<u8>) {
+            s.with_locked_conn(|c| {
+                c.query_row(
+                    "SELECT source, updated_at, points_blob FROM routes WHERE file = ?1",
+                    [both],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+            })
+        };
+        store.with_locked_conn(|c| c.execute("UPDATE routes SET updated_at = 1", []).unwrap());
+        let before = row(&store);
+
+        store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
+        assert_eq!(store.route_count(), 3);
+        assert_eq!(route_files(&store).len(), 3);
+        assert_eq!(row(&store), before);
+        let pushed = std::fs::read_to_string(&archive).unwrap();
+        for clip in ["15_10-00-00", "15_11-00-00", "16_09-00-00"] {
+            assert_eq!(pushed.matches(&format!("\"file\":\"2025-01-{}/2025-01-{clip}", &clip[..2])).count(), 1, "{clip}");
+        }
+    }
+
+    #[test]
+    fn archive_sync_leaves_a_damaged_copy_to_an_empty_store() {
+        let dir = TmpDir::new("damaged");
+        let (mirror, archive, cache) =
+            (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
         std::fs::write(&archive, "precious-backup").unwrap();
+        let store = reflashed_store();
+        for _ in 0..2 {
+            store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
+            assert_eq!(std::fs::read_to_string(&archive).unwrap(), "precious-backup");
+        }
+    }
 
-        // Empty store + archive copy + no mirror → reflash recovery:
-        // pull the backup down, never push over it.
-        store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
-        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), "precious-backup");
-        assert_eq!(std::fs::read_to_string(&archive).unwrap(), "precious-backup");
-
-        // Next cycle (mirror now present, store still empty): still no push.
-        store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
-        assert_eq!(std::fs::read_to_string(&archive).unwrap(), "precious-backup");
+    /// A good copy that can't be imported here is not pushed over.
+    #[test]
+    fn archive_sync_keeps_a_copy_it_could_not_import() {
+        let dir = TmpDir::new("import-fails");
+        let (mirror, archive, cache) =
+            (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
+        let good = r#"{"routes":[{"file":5}]}"#;
+        std::fs::write(&archive, good).unwrap();
+        let store = reflashed_store();
+        add_test_route(&store, "2025-01-15/2025-01-15_10-00-00-front.mp4");
+        assert!(store.sync_to_archive_at(&mirror, &archive, &cache).is_err());
+        assert_eq!(std::fs::read_to_string(&archive).unwrap(), good);
+        assert_eq!(store.route_count(), 1);
     }
 
     #[test]
@@ -7173,12 +7291,15 @@ mod tests {
         add_test_route(&store, "a/2025-01-15_10-00-00-front.mp4");
         std::fs::write(&archive, "stale-go-era-copy").unwrap();
 
-        // Populated store + missing mirror is the post-port CIFS state:
-        // restore must NOT trigger; the stale archive copy gets replaced.
+        // An unusable copy is replaced, but kept beside the new one.
         store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
         let pushed = std::fs::read_to_string(&archive).unwrap();
         assert_ne!(pushed, "stale-go-era-copy");
         assert!(pushed.contains("2025-01-15"));
+        let kept = std::fs::read_dir(&dir.0).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("archive.json.damaged-"))
+            .expect("damaged copy kept");
+        assert_eq!(std::fs::read_to_string(kept.path()).unwrap(), "stale-go-era-copy");
     }
     #[test]
     fn bulk_tag_is_additive_and_rejects_reserved_labels() {

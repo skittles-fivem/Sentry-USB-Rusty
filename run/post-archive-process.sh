@@ -370,6 +370,22 @@ if [ "$ARCHIVE_REACHABLE" = "true" ] && { [ -n "${RSYNC_SERVER:-}" ] || [ -n "${
       log "No new drives since last successful sync (drives_count=${DRIVES_NOW}); skipping drive-data.json regen + archive sync."
     fi
   fi
+  # Never replace the archive's copy with an empty one (a reflashed Pi, or a
+  # store that can't be read right now).
+  if [ "${DRIVES_NOW:-0}" -eq 0 ]; then
+    SKIP_REGEN_SYNC=true
+    log "No drives to sync; leaving the archive's drive-data.json alone."
+  fi
+fi
+
+# This Pi never synced here (as after a reflash): a copy already on the archive
+# may hold more than this one, so it is kept beside the new one.
+KEEP_OLD_COPY=()
+RCLONE_KEEP_OLD_COPY=()
+if [ ! -f "$DRIVE_DATA_SYNC_CACHE" ]; then
+  OLD_COPY_SUFFIX=".before-$(date +%Y%m%d-%H%M%S)"
+  KEEP_OLD_COPY=(--backup "--suffix=$OLD_COPY_SUFFIX")
+  RCLONE_KEEP_OLD_COPY=(--suffix "$OLD_COPY_SUFFIX")
 fi
 
 # Regenerate the drive-data.json mirror from the SQLite store before any
@@ -410,6 +426,7 @@ if [ "$SKIP_REGEN_SYNC" != "true" ] && [ "$ARCHIVE_REACHABLE" = "true" ] && [ -n
     fi
     if rsync -avh --no-perms --omit-dir-times --timeout=60 \
         ${RSYNC_SSH_ARGS[@]+"${RSYNC_SSH_ARGS[@]}"} \
+        ${KEEP_OLD_COPY[@]+"${KEEP_OLD_COPY[@]}"} \
         "$DRIVE_DATA_JSON" \
         "$RSYNC_USER@$RSYNC_SERVER:${RSYNC_PATH}/drive-data.json" > /dev/null 2>&1; then
       log "Synced drive-data.json to archive ($(wc -c < "$DRIVE_DATA_JSON") bytes)."
@@ -425,6 +442,7 @@ if [ "$SKIP_REGEN_SYNC" != "true" ] && [ "$ARCHIVE_REACHABLE" = "true" ] && [ -n
   if drive_data_size_guard_ok "$DRIVE_DATA_JSON" "rclone archive"; then
     log "Syncing drive-data.json to rclone archive..."
     if rclone --config /root/.config/rclone/rclone.conf copy \
+        ${RCLONE_KEEP_OLD_COPY[@]+"${RCLONE_KEEP_OLD_COPY[@]}"} \
         "$DRIVE_DATA_JSON" "$RCLONE_DRIVE:${RCLONE_PATH}/drive-data.json" > /dev/null 2>&1; then
       log "Synced drive-data.json to rclone archive ($(wc -c < "$DRIVE_DATA_JSON") bytes)."
       update_drive_data_sync_cache "$DRIVE_DATA_JSON"

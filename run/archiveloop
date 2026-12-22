@@ -5635,7 +5635,16 @@ function clean_and_connect_locked () {
 }
 
 function clean_cam_after_archive () {
-  if music_sync_possible && music_sync_due
+  local music=0
+  if music_sync_possible && music_sync_due; then music=1; fi
+  # Listing the music share can take minutes: the car may have left since. The
+  # cleanup stays owed.
+  if ! archive_is_reachable
+  then
+    log "Archive no longer reachable, assuming user drove away; leaving the cam cleanup for later"
+    return 1
+  fi
+  if [ "$music" = 1 ]
   then
     clean_cam_mount freespace
   else
@@ -7043,7 +7052,7 @@ function archive_clips () {
 
   if archive_cancel_requested; then archive_cancel_cleanup; return 125; fi
 
-  # If the user drove away during archive, the gadget is still presented to
+  # If the user drove away during archive, the gadget is normally still with
   # the car (clean_cam_mount was skipped inside archive_teslacam_clips). Skip
   # all post-archive cleanup — every step below cycles the USB gadget, which
   # would interrupt the car's recording. The skipped work (music sync, drive-
@@ -7051,6 +7060,10 @@ function archive_clips () {
   # parked at home again.
   if ! archive_is_reachable; then
     log "Archive became unreachable during clip archiving (user likely drove away); skipping music sync and post-archive processing to keep USB drive stable for the car"
+    # A cleanup before a music sync leaves the drive off for the sync.
+    if ! usb_gadget_is_active; then
+      ensure_usb_drives_connected || log "ERROR: failed to restore USB gadget after the archive became unreachable"
+    fi
     touch /tmp/flag_post_archive
     clear_archive_status
     /root/bin/disconnect-archive.sh 2>> "$LOG_FILE" || true
@@ -7078,6 +7091,10 @@ function archive_clips () {
       log "The music share is unchanged since the last music sync; leaving the car's USB drive connected"
     elif archive_cancel_requested; then
       log "Skipping music sync"
+    elif ! archive_is_reachable; then
+      # The car may have left while the music share was listed.
+      ARCHIVE_ALL_STAGES_OK=0
+      log "Archive no longer reachable, assuming user drove away; skipping music sync"
     else
       log "Copying music..."
       music_sync_begin

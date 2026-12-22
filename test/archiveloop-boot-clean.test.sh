@@ -180,13 +180,12 @@ rm -f "$STOP_FILE"
 STOP_FILE="$work/switch-request" DRIVE_SWITCH_REQUEST="$work/switch-request"
 : > "$CAM_CLEANUP_PENDING"
 removable_mode() { return 0; }
-GADGET_LOCK_HELD=1
 cam_cleanup_owed() { return 0; }
 clean_cam_mount freespace
 [ "$(left)" = 982 ] || fail "deleted on while the car waited for the SD drive: $(left) of 991 left"
 removable_mode() { return 1; }
 unset -f python3 cam_cleanup_owed
-unset ARCHIVE_CYCLE_ID STOP_AFTER STOP_FILE GADGET_LOCK_HELD
+unset ARCHIVE_CYCLE_ID STOP_AFTER STOP_FILE
 rm -f "$CAM_CLEANUP_PENDING"
 
 # A successful cam trim touches the stamp; a failed one or another mount doesn't.
@@ -296,6 +295,8 @@ ensure_cam_file_is_mounted() { bump mount; gadget_up=0; IMAGES_CHECKED_GADGET_DO
 with_gadget_lock() { bump lock; "$@"; }
 drive_down_work() { "$@"; }
 music_sync_possible() { return 1; }
+reachable=1
+archive_is_reachable() { [ "$reachable" = 1 ]; }
 rm -f "$work/lock"
 reset_boot
 : > "$CAM_CLEANUP_PENDING"
@@ -325,6 +326,16 @@ music_sync_possible() { return 0; }
 music_sync_due() { return 0; }
 clean_cam_after_archive || fail "clean before a music sync failed"
 [ "$(count mount)/$(count enable)" = 1/0 ] || fail "the car got its drive for a moment before the music sync"
+# The car left while the music share was listed: it keeps its drive, and the
+# cleanup stays owed.
+reset_boot
+gadget_up=1
+: > "$CAM_CLEANUP_PENDING"
+music_sync_due() { reachable=0; return 0; }
+clean_cam_after_archive && fail "a skipped cleanup counts as done"
+[ "$(count mount)/$(count disable)" = 0/0 ] && [ "$gadget_up" = 1 ] || fail "the drive was taken from a car that left"
+[ -e "$CAM_CLEANUP_PENDING" ] || fail "the skipped cleanup is not owed any more"
+reachable=1
 usb_gadget_is_active() { return 0; }
 test_disable_gadget() { bump disable; }
 test_enable_gadget() { bump enable; }

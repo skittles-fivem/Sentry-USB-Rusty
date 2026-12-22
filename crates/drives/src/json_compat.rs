@@ -116,6 +116,20 @@ pub fn import_json<F>(
 where
     F: Fn(usize),
 {
+    import_json_with(conn, path, false, on_progress)
+}
+
+/// [`import_json`]; with `only_missing`, a clip the store already has keeps
+/// its row untouched and only the others are added (so nothing can shrink).
+pub(crate) fn import_json_with<F>(
+    conn: &mut Connection,
+    path: &str,
+    only_missing: bool,
+    on_progress: F,
+) -> Result<(ImportStats, ImportDiagnostics)>
+where
+    F: Fn(usize),
+{
     use serde::de::{Deserializer as _, DeserializeSeed, MapAccess, SeqAccess, Visitor};
     use std::collections::{HashMap, HashSet};
     use std::fmt;
@@ -168,6 +182,7 @@ where
     struct Ctx<'tx> {
         tx: &'tx rusqlite::Transaction<'tx>,
         now: i64,
+        only_missing: bool,
         routes: usize,
         processed_files: usize,
         drive_tags: usize,
@@ -198,6 +213,14 @@ where
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
             while let Some(route) = seq.next_element::<Route>()? {
+                if self.0.only_missing
+                    && self.0.tx
+                        .prepare_cached("SELECT 1 FROM routes WHERE file = ?1")
+                        .and_then(|mut q| q.exists([normalize_path(&route.file)]))
+                        .map_err(|e| serde::de::Error::custom(e.to_string()))?
+                {
+                    continue;
+                }
                 let agg = compute_route_aggregates(&route);
 
                 // Per-route diagnostics — record problems but still insert.
@@ -380,6 +403,7 @@ where
     let mut ctx = Ctx {
         tx: &tx,
         now,
+        only_missing,
         routes: 0,
         processed_files: 0,
         drive_tags: 0,
@@ -408,7 +432,8 @@ where
 
     // Corruption guard: refuse to replace a large store with a much smaller
     // import (usually a truncated or corrupted file).
-    if existing_count as usize >= SYNCGUARD_MIN_ROUTES
+    if !only_missing
+        && existing_count as usize >= SYNCGUARD_MIN_ROUTES
         && (stats.routes as f64) < (existing_count as f64 * SYNCGUARD_SHRINK_RATIO)
     {
         warn!(

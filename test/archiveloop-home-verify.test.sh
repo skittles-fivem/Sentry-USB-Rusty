@@ -150,7 +150,7 @@ home_verify_backlog
 # The waits at home run a request; one that can't connect is kept and is not
 # retried every second; a cancelled one is dropped.
 eval "$(awk '/^function verify_now_if_requested /{keep=1} keep {print} keep && /^}/ {exit}' "$script")"
-grep -A20 '^function wait_for_archive_to_be_unreachable ' "$script" | grep -q verify_now_if_requested ||
+awk '/^function wait_for_archive_to_be_unreachable /{keep=1} keep {print} keep && /^}/ {exit}' "$script" | grep -q verify_now_if_requested ||
   fail "the wait at home does not look for a request"
 rm -f "$ARCHIVE_VERIFY_QUEUE"; : > "$ARCHIVE_VERIFY_NOW_FLAG"; cycles=0 slices=0 connect_ok=false
 verify_now_if_requested; verify_now_if_requested

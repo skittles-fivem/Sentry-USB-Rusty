@@ -310,6 +310,24 @@ want_music 1 'music disk changed in the web UI'
 during_copy=''; want_music 1 'music disk changed during the sync'
 want_music 0 'unchanged after both'
 touch -d '8 days ago' "$MUSIC_SYNC_STAMP"; want_music 1 'a full sync once a week'
+# The car leaves while the share is listed: its drive is not taken for music.
+eval "listed_$(declare -f music_sync_state)"
+music_sync_state() { return 1; }
+eval "due_$(declare -f music_sync_due)"
+music_sync_due() { reachable=0; due_music_sync_due; }
+want_music 0 'synced after the car had left'
+[[ $ensures == 1 ]] || fail 'the drive is checked after a skipped music sync'
+[[ $(msgs) == *'user drove away; skipping music sync'* ]] || fail 'the skipped music sync is logged'
+eval "$(declare -f due_music_sync_due | sed '1s/due_//')"
+eval "$(declare -f listed_music_sync_state | sed '1s/listed_//')"
+# It leaves during the cleanup before the sync, with the drive off: restored.
+eval "clips_$(declare -f archive_teslacam_clips)"
+archive_teslacam_clips() { reachable=0; return 0; }
+flow 0 0
+[[ $flow_rc == 1 && $music == 0 && $ensures == 1 ]] || fail "left with the drive off: rc=$flow_rc music=$music ensures=$ensures"
+flow 0 1
+[[ $flow_rc == 1 && $music == 0 && $ensures == 0 ]] || fail "left with the drive on: rc=$flow_rc music=$music ensures=$ensures"
+eval "$(declare -f clips_archive_teslacam_clips | sed '1s/clips_//')"
 rm -f "$MUSIC_DISK"; echo new > "$work/other"; mv "$work/other" "$MUSIC_DISK"; want_music 1 'a new music disk'
 MUSIC_SHARE_NAME=Other; want_music 1 'another share'
 
