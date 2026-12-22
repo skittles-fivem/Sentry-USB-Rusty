@@ -273,6 +273,23 @@ pub struct MoveRequest {
     dest: String,
 }
 
+/// archiveloop skips the music sync while the music share is as this file says
+/// (run/archiveloop, MUSIC_SYNC_STAMP; ".new" while a sync runs). A change to the
+/// music disk made here must be followed by a full sync, as always.
+const MUSIC_SYNC_STAMP: &str = "/mutable/sentryusb_music_synced";
+
+fn is_on_music_disk(path: &Path) -> bool {
+    path.starts_with("/var/www/html/fs/Music") || path.starts_with("/mnt/music")
+}
+
+/// Call before changing `path`.
+fn forget_music_sync(path: &Path) {
+    if is_on_music_disk(path) {
+        let _ = std::fs::remove_file(MUSIC_SYNC_STAMP);
+        let _ = std::fs::remove_file(format!("{MUSIC_SYNC_STAMP}.new"));
+    }
+}
+
 /// Changes files, off the async workers. One on a media drive waits for that
 /// drive, or is refused while the car has it (see `media_drive`).
 async fn change_files(
@@ -281,7 +298,10 @@ async fn change_files(
     work: impl FnOnce(&[PathBuf]) -> std::io::Result<()> + Send + 'static,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let done = tokio::task::spawn_blocking(move || {
-        crate::media_drive::change(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>(), work)
+        crate::media_drive::change(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>(), |p| {
+            p.iter().for_each(|path| forget_music_sync(path));
+            work(p)
+        })
     })
     .await;
     match done {
@@ -506,7 +526,10 @@ pub async fn upload_file(
         let (source, destination) = (temp.0.clone(), destination.clone());
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            crate::media_drive::change(&[&destination], |p| runtime.block_on(publish_upload(&source, &p[0], overwrite)))
+            crate::media_drive::change(&[&destination], |p| {
+                forget_music_sync(&p[0]);
+                runtime.block_on(publish_upload(&source, &p[0], overwrite))
+            })
         })
         .await
     };
@@ -970,6 +993,16 @@ mod tests {
         for dir in ["/mutable/.license_plates_deleted", "/mutable/.wraps_deleted"] {
             assert!(script.contains(&format!("_DELETED_PATH:-{dir}}}")), "{dir}");
         }
+    }
+
+    #[test]
+    fn only_changes_on_the_music_disk_ask_for_a_music_sync() {
+        assert!(is_on_music_disk(Path::new("/var/www/html/fs/Music/a/b.mp3")));
+        assert!(!is_on_music_disk(Path::new("/var/www/html/fs/LightShow/b.fseq")));
+        assert!(!is_on_music_disk(Path::new("/mutable/Music/b.mp3")));
+        // The file archiveloop writes.
+        let archiveloop = include_str!("../../../run/archiveloop");
+        assert!(archiveloop.contains(&format!("\nMUSIC_SYNC_STAMP={MUSIC_SYNC_STAMP}\n")));
     }
 
     #[test]

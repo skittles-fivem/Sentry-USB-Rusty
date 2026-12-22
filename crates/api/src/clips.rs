@@ -39,7 +39,7 @@ fn links_into_usb(dir: &Path, files: &[String]) -> bool {
         .is_some_and(|t| store_of_link_target(&t.to_string_lossy()) == Some(Store::Usb))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct EventMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     timestamp: Option<String>,
@@ -56,6 +56,39 @@ struct EventMeta {
     latitude: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     longitude: Option<String>,
+}
+
+/// Most parsed event.json files remembered; about 300 bytes each.
+const EVENT_CACHE_MAX: usize = 2000;
+
+/// Parsed event.json files by path and by the snapshot file the path links to.
+/// Snapshots are read-only, so an entry holds as long as the link is the same;
+/// reading one again would mount its snapshot image.
+type EventCache = std::collections::HashMap<std::path::PathBuf, (std::path::PathBuf, EventMeta)>;
+static EVENT_CACHE: std::sync::LazyLock<std::sync::Mutex<EventCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The event.json of a clip folder. Only one that was read and parsed is
+/// remembered: a drive that is away or a failed mount is tried again.
+fn event_meta(dir: &Path) -> Option<EventMeta> {
+    let path = dir.join("event.json");
+    let target = std::fs::read_link(&path).ok();
+    let cache = || EVENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(target) = &target
+        && let Some((known, event)) = cache().get(&path)
+        && known == target
+    {
+        return Some(event.clone());
+    }
+    let event: EventMeta = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    if let Some(target) = target {
+        let mut cache = cache();
+        if cache.len() >= EVENT_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(path, (target, event.clone()));
+    }
+    Some(event)
 }
 
 /// Read a `RecentClips/`, `SavedClips/`, or `SentryClips/` directory and return
@@ -120,9 +153,7 @@ fn list_clips_in(
         }
         files.sort();
 
-        let event = std::fs::read_to_string(dir_path.join("event.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<EventMeta>(&s).ok());
+        let event = event_meta(&dir_path);
 
         entries.push(ClipEntry {
             date: dir_name.clone(),
@@ -379,6 +410,32 @@ mod tests {
         assert!(super::links_into_usb(dir.path(), &usb));
         assert!(!super::links_into_usb(dir.path(), &sd));
         assert!(!super::links_into_usb(dir.path(), &[]));
+    }
+
+    #[test]
+    fn a_known_event_is_not_read_again_until_its_link_changes() {
+        let root = TempDir::new().unwrap();
+        let event = root.path().join("SentryClips/2026-12-01_10-00-00");
+        fs::create_dir_all(&event).unwrap();
+        let snap = |n: &str| root.path().join(n);
+        let relink = |to: &Path| {
+            let _ = fs::remove_file(event.join("event.json"));
+            std::os::unix::fs::symlink(to, event.join("event.json")).unwrap();
+        };
+        let city = || list_clips_in(root.path(), "SentryClips", 20, None)[0]["clips"][0]["event"]["city"].clone();
+
+        // Not readable now (snapshot not mounted): asked again next time.
+        relink(&snap("snap-1.json"));
+        assert!(city().is_null());
+        fs::write(snap("snap-1.json"), r#"{"city": "Home"}"#).unwrap();
+        assert_eq!(city(), "Home");
+        // Known: answered without the snapshot.
+        fs::remove_file(snap("snap-1.json")).unwrap();
+        assert_eq!(city(), "Home");
+        // Linked to another snapshot: read again.
+        fs::write(snap("snap-2.json"), r#"{"city": "Work"}"#).unwrap();
+        relink(&snap("snap-2.json"));
+        assert_eq!(city(), "Work");
     }
 
     #[test]

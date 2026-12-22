@@ -21,8 +21,8 @@ extract() {
 for fn in sortfile prunefile archive_conf_value archive_verify_enabled archive_auto_delete_enabled \
   record_archive_link_targets queue_archived_for_verification archive_ssh_command \
   archive_remote_sha256 archive_set_aside_remote verify_archive_batch prune_archive_verify_ledger \
-  archive_quick_fingerprint archive_remote_quick_fingerprint archive_quick_result archive_verify_quick_mode \
-  archive_cached_local_sum precompute_local_hashes archive_local_quick_fingerprint archive_verify_progress \
+  archive_quick_fingerprints archive_quick_result archive_verify_quick_mode \
+  archive_cached_local_sum store_local_hash hash_clips_as_sent start_hashing_sent_clips stop_hashing_sent_clips kill_process_tree precompute_local_hashes archive_verify_progress \
   archive_work_progress archive_work_done archive_verify_methods archive_verify_gone_through \
   requeue_unconfirmed_for_basic_rule archive_basic_describe archive_current_source archive_resolve_batch_sources requeue_nosource_with_copy archive_verify_parallel archive_remote_quick_fingerprints archive_lowprio_fn archive_verify_basic_mode archive_basic_fingerprints archive_basic_result verify_archive_batch_basic archive_verify_finish_batch \
   archive_stream_is_reencoded archive_local_is_reencoded archive_remote_is_reencoded archive_manager_original_sums archive_manager_record_present \
@@ -427,6 +427,96 @@ q4=$(quick_clip 25)
 verify_archived_clips
 [ "$(status_of "$q4")" = ok_quick/1 ] || fail "a leftover full mode should use the quick check, got $(status_of "$q4")"
 
+# --- fingerprints are the ones stored since the check exists ------------------
+# The shell version they were first made with: they are kept in
+# archive_local_sums.tsv, so they must never change.
+function reference_fingerprint () {
+  local f=$1 mode=${2:-} size pos=0 hdr len type n=0
+  local moov_off="" moov_len="" mdat_off="" mdat_len="" moovsha slicesha k
+  size=$(stat -L -c %s -- "$f" 2>/dev/null) || return 1
+  if [ "$size" -lt "$ARCHIVE_QUICK_WHOLE_BELOW" ] && [ "$mode" != mp4-only ]
+  then
+    printf 'whole:%s:%s\n' "$size" "$(sha256sum < "$f" | cut -c1-64)"
+    return
+  fi
+  # Walk the top-level boxes by their headers: 16 bytes each, a few reads.
+  while [ "$pos" -lt "$size" ] && [ "$n" -lt 64 ]
+  do
+    n=$((n + 1))
+    hdr=$(dd if="$f" iflag=skip_bytes,count_bytes skip="$pos" count=16 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+    [ "${#hdr}" -ge 16 ] || break
+    len=$((16#${hdr:0:8}))
+    type=${hdr:8:8}
+    if [ "$len" -eq 1 ]
+    then
+      [ "${#hdr}" -ge 32 ] || break
+      len=$((16#${hdr:16:16}))
+    elif [ "$len" -eq 0 ]
+    then
+      len=$((size - pos))
+    fi
+    [ "$len" -ge 8 ] || break
+    case "$type" in
+      6d6f6f76) moov_off=$pos moov_len=$len ;;   # moov
+      6d646174) mdat_off=$pos mdat_len=$len ;;   # mdat
+    esac
+    pos=$((pos + len))
+  done
+  if [ -z "$moov_off" ] || [ -z "$mdat_off" ] || [ $((moov_off + moov_len)) -gt "$size" ]
+  then
+    if [ "$mode" = mp4-only ]
+    then
+      printf 'not-mp4:%s\n' "$size"
+    else
+      printf 'whole:%s:%s\n' "$size" "$(sha256sum < "$f" | cut -c1-64)"
+    fi
+    return
+  fi
+  moovsha=$(dd if="$f" iflag=skip_bytes,count_bytes skip="$moov_off" count="$moov_len" 2>/dev/null | sha256sum | cut -c1-64)
+  slicesha=$(for k in 1 2 3 4
+    do
+      dd if="$f" iflag=skip_bytes,count_bytes skip=$((mdat_off + mdat_len * k / 5)) count=65536 2>/dev/null
+    done | sha256sum | cut -c1-64)
+  printf 'mp4:%s:%s:%s\n' "$size" "$moovsha" "$slicesha"
+}
+fpd="$workdir/fp files"
+mkdir -p "$fpd"
+make_mp4 "$fpd/plain.mp4"
+{ printf '\000\000\020\000moov'; head -c 4088 /dev/urandom; printf '\000\000\000\001mdat\000\000\000\000\000\060\000\000'
+  head -c $((3145728 - 16)) /dev/urandom; } > "$fpd/index first, 64-bit size.mp4"
+{ printf '\000\000\020\000moov'; head -c 4088 /dev/urandom; printf '\000\000\000\000mdat'; head -c 3000000 /dev/urandom; } > "$fpd/to the end.mp4"
+{ cat "$fpd/plain.mp4"; printf '\000\000\000\004junk'; head -c 5000 /dev/urandom; } > "$fpd/bad box after.mp4"
+head -c 2500000 "$fpd/plain.mp4" > "$fpd/cut.mp4"
+head -c 3147000 "$fpd/plain.mp4" > "$fpd/cut index.mp4"
+{ for _ in $(seq 70); do printf '\000\000\000\010free'; done; cat "$fpd/plain.mp4"; } > "$fpd/more than 64 boxes.mp4"
+head -c 3000000 /dev/urandom > "$fpd/noise.mp4"
+head -c 5000 /dev/urandom > "$fpd/event.json"
+: > "$fpd/empty.mp4"
+: > "$workdir/fp.list"; : > "$workdir/fp.want"
+for f in "$fpd"/* "$fpd/none.mp4"; do
+  for mode in "" mp4-only; do
+    printf '%s\t%s\n' "$f" "$mode" >> "$workdir/fp.list"
+    printf '%s\t%s\n' "$f" "$(reference_fingerprint "$f" "$mode" || echo ABSENT)" >> "$workdir/fp.want"
+  done
+done
+ARCHIVE_VERIFY_THREADS=8 archive_quick_fingerprints "$workdir/fp.list" > "$workdir/fp.got" || fail "quick fingerprints failed"
+diff "$workdir/fp.want" "$workdir/fp.got" >&2 || fail "a fingerprint differs from the stored kind"
+[ "$(cut -f2 "$workdir/fp.got" | cut -d: -f1 | sort -u | tr '\n' ' ')" = "ABSENT mp4 not-mp4 whole " ] || fail "the fixtures miss a kind"
+
+# A share that stops answering during the check: nothing is known, so nothing
+# is called missing or damaged and the clips stay queued.
+q5=$(quick_clip 26)
+: > "$workdir/sentryusb.conf"
+eval "real_$(declare -f archive_quick_fingerprints)"
+archive_quick_fingerprints() { case "$(cat "$1")" in *"$workdir/share"*) return 1 ;; esac; real_archive_quick_fingerprints "$1"; }
+export -f real_archive_quick_fingerprints; export workdir
+verify_archived_clips || true
+[ -z "$(status_of "$q5")" ] || fail "no answer from the share was judged: $(status_of "$q5")"
+grep -q "^$q5"$'\t' "$ARCHIVE_VERIFY_QUEUE" || fail "a clip without an answer left the queue"
+eval "$(declare -f real_archive_quick_fingerprints | sed '1s/real_//')"
+verify_archived_clips
+[ "$(status_of "$q5")" = ok_quick/1 ] || fail "the clip was not checked once the share answered: $(status_of "$q5")"
+
 # --- low-priority runs use the real ionice/nice programs --------------------
 # The stubs above are shell functions, which hid that "ionice ... some_shell_function"
 # fails on the Pi (programs can't run shell functions). Run without them.
@@ -435,13 +525,11 @@ then
   saved_ionice=$(declare -f ionice); saved_nice=$(declare -f nice)
   unset -f ionice nice
   make_mp4 "$workdir/lowprio.mp4"
-  fp=$(archive_lowprio_fn low archive_quick_fingerprint "$workdir/lowprio.mp4") || fail "quick fingerprint at low priority failed"
-  [[ "$fp" == mp4:3149848:* ]] || fail "quick fingerprint at low priority wrong: $fp"
-  fp=$(archive_lowprio_fn idle archive_quick_fingerprint "$workdir/lowprio.mp4") || fail "quick fingerprint at idle priority failed"
-  [[ "$fp" == mp4:* ]] || fail "idle-priority fingerprint wrong: $fp"
-  fp=$(archive_local_quick_fingerprint "$workdir/lowprio.mp4") || fail "local quick fingerprint failed with real ionice"
-  [[ "$fp" == mp4:* ]] || fail "local quick fingerprint wrong: $fp"
   echo "$workdir/lowprio.mp4" > "$workdir/lowprio.list"
+  fp=$(archive_lowprio_fn low archive_quick_fingerprints "$workdir/lowprio.list" | cut -f2) || fail "quick fingerprint at low priority failed"
+  [[ "$fp" == mp4:3149848:* ]] || fail "quick fingerprint at low priority wrong: $fp"
+  fp=$(archive_lowprio_fn idle archive_quick_fingerprints "$workdir/lowprio.list" | cut -f2) || fail "quick fingerprint at idle priority failed"
+  [[ "$fp" == mp4:* ]] || fail "idle-priority fingerprint wrong: $fp"
   fp=$(ARCHIVE_LOWPRIO_TIMEOUT=60 archive_lowprio_fn low archive_basic_fingerprints "$workdir/lowprio.list") ||
     fail "basic fingerprints at low priority failed"
   [ -n "$fp" ] || fail "basic fingerprints at low priority printed nothing"
@@ -645,6 +733,43 @@ ln -s "$snaps/snap-000031/mnt/TeslaCam/RecentClips/2026-11-08_02-00-00-front.mp4
 precompute_local_hashes
 grep -q "snap-000031" "$ARCHIVE_LOCAL_SUMS" && fail "pre-hashed during an archive cycle"
 rm -f "$ARCHIVE_CONTROL_DIR/archive-cycle"
+# While the copy runs, each clip is hashed once it was sent (a whiteout in the
+# overlay's upper directory), and only then.
+ARCHIVE_HASH_STOP="$workdir/hash-stop"
+travel_mode_active() { return 1; }
+fsck_parallel_fits_memory() { return 0; }
+if mknod "$workdir/whiteout" c 0 0 2>/dev/null; then
+  upper="$workdir/upper"
+  mkdir -p "$upper/${pre2_rel%/*}"
+  pre2_src=$(readlink "$lower/$pre2_rel")
+  printf '%s\t%s\n' "$pre2_rel" "$pre2_src" "$pre_rel" "$pre_src" > "$workdir/targets"
+  start_hashing_sent_clips "$upper" "$workdir/targets"
+  [ -n "$ARCHIVE_HASH_PID" ] || fail "clips are not hashed while the copy runs"
+  sleep 1
+  grep -qF "$pre2_src" "$ARCHIVE_LOCAL_SUMS" && fail "a clip was hashed before it was sent"
+  cp -a "$workdir/whiteout" "$upper/$pre2_rel"
+  cp -a "$workdir/whiteout" "$upper/$pre_rel"
+  for _ in $(seq 100); do ! grep -qF "$pre2_src" "$ARCHIVE_LOCAL_SUMS" || break; sleep 0.1; done
+  hash_pid=$ARCHIVE_HASH_PID
+  stop_hashing_sent_clips
+  kill -0 "$hash_pid" 2>/dev/null && fail "the hashing outlived the copy"
+  [ "$(awk -F'\t' -v p="$pre2_src" '$1 == p { print $2, $3, $4 }' "$ARCHIVE_LOCAL_SUMS")" = \
+    "$(stat -c %s "$pre2_src") $(sha256sum < "$pre2_src" | cut -c1-64) $(reference_fingerprint "$pre2_src")" ] ||
+    fail "a sent clip was hashed wrongly or not at all"
+  [ "$(grep -cF "$pre_src" "$ARCHIVE_LOCAL_SUMS")" = 1 ] || fail "a pre-hashed clip was hashed again"
+  # Never in basic mode or Travel Mode.
+  echo 'export ARCHIVE_VERIFY_MODE=basic' > "$workdir/sentryusb.conf"
+  start_hashing_sent_clips "$upper" "$workdir/targets"
+  [ -z "$ARCHIVE_HASH_PID" ] || fail "whole clips are hashed in basic mode"
+  : > "$workdir/sentryusb.conf"
+  travel_mode_active() { return 0; }
+  start_hashing_sent_clips "$upper" "$workdir/targets"
+  [ -z "$ARCHIVE_HASH_PID" ] || fail "clips are hashed in Travel Mode"
+  stop_hashing_sent_clips
+else
+  echo "skipped (mknod): hashing while the copy runs"
+fi
+
 # Verification uses the stored checksum and doesn't read the Pi's copy:
 # a stored hash that differs from the real one decides the result, and a
 # guard catches any sha256sum of that file.

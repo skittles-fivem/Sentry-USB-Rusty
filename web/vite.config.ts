@@ -18,8 +18,28 @@ const readOnlyPreview: Plugin = {
   },
 }
 
+// The heavy vendors are for lazy routes only: a build whose first page needs
+// one of them (directly or through another chunk) fails.
+const smallStartup: Plugin = {
+  name: 'small-startup',
+  generateBundle(_options, bundle) {
+    const queue = Object.values(bundle).flatMap((c) => (c.type === 'chunk' && c.isEntry ? [c.fileName] : []))
+    const seen = new Set(queue)
+    for (const file of queue) {
+      if (/vendor-(charts|maps|term)|maplibre/.test(file)) this.error(`${file} would load with every page`)
+      const chunk = bundle[file]
+      for (const next of chunk?.type === 'chunk' ? chunk.imports : []) {
+        if (!seen.has(next)) {
+          seen.add(next)
+          queue.push(next)
+        }
+      }
+    }
+  },
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), readOnlyPreview],
+  plugins: [react(), tailwindcss(), readOnlyPreview, smallStartup],
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "./src"),
@@ -29,18 +49,23 @@ export default defineConfig({
     // Only the lazily loaded MapLibre library (~1,075 kB) exceeds Vite's 500 kB
     // default. The limit leaves room for MapLibre releases.
     chunkSizeWarningLimit: 1300,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-      // Stable vendor chunks preserve library caches across app-only updates.
-        manualChunks(id: string) {
-          if (/[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom)[\\/]/.test(id)) return 'vendor-react'
-          if (/[\\/]node_modules[\\/]recharts[\\/]/.test(id)) return 'vendor-charts'
-          if (/[\\/]node_modules[\\/]leaflet[\\/]/.test(id)) return 'vendor-maps'
-          // MapLibre stays in Rolldown's own lazy chunks: grouping it with its CSS and the
-          // Leaflet plugin resolved `import("maplibre-gl")` to an empty namespace.
-          if (/[\\/]node_modules[\\/]@xterm[\\/]/.test(id)) return 'vendor-term'
-        // Vendored icons change independently from the views that use them.
-          if (/[\\/]src[\\/]components[\\/]icons\.tsx$/.test(id)) return 'vendor-icons'
+        // Stable vendor chunks preserve library caches across app-only updates.
+        codeSplitting: {
+          // A group takes only what its test names. With dependencies included,
+          // React ended up inside vendor-charts and every page loaded the charts.
+          includeDependenciesRecursively: false,
+          groups: [
+            { name: 'vendor-react', test: /[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/, priority: 10 },
+            { name: 'vendor-charts', test: /[\\/]node_modules[\\/]recharts[\\/]/ },
+            { name: 'vendor-maps', test: /[\\/]node_modules[\\/]leaflet[\\/]/ },
+            // MapLibre stays in Rolldown's own lazy chunks: grouping it with its CSS and the
+            // Leaflet plugin resolved `import("maplibre-gl")` to an empty namespace.
+            { name: 'vendor-term', test: /[\\/]node_modules[\\/]@xterm[\\/]/ },
+            // Vendored icons change independently from the views that use them.
+            { name: 'vendor-icons', test: /[\\/]src[\\/]components[\\/]icons\.tsx$/ },
+          ],
         },
       },
     },

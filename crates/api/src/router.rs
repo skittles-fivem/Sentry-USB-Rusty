@@ -431,19 +431,27 @@ pub async fn slow_request_log(
 }
 
 /// WebSocket handler. Takes only the hub so the degraded router can
-/// mount it too (storage-repair progress streams over it).
+/// mount it too (storage-repair progress streams over it). `?live=0` (the web
+/// UI): no `live_status` pushes, so none are built for it.
 pub(crate) async fn ws_handler(
     ws: axum::extract::WebSocketUpgrade,
     axum::extract::State(hub): axum::extract::State<sentryusb_ws::Hub>,
+    uri: axum::http::Uri,
 ) -> impl axum::response::IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, hub))
+    let live = wants_live_status(uri.query());
+    ws.on_upgrade(move |socket| handle_ws(socket, hub, live))
 }
 
-async fn handle_ws(socket: axum::extract::ws::WebSocket, hub: sentryusb_ws::Hub) {
+fn wants_live_status(query: Option<&str>) -> bool {
+    !query.unwrap_or("").split('&').any(|p| p == "live=0")
+}
+
+async fn handle_ws(socket: axum::extract::ws::WebSocket, hub: sentryusb_ws::Hub, live: bool) {
     use axum::extract::ws::Message;
     use tokio::time::{interval, Duration};
 
     let mut rx = hub.subscribe();
+    let _live = live.then(|| hub.live_client());
 
     let (mut sender, mut receiver) = socket.split();
     use futures_util::{SinkExt, StreamExt};
@@ -457,6 +465,7 @@ async fn handle_ws(socket: axum::extract::ws::WebSocket, hub: sentryusb_ws::Hub)
             tokio::select! {
                 msg = rx.recv() => {
                     match msg {
+                        Ok(data) if !live && data.starts_with(br#"{"type":"live_status","#) => continue,
                         Ok(data) => {
                             if sender.send(Message::Text(String::from_utf8_lossy(&data).into_owned().into())).await.is_err() {
                                 break;
@@ -493,4 +502,17 @@ async fn handle_ws(socket: axum::extract::ws::WebSocket, hub: sentryusb_ws::Hub)
     }
 
     hub_clone.client_disconnected();
+}
+
+#[cfg(test)]
+mod ws_tests {
+    use super::wants_live_status;
+
+    #[test]
+    fn live_status_is_sent_unless_a_client_opts_out() {
+        assert!(wants_live_status(None));
+        assert!(wants_live_status(Some("token=x")));
+        assert!(!wants_live_status(Some("live=0")));
+        assert!(!wants_live_status(Some("token=x&live=0")));
+    }
 }

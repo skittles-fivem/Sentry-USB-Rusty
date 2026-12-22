@@ -20,7 +20,9 @@ export class WebSocketClient {
 
   constructor() {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:"
-    this.url = `${protocol}//${window.location.host}/api/ws`
+    // The pages poll the status themselves, and only while visible: without
+    // live=0 any open tab makes the Pi build and push it every 2 s.
+    this.url = `${protocol}//${window.location.host}/api/ws?live=0`
   }
 
   get isConnected() {

@@ -87,6 +87,29 @@ cat "$CAR_FILES_LOG" >> "$CAR_FILES_LOG.old"; mv "$CAR_FILES_LOG.old" "$CAR_FILE
 car_files_record "$list" "$now"
 grep -q '2026-10-01' "$CAR_FILES_LOG" && fail "a line older than 8 days was kept"
 
+# The drive is copied and mounted again only once the car wrote to it, and
+# after a pass that failed.
+src=$(extract car_file_inventory_once)
+[ -n "$src" ] || { echo "car_file_inventory_once not found in $script" >&2; exit 1; }
+src=${src//\/tmp\/car-inventory/$workdir/inventory}
+src=${src//\/root\/bin\/mountimage/fake_mount}
+src=${src//--reflink=always/}
+eval "$src"
+fake_mount() { mounts=$((mounts + 1)); [ "$mount_rc" = 0 ] || return 1; mkdir -p "$2/TeslaCam"; echo x > "$2/TeslaCam/$clip"; }
+umount() { rm -rf "$workdir/inventory/TeslaCam"; }
+ACTIVE_CAM_IMAGE="$workdir/cam_disk.bin" mounts=0 mount_rc=0 clip=one.mp4
+load_active_store() { :; }
+echo image > "$ACTIVE_CAM_IMAGE"
+: > "$CAR_FILES_LOG"
+car_file_inventory_once; car_file_inventory_once
+[ "$mounts" = 1 ] || fail "an unchanged drive was listed $mounts times"
+clip=two.mp4; sleep 0.02; echo x >> "$ACTIVE_CAM_IMAGE"
+mount_rc=1; car_file_inventory_once && fail "a failed mount counts as listed"
+mount_rc=0; car_file_inventory_once
+[ "$mounts" = 3 ] || fail "after a write: expected 3 mounts, got $mounts"
+grep -q 'two.mp4' "$CAR_FILES_LOG" || fail "a clip written since was not listed"
+unset -f umount
+
 # The first inventory waits for the boot connect (polling every 2 s, at
 # most 180 s) so its copy doesn't compete with the boot fsck/cleanup.
 src=$(extract car_file_inventory_loop)

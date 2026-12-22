@@ -138,14 +138,26 @@ for ((i = 0; i < 1000; i++)); do
   done
 done
 (cd "$CAM_MOUNT" && find . -type f -printf '%C@ %P\n') > "$work/ctimes"
-: > "$work/stat_calls"
-stat() { # called once before each delete
-  echo x >> "$work/stat_calls"
-  if [ "$(wc -l < "$work/stat_calls")" -gt 1000 ]; then echo 'echo 30000000000'; else echo 'echo 0'; fi
+# The delete loop's look at the free space, before each clip.
+python3() {
+  [ "$1" = -c ] || { command python3 "$@"; return; }
+  local code=$2; shift 2
+  command python3 -c '
+import os
+class Fs: f_frsize = 1
+looks = 0
+def statvfs(path):
+    global looks
+    looks += 1
+    stop = os.environ.get("STOP_AFTER")
+    if stop and looks == int(stop): open(os.environ["STOP_FILE"], "w").write("sd 7\n")
+    Fs.f_bfree = 30000000000 if looks > 1000 else 0
+    return Fs
+os.statvfs = statvfs
+'"$code" "$@"
 }
 : > "$CAM_CLEANUP_PENDING"
 clean_cam_mount freespace
-unset -f stat
 deleted_max=0 kept_min='' kept=0
 while IFS=' ' read -r t p; do
   if [ -e "$CAM_MOUNT/$p" ]; then
@@ -158,6 +170,23 @@ done < "$work/ctimes"
 [ "$kept" = 1000 ] || fail "freespace kept $kept of 2000 files, expected 1000"
 awk -v a="$deleted_max" -v b="$kept_min" 'BEGIN { exit !(a <= b) }' ||
   fail "freespace deleted a newer file ($deleted_max) before an older one ($kept_min)"
+# A skip by the user, or the car's move to the SD drive, stops it right there.
+left() { find "$CAM_MOUNT" -type f | wc -l; }
+ARCHIVE_CONTROL_DIR="$work" ARCHIVE_CYCLE_ID=c1 STOP_AFTER=10 STOP_FILE="$work/archive-cycle-cancel-c1"
+export STOP_AFTER STOP_FILE
+clean_cam_mount freespace
+[ "$(left)" = 991 ] || fail "deleted on after the user's skip: $(left) of 1000 left"
+rm -f "$STOP_FILE"
+STOP_FILE="$work/switch-request" DRIVE_SWITCH_REQUEST="$work/switch-request"
+: > "$CAM_CLEANUP_PENDING"
+removable_mode() { return 0; }
+GADGET_LOCK_HELD=1
+cam_cleanup_owed() { return 0; }
+clean_cam_mount freespace
+[ "$(left)" = 982 ] || fail "deleted on while the car waited for the SD drive: $(left) of 991 left"
+removable_mode() { return 1; }
+unset -f python3 cam_cleanup_owed
+unset ARCHIVE_CYCLE_ID STOP_AFTER STOP_FILE GADGET_LOCK_HELD
 rm -f "$CAM_CLEANUP_PENDING"
 
 # A successful cam trim touches the stamp; a failed one or another mount doesn't.
@@ -187,7 +216,7 @@ BOOT_SINGLE_CHECK=1 trim_free_space "$CAM_MOUNT"
 BOOT_SINGLE_CHECK=0
 
 # --- Boot media syncs inside the clean's single mount ------------------------
-for fn in boot_clean_and_connect_locked connect_usb_drives_to_host_locked \
+for fn in boot_clean_and_connect_locked clean_and_connect_locked clean_cam_after_archive connect_usb_drives_to_host_locked \
   sync_user_media_to_cam sync_user_media_to_cam_mounted sync_disk_media_to_host \
   sync_disk_media_to_host_mounted boot_sync_media_mounted unmount_mount_point \
   unmount_cam_file release_www_media_mounts path_is_mounted drive_images_attached \
@@ -253,10 +282,53 @@ boot_clean_and_connect_locked boot || fail "boot clean+connect failed"
 [ "$(count record)" = 1 ] || fail "boot: the synced inventory was not recorded once"
 [ "$(count opts)" = 1 ] || fail "boot: stale media caches not cleared after the unmount"
 [ "$(count enable)" = 1 ] || fail "boot: drive not presented"
-[[ $logs == *'already synced by the boot clean'* ]] || fail "boot: connect did not reuse the boot sync"
+[[ $logs == *'already synced by the clean'* ]] || fail "boot: connect did not reuse the boot sync"
 [ "${BOOT_MEDIA_SYNCED:-0}" = 0 ] || fail "boot: BOOT_MEDIA_SYNCED outlived the connect"
 # Order: reverse sync, then the chime wait, then the forward sync.
 [[ $logs == *'Reverse-syncing disk media'*'Syncing user media to cam drive'* ]] || fail "boot: sync order wrong"
+
+# After an archive without a music sync: the same single check and mount.
+gadget_up=1
+usb_gadget_is_active() { [ "$gadget_up" = 1 ]; }
+test_disable_gadget() { bump disable; gadget_up=0; }
+test_enable_gadget() { bump enable; gadget_up=1; }
+ensure_cam_file_is_mounted() { bump mount; gadget_up=0; IMAGES_CHECKED_GADGET_DOWN=1; }
+with_gadget_lock() { bump lock; "$@"; }
+drive_down_work() { "$@"; }
+music_sync_possible() { return 1; }
+rm -f "$work/lock"
+reset_boot
+: > "$CAM_CLEANUP_PENDING"
+clean_cam_after_archive || fail "clean+connect after an archive failed"
+[ "$(count mount)/$(count umount)/$(count fsck)/$(count enable)/$(count lock)" = 1/1/0/1/1 ] ||
+  fail "after an archive: mount/umount/2nd check/enable/lock $(count mount)/$(count umount)/$(count fsck)/$(count enable)/$(count lock)"
+[ "$(count user_sync)/$(count curl)/$(count record)" = 1/1/1 ] || fail "after an archive: media syncs"
+[ "${BOOT_SINGLE_CHECK:-0}" = 0 ] || fail "BOOT_SINGLE_CHECK outlived the clean"
+# A clean that fails still ends in a connect, with its own check and syncs.
+reset_boot
+: > "$CAM_CLEANUP_PENDING"
+eval "saved_$(declare -f ensure_cam_file_is_mounted)"
+ensure_cam_file_is_mounted() { gadget_up=0; IMAGES_CHECKED_GADGET_DOWN=0; return 1; }
+clean_cam_after_archive && fail "a failed clean counts as done"
+[ "$(count enable)/$(count fsck)/$(count user_sync)" = 1/1/1 ] ||
+  fail "after a failed clean: enable/fsck/sync $(count enable)/$(count fsck)/$(count user_sync)"
+# Nothing was taken from the car (deferred cleanup): its drive is left alone.
+reset_boot
+: > "$CAM_CLEANUP_DEFERRED"
+clean_cam_after_archive || fail "a deferred cleanup counts as a failure"
+[ "$(count disable)/$(count enable)" = 0/0 ] || fail "the car's drive was cycled for nothing"
+# A music sync follows: the connect is left to it.
+eval "$(declare -f saved_ensure_cam_file_is_mounted | sed '1s/saved_//')"
+reset_boot
+: > "$CAM_CLEANUP_PENDING"
+music_sync_possible() { return 0; }
+music_sync_due() { return 0; }
+clean_cam_after_archive || fail "clean before a music sync failed"
+[ "$(count mount)/$(count enable)" = 1/0 ] || fail "the car got its drive for a moment before the music sync"
+usb_gadget_is_active() { return 0; }
+test_disable_gadget() { bump disable; }
+test_enable_gadget() { bump enable; }
+ensure_cam_file_is_mounted() { bump mount; IMAGES_CHECKED_GADGET_DOWN=1; }
 
 # A normal connect keeps today's two mount cycles.
 reset_boot
@@ -272,13 +344,13 @@ boot_clean_and_connect_locked boot || fail "boot with a failed sync failed"
 [ "$(count user_sync)" = 2 ] || fail "failed boot sync: expected the connect to sync again (got $(count user_sync))"
 [ "$(count mount)" = 3 ] || fail "failed boot sync: expected the connect's 2 mounts after the clean's (got $(count mount))"
 [ "$(count record)" = 0 ] || fail "failed boot sync recorded an inventory"
-[[ $logs != *'already synced by the boot clean'* ]] || fail "failed boot sync: connect skipped its syncs"
+[[ $logs != *'already synced by the clean'* ]] || fail "failed boot sync: connect skipped its syncs"
 
 # A lazy unmount of the clean's mount clears the flag too.
 reset_boot
 umount_rc=1
 boot_clean_and_connect_locked boot || fail "boot with a lazy umount failed"
-[[ $logs != *'already synced by the boot clean'* ]] || fail "lazy umount: connect skipped its syncs"
+[[ $logs != *'already synced by the clean'* ]] || fail "lazy umount: connect skipped its syncs"
 [ "$(count opts)" = 1 ] || fail "lazy umount: caches must be cleared by the connect's own sync, once"
 
 # A deferred cleanup (no clean mount) leaves the syncs to the connect, which
@@ -332,7 +404,7 @@ curl() { bump curl; return "$curl_rc"; }
 reset_boot
 record_cam_media_sync_success() { bump record; return 1; }
 boot_clean_and_connect_locked boot || fail "boot with a failed inventory record failed"
-[[ $logs != *'already synced by the boot clean'* ]] || fail "failed record: connect skipped its syncs"
+[[ $logs != *'already synced by the clean'* ]] || fail "failed record: connect skipped its syncs"
 [ "$(count user_sync)" = 2 ] || fail "failed record: expected the connect to sync again (got $(count user_sync))"
 record_cam_media_sync_success() { bump record; }
 

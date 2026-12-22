@@ -21,7 +21,17 @@ pub struct Message {
 pub struct Hub {
     tx: broadcast::Sender<Vec<u8>>,
     client_count: Arc<AtomicUsize>,
+    live_count: Arc<AtomicUsize>,
     connected: Arc<Notify>,
+}
+
+/// A connected client that wants the `live_status` pushes; counts until dropped.
+pub struct LiveClient(Arc<AtomicUsize>);
+
+impl Drop for LiveClient {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Hub {
@@ -31,19 +41,28 @@ impl Hub {
         Hub {
             tx,
             client_count: Arc::new(AtomicUsize::new(0)),
+            live_count: Arc::new(AtomicUsize::new(0)),
             connected: Arc::new(Notify::new()),
         }
     }
 
-    /// True while at least one client is subscribed.
-    pub fn has_clients(&self) -> bool {
-        self.tx.receiver_count() > 0
+    /// True while at least one client wants `live_status`.
+    pub fn has_live_clients(&self) -> bool {
+        self.live_count.load(Ordering::Relaxed) > 0
     }
 
-    /// Resolves after a client subscribes, so publishers can greet it with
+    /// Resolves after a live client connects, so it can be greeted with the
     /// current state. A connect with no one waiting is remembered once.
-    pub async fn client_connected(&self) {
+    pub async fn live_client_connected(&self) {
         self.connected.notified().await;
+    }
+
+    /// Counts a client, already subscribed so the greeting reaches it, as one
+    /// that wants `live_status`.
+    pub fn live_client(&self) -> LiveClient {
+        self.live_count.fetch_add(1, Ordering::Relaxed);
+        self.connected.notify_one();
+        LiveClient(self.live_count.clone())
     }
 
     /// Broadcasts a typed message to all connected clients.
@@ -83,10 +102,7 @@ impl Hub {
         self.client_count.fetch_add(1, Ordering::Relaxed);
         let count = self.client_count.load(Ordering::Relaxed);
         debug!("WebSocket client connected ({} total)", count);
-        let rx = self.tx.subscribe();
-        // After subscribing, so a greeting broadcast reaches this client.
-        self.connected.notify_one();
-        rx
+        self.tx.subscribe()
     }
 
     /// Called when a client disconnects to track the count.
@@ -108,14 +124,17 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn a_connecting_client_wakes_publishers_and_gets_the_greeting() {
+    async fn a_live_client_wakes_publishers_and_gets_the_greeting() {
         let hub = Hub::new();
-        assert!(!hub.has_clients());
-
         let mut rx = hub.subscribe();
-        assert!(hub.has_clients());
+        // A client that did not ask for it (the web UI) starts nothing.
+        assert!(!hub.has_live_clients());
+        assert!(tokio::time::timeout(Duration::from_millis(20), hub.live_client_connected()).await.is_err());
+
+        let live = hub.live_client();
+        assert!(hub.has_live_clients());
         // The connect was remembered even though nobody was waiting yet.
-        tokio::time::timeout(Duration::from_secs(1), hub.client_connected())
+        tokio::time::timeout(Duration::from_secs(1), hub.live_client_connected())
             .await
             .expect("connect notification");
 
@@ -123,8 +142,8 @@ mod tests {
         let msg = rx.recv().await.unwrap();
         assert_eq!(msg, br#"{"type":"live_status","data":{"drive":{},"status":{}}}"#);
 
-        drop(rx);
+        drop(live);
         hub.client_disconnected();
-        assert!(!hub.has_clients());
+        assert!(!hub.has_live_clients());
     }
 }
