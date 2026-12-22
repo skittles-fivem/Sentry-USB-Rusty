@@ -16,7 +16,7 @@ test('dashboard keeps its last data on failure, reads server ETA, and never load
   const requested: string[] = []
   let rejectStatus = false
   const fixtures: Record<string, unknown> = {
-    '/api/status': { cpu_temp: '55000', cpu_percent: 37.4, disk_io: { device: 'mmcblk0p3', read_bps: 12_300_000, write_bps: 4_500_000, busy_percent: 93.6, read_total_bytes: 5 * 1024 ** 3, write_total_bytes: 40 * 1024 ** 3 }, num_snapshots: '86', snapshot_oldest: '', snapshot_newest: '', total_space: '1000000', free_space: '45000', uptime: '60', drives_active: 'yes', udc_state: 'configured', wifi_ssid: 'Test network', wifi_strength: '60/70', wifi_ip: '192.0.2.1', ether_ip: '', ether_speed: '', fan_speed: '2000', supply_voltage: 5.09602, wifi_rx_bps: 0, wifi_tx_bps: 0, wifi_rate_state: 'live', storage_health: { state: 'healthy', message: 'Storage managed automatically' } },
+    '/api/status': { board_amps: 0.8612, cpu_temp: '55000', cpu_percent: 37.4, disk_io: { device: 'mmcblk0p3', read_bps: 12_300_000, write_bps: 4_500_000, busy_percent: 93.6, read_total_bytes: 5 * 1024 ** 3, write_total_bytes: 40 * 1024 ** 3 }, num_snapshots: '86', snapshot_oldest: '', snapshot_newest: '', total_space: '1000000', free_space: '45000', uptime: '60', drives_active: 'yes', udc_state: 'configured', wifi_ssid: 'Test network', wifi_strength: '60/70', wifi_ip: '192.0.2.1', ether_ip: '', ether_speed: '', fan_speed: '2000', supply_voltage: 5.09602, wifi_rx_bps: 0, wifi_tx_bps: 0, wifi_rate_state: 'live', storage_health: { state: 'healthy', message: 'Storage managed automatically' } },
     '/api/drives/stats': { processed_count: 100000, drives_count: 985, total_distance_km: 20000, total_distance_mi: 12000, fsd_percent: 65, latest_drive_end: null },
     '/api/drives/status': { running: false, phase: 'archiving', current: 300, total: 3200, eta_seconds: 6200, eta_state: 'ready', bytes_remaining: 9019431322, sampled_at: Date.now() / 1000, archive_cycle: { id: 'fixture-cycle', cancelling: false } },
     '/api/telemetry/tire-history?days=30': { points: [] },
@@ -40,6 +40,7 @@ test('dashboard keeps its last data on failure, reads server ETA, and never load
     assert.match(container.textContent, /0 Mbps/)
     assert.match(container.textContent, /985/)
     assert.match(container.textContent, /5V supply5\.10 V/)
+    assert.match(container.textContent, /Pi draws, without USBabout 0\.86 A/)
     assert.match(container.textContent, /CPU usage37%/)
     const storage = container.querySelector('[aria-label="Storage activity"]')!
     assert.ok(storage, 'Storage activity row renders when disk_io is present')
@@ -51,12 +52,13 @@ test('dashboard keeps its last data on failure, reads server ETA, and never load
     assert.equal((storage.querySelector('.val') as HTMLElement).style.color, '#f87171', 'High busy share is red')
     assert.ok(container.querySelector('[role="progressbar"]'))
     assert.equal(requested.includes('/api/drives'), false)
-    fixtures['/api/status'] = { ...fixtures['/api/status'] as object, supply_voltage: null, wifi_tx_bps: 10000000, ether_tx_bps: 3000000, ether_rate_state: 'live', wifi_adapters: [
+    fixtures['/api/status'] = { ...fixtures['/api/status'] as object, supply_voltage: null, board_amps: null, wifi_tx_bps: 10000000, ether_tx_bps: 3000000, ether_rate_state: 'live', wifi_adapters: [
       { device: 'wlan0', ssid: 'Internal network', ip: '192.0.2.10', freq: '5200000000', band: '5 GHz', channel: 40, connected: true, strength: '40/70', signal_dbm: -75, link_rx_mbps: 292.5, link_tx_mbps: 24, rx_bps: 0, tx_bps: 1000000, rate_state: 'live' },
       { device: 'wlan1', ssid: 'USB network', ip: '192.0.2.11', freq: '2412000000', band: '2.4 GHz', channel: 1, connected: true, strength: '65/70', signal_dbm: -45, link_rx_mbps: 526.6, link_tx_mbps: 866.7, rx_bps: 0, tx_bps: 46000000, rate_state: 'live' },
     ] }
     fixtures['/api/drives/status'] = { running: false, phase: 'archiving', current: 99, total: 174 }
     await act(async () => win.document.dispatchEvent(new win.Event('visibilitychange')))
+    assert.doesNotMatch(container.textContent, /Pi draws/)
     assert.doesNotMatch(container.textContent, /5V supply/, 'A missing sensor sample must not leave a stale voltage on screen')
     assert.match(container.querySelector('[aria-label="Archive and library"]')!.textContent, /Upload 50\.0 Mbps/, 'Sum both Wi-Fi adapters and Ethernet without double-counting the legacy Wi-Fi field')
     assert.match(container.textContent, /Internal network \(wlan0\)/)

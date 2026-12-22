@@ -9,14 +9,25 @@ const MAX_SAMPLE_AGE: Duration = Duration::from_secs(5);
 const UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// One reading of the power chip.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Supply {
+    /// The incoming 5 V.
+    pub volts: f64,
+    /// What the board itself draws from it, worked out from the chip's own
+    /// rails. The USB ports' 5 V does not pass through them, so devices
+    /// plugged into the Pi are not in it, nor are the chip's own losses.
+    pub board_amps: Option<f64>,
+}
+
 #[derive(Clone, Copy)]
-struct Sample {
-    voltage: Option<f64>,
+struct Sample<T> {
+    voltage: Option<T>,
     taken_at: Instant,
 }
 
-impl Sample {
-    fn value_at(self, now: Instant) -> Option<f64> {
+impl<T: Copy> Sample<T> {
+    fn value_at(self, now: Instant) -> Option<T> {
         self.voltage.filter(|_| now.duration_since(self.taken_at) < MAX_SAMPLE_AGE)
     }
 
@@ -27,18 +38,18 @@ impl Sample {
 }
 
 #[derive(Default)]
-struct Cache {
-    sample: Mutex<Option<Sample>>,
+struct Cache<T> {
+    sample: Mutex<Option<Sample<T>>>,
     refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
-impl Cache {
+impl<T: Copy + Send + 'static> Cache<T> {
     /// Return promptly, even on the first request. Concurrent clients share one
     /// background measurement; unavailable sensors are retried less frequently.
-    fn get_or_refresh<F, Fut>(self: &Arc<Self>, read: F) -> Option<f64>
+    fn get_or_refresh<F, Fut>(self: &Arc<Self>, read: F) -> Option<T>
     where
         F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = Option<f64>> + Send,
+        Fut: Future<Output = Option<T>> + Send,
     {
         let previous = *self.sample.lock().unwrap();
         let now = Instant::now();
@@ -65,21 +76,56 @@ impl Cache {
     }
 }
 
-pub(super) fn get() -> Option<f64> {
-    static CACHE: OnceLock<Arc<Cache>> = OnceLock::new();
+pub(super) fn get() -> Option<Supply> {
+    static CACHE: OnceLock<Arc<Cache<Supply>>> = OnceLock::new();
     CACHE.get_or_init(|| Arc::new(Cache::default())).get_or_refresh(read)
 }
 
-async fn read() -> Option<f64> {
+async fn read() -> Option<Supply> {
     // `measure_volts` reports internal rails, not the 5 V input. PMIC ADC support
     // is detected from the actual result instead of guessing from a model name.
     // run_with_timeout uses kill_on_drop, so a stuck firmware call cannot accumulate.
     let output = sentryusb_shell::run_with_timeout(
         COMMAND_TIMEOUT,
         "vcgencmd",
-        &["pmic_read_adc", "EXT5V_V"],
+        &["pmic_read_adc"],
     ).await.ok()?;
-    parse(&output)
+    let volts = parse(&output)?;
+    Some(Supply { volts, board_amps: board_amps(&output, volts) })
+}
+
+/// The power of every rail the chip reports (`NAME_A` and `NAME_V` lines),
+/// as amps at the incoming voltage. None when a current is unreadable or has
+/// no voltage, so a partial sum is never shown.
+fn board_amps(output: &str, volts: f64) -> Option<f64> {
+    let mut currents = Vec::new();
+    let mut voltages = std::collections::HashMap::new();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(reading)) = (fields.next(), fields.next()) else { continue };
+        let value = |kind: &str, unit: char| {
+            let (channel, value) = reading.split_once('=')?;
+            channel.strip_prefix(kind)?.strip_prefix('(')?;
+            value.strip_suffix(unit)?.parse::<f64>().ok().filter(|v| v.is_finite())
+        };
+        if let Some(rail) = name.strip_suffix("_A") {
+            currents.push((rail, value("current", 'A')?));
+        } else if let Some(rail) = name.strip_suffix("_V") {
+            if let Some(v) = value("volt", 'V') {
+                voltages.insert(rail, v);
+            }
+        }
+    }
+    // The processor's rail is most of it.
+    if !currents.iter().any(|(rail, _)| *rail == "VDD_CORE") {
+        return None;
+    }
+    let mut watts = 0.0;
+    for (rail, amps) in currents {
+        // An idle rail can read just below zero.
+        watts += amps.max(0.0) * voltages.get(rail)?.max(0.0);
+    }
+    Some(watts / volts).filter(|amps| amps.is_finite() && *amps > 0.0)
 }
 
 fn parse(output: &str) -> Option<f64> {
@@ -120,6 +166,23 @@ mod tests {
     }
 
     #[test]
+    fn board_amps_add_up_every_rail_or_say_nothing() {
+        let all = "   3V3_SYS_A current(1)=0.10000000A\n   VDD_CORE_A current(7)=2.00000000A\n     HDMI_A current(22)=-0.00100000A\n\
+                   3V3_SYS_V volt(9)=3.30000000V\n  VDD_CORE_V volt(15)=0.90000000V\n   HDMI_V volt(23)=5.10000000V\n\
+                   EXT5V_V volt(24)=5.00000000V\n   BATT_V volt(25)=0.00500000V\n";
+        assert!((board_amps(all, 5.0).unwrap() - (0.33 + 1.8) / 5.0).abs() < 1e-9);
+        assert_eq!(parse(all), Some(5.0));
+        for (from, to) in [
+            ("3V3_SYS_V volt(9)=3.30000000V", ""),
+            ("VDD_CORE_A current(7)=2.00000000A", ""),
+            ("current(1)=0.10000000A", "current(1)=?"),
+        ] {
+            assert_eq!(board_amps(&all.replace(from, to), 5.0), None, "{from}");
+        }
+        assert_eq!(board_amps("EXT5V_V volt(24)=5.1V", 5.1), None);
+    }
+
+    #[test]
     fn rejects_unavailable_malformed_and_nonphysical_values() {
         for output in [
             "", "error=1 error_msg=\"Command not registered\"", "EXT5V_V",
@@ -140,7 +203,7 @@ mod tests {
         assert!(sample.needs_refresh(now + REFRESH_INTERVAL));
         assert_eq!(sample.value_at(now + REFRESH_INTERVAL), Some(5.1));
         assert_eq!(sample.value_at(now + MAX_SAMPLE_AGE), None);
-        let unavailable = Sample { voltage: None, taken_at: now };
+        let unavailable: Sample<f64> = Sample { voltage: None, taken_at: now };
         assert!(!unavailable.needs_refresh(now + MAX_SAMPLE_AGE));
         assert!(unavailable.needs_refresh(now + UNAVAILABLE_RETRY));
         assert_eq!(unavailable.value_at(now), None);

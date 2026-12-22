@@ -389,6 +389,9 @@ struct PiStatus {
     /// Measured 5 V input rail, omitted when the board/firmware cannot report it.
     #[serde(skip_serializing_if = "Option::is_none")]
     supply_voltage: Option<f64>,
+    /// Amps the board draws, without devices on its USB ports. Same source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    board_amps: Option<f64>,
     wifi_rx_bps: u64,
     wifi_tx_bps: u64,
     ether_rx_bps: u64,
@@ -479,7 +482,9 @@ pub async fn get_status(
 
     // This cache is separate from filesystem status: a stalled archive must not
     // keep an old voltage reading alive, and status requests never wait for PMIC I/O.
-    s.supply_voltage = supply_voltage::get();
+    let supply = supply_voltage::get();
+    s.supply_voltage = supply.map(|s| s.volts);
+    s.board_amps = supply.and_then(|s| s.board_amps);
     // Measured per request, not cached with the filesystem snapshot above.
     // Concurrent, so a first request's two 250 ms sampling windows overlap.
     (s.cpu_percent, s.disk_io) = tokio::join!(cpu_usage::get(), disk_io::get());
@@ -517,6 +522,7 @@ fn status_fs_snapshot() -> PiStatus {
         sbc_model: String::new(),
         fan_speed: String::new(),
         supply_voltage: None,
+        board_amps: None,
         wifi_rx_bps: 0,
         wifi_tx_bps: 0,
         ether_rx_bps: 0,

@@ -31,6 +31,7 @@ const VOLATILE_STATUS_KEYS: &[&str] = &[
     "wifi_strength",
     "wifi_signal_dbm",
     "supply_voltage",
+    "board_amps",
     "fan_speed",
     "wifi_rx_bps",
     "wifi_tx_bps",

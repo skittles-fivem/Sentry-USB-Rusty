@@ -774,6 +774,7 @@ function SystemTile({
   const cpuTemp = parseInt(status.cpu_temp)
   const cpuPercent = status.cpu_percent
   const supplyVoltage = status.supply_voltage
+  const boardAmps = status.board_amps
   return (
     <StatusTile
       icon={<VitalSignsIcon className="h-4 w-4" />}
@@ -812,6 +813,13 @@ function SystemTile({
           icon={<BoltIcon className="h-3.5 w-3.5" />}
           label="5V supply"
           value={`${supplyVoltage.toFixed(2)} V`}
+        />
+      )}
+      {typeof boardAmps === "number" && Number.isFinite(boardAmps) && boardAmps > 0 && (
+        <Row
+          icon={<BoltIcon className="h-3.5 w-3.5" />}
+          label="Pi draws, without USB"
+          value={`about ${boardAmps.toFixed(2)} A`}
         />
       )}
       {/* Three-state: "Connected" needs the host link up ("configured"),

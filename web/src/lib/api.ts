@@ -136,6 +136,8 @@ export interface PiStatus {
   fan_speed: string
   /** Measured incoming 5V rail, in volts; absent when the sensor is unavailable. */
   supply_voltage?: number | null
+  /** Amps the board draws, without devices on its USB ports; Pi 5 only. */
+  board_amps?: number | null
   sbc_model?: string
   /** Negative dBm value parsed from iwconfig. */
   wifi_signal_dbm?: number

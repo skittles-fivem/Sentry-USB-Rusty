@@ -38,6 +38,8 @@ export function PiFacts({ status, hostname, version, systemTempF }: {
     if (status.fan_speed) items.push(["Fan", `${status.fan_speed} RPM`])
     const volts = status.supply_voltage
     if (typeof volts === "number" && Number.isFinite(volts) && volts > 0) items.push(["Supply", `${volts.toFixed(2)} V`])
+    const amps = status.board_amps
+    if (typeof amps === "number" && Number.isFinite(amps) && amps > 0) items.push(["Pi draws, without USB", `about ${amps.toFixed(2)} A`])
     items.push(["USB to car", usbToCar(status)])
   }
   return <Facts items={items} />
