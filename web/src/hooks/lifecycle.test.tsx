@@ -3,6 +3,7 @@ import test from "node:test"
 import { act, createElement, StrictMode } from "react"
 import { Window } from "happy-dom"
 import { AuthProvider, useAuth } from "./useAuth.tsx"
+import { AwayModeProvider } from "./useAwayMode.tsx"
 import { KeepAwakeProvider, useKeepAwake } from "./useKeepAwake.tsx"
 import { useTelemetry } from "./useTelemetry.ts"
 import { useChargingRates } from "./useChargingRates.ts"
@@ -176,4 +177,34 @@ test("cached optional charging data does not mark pending history as loaded on r
   assert.equal(container.textContent, "true:0:Home")
   await act(async () => requests[1].resolve(json({ sessions: [{ id: 2, tags: [] }] })))
   assert.equal(container.textContent, "false:1:Home")
+}))
+
+test("auth and Away Mode polls pause in a hidden tab and refresh when it is shown", async (t) => environment(async (_container, root) => {
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  const urls = ["/api/auth/check", "/api/away-mode/status"]
+  let counts: Record<string, number> = {}
+  globalThis.fetch = async (url) => {
+    counts[String(url)] = (counts[String(url)] ?? 0) + 1
+    return json({ state: "idle", mode: "manual", auth_required: false })
+  }
+  const polls = async (run: () => void) => {
+    counts = {}
+    await act(async () => run())
+    return urls.map((url) => counts[url] ?? 0)
+  }
+  const show = (visible: boolean) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: !visible })
+    document.dispatchEvent(new window.Event("visibilitychange"))
+  }
+  Object.defineProperty(document, "hidden", { configurable: true, value: true })
+  assert.deepEqual(await polls(() => root.render(createElement(AuthProvider, { children: createElement(AwayModeProvider, { children: null }) }))), [1, 1], "the first check runs in a hidden tab too")
+  let hidden = [0, 0]
+  for (let i = 0; i < 12; i++) hidden = (await polls(() => t.mock.timers.tick(5_000))).map((n, k) => n + hidden[k])
+  assert.deepEqual(hidden, [0, 0])
+  assert.deepEqual(await polls(() => show(true)), [1, 1])
+  assert.deepEqual(await polls(() => t.mock.timers.tick(5_000)), [0, 1])
+  assert.deepEqual(await polls(() => t.mock.timers.tick(5_000)), [1, 1])
+  assert.deepEqual(await polls(() => show(false)), [0, 0])
+  await act(async () => root.render(null))
+  assert.deepEqual(await polls(() => show(true)), [0, 0], "the listeners go with the page")
 }))

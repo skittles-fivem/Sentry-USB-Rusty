@@ -7,6 +7,7 @@ pub mod space;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tracing::info;
@@ -333,14 +334,19 @@ pub fn enable() -> Result<()> {
     // once and the car just sees no medium), so the delay is skipped only
     // where it is known not to be needed: a Raspberry Pi on a kernel older
     // than 6.18, where the legacy shell enable_gadget.sh has always bound
-    // with no delay. Pis on 6.18+ and every other board keep it.
-    if bind_settle_needed(
+    // with no delay. Pis on 6.18+ and every other board keep it, unless
+    // GADGET_BIND_DELAY tries a shorter one on a Pi.
+    let delay = bind_settle_delay(
         &read_device_tree_string("model"),
         &read_device_tree_string("compatible"),
         &fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
-    ) {
-        std::thread::sleep(std::time::Duration::from_secs(3));
-    }
+        sentryusb_config::parse_file(sentryusb_config::find_config_path())
+            .ok()
+            .and_then(|(config, _)| config.get("GADGET_BIND_DELAY").cloned())
+            .as_deref(),
+    );
+    info!("USB gadget: waiting {} ms before the bind", delay.as_millis());
+    std::thread::sleep(delay);
 
     bind_udc(&gadget)
 }
@@ -377,6 +383,24 @@ fn bind_settle_needed(model: &str, compatible: &str, release: &str) -> bool {
         Some(v) => v >= (6, 18),
         None => true,
     }
+}
+
+/// Default pre-bind delay where [`bind_settle_needed`].
+const BIND_SETTLE: Duration = Duration::from_secs(3);
+
+/// The pre-bind delay. `setting` (GADGET_BIND_DELAY, seconds from 0 to 3) can
+/// only shorten it, and only on a Raspberry Pi: too short a delay leaves the
+/// car without a drive, which was seen on other boards. Anything else keeps
+/// the default.
+fn bind_settle_delay(model: &str, compatible: &str, release: &str, setting: Option<&str>) -> Duration {
+    if !bind_settle_needed(model, compatible, release) {
+        return Duration::ZERO;
+    }
+    setting
+        .filter(|_| is_raspberry_pi(model, compatible))
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|s| (0.0..=BIND_SETTLE.as_secs_f64()).contains(s))
+        .map_or(BIND_SETTLE, Duration::from_secs_f64)
 }
 
 /// Bind the UDC, clearing stale bindings and retrying transient failures.
@@ -587,6 +611,23 @@ mod tests {
                 release
             ));
         }
+    }
+
+    #[test]
+    fn bind_delay_setting_only_shortens_it_on_a_raspberry_pi() {
+        let pi = "Raspberry Pi 4 Model B Rev 1.4";
+        let on_pi = |setting| bind_settle_delay(pi, "", "6.18.60+rpt-rpi-v8", setting);
+        assert_eq!(on_pi(None), BIND_SETTLE);
+        assert_eq!(on_pi(Some("0")), Duration::ZERO);
+        assert_eq!(on_pi(Some(" 0.5 ")), Duration::from_millis(500));
+        assert_eq!(on_pi(Some("3")), BIND_SETTLE);
+        for bad in ["", "-1", "3.1", "60", "NaN", "inf", "1s", "off"] {
+            assert_eq!(on_pi(Some(bad)), BIND_SETTLE, "{bad:?}");
+        }
+        assert_eq!(bind_settle_delay(pi, "", "6.12.47", Some("2")), Duration::ZERO);
+        let rock = "radxa,rockpi4b rockchip,rk3399";
+        assert_eq!(bind_settle_delay("Radxa ROCK Pi 4B", rock, "6.18.1", Some("0")), BIND_SETTLE);
+        assert_eq!(bind_settle_delay("", "", "6.18.1", Some("0")), BIND_SETTLE);
     }
 
     #[test]

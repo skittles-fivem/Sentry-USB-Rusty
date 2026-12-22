@@ -134,8 +134,15 @@ export function AwayModeProvider({ children }: { children: React.ReactNode }) {
         const requests = lastRefresh.current
         const tick = () => { if (mounted) refresh() }
         tick()
-        const iv = setInterval(tick, 5000)
-        return () => { mounted = false; clearInterval(iv); requests.id++ }
+        const tickVisible = () => { if (!document.hidden) tick() }
+        const iv = setInterval(tickVisible, 5000)
+        document.addEventListener("visibilitychange", tickVisible)
+        return () => {
+            mounted = false
+            clearInterval(iv)
+            document.removeEventListener("visibilitychange", tickVisible)
+            requests.id++
+        }
     }, [refresh])
 
     useEffect(() => {

@@ -425,11 +425,24 @@ points to Settings instead), a udev rule, switching by LUN media change.
   (`clean_and_connect_locked`), with one image check and one mount, unless a music sync follows.
 - At home the server is asked every 5 s while it answers, so a departure is noticed up to 4 s later.
 - The car-file inventory skips its copy and mount while the car's image is unchanged.
+- Before the car gets its drive the Pi waits 3 s (`bind_settle_delay` in `crates/usb_gadget/src/lib.rs`),
+  because of a fault seen on rockchip64 boards with kernel 6.18+. Nobody knows whether a Pi needs it. For
+  trying it out, `export GADGET_BIND_DELAY=0.5` in `/root/sentryusb.conf` (0 to 3 seconds, Raspberry Pi only,
+  read at every connect) shortens it; without it nothing changed.
+- The Away Mode and login polls stop in a hidden browser tab and refresh when it is shown.
+- Left as it is: the daily drive-data.json export through `/backingfiles/drive-data.json`. That mirror
+  is what a start with a lost database imports. The share's copy does not replace it: the first start without a
+  mirror sets `imported_from_json_at`, so a copy restored later is not imported by itself.
 - Web UI: React has its own chunk, the setup wizards load when needed, and the build fails if the
   start page pulls in charts, maps or the terminal again. `/api/ws?live=0` opts out of live status.
 
 To check on the Pi: the time from "Archiving completed" to the end of the check; how long the car is
 without its drive after an archive; "music share is unchanged" in the log on the second arrival.
+To measure there before changing the default: `GADGET_BIND_DELAY`. Too short a delay leaves the car without
+a drive, and nothing on the Pi notices it. Parked at home, with 1, 0.5 and 0: several cold boots and archive
+cycles, and each time the car shows its recording icon, `cat /sys/class/udc/*/state` says `configured`, and
+`rchar` in `/proc/<pid>/io` of the `file-storage` thread grows. Only then change the default for Pis. To undo: remove
+the line and restart.
 To measure there before changing it: read-ahead. With the car not recording, drop the caches and read
 about 2 GB of clips from one snapshot at 128, 1024 and 2048 KB in `queue/read_ahead_kb` of the card
 and of the snapshot's loop device. Raise it during the copy only if that is clearly faster.

@@ -47,13 +47,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         .finally(() => { if (activeCheck.current === request) activeCheck.current = null })
     }
     void checkAuth()
-    const interval = setInterval(checkAuth, 10_000)
+    const checkVisible = () => { if (!document.hidden) void checkAuth() }
+    const interval = setInterval(checkVisible, 10_000)
+    document.addEventListener("visibilitychange", checkVisible)
     return () => {
       stopped = true
       mounted.current = false
       activeCheck.current?.abort()
       activeCheck.current = null
       clearInterval(interval)
+      document.removeEventListener("visibilitychange", checkVisible)
     }
   }, [])
 
