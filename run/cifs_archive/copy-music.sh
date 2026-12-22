@@ -67,11 +67,13 @@ function do_music_sync {
 
   connectionmonitor $$ &
 
+  local complete=yes
   if ! rsync -rum --no-human-readable --exclude=.fseventsd/*** --exclude=*.DS_Store --exclude=.metadata_never_index \
                 --exclude="System Volume Information/***" \
                 --delete --modify-window=2 --info=stats2 "$SRC/" "$DST" &> "$LOG"
   then
     log "rsync failed with error $?"
+    complete=no
   fi
 
   # Stop the connection monitor.
@@ -92,6 +94,8 @@ function do_music_sync {
 
   declare -i NUM_FILES_SKIPPED=$((TOTAL_FILES-NUM_FILES_COPIED))
   NUM_FILES_COPIED=$((NUM_FILES_COPIED-NUM_FILES_ERROR))
+  # archiveloop leaves the music out until the share changes (MUSIC_SYNC_COMPLETE).
+  if [ "$complete" = yes ] && [ "$NUM_FILES_ERROR" = 0 ]; then touch /tmp/music-sync-complete; fi
 
   local message="Copied $NUM_FILES_COPIED music file(s), deleted $NUM_FILES_DELETED, skipped $NUM_FILES_SKIPPED previously-copied files, and encountered $NUM_FILES_ERROR errors."
 

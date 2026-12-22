@@ -15,7 +15,7 @@ test("subscriptions share a connecting socket and intentional disconnect never r
     onmessage: ((event: { data: string }) => void) | null = null
     onclose: (() => void) | null = null
     onerror: (() => void) | null = null
-    constructor(_url: string) {
+    constructor(readonly url: string) {
       sockets.push(this)
     }
     close() {
@@ -42,6 +42,8 @@ test("subscriptions share a connecting socket and intentional disconnect never r
     client.subscribe("progress", () => {})
     client.connect()
     assert.equal(sockets.length, 1)
+    // The pages poll the status: no pushes built for them.
+    assert.equal(sockets[0].url, "ws://localhost/api/ws?live=0")
     client.disconnect()
     assert.equal(scheduled, 0)
     client.connect()

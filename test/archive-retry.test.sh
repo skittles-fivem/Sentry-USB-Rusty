@@ -124,7 +124,7 @@ reset
 ARCHIVE_CYCLE_FAILED=1 reachable=0 ARCHIVE_HOME_RETRY_DELAY=300
 wait_after_archive_cycle
 [[ $slept == 0 && $departure_waits == 0 && $ARCHIVE_HOME_RETRY_DELAY == 0 ]]
-# Leaving (three failed probes in a row) ends the retry wait and resets it.
+# Leaving (three failed probes in a row, the first up to 5 s later) ends the retry wait and resets it.
 reachable=1 during_sleep=disconnect
 wait_after_archive_cycle
 [[ $slept == 3 && $ARCHIVE_HOME_RETRY_PENDING == 0 && $ARCHIVE_HOME_RETRY_DELAY == 0 ]]
@@ -177,11 +177,12 @@ wait_after_archive_cycle
 [[ $ARCHIVE_HOME_RETRY_PENDING == 0 && $ARCHIVE_HOME_RETRY_DELAY == 0 ]]
 run_archive_cycle
 [[ $attempt_was_retry == 0 && $ARCHIVE_DEST_FULL == 0 ]]
-# Or the car leaves, and the next arrival tries once more.
+# Or the car leaves, and the next arrival tries once more (noticed up to 4 s later:
+# while the server answers it is asked every 5 s).
 reset
 ARCHIVE_CYCLE_FAILED=1 ARCHIVE_DEST_FULL=1 during_sleep=disconnect
 wait_after_archive_cycle
-[[ $slept == 3 && $ARCHIVE_HOME_RETRY_PENDING == 0 ]]
+[[ $slept == 7 && $ARCHIVE_HOME_RETRY_PENDING == 0 ]]
 # Even in Travel Mode with fast retry, a full server isn't retried on a timer.
 reset
 travel=1 fast=1 ARCHIVE_CYCLE_FAILED=1 ARCHIVE_DEST_FULL=1 during_sleep=manual
@@ -270,5 +271,21 @@ grep -q 'notification_category=archive_error; ARCHIVE_FAILURE_UNTOLD=0; fi' "$ro
 # Only the archive copy's own mark counts as a cut (not any failure after
 # a move).
 grep -q 'if archive_link_switch_cut; then' "$root/run/archiveloop"
+
+
+# While the server answers it is asked every 5 s, not every second; the marker
+# file is still looked at every second.
+eval "$(awk '/^function wait_for_archive_to_be_unreachable/ {k=1} k {print} k && /^}/ {exit}' "$root/run/archiveloop" |
+  sed "s@/tmp/archive_is_unreachable@$work/archive_is_unreachable@g")"
+retry() { "$@"; }
+probes=0
+archive_is_reachable() { probes=$((probes + 1)); [[ $reachable == 1 ]]; }
+for wait in wait_for_archive_to_be_unreachable wait_for_departure_or_manual_sync; do
+  reset
+  probes=0
+  sleep() { slept=$((slept + $1)); [[ $slept -lt 63 ]] || touch "$work/archive_is_unreachable"; }
+  $wait
+  [[ $slept == 63 && $probes == 13 ]] || { echo "FAIL: $wait asked $probes times in $slept s"; exit 1; }
+done
 
 echo 'PASS: failed transfers retry with capped backoff, brief Wi-Fi drops keep retries quiet, a full archive server pauses retries; success, cancellation, departure, manual sync and Travel Mode retain their behavior; a link switch retries in 10 s quietly'

@@ -1242,7 +1242,7 @@ function connect_usb_drives_to_host_locked() {
     # brings the second check back.
     if [ "${IMAGES_CHECKED_GADGET_DOWN:-0}" = 1 ] && ! drive_images_attached
     then
-      log "images already checked this boot with the drive down; skipping second fsck"
+      log "images already checked with the drive down; skipping second fsck"
     else
       IMAGES_CHECKED_GADGET_DOWN=0
       boot_mark fsck2_start
@@ -1266,7 +1266,7 @@ function connect_usb_drives_to_host_locked() {
   then
     # The boot clean did both syncs (and the lock-chime pick) in its own
     # single mount of the cam drive, unmounted cleanly since.
-    log "user media already synced by the boot clean"
+    log "user media already synced by the clean"
   else
     sync_disk_media_to_host
     # Randomize lock chime BEFORE sync_user_media_to_cam so the fresh random pick
@@ -1837,7 +1837,7 @@ function archive_destination_full_notice_due () {
 # No timed retries.
 function wait_for_departure_or_manual_sync () {
   log "Archive destination is full; waiting for departure or a manual sync"
-  local unreachable=0
+  local unreachable=0 checked=0
   while true; do
     if [ -e /tmp/archive_is_reachable ] && rm -f -- /tmp/archive_is_reachable; then
       log "Manual sync requested; retrying the archive"
@@ -1848,8 +1848,11 @@ function wait_for_departure_or_manual_sync () {
       rm -f /tmp/archive_is_unreachable
       return 0
     fi
-    if archive_is_reachable; then
-      unreachable=0
+    # Every 5 s while it answers, every second once it doesn't.
+    if [ "$checked" -gt 0 ]; then
+      checked=$((checked - 1))
+    elif archive_is_reachable; then
+      unreachable=0 checked=4
     else
       unreachable=$((unreachable + 1))
       if [ "$unreachable" -ge 3 ]; then
@@ -2313,13 +2316,18 @@ function wait_for_archive_to_be_unreachable () {
         log "Archive is unreachable."
         break
       fi
-      if [ -e /tmp/archive_is_unreachable ]
-      then
-        log "Simulating archive being unreachable."
-        rm /tmp/archive_is_unreachable
-        break
-      fi
-      sleep 1
+      # Every 5 s while it answers (each check starts several processes and a
+      # connection to the server); retry asks every second once it doesn't.
+      for _ in 1 2 3 4 5
+      do
+        if [ -e /tmp/archive_is_unreachable ]
+        then
+          log "Simulating archive being unreachable."
+          rm /tmp/archive_is_unreachable
+          break 2
+        fi
+        sleep 1
+      done
   done
 }
 
@@ -2526,7 +2534,7 @@ function disconnect_usb_drives_from_host_locked () {
     fi
     health_unhold fsck 2>/dev/null || true
     boot_mark fsck1_done
-    # Boot only: let the connect that follows under the same lock hold skip
+    # Let the connect that follows under the same lock hold skip
     # its second pass, but only if every image was checked unattached.
     if [ "${BOOT_SINGLE_CHECK:-0}" = 1 ] && ! drive_images_attached
     then
@@ -3191,6 +3199,20 @@ function archive_cached_local_sum () {
   printf '%s\n' "$line"
 }
 
+# Hash the clip $1 of $2 bytes at idle I/O priority and store it, with the
+# quick check's fingerprint on SMB/NFS. $3: a scratch file.
+function store_local_hash () {
+  local sum fp=-
+  sum=$(ionice -c3 nice -n19 sha256sum < "$1" 2>/dev/null) || return 1
+  if archive_verify_quick_mode
+  then
+    printf '%s\n' "$1" > "$3"
+    fp=$(archive_lowprio_fn idle archive_quick_fingerprints "$3" 2>/dev/null | cut -f2) || fp=""
+    [[ "$fp" == *:* ]] || fp=-
+  fi
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${sum%% *}" "$fp" >> "$ARCHIVE_LOCAL_SUMS"
+}
+
 # Hash clips the Pi holds that aren't hashed yet, at idle I/O priority,
 # for at most ARCHIVE_PRECHECK_MAX_SECONDS (default 1200) per run. Stops
 # early while an archive cycle runs (it would compete with the upload).
@@ -3202,7 +3224,7 @@ function precompute_local_hashes () {
   (
     flock -n 8 || exit 0
     local lower=/mutable/TeslaCam work=/tmp/archive-precheck
-    local max deadline n=0 rel target size sum fp
+    local max deadline n=0 rel target size
     max=$(archive_conf_value ARCHIVE_PRECHECK_MAX_SECONDS)
     [[ "$max" =~ ^[0-9]+$ ]] || max=1200
     deadline=$(( $(uptime_seconds) + max ))
@@ -3252,19 +3274,83 @@ function precompute_local_hashes () {
       size=$(stat -L -c %s -- "$target" 2>/dev/null) || continue
       # Short recordings aren't archived.
       if [ "$size" -lt 100000 ] && [[ "$rel" == *.mp4 ]]; then continue; fi
-      sum=$(ionice -c3 nice -n19 sha256sum < "$target" 2>/dev/null) || continue
-      fp=-
-      if archive_verify_quick_mode
-      then
-        fp=$(archive_lowprio_fn idle archive_quick_fingerprint "$target" 2>/dev/null) || fp=-
-      fi
-      printf '%s\t%s\t%s\t%s\n' "$target" "$size" "${sum%% *}" "$fp" >> "$ARCHIVE_LOCAL_SUMS"
+      store_local_hash "$target" "$size" "$work/one" || continue
       n=$((n + 1))
     done < "$work/todo"
     archive_work_done prehashing
     [ "$n" = 0 ] || log "Pre-hashed $n clip(s) on the Pi for archive verification"
     rm -rf "$work"
   ) 8> /tmp/archive-precheck.lock
+}
+
+# While the archive copy runs: hash each clip right after it was sent, from the
+# page cache, instead of reading it from the SD card a second time for the
+# check. Clips not hashed here are hashed by the check, as always.
+# A sent clip is gone from the overlay the copy reads: a whiteout (character
+# device) in the overlay's upper directory $1, whichever program copied it. Only
+# that directory is looked at, so the overlay can be unmounted at any time.
+# $2: the record_archive_link_targets output. Runs until $ARCHIVE_HASH_STOP
+# exists (or archiveloop is gone).
+ARCHIVE_HASH_STOP=/tmp/archive-hash-stop
+function hash_clips_as_sent () {
+  local upper=$1 targets=$2 work=/tmp/archive-hash rel target size
+  # The pre-hashing worker ends after its current clip once a cycle runs.
+  until flock -n 8
+  do
+    if [ -e "$ARCHIVE_HASH_STOP" ] || ! kill -0 $$ 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  rm -rf "$work"
+  mkdir -p "$work" || return 0
+  [ -e "$ARCHIVE_LOCAL_SUMS" ] || : > "$ARCHIVE_LOCAL_SUMS" || return 0
+  awk -F'\t' -v have="$ARCHIVE_LOCAL_SUMS" 'FILENAME == have { h[$1] = 1; next }
+    substr($2, 1, 1) == "/" && !($2 in h)' "$ARCHIVE_LOCAL_SUMS" "$targets" > "$work/want"
+  : > "$work/seen"
+  while [ ! -e "$ARCHIVE_HASH_STOP" ] && ! archive_cancel_requested && kill -0 $$ 2>/dev/null
+  do
+    find "$upper" -type c -printf '%P\n' 2>/dev/null |
+      awk -F'\t' -v seen="$work/seen" -v want="$work/want" '
+        FILENAME == seen { s[$1] = 1; next }
+        FILENAME == want { t[$1] = $2; next }
+        ($0 in t) && !($0 in s) { print $0 "\t" t[$0] }' "$work/seen" "$work/want" - > "$work/new"
+    cat "$work/new" >> "$work/seen"
+    while IFS=$'\t' read -r rel target
+    do
+      [ ! -e "$ARCHIVE_HASH_STOP" ] || break
+      size=$(stat -L -c %s -- "$target" 2>/dev/null) || continue
+      store_local_hash "$target" "$size" "$work/one" || true
+    done < "$work/new"
+    sleep 3
+  done
+  rm -rf "$work"
+} 8> /tmp/archive-precheck.lock
+
+# Not in basic mode (it never hashes whole clips), in Travel Mode (no check
+# follows), or on a board with little memory, where the clip is no longer cached.
+function start_hashing_sent_clips () {
+  ARCHIVE_HASH_PID=""
+  rm -f "$ARCHIVE_HASH_STOP" || return 0
+  if ! archive_verify_enabled || archive_verify_basic_mode || travel_mode_active || ! fsck_parallel_fits_memory
+  then
+    return 0
+  fi
+  hash_clips_as_sent "$1" "$2" &
+  ARCHIVE_HASH_PID=$!
+}
+
+# It gets 10 s to finish its last clip.
+function stop_hashing_sent_clips () {
+  [ -n "${ARCHIVE_HASH_PID:-}" ] || return 0
+  : > "$ARCHIVE_HASH_STOP" || true
+  local tries=0
+  while kill -0 "$ARCHIVE_HASH_PID" 2>/dev/null && [ "$tries" -lt 50 ]
+  do
+    tries=$((tries + 1))
+    sleep 0.2
+  done
+  kill_process_tree "$ARCHIVE_HASH_PID"
+  wait "$ARCHIVE_HASH_PID" 2>/dev/null || true
+  ARCHIVE_HASH_PID=""
 }
 
 # Quick check for SMB/NFS shares. Without Sentry Manager's record, the only
@@ -3321,97 +3407,110 @@ function archive_lowprio_fn () {
     "${limit[@]}" "${io[@]}" nice -n19 bash -c "$fn"' "$@"' _ "$@"
 }
 
-# Print a quick fingerprint of file $1, or fail if it can't be read.
-# $2=mp4-only: don't fall back to hashing the whole file (for the share's
-# copy, when the Pi's copy is an MP4: a share copy that isn't a readable MP4
-# is a mismatch, and downloading it to prove that would defeat the point).
-function archive_quick_fingerprint () {
-  local f=$1 mode=${2:-} size pos=0 hdr len type n=0
-  local moov_off="" moov_len="" mdat_off="" mdat_len="" moovsha slicesha k
-  size=$(stat -L -c %s -- "$f" 2>/dev/null) || return 1
-  if [ "$size" -lt "$ARCHIVE_QUICK_WHOLE_BELOW" ] && [ "$mode" != mp4-only ]
-  then
-    printf 'whole:%s:%s\n' "$size" "$(sha256sum < "$f" | cut -c1-64)"
-    return
-  fi
-  # Walk the top-level boxes by their headers: 16 bytes each, a few reads.
-  while [ "$pos" -lt "$size" ] && [ "$n" -lt 64 ]
-  do
-    n=$((n + 1))
-    hdr=$(dd if="$f" iflag=skip_bytes,count_bytes skip="$pos" count=16 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
-    [ "${#hdr}" -ge 16 ] || break
-    len=$((16#${hdr:0:8}))
-    type=${hdr:8:8}
-    if [ "$len" -eq 1 ]
-    then
-      [ "${#hdr}" -ge 32 ] || break
-      len=$((16#${hdr:16:16}))
-    elif [ "$len" -eq 0 ]
-    then
-      len=$((size - pos))
-    fi
-    [ "$len" -ge 8 ] || break
-    case "$type" in
-      6d6f6f76) moov_off=$pos moov_len=$len ;;   # moov
-      6d646174) mdat_off=$pos mdat_len=$len ;;   # mdat
-    esac
-    pos=$((pos + len))
-  done
-  if [ -z "$moov_off" ] || [ -z "$mdat_off" ] || [ $((moov_off + moov_len)) -gt "$size" ]
-  then
-    if [ "$mode" = mp4-only ]
-    then
-      printf 'not-mp4:%s\n' "$size"
-    else
-      printf 'whole:%s:%s\n' "$size" "$(sha256sum < "$f" | cut -c1-64)"
-    fi
-    return
-  fi
-  moovsha=$(dd if="$f" iflag=skip_bytes,count_bytes skip="$moov_off" count="$moov_len" 2>/dev/null | sha256sum | cut -c1-64)
-  slicesha=$(for k in 1 2 3 4
-    do
-      dd if="$f" iflag=skip_bytes,count_bytes skip=$((mdat_off + mdat_len * k / 5)) count=65536 2>/dev/null
-    done | sha256sum | cut -c1-64)
-  printf 'mp4:%s:%s:%s\n' "$size" "$moovsha" "$slicesha"
-}
+# Quick fingerprints for a list of files ($1, one "<path>" or "<path>\t<mode>"
+# per line), printed as "<path>\t<fingerprint>": one process for the whole
+# list, several files at once (ARCHIVE_VERIFY_THREADS).
+#   mp4:<size>:<moov sha256>:<slices sha256>   whole:<size>:<sha256>
+#   ABSENT: no such file   ERROR: it could not be read
+# Mode mp4-only: don't fall back to hashing the whole file, print
+# not-mp4:<size> (for the share's copy, when the Pi's copy is an MP4: a share
+# copy that isn't a readable MP4 is a mismatch, and downloading it to prove
+# that would defeat the point). The strings are stored (ARCHIVE_LOCAL_SUMS), so
+# they must stay the same.
+function archive_quick_fingerprints () {
+  python3 - "$1" <<'PYQUICK'
+import hashlib, os, struct, sys
+from concurrent.futures import ThreadPoolExecutor
 
-# The Pi copy's fingerprint: pre-hashed if available, else read now.
-function archive_local_quick_fingerprint () {
-  local size cached fp
-  if size=$(stat -L -c %s -- "$1" 2>/dev/null) && cached=$(archive_cached_local_sum "$1" "$size")
-  then
-    fp=$(cut -f3 <<< "$cached")
-    if [ "$fp" != "-" ] && [ -n "$fp" ]; then printf '%s\n' "$fp"; return 0; fi
-  fi
-  archive_lowprio_fn low archive_quick_fingerprint "$1"
-}
+WHOLE_BELOW = int(os.environ.get("ARCHIVE_QUICK_WHOLE_BELOW", "2097152"))
 
-# The share copy's fingerprint, bounded so a hung SMB/NFS mount can't stall
-# the archive loop. The function and its size limit are exported to the
-# timeout's child bash.
-function archive_remote_quick_fingerprint () {
-  export -f archive_quick_fingerprint
-  # shellcheck disable=SC2016 # $1/$2 are expanded by the inner bash
-  ARCHIVE_QUICK_WHOLE_BELOW=$ARCHIVE_QUICK_WHOLE_BELOW timeout 300 \
-    bash -c 'archive_quick_fingerprint "$1" "$2"' _ "$ARCHIVE_MOUNT/$1" "$2"
+def add(sha, f, at, count):
+    f.seek(at)
+    while count > 0:
+        block = f.read(min(count, 1 << 20))
+        if not block:
+            break
+        sha.update(block)
+        count -= len(block)
+
+def whole(f, size):
+    sha = hashlib.sha256()
+    add(sha, f, 0, sys.maxsize)
+    return "whole:%d:%s" % (size, sha.hexdigest())
+
+def fingerprint(path, mode):
+    size = os.stat(path).st_size
+    with open(path, "rb", buffering=0) as f:
+        if size < WHOLE_BELOW and mode != "mp4-only":
+            return whole(f, size)
+        # Walk the top-level boxes by their headers.
+        moov = mdat = None
+        pos = n = 0
+        while pos < size and n < 64:
+            n += 1
+            f.seek(pos)
+            hdr = f.read(16)
+            if len(hdr) < 8:
+                break
+            length, kind = struct.unpack(">I4s", hdr[:8])
+            if length == 1:
+                if len(hdr) < 16:
+                    break
+                length = struct.unpack(">Q", hdr[8:])[0]
+            elif length == 0:
+                length = size - pos
+            if not 8 <= length < 1 << 63:
+                break
+            if kind == b"moov":
+                moov = pos, length
+            elif kind == b"mdat":
+                mdat = pos, length
+            pos += length
+        if not moov or not mdat or sum(moov) > size:
+            return "not-mp4:%d" % size if mode == "mp4-only" else whole(f, size)
+        index, slices = hashlib.sha256(), hashlib.sha256()
+        add(index, f, *moov)
+        for k in range(1, 5):
+            add(slices, f, mdat[0] + mdat[1] * k // 5, 65536)
+        return "mp4:%d:%s:%s" % (size, index.hexdigest(), slices.hexdigest())
+
+def answer(line):
+    path, _, mode = line.partition("\t")
+    try:
+        return path, fingerprint(path, mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return path, "ABSENT"
+    except OSError:
+        return path, "ERROR"
+
+with open(sys.argv[1], encoding="utf-8", errors="surrogateescape") as lst:
+    lines = [l.rstrip("\n") for l in lst if l.rstrip("\n")]
+try:
+    threads = max(1, min(126, int(os.environ.get("ARCHIVE_VERIFY_THREADS", "1"))))
+except ValueError:
+    threads = 1
+with ThreadPoolExecutor(max_workers=threads) as pool:
+    for path, fp in pool.map(answer, lines):
+        sys.stdout.buffer.write(os.fsencode("%s\t%s\n" % (path, fp)))
+        sys.stdout.buffer.flush()
+PYQUICK
 }
 
 # Quick-check fingerprints of the share's copies for a list ($1) of
 # "<relpath>\t<Pi fingerprint>\t<mode or ->" lines, ARCHIVE_VERIFY_PARALLEL at a
-# time. Prints each line with the share's fingerprint appended, or ABSENT
-# when it couldn't be read (asked again after a pause by the caller).
+# time. Prints each line with the share's fingerprint appended; a clip without
+# an answer is ABSENT. Bounded, so a hung SMB/NFS mount can't stall the archive
+# loop; fails when the time ran out.
 function archive_remote_quick_fingerprints () {
   [ -s "$1" ] || return 0
-  export -f archive_quick_fingerprint
-  # shellcheck disable=SC2016 # expanded by the child bash
-  ARCHIVE_MOUNT=$ARCHIVE_MOUNT ARCHIVE_QUICK_WHOLE_BELOW=$ARCHIVE_QUICK_WHOLE_BELOW \
-    xargs -d '\n' -P "$(archive_verify_parallel)" -n 1 bash -c '
-      IFS=$'"'"'\t'"'"' read -r rel lfp mode <<< "$1"
-      m=$mode; [ "$m" != - ] || m=""
-      if rfp=$(timeout 300 bash -c '"'"'archive_quick_fingerprint "$1" "$2"'"'"' _ "$ARCHIVE_MOUNT/$rel" "$m")
-      then printf "%s\t%s\t%s\t%s\n" "$rel" "$lfp" "$mode" "$rfp"
-      else printf "%s\t%s\t%s\tABSENT\n" "$rel" "$lfp" "$mode"
-      fi' _ < "$1"
+  local rc=0 ARCHIVE_VERIFY_THREADS
+  ARCHIVE_VERIFY_THREADS=$(archive_verify_parallel)
+  awk -F'\t' -v m="$ARCHIVE_MOUNT/" '{ print m $1 "\t" ($3 == "-" ? "" : $3) }' "$1" > "$1.share"
+  ARCHIVE_LOWPRIO_TIMEOUT=600 archive_lowprio_fn low archive_quick_fingerprints "$1.share" > "$1.fp" 2>/dev/null || rc=1
+  awk -F'\t' -v OFS='\t' -v m="$ARCHIVE_MOUNT/" -v fps="$1.fp" '
+    FILENAME == fps { fp[$1] = $2; next }
+    { p = m $1; print $1, $2, $3, ((p in fp) && fp[p] != "") ? fp[p] : "ABSENT" }' "$1.fp" "$1"
+  return "$rc"
 }
 
 # "<relpath>\t<status>" from two fingerprints. A whole-file fingerprint
@@ -3741,6 +3840,16 @@ function verify_archive_batch () {
     cp "$rels" "$readback"
   fi
 
+  # The stored hashes of this batch only: they are looked up clip by clip.
+  if [ -s "$ARCHIVE_LOCAL_SUMS" ]
+  then
+    awk -F'\t' -v todo="$todo" 'FILENAME == todo { want[$2] = 1; next } $1 in want' \
+      "$todo" "$ARCHIVE_LOCAL_SUMS" > "$ARCHIVE_VERIFY_WORK/stored"
+  else
+    : > "$ARCHIVE_VERIFY_WORK/stored"
+  fi
+  local ARCHIVE_LOCAL_SUMS="$ARCHIVE_VERIFY_WORK/stored"
+
   # Hash the Pi's copy: the snapshot file the clip was sent from. A re-check
   # whose snapshot is gone falls back to the hash taken the first time.
   while IFS=$'\t' read -r rel src ksize ksum _
@@ -3814,56 +3923,63 @@ function verify_archive_batch () {
   if [ -s "$readback" ] && archive_verify_quick_mode
   then
     timeout 10 [ -d "${ARCHIVE_MOUNT:-}" ] || return 1
-    local still="$ARCHIVE_VERIFY_WORK/readback-still" lfp rfp qrel qsum qsrc qabsent="" rmode
-    local qtodo="$ARCHIVE_VERIFY_WORK/quick-todo"
+    local still="$ARCHIVE_VERIFY_WORK/readback-still" lfp rfp qrel qsrc
+    local qtodo="$ARCHIVE_VERIFY_WORK/quick-todo" qpi="$ARCHIVE_VERIFY_WORK/quick-pi" ARCHIVE_VERIFY_THREADS
     : > "$still"
-    : > "$qtodo"
-    # The Pi's halves first (usually stored by pre-hashing)...
-    while IFS=$'\t' read -r qrel _ qsum qsrc
+    : > "$qpi"
+    : > "$qpi.need"
+    : > "$qpi.fp"
+    # The Pi's halves first, usually stored by pre-hashing ("-": read now).
+    # No Pi copy and no stored hash: nothing to compare (nosource), so the
+    # share's copy isn't read at all.
+    awk -F'\t' -v OFS='\t' -v readback="$readback" -v stored="$ARCHIVE_LOCAL_SUMS" '
+      FILENAME == readback { ask[$0] = 1; next }
+      FILENAME == stored { if ($4 != "") fp[$1, $2] = $4; next }
+      ($1 in ask) && $3 != "-" { print $1, (($4, $2) in fp) ? fp[$4, $2] : "-", $4 }' \
+      "$readback" "$ARCHIVE_LOCAL_SUMS" "$localsums" > "$qpi.all"
+    while IFS=$'\t' read -r qrel lfp qsrc
     do
-      grep -qxF -- "$qrel" "$readback" || continue
-      # No Pi copy and no stored hash: nothing to compare (nosource), so
-      # don't read the share's copy at all.
-      [ "$qsum" != "-" ] || continue
-      if [ -z "$qsrc" ] || [ ! -f "$qsrc" ] ||
-         ! lfp=$(archive_local_quick_fingerprint "$qsrc")
+      if [ -z "$qsrc" ] || [ ! -f "$qsrc" ]
       then
         echo "$qrel" >> "$still"
         continue
       fi
-      # "-" for no mode: read with IFS=tab merges an empty field away.
-      rmode=-
-      [ "${lfp%%:*}" != mp4 ] || rmode=mp4-only
-      printf '%s\t%s\t%s\n' "$qrel" "$lfp" "$rmode" >> "$qtodo"
-    done < "$localsums"
+      printf '%s\t%s\t%s\n' "$qrel" "$lfp" "$qsrc" >> "$qpi"
+      [ "$lfp" != - ] || printf '%s\n' "$qsrc" >> "$qpi.need"
+    done < "$qpi.all"
+    if [ -s "$qpi.need" ]
+    then
+      ARCHIVE_VERIFY_THREADS=$(archive_verify_parallel)
+      archive_lowprio_fn low archive_quick_fingerprints "$qpi.need" > "$qpi.fp" 2>/dev/null || true
+    fi
+    awk -F'\t' -v OFS='\t' -v fps="$qpi.fp" -v still="$still" '
+      FILENAME == fps { fp[$1] = $2; next }
+      {
+        l = ($2 == "-") ? fp[$3] : $2
+        if (l !~ /:/) print $1 >> still
+        else print $1, l, (l ~ /^mp4:/) ? "mp4-only" : "-"
+      }' "$qpi.fp" "$qpi" > "$qtodo"
     # ...then the share's, several clips at once.
-    archive_remote_quick_fingerprints "$qtodo" > "$qtodo.out"
-    while IFS=$'\t' read -r qrel lfp rmode rfp
-    do
-      [ -n "$qrel" ] || continue
-      [ "$rmode" != - ] || rmode=""
-      if [ "$rfp" = ABSENT ]
-      then
-        qabsent+="$qrel"$'\t'"$lfp"$'\t'"$rmode"$'\n'
-        continue
-      fi
-      archive_quick_result "$qrel" "$lfp" "$rfp" >> "$quick"
-    done < "$qtodo.out"
+    archive_remote_quick_fingerprints "$qtodo" > "$qtodo.out" || true
     # Briefly absent isn't missing (see the read-back case below).
-    if [ -n "$qabsent" ]
+    awk -F'\t' '$4 == "ABSENT" || $4 == "ERROR"' "$qtodo.out" | cut -f1-3 > "$qtodo.again"
+    if [ -s "$qtodo.again" ]
     then
       sleep "${ARCHIVE_VERIFY_ABSENT_RECHECK_SECONDS:-20}"
-      while IFS=$'\t' read -r qrel lfp rmode
-      do
-        [ -n "$qrel" ] || continue
-        if rfp=$(archive_remote_quick_fingerprint "$qrel" "$rmode")
-        then
-          archive_quick_result "$qrel" "$lfp" "$rfp" >> "$quick"
-        else
-          printf '%s\tmissing\n' "$qrel" >> "$quick"
-        fi
-      done <<< "$qabsent"
+      # Out of time: the share didn't answer, so nothing is known.
+      archive_remote_quick_fingerprints "$qtodo.again" > "$qtodo.out2" || return 1
+      awk -F'\t' '$4 != "ABSENT" && $4 != "ERROR"' "$qtodo.out" >> "$qtodo.out2"
+      mv "$qtodo.out2" "$qtodo.out"
     fi
+    while IFS=$'\t' read -r qrel lfp _ rfp
+    do
+      case "$rfp" in
+        ABSENT) printf '%s\tmissing\n' "$qrel" >> "$quick" ;;
+        ERROR) archive_is_reachable || return 1
+          printf '%s\tmismatch\n' "$qrel" >> "$quick" ;;
+        *) archive_quick_result "$qrel" "$lfp" "$rfp" >> "$quick" ;;
+      esac
+    done < "$qtodo.out"
     mv "$still" "$readback"
   fi
 
@@ -4719,6 +4835,11 @@ function car_files_daily_summary () {
 # snapshots or the car's own image) and is removed at once.
 function car_file_inventory_once () {
   load_active_store
+  # Nothing written since the last listing: the same files.
+  local written
+  written=$(stat -c '%d %i %s %y' "$ACTIVE_CAM_IMAGE" 2>/dev/null) || written=""
+  if [ -n "$written" ] && [ "$written" = "${CAR_FILES_LISTED:-}" ] && [ -e "$CAR_FILES_LOG" ]; then return 0; fi
+  CAR_FILES_LISTED=""
   # The copy must be on the car drive's own filesystem (a reflink).
   local img=${ACTIVE_CAM_IMAGE%/*}/.car-inventory.bin mnt=/tmp/car-inventory list=/tmp/car-inventory.list rc=0
   rm -f "$img"
@@ -4733,8 +4854,11 @@ function car_file_inventory_once () {
   umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
   rm -f "$img"
   [ "$rc" = 0 ] || { rm -f "$list"; return 1; }
-  car_files_record "$list" "$(date +%s)"
+  car_files_record "$list" "$(date +%s)" || rc=1
   rm -f "$list"
+  # From before the copy, so a write during it is listed next time.
+  [ "$rc" != 0 ] || CAR_FILES_LISTED=$written
+  return "$rc"
 }
 
 # Snapshot health, judged from outside the snapshot loop (so a stuck loop,
@@ -5199,7 +5323,8 @@ function clean_empty_cam_directories {
   archive_run_command find "${roots[@]}" -mindepth 1 -type d -empty -delete
 }
 
-# Boot only, from clean_cam_mount with $CAM_MOUNT mounted: what the connect
+# When the connect follows (BOOT_SINGLE_CHECK: at boot, and after an archive),
+# from clean_cam_mount with $CAM_MOUNT mounted: what the connect
 # would otherwise do in two more mount cycles. Reverse-sync, wait for the
 # lock-chime pick started at boot_clean_start, then forward-sync and record
 # the inventory. Sets BOOT_MEDIA_SYNCED=1 only when all of it succeeded;
@@ -5308,18 +5433,34 @@ function clean_cam_mount {
     (cd "${CAM_MOUNT}"; find . -type f -a \( -path './TeslaCam/*' -o -path './TeslaTrackMode/*' \) -printf '%C@ %P\n') |
       LC_ALL=C sort -n | cut -d' ' -f2- > /tmp/rmcandidatesbytime.txt
  
-    local freespace
-    while read -r line
-    do
-      archive_stop_requested && break
-      freespace=$(eval "$(stat --file-system --format="echo \$((%f*%S))" "${CAM_MOUNT}/.")")
-      if ((freespace > 20000000000))
-      then
-        break;
-      fi
-      archive_stop_requested && break
-      rm "${CAM_MOUNT}/$line" || ARCHIVE_ALL_STAGES_OK=0
-    done < /tmp/rmcandidatesbytime.txt
+    # One process: a stat and an rm per clip kept the car waiting. Before each
+    # clip it looks at the free space and whether to stop, as
+    # archive_stop_requested does.
+    local cancelled="" moving=""
+    [ -z "${ARCHIVE_CYCLE_ID:-}" ] || cancelled="$ARCHIVE_CONTROL_DIR/archive-cycle-cancel-$ARCHIVE_CYCLE_ID"
+    [ "$DRIVE_MAINTENANCE" != 1 ] || moving=$DRIVE_SWITCH_REQUEST
+    python3 -c '
+import os, sys
+root, names, cancelled, moving = sys.argv[1:]
+def stop():
+    if cancelled and os.path.exists(cancelled):
+        return True
+    try:
+        return bool(moving) and open(moving).read().split()[:1] == ["sd"]
+    except OSError:
+        return False
+failed = 0
+for name in open(names, encoding="utf-8", errors="surrogateescape"):
+    fs = os.statvfs(root)
+    if fs.f_bfree * fs.f_frsize > 20000000000 or stop():
+        break
+    try:
+        os.unlink(os.path.join(root, name.rstrip("\n")))
+    except OSError as e:
+        print("could not delete %r: %s" % (name, e), file=sys.stderr)
+        failed = 1
+sys.exit(failed)' "$CAM_MOUNT" /tmp/rmcandidatesbytime.txt "$cancelled" "$moving" >> "$LOG_FILE" 2>&1 ||
+      ARCHIVE_ALL_STAGES_OK=0
     # Clean up temp files from RAM-backed /tmp
     rm -f /tmp/rmcandidates.txt /tmp/rmcandidatesbytime.txt
   fi
@@ -5327,7 +5468,7 @@ function clean_cam_mount {
   # delete directories that are now empty
   clean_empty_cam_directories || { ARCHIVE_ALL_STAGES_OK=0; [ -z "${ARCHIVE_STAGE_FAILURE_FILE:-}" ] || touch "$ARCHIVE_STAGE_FAILURE_FILE"; }
 
-  # Boot: the connect's two media syncs, in this same mount (the gadget is
+  # The connect follows: its two media syncs, in this same mount (the gadget is
   # down and the lock held until the bind).
   if [ "${BOOT_SINGLE_CHECK:-0}" = 1 ] && ! archive_stop_requested
   then
@@ -5358,6 +5499,35 @@ function clean_cam_mount {
   if [ "$mode" = "freespace" ] && ! archive_stop_requested
   then
     clear_cam_cleanup_pending "$store"
+  fi
+}
+
+# After an archive, without a music sync to follow: the cleanup and the
+# connect in one gadget-lock hold, as at boot, so the images are checked and
+# the cam drive is mounted once instead of two and three times while the car
+# has no drive.
+function clean_and_connect_locked () {
+  local rc=0
+  BOOT_SINGLE_CHECK=1
+  IMAGES_CHECKED_GADGET_DOWN=0
+  BOOT_MEDIA_SYNCED=0
+  clean_cam_mount freespace || rc=1
+  BOOT_SINGLE_CHECK=0
+  # Still with the car when there was nothing to clean or the disconnect failed.
+  # A connect that fails is tried again by ensure_usb_drives_connected.
+  if ! usb_gadget_is_active
+  then
+    connect_usb_drives_to_host_locked || log "ERROR: could not give the car its drive after the cleanup"
+  fi
+  return "$rc"
+}
+
+function clean_cam_after_archive () {
+  if music_sync_possible && music_sync_due
+  then
+    clean_cam_mount freespace
+  else
+    with_gadget_lock drive_down_work clean_and_connect_locked
   fi
 }
 
@@ -5844,6 +6014,7 @@ function archive_teslacam_clips () {
     local travel_active=0
     if travel_mode_active; then travel_active=1; fi
     rm -f "${ARCHIVE_LINK_SWITCH_MARKER:-/tmp/archive-link-switch-cut}" 2>/dev/null || true
+    start_hashing_sent_clips "$overlayupper" "$linktargets"
     if TRAVEL_MODE_ACTIVE="$travel_active" archive_run_command /root/bin/archive-clips.sh "$overlaymerged" "${sentrylist}" "${triggerdir}" "${triggerlist}"
     then
       message="Archiving completed successfully. "
@@ -5890,6 +6061,7 @@ function archive_teslacam_clips () {
 
     kill "$progress_pid" 2>/dev/null || true
     wait "$progress_pid" 2>/dev/null || true
+    stop_hashing_sent_clips
 
     local -i sentry_archived=0
     local -i trackmode_archived=0
@@ -6053,7 +6225,7 @@ function archive_teslacam_clips () {
         log "Cam cleanup is owed on the other drive ($(cam_cleanup_stores)); it waits until the car is on it"
       elif [ -e "$CAM_CLEANUP_PENDING" ]; then
         log "Completing deferred cam cleanup"
-        clean_cam_mount freespace || ARCHIVE_ALL_STAGES_OK=0
+        clean_cam_after_archive || ARCHIVE_ALL_STAGES_OK=0
         retire_short_recording_links "$ignorelist" "$overlaylower" || log "ERROR: failed to retire cleaned short recording links"
       elif [ "$total_count" -eq 0 ] && [ "$ignore_count" -eq 0 ]; then
         # Zero-clip home archives used to always clean+reconnect, thrashing USB.
@@ -6065,7 +6237,7 @@ function archive_teslacam_clips () {
           log "Archived files require cam cleanup"
         fi
         mark_cam_cleanup_pending || true
-        clean_cam_mount freespace || ARCHIVE_ALL_STAGES_OK=0
+        clean_cam_after_archive || ARCHIVE_ALL_STAGES_OK=0
         retire_short_recording_links "$ignorelist" "$overlaylower" || log "ERROR: failed to retire cleaned short recording links"
       fi
     else
@@ -6083,6 +6255,68 @@ function archive_teslacam_clips () {
   # loop's fast-retry pacing (previously the trailing if/else made this
   # function return 0 even when archive-clips.sh failed).
   [ "$archive_success" = "true" ]
+}
+
+# Music sync only when the music share changed: the car has no drive while it
+# runs. The stamp (what the share, and the music disk, were at the last
+# complete sync) is removed by the web server when it writes to the music
+# disk (crates/api/src/files.rs), as is the pending one of a sync under way.
+MUSIC_SYNC_STAMP=/mutable/sentryusb_music_synced
+MUSIC_DISK=/backingfiles/music_disk.bin
+# Written by copy-music.sh when everything was copied.
+MUSIC_SYNC_COMPLETE=/tmp/music-sync-complete
+
+function music_sync_possible () {
+  { timeout 5 [ -d "${MUSIC_ARCHIVE_MOUNT:-}" -a -d "$MUSIC_MOUNT" ]; } || \
+    { [ "${ARCHIVE_SYSTEM:-none}" = "rsync" ] && [ -n "${MUSIC_SHARE_NAME:-}" ] && [ -f /backingfiles/music_disk.bin ]; }
+}
+
+# Prints the state of the music share and disk; fails when it can't be told
+# (always for rsync, where the share isn't mounted).
+function music_sync_state () {
+  local disk files
+  [ -n "${MUSIC_ARCHIVE_MOUNT:-}" ] || return 1
+  timeout 5 findmnt --mountpoint "$MUSIC_ARCHIVE_MOUNT" > /dev/null 2>&1 || return 1
+  disk=$(stat -c '%i:%s:%W' "$MUSIC_DISK" 2>/dev/null) || return 1
+  files=$(set -o pipefail
+    archive_run_command timeout 120 find "$MUSIC_ARCHIVE_MOUNT" -type f -printf '%P\t%s\t%T@\n' 2>/dev/null |
+      LC_ALL=C sort | sha256sum) || return 1
+  printf '%s %s %s\n' "$disk" "${files%% *}" "${MUSIC_SHARE_NAME:-}"
+}
+
+# Asked once per cycle, while the car still has its drive. A full sync once a
+# week in any case.
+function music_sync_due () {
+  if [ -z "${MUSIC_SYNC_DUE:-}" ]
+  then
+    local age
+    MUSIC_SYNC_DUE=1
+    MUSIC_SYNC_STATE=$(music_sync_state) || MUSIC_SYNC_STATE=""
+    age=$(( $(date +%s) - $(stat -c %Y "$MUSIC_SYNC_STAMP" 2>/dev/null || echo 0) ))
+    if [ -n "$MUSIC_SYNC_STATE" ] && [ "$(cat "$MUSIC_SYNC_STAMP" 2>/dev/null)" = "$MUSIC_SYNC_STATE" ] &&
+       [ "$age" -ge 0 ] && [ "$age" -lt 604800 ]
+    then
+      MUSIC_SYNC_DUE=0
+    fi
+  fi
+  [ "$MUSIC_SYNC_DUE" = 1 ]
+}
+
+function music_sync_begin () {
+  rm -f "$MUSIC_SYNC_STAMP" "$MUSIC_SYNC_STAMP.new" "$MUSIC_SYNC_COMPLETE"
+  [ -z "${MUSIC_SYNC_STATE:-}" ] || printf '%s\n' "$MUSIC_SYNC_STATE" > "$MUSIC_SYNC_STAMP.new" || true
+}
+
+# With the car's drive back: the stamp counts only once the music is on the
+# card (the Pi loses power when the car sleeps).
+function music_sync_finish () {
+  [ -e "$MUSIC_SYNC_STAMP.new" ] || return 0
+  if [ -e "$MUSIC_SYNC_COMPLETE" ] && timeout 60 sync "$MUSIC_DISK" && [ -e "$MUSIC_SYNC_STAMP.new" ]
+  then
+    mv "$MUSIC_SYNC_STAMP.new" "$MUSIC_SYNC_STAMP"
+  else
+    rm -f "$MUSIC_SYNC_STAMP.new"
+  fi
 }
 
 function copy_music_files () {
@@ -6662,6 +6896,7 @@ function archive_clips () {
   # in the post-archive extras (music, processing, cloud) don't count —
   # only clips left behind by a broken uplink justify a rapid retry.
   local clips_ok=true
+  MUSIC_SYNC_DUE=""
   # Set by archive_teslacam_clips when it starts this cycle's Live Activity;
   # post-archive-process.sh sends processing progress only for that one.
   export LIVE_ACTIVITY_ACTIVE=0
@@ -6717,8 +6952,7 @@ function archive_clips () {
     return 1
   fi
 
-  if { timeout 5 [ -d "${MUSIC_ARCHIVE_MOUNT:-}" -a -d "$MUSIC_MOUNT" ]; } || \
-     { [ "${ARCHIVE_SYSTEM:-none}" = "rsync" ] && [ -n "${MUSIC_SHARE_NAME:-}" ] && [ -f /backingfiles/music_disk.bin ]; }
+  if music_sync_possible
   then
     if travel_mode_active; then
       log "Travel Mode: skipping music sync (would disconnect the USB gadget from the car)"
@@ -6728,8 +6962,13 @@ function archive_clips () {
       # on the next successful cycle.
       ARCHIVE_ALL_STAGES_OK=0
       log "Skipping music sync after failed clip archive; keeping the car's USB drive connected"
+    elif ! music_sync_due; then
+      log "The music share is unchanged since the last music sync; leaving the car's USB drive connected"
+    elif archive_cancel_requested; then
+      log "Skipping music sync"
     else
       log "Copying music..."
+      music_sync_begin
       if copy_music_files
       then
         log "Finished copying music."
@@ -6766,6 +7005,7 @@ function archive_clips () {
   else
     ensure_usb_drives_connected || log "ERROR: failed to ensure USB gadget after archive"
   fi
+  music_sync_finish || true
   # Checksum the clips just archived against the archive server (and, if
   # turned on, release snapshots verified twice). Placed after the USB drive
   # is back with the car, so checking never keeps the car without its drive.

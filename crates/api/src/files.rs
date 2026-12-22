@@ -274,6 +274,23 @@ pub struct MoveRequest {
     dest: String,
 }
 
+/// archiveloop skips the music sync while the music share is as this file says
+/// (run/archiveloop, MUSIC_SYNC_STAMP; ".new" while a sync runs). A change to the
+/// music disk made here must be followed by a full sync, as always.
+const MUSIC_SYNC_STAMP: &str = "/mutable/sentryusb_music_synced";
+
+fn is_on_music_disk(path: &Path) -> bool {
+    path.starts_with("/var/www/html/fs/Music") || path.starts_with("/mnt/music")
+}
+
+/// Call before changing `path`.
+fn forget_music_sync(path: &Path) {
+    if is_on_music_disk(path) {
+        let _ = std::fs::remove_file(MUSIC_SYNC_STAMP);
+        let _ = std::fs::remove_file(format!("{MUSIC_SYNC_STAMP}.new"));
+    }
+}
+
 /// POST /api/files/mkdir
 pub async fn create_dir(State(_s): State<AppState>, Json(req): Json<PathRequest>) -> (StatusCode, Json<serde_json::Value>) {
     let (clean, allowed) = is_path_allowed(&req.path);
@@ -293,6 +310,8 @@ pub async fn move_file(State(_s): State<AppState>, Json(req): Json<MoveRequest>)
     if !src_ok || !dst_ok {
         return crate::json_error(StatusCode::FORBIDDEN, "Access denied");
     }
+    forget_music_sync(&src);
+    forget_music_sync(&dst);
     match std::fs::rename(&src, &dst) {
         Ok(()) => crate::json_ok(),
         Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to move: {}", e)),
@@ -306,6 +325,7 @@ pub async fn copy_file(State(_s): State<AppState>, Json(req): Json<MoveRequest>)
     if !src_ok || !dst_ok {
         return crate::json_error(StatusCode::FORBIDDEN, "Access denied");
     }
+    forget_music_sync(&dst);
     match std::fs::copy(&src, &dst) {
         Ok(_) => crate::json_ok(),
         Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to copy: {}", e)),
@@ -351,6 +371,7 @@ fn tombstone_dir(deleted: &str) -> Option<&'static str> {
 
 fn delete_blocking(clean: &Path) -> (StatusCode, Json<serde_json::Value>) {
     let clean_str = clean.to_str().unwrap_or("");
+    forget_music_sync(clean);
     let result = if clean.is_dir() {
         std::fs::remove_dir_all(clean)
     } else {
@@ -505,6 +526,7 @@ pub async fn upload_file(
         Ok(path) => path,
         Err((status, message)) => return crate::json_error(status, message),
     };
+    forget_music_sync(&destination);
     if let Err(e) = publish_upload(&temp.0, &destination, overwrite).await {
         let status = if e.kind() == std::io::ErrorKind::AlreadyExists { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR };
         let message = if status == StatusCode::CONFLICT { "A file with this name already exists. Choose Replace to overwrite it.".to_owned() } else { e.to_string() };
@@ -1019,6 +1041,16 @@ mod tests {
         for dir in ["/mutable/.license_plates_deleted", "/mutable/.wraps_deleted"] {
             assert!(script.contains(&format!("_DELETED_PATH:-{dir}}}")), "{dir}");
         }
+    }
+
+    #[test]
+    fn only_changes_on_the_music_disk_ask_for_a_music_sync() {
+        assert!(is_on_music_disk(Path::new("/var/www/html/fs/Music/a/b.mp3")));
+        assert!(!is_on_music_disk(Path::new("/var/www/html/fs/LightShow/b.fseq")));
+        assert!(!is_on_music_disk(Path::new("/mutable/Music/b.mp3")));
+        // The file archiveloop writes.
+        let archiveloop = include_str!("../../../run/archiveloop");
+        assert!(archiveloop.contains(&format!("\nMUSIC_SYNC_STAMP={MUSIC_SYNC_STAMP}\n")));
     }
 
     #[test]

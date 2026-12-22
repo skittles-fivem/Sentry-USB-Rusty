@@ -2,8 +2,6 @@ import { useEffect, useRef, useState, lazy, Suspense } from "react"
 import { BrowserRouter, Routes, Route } from "react-router-dom"
 import { ProgressActivityIcon, WarningIcon } from "@/components/icons"
 import { AppShell } from "@/components/layout/AppShell"
-import { SetupWizard } from "@/components/setup/SetupWizard"
-import { DeviceSetupWizard } from "@/components/setup/DeviceSetupWizard"
 import { SetupProgress } from "@/components/setup/SetupProgress"
 import { AuthProvider, useAuth } from "@/hooks/useAuth"
 import { ErrorBoundary } from "@/components/ErrorBoundary"
@@ -12,7 +10,11 @@ import { createFinalRebootWatch } from "@/lib/finalReboot"
 // Lazy routes — each page becomes its own JS chunk. Visiting the
 // Dashboard no longer pulls in xterm (Terminal), leaflet (Viewer), or
 // recharts (FSDAnalytics) on first paint. The Login screen is also
-// lazy so unauthenticated users don't pay for the shell.
+// lazy so unauthenticated users don't pay for the shell, and so are the
+// setup wizards, which bring the map picker (leaflet) with them.
+const SetupWizard = lazy(() => import("@/components/setup/SetupWizard").then((m) => ({ default: m.SetupWizard })))
+const DeviceSetupWizard = lazy(() =>
+  import("@/components/setup/DeviceSetupWizard").then((m) => ({ default: m.DeviceSetupWizard })))
 const Dashboard = lazy(() => import("@/pages/Dashboard"))
 const Viewer = lazy(() => import("@/pages/Viewer"))
 const Files = lazy(() => import("@/pages/Files"))
@@ -267,9 +269,11 @@ function AppContent() {
   if (appState === "setup") {
     return (
       <div className="min-h-screen bg-slate-950 p-4">
-        {fixingSetup
-          ? <DeviceSetupWizard onClose={() => setAppState("ready")} />
-          : <SetupWizard onClose={() => setAppState("ready")} />}
+        <Suspense fallback={<RouteFallback />}>
+          {fixingSetup
+            ? <DeviceSetupWizard onClose={() => setAppState("ready")} />
+            : <SetupWizard onClose={() => setAppState("ready")} />}
+        </Suspense>
       </div>
     )
   }

@@ -409,6 +409,31 @@ points to Settings instead), a udev rule, switching by LUN media change.
   (`grep 'both drives at once' /mutable/archiveloop.log`).
 - Does the car go back to 24 hours of RecentClips after a switch?
 
+## Speed round (branch `bug-speed-rounds`, not run on a Pi yet)
+
+- Clips are hashed while the archive copy runs (`hash_clips_as_sent`): each one from the page cache
+  right after it was sent (its whiteout in the overlay's upper directory), so the check doesn't read
+  it from the SD card again. Not in the basic check, in Travel Mode or on small boards. What it
+  misses, the check hashes as before.
+- Quick-check fingerprints come from one python3 process per batch (`archive_quick_fingerprints`).
+  Stored ones stay valid; the test keeps the old shell version to compare with.
+- Music (SMB/NFS): no sync, and no unplugged drive, while the share's file list is as in
+  `/mutable/sentryusb_music_synced`. A write to the music disk in the web UI removes that file
+  (`forget_music_sync` in `files.rs`), and a full sync runs once a week. Anything new that writes to
+  the music disk must remove it too, and its `.new`.
+- After an archive the cleanup and the connect share one gadget-lock hold
+  (`clean_and_connect_locked`), with one image check and one mount, unless a music sync follows.
+- At home the server is asked every 5 s while it answers, so a departure is noticed up to 4 s later.
+- The car-file inventory skips its copy and mount while the car's image is unchanged.
+- Web UI: React has its own chunk, the setup wizards load when needed, and the build fails if the
+  start page pulls in charts, maps or the terminal again. `/api/ws?live=0` opts out of live status.
+
+To check on the Pi: the time from "Archiving completed" to the end of the check; how long the car is
+without its drive after an archive; "music share is unchanged" in the log on the second arrival.
+To measure there before changing it: read-ahead. With the car not recording, drop the caches and read
+about 2 GB of clips from one snapshot at 128, 1024 and 2048 KB in `queue/read_ahead_kb` of the card
+and of the snapshot's loop device. Raise it during the copy only if that is clearly faster.
+
 ## Wi-Fi "Both": live backup and archiving over both links (branch `wifi-hot-standby-wip`, not run on a Pi yet)
 
 Settings > Network > Preferred Wi-Fi adapter has a fourth choice, **Both**

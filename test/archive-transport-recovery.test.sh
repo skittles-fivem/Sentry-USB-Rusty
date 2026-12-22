@@ -239,6 +239,9 @@ for case in '1 1 0' '1 0 1' '0 1 1'; do
   [[ $connects == "$want" ]] || fail "failed=$failed active=$usb: connects=$connects, want $want"
 done
 
+MUSIC_SYNC_STAMP=$work/music-stamp MUSIC_SYNC_COMPLETE=$work/music-complete MUSIC_DISK=$work/music_disk.bin
+eval "$(awk '/^function music_sync_/ {keep=1} keep {print} /^}/ {keep=0}' "$root/run/archiveloop" |
+  sed "s@/backingfiles/music_disk.bin@$work/music_disk.bin@g")"
 eval "$(awk '/^function archive_clips \(\)/ {keep=1} keep {print} keep && /^}/ {exit}' \
   "$root/run/archiveloop" | tr -d '\r' | sed "s@/root/bin/@$work/fakebin/@g")"
 mkdir -p "$work/fakebin"
@@ -279,5 +282,57 @@ flow 1 0
 [[ $ensures == 1 && $checks == 1 && $music == 0 ]] || fail 'failed clips restore an inactive drive once'
 flow 0 1
 [[ $flow_rc == 0 && $music == 1 && $ensures == 1 && $checks == 0 ]] || fail 'successful archive keeps its old flow'
+
+# --- 5. Music on a mounted share: the car's drive is taken only for a change --
+ARCHIVE_SYSTEM=cifs
+archive_run_command() { case $1 in */fakebin/*) ran="$ran|${1##*/}" ;; *) "$@" ;; esac; }
+findmnt() { return "$mounted_rc"; }
+copy_music_files() { music=$((music + 1)); [[ $copy_ok != 1 ]] || touch "$MUSIC_SYNC_COMPLETE"; eval "${during_copy:-}"; }
+mounted_rc=0 copy_ok=1
+want_music() { flow 0 1; [[ $flow_rc == 0 && $music == "$1" ]] || fail "music: $2 (synced $music times)"; }
+echo a > "$work/music/a.mp3"
+want_music 1 'first sync'
+want_music 0 'unchanged share was synced again'
+[[ $(msgs) == *'unchanged since the last music sync'* ]] || fail 'the unchanged music share is logged'
+echo bb > "$work/music/a.mp3"
+want_music 1 'changed file'
+want_music 0 'unchanged after the change'
+rm "$work/music/a.mp3"; echo c > "$work/music/c.mp3"
+copy_ok=0; want_music 1 'other files'
+want_music 1 'an incomplete sync counted as done'
+copy_ok=1; want_music 1 'after an incomplete sync'
+want_music 0 'unchanged after it'
+mounted_rc=1; want_music 1 'a share that is not mounted'
+mounted_rc=0; want_music 1 'after a sync whose share could not be listed'
+# The web server removes the stamps when it writes to the music disk.
+rm -f "$MUSIC_SYNC_STAMP"; during_copy='rm -f "$MUSIC_SYNC_STAMP.new"'
+want_music 1 'music disk changed in the web UI'
+during_copy=''; want_music 1 'music disk changed during the sync'
+want_music 0 'unchanged after both'
+touch -d '8 days ago' "$MUSIC_SYNC_STAMP"; want_music 1 'a full sync once a week'
+rm -f "$MUSIC_DISK"; echo new > "$work/other"; mv "$work/other" "$MUSIC_DISK"; want_music 1 'a new music disk'
+MUSIC_SHARE_NAME=Other; want_music 1 'another share'
+
+# copy-music.sh says "complete" only when rsync copied everything.
+for backend in cifs nfs; do
+  music_copy() (  # rsync's exit code and output
+    marker=$work/copied SRC=$work/music DST=$work/music LOG=$work/music.log NOTIFICATION_TITLE=t
+    eval "$(awk '/^function do_music_sync/ {keep=1} keep {print} keep && /^}/ {exit}' "$root/run/${backend}_archive/copy-music.sh" |
+      sed "s@/tmp/music-sync-complete@$marker@; s@/root/bin/send-push-message@:@")"
+    connectionmonitor() { :; }
+    findmnt() { :; }
+    kill() { :; }
+    find() { :; }
+    music_sync_summary() { :; }
+    want_rc=$1 want_out=$2
+    rsync() { printf 'Number of files: 2 (reg: 1)\n%s\n' "$want_out"; return "$want_rc"; }
+    rm -f "$marker"
+    do_music_sync
+    [[ -e $marker ]]
+  )
+  music_copy 0 '' || fail "$backend: a complete music sync is not marked"
+  ! music_copy 23 '' || fail "$backend: a failed music sync counts as complete"
+  ! music_copy 0 'rsync: failed to open "/x": I/O error' || fail "$backend: a music sync with unread files counts as complete"
+done
 
 echo 'PASS: transport timeouts are classified, Wi-Fi reconnects only for a stalled link, and a failed archive keeps the car drive'

@@ -62,7 +62,13 @@ timeout() { shift 3; "$@"; }
 snapshot_stub() { echo "snapshot $*" >> "$calls"; }
 sync() { :; }
 # A full drive: every clip goes until there are 20 GB, i.e. all of them.
-stat() { if [ "${1:-}" = --file-system ]; then echo 'echo 1'; else command stat "$@"; fi; }
+python3() { [ "$1" = -c ] || { command python3 "$@"; return; }
+  local code=$2; shift 2
+  command python3 -c 'import os
+class Fs: f_bfree = f_frsize = 1
+os.statvfs = lambda path: Fs
+'"$code" "$@"
+}
 
 reset() {
   : > "$calls"
