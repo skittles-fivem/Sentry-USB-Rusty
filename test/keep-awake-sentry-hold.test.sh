@@ -170,56 +170,103 @@ if [ -z "$rel_at" ] || [ -z "$ipc_at" ] || [ "$rel_at" -ge "$ipc_at" ]; then bad
 grep -q 'Path::new(SENTRY_HOLD_FLAG).exists(),' "$repo/crates/tesla_ble/src/command.rs" || bad "sentry-ensure doesn't re-check the hold flag"
 grep -q 'if let Some(stop) = sentry_ensure_stop(' "$repo/crates/tesla_ble/src/command.rs" || bad "sentry-ensure doesn't stop on a hold"
 
-# 9. A session the web server started leaves Sentry on when it was on before,
-#    and away from home; an archive's stop always turns it off.
+# 9. A session the web server started leaves Sentry on when it was on before or
+#    nobody knows, and away from home; an archive's stop always turns it off.
 {
-  sed -n '/^  function car_sentry_is_on {/,/^  }/p; /^  function note_sentry_before {/,/^  }/p' "$start"
-  sed -n '/^at_home() {/,/^}/p' "$stop" | sed "s|/root/bin/|$tmp/bin/|g"
+  sed -n '/^  function gate_sentry_state {/,/^  }/p; /^  function tessie_sentry_state {/,/^  }/p; /^  function note_sentry_before {/,/^  }/p' "$start"
+  sed -n '/^  function car_sentry_state {/,/^  }/p' "$start" | sed 's/^  function car_sentry_state/function real_car_sentry_state/'
+  sed -n '/^at_home() {/,/^}/p; /^sentry_stays_on() {/,/^}/p' "$stop" | sed "s|/root/bin/|$tmp/bin/|g"
 } > "$tmp/web.sh"
 # shellcheck disable=SC1091
 source "$tmp/web.sh"
 gate="$tmp/gate"
 gate_is() { printf 'sentry_mode=%s\n%supdated=%s\n' "$1" "${3:-}" "$(($(date +%s) - $2))" > "$gate"; }
-for on in Armed Idle Aware; do gate_is "$on" 10; car_sentry_is_on "$gate" || bad "Sentry $on not seen as on"; done
-gate_is Off 10; car_sentry_is_on "$gate" && bad "Sentry Off seen as on"
-gate_is unknown 10; car_sentry_is_on "$gate" && bad "Sentry unknown seen as on"
-gate_is Armed 700; car_sentry_is_on "$gate" && bad "an old reading was used"
-gate_is Armed 10 $'sentry_mode_stale=true\n'; car_sentry_is_on "$gate" && bad "a stale reading was used"
-rm "$gate"; car_sentry_is_on "$gate" && bad "no reading seen as on"
+reads() { local got; got=$(gate_sentry_state "$gate"); [ "$got" = "$1" ] || bad "$2: read as '$got'"; }
+for on in Armed Idle Aware; do gate_is "$on" 10; reads on "Sentry $on"; done
+gate_is Off 10; reads off "Sentry Off"
+gate_is unknown 10; reads unknown "Sentry unknown"
+gate_is Armed 700; reads unknown "an old reading"
+gate_is Off 700; reads unknown "an old Off"
+gate_is Off 10 $'sentry_mode_stale=true\n'; reads unknown "a stale reading"
+rm "$gate"; reads unknown "no reading"
+tessie() { printf '{"state":"online","vehicle_state":{"sentry_mode":%s,"timestamp":%s000}}' "$1" "$(($(date +%s) - $2))" | tessie_sentry_state; }
+[ "$(tessie true 5000)" = on ] || bad "Tessie: Sentry on not seen"
+[ "$(tessie false 10)" = off ] || bad "Tessie: Sentry off not seen"
+[ "$(tessie false 5000)" = unknown ] || bad "Tessie: an old Off was used"
+for reply in '' '{"error":"x"}' 'not json' '{"vehicle_state":{}}'; do
+  got=$(tessie_sentry_state <<< "$reply"); [ "${got:-unknown}" = unknown ] || bad "Tessie: '$reply' not unknown"
+done
+# shellcheck disable=SC2317 # called by real_car_sentry_state
+( gate_sentry_state() { echo "$gate_says"; }
+  curl() { echo asked >> "$tmp/asked"; [ "$net" = up ] && printf '{"vehicle_state":{"sentry_mode":true}}'; }
+  set -e
+  export TESSIE_API_TOKEN=t TESSIE_VIN=v
+  net=up gate_says=off; [ "$(real_car_sentry_state)" = off ] && [ ! -e "$tmp/asked" ]
+  gate_says=unknown; [ "$(real_car_sentry_state)" = on ]
+  net=down; [ "$(real_car_sentry_state)" = unknown ]
+  unset TESSIE_API_TOKEN; net=up; [ "$(real_car_sentry_state)" = unknown ]
+) || bad "the car's Sentry state is not read from Tessie when Bluetooth has none"
+# shellcheck disable=SC2034 # used by note_sentry_before
 SENTRY_BEFORE_FILE="$tmp/before"
 # shellcheck disable=SC2317 # called by note_sentry_before
-car_sentry_is_on() { [ "$car_on" = 1 ]; }
-car_on=1; KEEP_AWAKE_WEB=1 note_sentry_before
-[ "$(cat "$tmp/before")" = on ] || bad "Sentry on before the session not noted"
-car_on=0; rm "$tmp/before"; KEEP_AWAKE_WEB=1 note_sentry_before
-car_on=1; KEEP_AWAKE_WEB=1 note_sentry_before
+car_sentry_state() { echo "$car"; }
+for car in on off unknown; do
+  rm -f "$tmp/before"; KEEP_AWAKE_WEB=1 note_sentry_before
+  [ "$(cat "$tmp/before")" = "$car" ] || bad "Sentry $car before the session not noted"
+done
+echo off > "$tmp/before"; car=on; KEEP_AWAKE_WEB=1 note_sentry_before
 [ "$(cat "$tmp/before")" = off ] || bad "keep-awake's own Sentry taken for the owner's"
+[ -e "$tmp/before.new" ] && bad "a temporary note left behind"
 echo on > "$tmp/before"; note_sentry_before
-[ "$(cat "$tmp/before")" = off ] || bad "an archive's keep-awake would leave Sentry on"
+[ "$(cat "$tmp/before")" = archive ] || bad "an archive's keep-awake would leave Sentry on"
 # shellcheck disable=SC2016 # expanded when it runs
 printf '#!/bin/bash\n[ "$1" = nas ]\n' > "$tmp/bin/archive-is-reachable.sh"; chmod +x "$tmp/bin/archive-is-reachable.sh"
-ARCHIVE_SERVER=nas at_home || bad "home not recognised"
-ARCHIVE_SERVER='' RSYNC_SERVER=nas at_home || bad "home not recognised (rsync)"
-ARCHIVE_SERVER=gone at_home && bad "an unreachable server counts as home"
-ARCHIVE_SERVER='' RSYNC_SERVER='' at_home && bad "no server counts as home"
-ARCHIVE_SYSTEM=rclone ARCHIVE_SERVER=nas at_home && bad "a cloud archive counts as home"
-# The decision itself, in the real order: note read and removed, then the
-# Sentry-off chain with everything after these checks replaced.
+home_is() { local rc=0; at_home || rc=$?; [ "$rc" = "$1" ]; }
+ARCHIVE_SERVER=nas home_is 0 || bad "home not recognised"
+ARCHIVE_SERVER='' RSYNC_SERVER=nas home_is 0 || bad "home not recognised (rsync)"
+ARCHIVE_SERVER=gone home_is 1 || bad "an unreachable server counts as home"
+ARCHIVE_SERVER='' RSYNC_SERVER='' home_is 2 || bad "no server says where the car is"
+ARCHIVE_SYSTEM=rclone ARCHIVE_SERVER=nas home_is 2 || bad "a cloud archive says where the car is"
+
+# The whole awake_stop, with the car's and the webhook's commands recorded.
+sed "s|/tmp/|$tmp/run/|g; s|/root/bin/|$tmp/bin/|g; s|/root/sentryusb.conf|$tmp/conf|g" "$stop" > "$tmp/awake_stop"
+mkdir -p "$tmp/run" "$tmp/fake"
+# shellcheck disable=SC2016 # expanded when they run
 {
-  sed -n '/^    sentry_was_on=0$/,/^    rm -f \/tmp\/keep_awake_sentry_before$/p' "$stop"
-  sed -n '/^    elif \[ "$sentry_was_on" = 1 \]$/,/^    elif \[\[ .*TESLAFI/p' "$stop" | sed '1s/elif/if/; $d'
-  echo '    else echo sentry-off; fi'
-} | sed "s|/tmp/keep_awake_sentry_before|$tmp/before|g" > "$tmp/decide.sh"
-# shellcheck disable=SC2317,SC1091 # used by the sourced lines
-decide() { ( set +e; log() { :; }; at_home() { [ "$home" = 1 ]; }; source "$tmp/decide.sh" ); }
-echo off > "$tmp/before"
-[ "$(home=1 KEEP_AWAKE_WEB=1 decide)" = sentry-off ] || bad "web session at home: Sentry not turned off"
-[ -e "$tmp/before" ] && bad "the note outlives its session"
-[ -z "$(home=0 KEEP_AWAKE_WEB=1 decide)" ] || bad "web session away: Sentry turned off"
-echo on > "$tmp/before"
-[ -z "$(home=1 KEEP_AWAKE_WEB=1 decide)" ] || bad "Sentry was on before: turned off"
-echo on > "$tmp/before"
-[ "$(home=0 decide)" = sentry-off ] || bad "an archive's stop no longer turns Sentry off"
+  printf '#!/bin/bash\necho "$1" >> "%s/sent"\n' "$tmp" > "$tmp/bin/sentryusb-ble-action"
+  printf '#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" != -d ] || echo "$2" >> "%s/sent"; shift; done\nprintf 200\n' "$tmp" > "$tmp/fake/curl"
+}
+printf '#!/bin/bash\nexit 0\n' > "$tmp/fake/systemctl"
+chmod +x "$tmp/bin/sentryusb-ble-action" "$tmp/fake/curl" "$tmp/fake/systemctl"
+log() { echo "$*" >> "$tmp/stop.log"; }
+export -f log
+export tmp
+# ends <note> <what the car or webhook gets> <why> [VAR=value...]
+ends() {
+  local note=$1 want=$2 why=$3 got; shift 3
+  rm -f "$tmp/sent"; : > "$tmp/stop.log"
+  echo "$note" > "$tmp/run/keep_awake_sentry_before"
+  env -u TESSIE_API_TOKEN -u TESLAFI_API_TOKEN PATH="$tmp/fake:$PATH" SENTRY_CASE=1 KEEP_AWAKE_WEB=1 "$@" bash "$tmp/awake_stop" || bad "$why: awake_stop failed"
+  got=$(cat "$tmp/sent" 2>/dev/null || true)
+  [ "$got" = "$want" ] || bad "$why: sent '$got', not '$want'"
+  [ ! -e "$tmp/run/keep_awake_sentry_before" ] || bad "$why: the note outlives its session"
+}
+echo 'export BLE_KEEP_AWAKE_ENABLED=yes' > "$tmp/conf"
+ble=(TESLA_BLE_VIN=v)
+ends off sentry-off "web session at home" "${ble[@]}" ARCHIVE_SERVER=nas
+ends on "" "Sentry was on before" "${ble[@]}" ARCHIVE_SERVER=nas
+ends unknown "" "nobody knows whether Sentry was on" "${ble[@]}" ARCHIVE_SERVER=nas
+ends off "" "web session away" "${ble[@]}" ARCHIVE_SERVER=gone
+ends archive "" "drive processing that ends away" "${ble[@]}" ARCHIVE_SERVER=gone
+ends off "" "no archive server" "${ble[@]}"
+grep -q "can't tell whether the car is there" "$tmp/stop.log" || bad "the log gives a wrong reason: $(cat "$tmp/stop.log")"
+ends archive sentry-off "drive processing after a cloud archive" "${ble[@]}" ARCHIVE_SYSTEM=rclone
+ends on sentry-off "an archive's own stop" "${ble[@]}" KEEP_AWAKE_WEB=0
+hook=(KEEP_AWAKE_WEBHOOK_URL=http://192.0.2.1/hook)
+ends off '{"awake_command":"stop"}' "webhook at home" "${hook[@]}" ARCHIVE_SERVER=nas
+ends off '{"awake_command":"stop","leave_sentry_on":true}' "webhook without an archive server" "${hook[@]}"
+ends unknown '{"awake_command":"stop","leave_sentry_on":true}' "webhook, Sentry not known" "${hook[@]}" ARCHIVE_SERVER=nas
+ends on '{"awake_command":"stop"}' "webhook, an archive's own stop" "${hook[@]}" KEEP_AWAKE_WEB=0
 grep -q 'export KEEP_AWAKE_WEB=1' "$repo/crates/api/src/drives_handler.rs" || bad "the server doesn't mark its sessions"
 
 [ "$fail" -eq 0 ] && echo "keep-awake sentry hold: ok"

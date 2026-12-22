@@ -172,6 +172,14 @@ verify_on=true
 rm -f "$ARCHIVE_VERIFY_QUEUE"; : > "$ARCHIVE_VERIFY_NOW_FLAG"; stop_with="couldn't read checksums from the archive server"
 home_verify_backlog
 [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request lost when the server can't be read"
+# So does a check cut short by the archive's retry; one that used up its own
+# time limit goes on with the backlog instead.
+stop_with="time limit of 1s reached"; : > "$ARCHIVE_VERIFY_NOW_FLAG"
+home_verify_backlog "$((SECONDS + 100))"
+[ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request lost when the retry cut the check short"
+home_verify_backlog
+[ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request kept after a full time limit"
+: > "$ARCHIVE_VERIFY_NOW_FLAG"
 stop_with="" cancel_after=1 slices=1
 home_verify_backlog
 [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request kept after a cancel"

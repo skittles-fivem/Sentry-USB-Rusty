@@ -70,7 +70,8 @@ interface FileDecisionViewState {
 }
 
 type UiActionViewState = {
-  phase: "idle" | "working" | "success" | "error"
+  /** "waiting": asked for, but nothing has started yet. */
+  phase: "idle" | "working" | "waiting" | "success" | "error"
   detail?: string
   requiresReboot?: boolean
 }
@@ -593,6 +594,8 @@ export function AISupportChat({
       })
       const data = await response.json().catch(() => null) as {
         summary?: string
+        message?: string
+        started?: boolean
         error?: string
         requiresReboot?: boolean
       } | null
@@ -600,8 +603,8 @@ export function AISupportChat({
       setUiActionStates((current) => ({
         ...current,
         [key]: {
-          phase: "success",
-          detail: data?.summary || (local.kind === "operation" ? "Archive Sync triggered." : "Setting applied."),
+          phase: data?.started === false ? "waiting" : "success",
+          detail: data?.summary || data?.message || (local.kind === "operation" ? "Archive Sync triggered." : "Setting applied."),
           requiresReboot: data?.requiresReboot === true,
         },
       }))
@@ -995,7 +998,9 @@ function UiActionCard({
         {isSetting ? "Suggested setting change" : isOperation ? "Suggested local action" : "Open this setting"}
       </p>
       <p className="mt-0.5 text-[11px] text-slate-400">{local?.label || "Unsupported action"}</p>
-      {state.phase === "success" ? (
+      {state.phase === "waiting" ? (
+        <p className="mt-2 text-xs text-amber-200" role="status">{state.detail}</p>
+      ) : state.phase === "success" ? (
         <div className="mt-2 space-y-2">
           <p className="flex items-start gap-2 text-xs text-emerald-300" role="status">
             <TaskIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />{state.detail}

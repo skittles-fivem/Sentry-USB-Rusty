@@ -150,13 +150,34 @@ travel_mode_active() {
 # A session the web server started (KEEP_AWAKE_WEB=1: the web app, drive
 # processing) can end anywhere. Sentry Mode is only turned off at home, i.e.
 # where the archive server answers; an archive has already established that.
+# 1: not at home. 2: this setup can't tell.
 at_home() {
   local server="${ARCHIVE_SERVER:-}"
   if [ -z "$server" ]; then server="${RSYNC_SERVER:-}"; fi
-  [ -n "$server" ] || return 1
+  [ -n "$server" ] || return 2
   # A cloud archive answers wherever there is internet.
-  [ "${ARCHIVE_SYSTEM:-}" != rclone ] || return 1
-  timeout 15 /root/bin/archive-is-reachable.sh "$server" > /dev/null 2>&1
+  [ "${ARCHIVE_SYSTEM:-}" != rclone ] || return 2
+  timeout 15 /root/bin/archive-is-reachable.sh "$server" > /dev/null 2>&1 || return 1
+}
+
+# Why the end of this keep-awake must leave Sentry Mode on; nothing when it
+# turns it off. $1 is what awake_start noted (see SENTRY_BEFORE_FILE there).
+sentry_stays_on() {
+  local home=0
+  [ "${KEEP_AWAKE_WEB:-0}" = 1 ] || return 0
+  case "$1" in
+    on) echo "it was on before this keep-awake session"; return 0 ;;
+    off|archive) ;;
+    *) echo "the car's Sentry Mode before this keep-awake session is not known"; return 0 ;;
+  esac
+  at_home || home=$?
+  if [ "$home" = 1 ]
+  then
+    echo "not at home (the archive server can't be reached)"
+  elif [ "$home" = 2 ] && [ "$1" != archive ]
+  then
+    echo "without an archive server at home the Pi can't tell whether the car is there"
+  fi
 }
 
 ble_restore_gatt_daemon() {
@@ -278,8 +299,7 @@ case "${SENTRY_CASE}" in
     # sentry-off below. Must match SENTRY_HOLD_FLAG in awake_start and
     # crates/tesla_telemetry/src/lock.rs.
     rm -f /tmp/keep_awake_sentry_hold
-    sentry_was_on=0
-    if [ "${KEEP_AWAKE_WEB:-0}" = 1 ] && [ "$(cat /tmp/keep_awake_sentry_before 2>/dev/null || true)" = on ]; then sentry_was_on=1; fi
+    sentry_before=$(cat /tmp/keep_awake_sentry_before 2>/dev/null || true)
     rm -f /tmp/keep_awake_sentry_before
     if [ -e /tmp/keep_awake_nudge_pid ]; then
       # The loop AND its running sentryusb-ble-action (killing only the
@@ -288,18 +308,25 @@ case "${SENTRY_CASE}" in
       log "Stopping background task that is holding Sentry Mode on."
       stop_keep_awake_task /tmp/keep_awake_nudge_pid
     fi
+    sentry_stays=""
+    if ! travel_mode_active; then sentry_stays=$(sentry_stays_on "$sentry_before"); fi
+    # The webhook gets its "stop" all the same, saying so: it had a "start".
+    webhook_only=0
+    if [[ -z "${TESLAFI_API_TOKEN:-}${TESSIE_API_TOKEN:-}" && -n "${KEEP_AWAKE_WEBHOOK_URL:-}" ]] &&
+       ! { [[ -n "${TESLA_BLE_VIN:-}" ]] && ble_is_enabled; }
+    then
+      webhook_only=1
+    fi
+    if [ -n "$sentry_stays" ]; then log "Leaving Sentry Mode on: $sentry_stays."; fi
     if travel_mode_active
     then
       # Travel Mode: never send "Sentry Mode OFF" while the user is on the
       # road. Fall through to the BLE restore below so a session that began
       # before Travel Mode was enabled still releases the radio cleanly.
       log "Travel Mode: skipping Sentry Mode OFF command."
-    elif [ "$sentry_was_on" = 1 ]
+    elif [ -n "$sentry_stays" ] && [ "$webhook_only" = 0 ]
     then
-      log "Sentry Mode was on before this keep-awake session; leaving it on."
-    elif [ "${KEEP_AWAKE_WEB:-0}" = 1 ] && ! at_home
-    then
-      log "Not at home (the archive server can't be reached); leaving Sentry Mode on."
+      :
     elif [[ ( -n "${TESLAFI_API_TOKEN:+x}" ) ]]
     # Use TeslaFi API to disable Sentry Mode
     then
@@ -456,8 +483,10 @@ case "${SENTRY_CASE}" in
       if webhook_pin=$(keep_awake_webhook_pin "$KEEP_AWAKE_WEBHOOK_URL"); then
         webhook_resolve=()
         [[ -n "$webhook_pin" ]] && webhook_resolve=(--resolve "$webhook_pin")
+        webhook_body='{"awake_command":"stop"}'
+        [ -z "$sentry_stays" ] || webhook_body='{"awake_command":"stop","leave_sentry_on":true}'
         http_response=$(curl -s --connect-timeout 10 --max-time 30 -w "%{http_code}" "${webhook_resolve[@]}" \
-        -d "{\"awake_command\":\"stop\"}" \
+        -d "$webhook_body" \
         -H "Content-Type: application/json" \
         "$KEEP_AWAKE_WEBHOOK_URL") || http_response=000
       else

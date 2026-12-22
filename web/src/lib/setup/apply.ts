@@ -60,6 +60,21 @@ export async function preflightSetup(configData: Record<string, string>): Promis
   }
 }
 
+/** Starts a setup run of the saved config. `confirmed` as in `applySetup`. */
+export async function startSetupRun(confirmed: string[] = []): Promise<ApplyOutcome> {
+  try {
+    const res = await fetch("/api/setup/run", confirmed.length
+      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm_erase: confirmed }) }
+      : { method: "POST" })
+    if (res.ok) return { status: "started" }
+    const err = await res.json().catch(() => null)
+    const changes = erasesOf(err)
+    return changes ? { status: "confirm", changes } : { status: "error", message: err?.error || "Failed to start setup" }
+  } catch (err) {
+    return { status: "error", message: err instanceof Error ? err.message : "Unknown error" }
+  }
+}
+
 /**
  * Saves the settings and starts a setup run: the free-space preflight (a
  * rejection is returned for the caller to show with a link to snapshot
@@ -119,16 +134,7 @@ export async function applySetup(
 
     onConfigSaved?.()
 
-    const runRes = await fetch("/api/setup/run", confirmed.length
-      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm_erase: confirmed }) }
-      : { method: "POST" })
-    if (!runRes.ok) {
-      const err = await runRes.json()
-      const changes = erasesOf(err)
-      if (changes) return { status: "confirm", changes }
-      throw new Error(err.error || "Failed to start setup")
-    }
-    return { status: "started" }
+    return await startSetupRun(confirmed)
   } catch (err) {
     return { status: "error", message: err instanceof Error ? err.message : "Unknown error" }
   }

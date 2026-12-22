@@ -164,14 +164,31 @@ async fn gadget_enable() -> Result<(), String> {
 /// Waits (on a blocking thread) for the cross-process gadget-cycle flock
 /// shared with archiveloop — see `sentryusb_gadget::cycle_lock`. Always
 /// taken BEFORE `CAM_DISK_MU`; one fixed order for the pair keeps them
-/// deadlock-free. 600s covers an archive media sync holding the flock.
+/// deadlock-free. An archive holds the flock for all of its music sync, so the
+/// wait goes on while one runs.
 async fn acquire_gadget_cycle_lock() -> Result<sentryusb_gadget::cycle_lock::CycleGuard, String> {
-    tokio::task::spawn_blocking(|| {
-        sentryusb_gadget::cycle_lock::acquire(Duration::from_secs(600))
-    })
+    wait_while_archiving(
+        || sentryusb_gadget::cycle_lock::acquire(Duration::from_secs(600)),
+        || sentryusb_drives::archive_control::ArchiveControl::default().active_cycle().is_some(),
+    )
     .await
-    .map_err(|e| format!("join: {}", e))?
     .map_err(|e| format!("gadget cycle lock: {}", e))
+}
+
+/// Runs `acquire` on a blocking thread, again for as long as it times out
+/// while an archive runs.
+async fn wait_while_archiving<T: Send + 'static>(
+    acquire: impl Fn() -> std::io::Result<T> + Clone + Send + 'static,
+    archiving: impl Fn() -> bool,
+) -> std::io::Result<T> {
+    loop {
+        // Before the try: the archive can end while it runs out.
+        let running = archiving();
+        match tokio::task::spawn_blocking(acquire.clone()).await.map_err(std::io::Error::other)? {
+            Err(e) if running && e.kind() == std::io::ErrorKind::TimedOut => {}
+            result => return result,
+        }
+    }
 }
 
 fn is_mount_point_active(mount_point: &str) -> bool {
@@ -1890,6 +1907,30 @@ fn extract_filename_from_header(header: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_wait_for_the_cars_drive_goes_on_while_an_archive_runs() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        let run = |archiving_for: u32, kind: std::io::ErrorKind| async move {
+            let tries = Arc::new(AtomicU32::new(0));
+            let (asked, seen) = (tries.clone(), tries.clone());
+            let result = wait_while_archiving(
+                move || match asked.fetch_add(1, Ordering::SeqCst) {
+                    3 => Ok(()),
+                    _ => Err(std::io::Error::from(kind)),
+                },
+                move || seen.load(Ordering::SeqCst) < archiving_for,
+            )
+            .await;
+            (result.is_ok(), tries.load(Ordering::SeqCst))
+        };
+        use std::io::ErrorKind::{PermissionDenied, TimedOut};
+        assert_eq!(run(9, TimedOut).await, (true, 4));
+        assert_eq!(run(0, TimedOut).await, (false, 1), "nothing archives: the lock is stuck");
+        assert_eq!(run(2, TimedOut).await, (false, 3), "one more try after the archive");
+        assert_eq!(run(9, PermissionDenied).await, (false, 1));
+    }
 
     /// Minimal mono 44100 Hz 16-bit PCM WAV around the given samples.
     fn make_wav(samples: &[i16]) -> Vec<u8> {

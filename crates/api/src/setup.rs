@@ -164,7 +164,9 @@ async fn unconfirmed_erasures(confirmed: &[String]) -> anyhow::Result<Vec<Erasur
 
 /// Start a run by itself after a restart, unless it would erase something
 /// nobody agreed to: the settings can have changed since it was asked for.
-fn spawn_setup_at_boot(hub: sentryusb_ws::Hub, confirmed: Vec<String>) {
+/// `pending`: a run left for this restart. Refused, it stays pending, so that
+/// Settings goes on saying that the changes are not applied.
+fn spawn_setup_at_boot(hub: sentryusb_ws::Hub, confirmed: Vec<String>, pending: bool) {
     tokio::spawn(async move {
         let problem = match unconfirmed_erasures(&confirmed).await {
             Ok(left) if left.is_empty() => return spawn_setup(hub, confirmed),
@@ -178,6 +180,9 @@ fn spawn_setup_at_boot(hub: sentryusb_ws::Hub, confirmed: Vec<String>) {
         tracing::warn!("[setup] {problem}");
         sentryusb_setup::readonly::ensure_boot_rw().await;
         write_setup_failure(&SetupFailure { kind: "config", message: problem });
+        if pending && let Err(e) = std::fs::write(APPLY_ON_RESTART_MARKER, "") {
+            tracing::warn!("[setup] Could not keep the pending restart: {e}");
+        }
         LAST_RUN_FAILED.store(true, Ordering::SeqCst);
     });
 }
@@ -208,14 +213,14 @@ pub fn auto_resume_setup(hub: sentryusb_ws::Hub) {
     if should_auto_resume(is_setup_started(), finished, failure.as_ref()) {
         info!("[setup] Detected interrupted setup (STARTED marker present, no FINISHED). Auto-resuming...");
         match confirmed_erasures(SETUP_CONFIRMED_ERASURES) {
-            Some(confirmed) => spawn_setup_at_boot(hub, confirmed),
+            Some(confirmed) => spawn_setup_at_boot(hub, confirmed, false),
             None => spawn_setup(hub, Vec::new()),
         }
     } else if apply_on_restart_pending()
         && should_apply_on_restart(finished, std::fs::remove_file(APPLY_ON_RESTART_MARKER).is_ok())
     {
         info!("[setup] Applying the settings saved for this restart...");
-        spawn_setup_at_boot(hub, Vec::new());
+        spawn_setup_at_boot(hub, Vec::new(), true);
     } else if let Some(f) = failure.filter(|f| f.kind == "config") {
         // Leave configuration failures visible for an explicit retry.
         info!(

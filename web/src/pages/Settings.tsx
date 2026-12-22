@@ -198,7 +198,7 @@ export default function Settings() {
               <PendingBar count={pending.length} busy={flow.busy && !flow.open} onDiscard={store.discard} onReview={() => { void flow.review() }}
                 restart={needsRestart} onSave={() => { void store.saveStaged() }} />
             ) : flow.restartPending && (
-              <RestartPendingBar busy={flow.busy} onRestart={() => { void flow.runNow() }} />
+              <RestartPendingBar busy={flow.busy} problem={flow.pendingProblem} onRestart={() => { void flow.runNow() }} />
             )}
           </div>
         )}

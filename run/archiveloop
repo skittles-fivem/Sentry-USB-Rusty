@@ -2056,7 +2056,9 @@ function home_verify_backlog () {
       fi
       log "Backlog check made no progress${ARCHIVE_VERIFY_STOPPED:+ ($ARCHIVE_VERIFY_STOPPED)}; trying again next cycle"
       case "$ARCHIVE_VERIFY_STOPPED" in
-        ''|"time limit"*) ;;
+        '') ;;
+        # Cut short by the retry ($stop_at): still owed.
+        "time limit"*) [ -z "$stop_at" ] || verify_now_keep "$asked" ;;
         *) verify_now_keep "$asked" ;;
       esac
       return 0

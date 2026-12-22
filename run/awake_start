@@ -306,19 +306,52 @@ else
   # SENTRY_HOLD_FLAG in crates/tesla_telemetry/src/lock.rs and awake_stop.
   SENTRY_HOLD_FLAG="/tmp/keep_awake_sentry_hold"
 
-  # Whether the car had Sentry Mode on ("on"/"off") before this keep-awake
-  # turned it on, so the end of a session the web server started leaves it on
-  # then. Must match awake_stop, which reads and removes it.
+  # Whether the car had Sentry Mode on before this keep-awake turned it on:
+  # "on", "off" (a fresh reading said so) or "unknown"; "archive" when an
+  # archive started it. A session the web server started turns Sentry off at its
+  # end only after "off" or "archive". Must match awake_stop, which reads and
+  # removes it.
   SENTRY_BEFORE_FILE="/tmp/keep_awake_sentry_before"
 
-  # The car's last Sentry Mode reading, kept by the telemetry daemon; false
-  # when it is off, unknown or old.
-  function car_sentry_is_on {
-    local gate="${1:-/mutable/sentryusb-ble-gate.txt}" updated
-    updated=$(sed -n 's/^updated=\([0-9]\{1,\}\)$/\1/p' "$gate" 2>/dev/null)
-    [ -n "$updated" ] && [ $(($(date +%s) - updated)) -lt 600 ] || return 1
-    ! grep -q '^sentry_mode_stale=true$' "$gate" || return 1
-    grep '^sentry_mode=' "$gate" | grep -qvE '=(Off|unknown)$'
+  # The telemetry daemon's last Sentry Mode reading: "on", "off" or "unknown"
+  # (none, or an old one).
+  # shellcheck disable=SC2120 # the test passes a file
+  function gate_sentry_state {
+    local gate="${1:-/mutable/sentryusb-ble-gate.txt}" updated mode
+    updated=$(sed -n 's/^updated=\([0-9]\{1,\}\)$/\1/p' "$gate" 2>/dev/null || true)
+    mode=$(sed -n 's/^sentry_mode=//p' "$gate" 2>/dev/null || true)
+    if [ -z "$updated" ] || [ $(($(date +%s) - updated)) -ge 600 ] ||
+       grep -q '^sentry_mode_stale=true$' "$gate"
+    then
+      mode=unknown
+    fi
+    case "$mode" in
+      Off) echo off ;;
+      ''|unknown) echo unknown ;;
+      *) echo on ;;
+    esac
+  }
+
+  # The same from Tessie's vehicle state on stdin. "off" only when it is recent.
+  function tessie_sentry_state {
+    jq -r --argjson now "$(date +%s)" '.vehicle_state |
+      if .sentry_mode == true then "on"
+      elif .sentry_mode == false and ((.timestamp // 0) / 1000) > ($now - 600) then "off"
+      else "unknown" end' 2>/dev/null || echo unknown
+  }
+
+  function car_sentry_state {
+    local state
+    state=$(gate_sentry_state)
+    if [ "$state" = unknown ] && [ -n "${TESSIE_API_TOKEN:-}" ] && [ -n "${TESSIE_VIN:-}" ]
+    then
+      state=$({ curl -s --connect-timeout 10 --max-time 20 \
+        -H "Authorization: Bearer $TESSIE_API_TOKEN" \
+        -H "Accept: application/json" \
+        -H "User-Agent: github.com/Sentry-Six/Sentry-USB-Rusty" \
+        "https://api.tessie.com/$TESSIE_VIN/state" || true; } | tessie_sentry_state)
+    fi
+    echo "${state:-unknown}"
   }
 
   # An archive always ends with Sentry off at home, as set. A later start of
@@ -326,10 +359,13 @@ else
   function note_sentry_before {
     if [ "${KEEP_AWAKE_WEB:-0}" != 1 ]
     then
-      echo off > "$SENTRY_BEFORE_FILE"
+      echo archive > "$SENTRY_BEFORE_FILE"
     elif [ ! -e "$SENTRY_BEFORE_FILE" ]
     then
-      if car_sentry_is_on; then echo on; else echo off; fi > "$SENTRY_BEFORE_FILE"
+      car_sentry_state > "$SENTRY_BEFORE_FILE.new"
+      # Unless an archive started meanwhile.
+      mv -n "$SENTRY_BEFORE_FILE.new" "$SENTRY_BEFORE_FILE" || true
+      rm -f "$SENTRY_BEFORE_FILE.new"
     fi
   }
 

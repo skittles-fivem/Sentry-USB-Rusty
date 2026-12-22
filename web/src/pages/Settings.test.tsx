@@ -19,6 +19,8 @@ interface Page {
   document: Document
   /** Requests that changed something, as "METHOD url". */
   writes: string[]
+  /** What the Pi answers about the last setup run. */
+  status: Record<string, unknown>
   /** What the Pi answers the free-space check with. */
   preflight: { ok: boolean; error?: string; erases?: unknown[] }
   /** The bodies of the setup runs asked for. */
@@ -50,11 +52,12 @@ async function page(width: number, run: (page: Page) => Promise<void>) {
   const descriptors = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
   const oldFetch = globalThis.fetch
-  const state: Pick<Page, "writes" | "preflight" | "runs"> = { writes: [], preflight: { ok: true }, runs: [] }
+  const state: Pick<Page, "writes" | "preflight" | "runs" | "status"> = { status: {}, writes: [], preflight: { ok: true }, runs: [] }
   globalThis.fetch = async (input, init) => {
     const url = String(input)
     if (init?.method && init.method !== "GET") state.writes.push(`${init.method} ${url}`)
     if (url === "/api/setup/config") return Response.json(Object.fromEntries(Object.entries(FILE).map(([key, value]) => [key, { value, active: true }])))
+    if (url === "/api/setup/status") return Response.json(state.status)
     if (url === "/api/setup/run") state.runs.push(String(init?.body ?? ""))
     if (url === "/api/setup/preflight") return Response.json(state.preflight)
     if (url === "/api/system/version") return Response.json({ version: "2026.49.4" })
@@ -86,6 +89,8 @@ async function page(width: number, run: (page: Page) => Promise<void>) {
       container, document: win.document as unknown as Document,
       get writes() { return state.writes },
       get runs() { return state.runs },
+      get status() { return state.status },
+      set status(value) { state.status = value },
       get preflight() { return state.preflight },
       set preflight(value) { state.preflight = value },
       render: async (node) => { await act(async () => root.render(node)); await settle(); await settle() },
@@ -348,6 +353,19 @@ test("changes can be left for the next restart, which the page then shows until 
   await dom.click("Restart now")
   assert.equal(dom.writes.at(-1), "POST /api/setup/run")
   assert.ok(dom.document.querySelector("[role=dialog][aria-label='Setup progress']"))
+  assert.equal(dom.container.querySelector("[aria-label='Restart pending']"), null)
+}))
+
+test("settings the Pi refused to apply when it started say so, and can be applied", async () => page(1400, async (dom) => {
+  const refused = "Setup was not started, and nothing was changed: it would erase data."
+  dom.status = { setup_finished: true, setup_running: false, apply_on_restart: true, error: { kind: "config", message: refused } }
+  dom.preflight = { ok: true, erases: [{ id: "cam", key: "CAM_SIZE", label: "Dashcam", reason: "New size", keep: "64G" }] }
+  await dom.render(settings("/settings?area=integrations"))
+  const bar = dom.container.querySelector("[aria-label='Restart pending']")!
+  assert.ok(bar.textContent?.startsWith(`Settings not applied${refused}`))
+  await dom.click("Review & apply")
+  await dom.click("Delete Data & Apply All")
+  assert.deepEqual(dom.runs, [JSON.stringify({ confirm_erase: ["cam"] })])
   assert.equal(dom.container.querySelector("[aria-label='Restart pending']"), null)
 }))
 

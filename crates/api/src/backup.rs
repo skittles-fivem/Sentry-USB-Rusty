@@ -443,6 +443,16 @@ fn backup_server() -> BackupServer {
 
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// The listing, empty when the server answered that there is no backups folder
+/// yet (rclone's exit code 3; rsync's 23 with the reason).
+fn listing_or_no_folder(result: anyhow::Result<String>, tool: &str) -> Result<String, String> {
+    result.or_else(|e| match e.downcast_ref::<sentryusb_shell::CommandError>() {
+        Some(error) if (tool, error.code) == ("rclone", Some(3))
+            || ((tool, error.code) == ("rsync", Some(23)) && error.stderr.contains("No such file or directory")) => Ok(String::new()),
+        _ => Err(e.to_string()),
+    })
+}
+
 /// The backups on the archive server, asked now.
 async fn list_server_backups(server: BackupServer) -> Result<Vec<BackupEntry>, String> {
     match server {
@@ -459,17 +469,17 @@ async fn list_server_backups(server: BackupServer) -> Result<Vec<BackupEntry>, S
             let mut args = vec!["--list-only", "--no-human-readable", "--timeout=30"];
             args.extend(port.rsync_args());
             args.push(&dir);
-            sentryusb_shell::run_with_timeout(REMOTE_TIMEOUT, "rsync", &args)
-                .await
+            listing_or_no_folder(sentryusb_shell::run_with_timeout(REMOTE_TIMEOUT, "rsync", &args).await, "rsync")
                 .map(|out| parse_rsync_listing(&out))
-                .map_err(|e| e.to_string())
         }
-        BackupServer::Rclone { dir } => sentryusb_shell::run_with_timeout(
-            REMOTE_TIMEOUT, "rclone", &["--config", RCLONE_CONFIG, "lsjson", "--files-only", &dir],
+        BackupServer::Rclone { dir } => listing_or_no_folder(
+            sentryusb_shell::run_with_timeout(
+                REMOTE_TIMEOUT, "rclone", &["--config", RCLONE_CONFIG, "lsjson", "--files-only", &dir],
+            )
+            .await,
+            "rclone",
         )
-        .await
-        .map(|out| parse_rclone_listing(&out))
-        .map_err(|e| e.to_string()),
+        .map(|out| parse_rclone_listing(&out)),
     }
 }
 
@@ -1189,6 +1199,18 @@ mod restored_preference_tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].date.as_str(), found[0].size, found[0].timestamp.as_str()), ("2026-11-30", 77, "2026-11-30T21:00:00Z"));
         assert!(parse_rclone_listing("").is_empty());
+
+        // No backups folder yet is an empty list; a server that can't be asked is not.
+        let failed = |code, stderr: &str| Err(sentryusb_shell::CommandError { code: Some(code), stderr: stderr.into() }.into());
+        let missing = "rsync: [sender] change_dir \"/x/backups\" failed: No such file or directory (2)";
+        assert_eq!(listing_or_no_folder(failed(23, missing), "rsync").as_deref(), Ok(""));
+        assert_eq!(listing_or_no_folder(failed(3, "directory not found"), "rclone").as_deref(), Ok(""));
+        assert_eq!(listing_or_no_folder(Ok("x".into()), "rsync").as_deref(), Ok("x"));
+        assert!(listing_or_no_folder(failed(23, "opendir failed: Permission denied (13)"), "rsync").is_err());
+        assert!(listing_or_no_folder(failed(255, "ssh: No such file or directory"), "rsync").is_err());
+        assert!(listing_or_no_folder(failed(3, "x"), "rsync").is_err());
+        assert!(listing_or_no_folder(failed(1, "didn't find section in config file"), "rclone").is_err());
+        assert!(listing_or_no_folder(Err(anyhow::anyhow!("command timed out")), "rsync").is_err());
 
         assert!(valid_backup_date("2026-12-01"));
         for bad in ["", "../x", "2026;reboot", "a b"] {

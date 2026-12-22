@@ -198,6 +198,12 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   RTC_BATTERY_ENABLED: setup("system", "RTC battery", { values: ON_OFF }),
   RTC_TRICKLE_CHARGE: setup("system", "Trickle charging", { values: ON_OFF }),
   backup_location: pref("system", "Keep backups on"),
+  // Only in the configuration file editor; only the setup run reads them.
+  SAMBA_ENABLED: setup("system", "Windows file sharing (Samba)", { values: ON_OFF }),
+  SAMBA_GUEST: setup("system", "File sharing without a password", { values: ON_OFF }),
+  CONFIGURE_ARCHIVING: setup("system", "Set up archiving", { values: ON_OFF }),
+  UPGRADE_PACKAGES: setup("system", "Upgrade system packages during setup", { values: ON_OFF }),
+  SKIP_READONLY: setup("system", "Keep the system writable", { values: ON_OFF }),
 }
 
 /**

@@ -1184,7 +1184,7 @@ function KeepAwakeInline({ keepAwake }: { keepAwake: ReturnType<typeof useKeepAw
     : isPending
     ? "Waiting for archive..."
     : mode === "auto"
-    ? status.stopped ? "Stopped until you reload the page" : "Activates on interaction"
+    ? status.stopped ? "Stopped for an hour, or until you reload" : "Activates on interaction"
     : "Tap to start"
 
   const iconColor = isActive

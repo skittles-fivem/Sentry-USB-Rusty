@@ -24,12 +24,19 @@ export function useApplyFlow() {
   const [error, setError] = useState<string | null>(null)
   /** Saved changes are waiting for the Pi's next restart. */
   const [restartPending, setRestartPending] = useState(false)
+  /** Why the last run did not apply them. */
+  const [pendingProblem, setPendingProblem] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
     fetch("/api/setup/status", { cache: "no-store" })
       .then((response) => (response.ok ? response.json() : null))
-      .then((status) => { if (!cancelled && status?.apply_on_restart === true) setRestartPending(true) })
+      .then((status) => {
+        if (cancelled || status?.setup_running) return
+        const problem = status?.setup_finished ? status.error?.message || null : null
+        setPendingProblem(problem)
+        if (problem || status?.apply_on_restart === true) setRestartPending(true)
+      })
       .catch(() => {})
     return () => { cancelled = true }
   }, [])
@@ -130,6 +137,7 @@ export function useApplyFlow() {
       if (outcome.status === "pending") {
         configDraft.markApplied()
         setRestartPending(true)
+        setPendingProblem(null)
         setOpen(false)
         setSpaceRejection(null)
         return
@@ -205,7 +213,7 @@ export function useApplyFlow() {
   const dismissError = useCallback(() => setError(null), [])
 
   return {
-    open, busy, spaceRejection, erases, error, restartPending,
+    open, busy, spaceRejection, erases, error, restartPending, pendingProblem,
     review, close, skipDestructive, apply: run, applyLater, runNow, retry, finish, dismissError,
     phase: monitor.phase, setupMessage: monitor.setupMessage, deviceIp: monitor.deviceIp,
   }

@@ -19,7 +19,8 @@ export function rawConfigEdits(before: Record<string, RawConfigEntry>, after: Re
     const value = held(after[key])
     if (value === held(before[key])) continue
     const meta = Object.hasOwn(SETTINGS_META, key) ? SETTINGS_META[key] : undefined
-    // Review & apply lists neither a key it does not know nor a quiet one.
+    // SETTINGS_META has every key only a setup run reads. Another one is read
+    // where it is used, so it needs no run. Review & apply lists no quiet one.
     if (meta?.kind === "setup" && !meta.quiet) stage[key] = value
     else save[key] = value
   }

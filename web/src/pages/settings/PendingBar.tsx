@@ -15,17 +15,17 @@ interface Props {
 
 const BAR = "mx-auto flex w-full max-w-[760px] flex-wrap items-center gap-3 rounded-[14px] border border-amber-400/40 bg-[rgba(16,20,27,0.97)] px-4 py-3 shadow-[0_14px_50px_rgba(0,0,0,0.6)] backdrop-blur-md"
 
-/** Shown while saved changes wait for the Pi's next restart. */
-export function RestartPendingBar({ busy, onRestart }: { busy: boolean; onRestart: () => void }) {
+/** Shown while saved changes wait for the Pi's next restart, or when the Pi refused to apply them: `problem` says why. */
+export function RestartPendingBar({ busy, problem, onRestart }: { busy: boolean; problem: string | null; onRestart: () => void }) {
   return (
     <div role="region" aria-label="Restart pending" className={BAR}>
       <div className="min-w-[160px] flex-1">
-        <div className="t-md font-semibold">Restart pending</div>
-        <div className="t-sm text-slate-600">Saved changes apply when the Pi next starts.</div>
+        <div className="t-md font-semibold">{problem ? "Settings not applied" : "Restart pending"}</div>
+        <div className="t-sm text-slate-600">{problem ?? "Saved changes apply when the Pi next starts."}</div>
       </div>
       <RowButton kind="solid" onClick={onRestart} disabled={busy}>
         {busy && <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" />}
-        Restart now
+        {problem ? "Review & apply" : "Restart now"}
       </RowButton>
     </div>
   )

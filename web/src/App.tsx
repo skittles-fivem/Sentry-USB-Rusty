@@ -4,6 +4,7 @@ import { ProgressActivityIcon, WarningIcon } from "@/components/icons"
 import { AppShell } from "@/components/layout/AppShell"
 import { SetupWizard } from "@/components/setup/SetupWizard"
 import { DeviceSetupWizard } from "@/components/setup/DeviceSetupWizard"
+import { RetrySetup } from "@/components/setup/RetrySetup"
 import { SetupProgress } from "@/components/setup/SetupProgress"
 import { AuthProvider, useAuth } from "@/hooks/useAuth"
 import { ErrorBoundary } from "@/components/ErrorBoundary"
@@ -196,20 +197,7 @@ function AppContent() {
               Open setup to fix
             </button>
             {!isConfig && (
-              <button
-                onClick={async () => {
-                  setSetupError(null)
-                  setAppState("configuring")
-                  try {
-                    await fetch("/api/setup/run", { method: "POST" })
-                  } catch {
-                    /* poll loop will re-surface any error */
-                  }
-                }}
-                className="rounded-lg border border-white/10 px-4 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-white/[0.06]"
-              >
-                Retry setup
-              </button>
+              <RetrySetup onStarted={() => { setSetupError(null); setAppState("configuring") }} />
             )}
           </div>
         </div>

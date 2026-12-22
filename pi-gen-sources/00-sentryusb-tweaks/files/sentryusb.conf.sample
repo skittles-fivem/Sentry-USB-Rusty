@@ -537,7 +537,9 @@ export CAM_SIZE=40G
 #   A webhook message with a JSON body will be sent. The shape of the JSON will be { "awake_command": "<command>" }
 #   Commands that will be sent to this webook:
 #     1. start: Sent when SENTRY_CASE=2 and the archive process starts
-#     2. stop: Sent when SENTRY_CASE=1 or 2 and the archive process stops
+#     2. stop: Sent when SENTRY_CASE=1 or 2 and the archive process stops. After a keep-awake session of the
+#        web app it also says "leave_sentry_on": true when Sentry Mode should stay as it is, for example away
+#        from home or when it may have been on before
 #     3. nudge: Sent when SENTRY_CASE=3 and the archive process is ongoing
 ################################################################################
 

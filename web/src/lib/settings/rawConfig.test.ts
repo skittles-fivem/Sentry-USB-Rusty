@@ -15,5 +15,8 @@ test("the file editor sends only what was edited, and stages what needs a setup 
     save: { ARCHIVE_DELAY: "", CPU_GOVERNOR: "", MY_KEY: "1", BLE_KEEP_AWAKE_ENABLED: "false" },
     stage: { CAM_SIZE: "64G" },
   })
+  // Setup-only settings the other pages don't show are not just "Saved" either.
+  assert.deepEqual(rawConfigEdits(before, { ...before, SAMBA_ENABLED: { value: "true", active: true }, UPGRADE_PACKAGES: { value: "true", active: true } }),
+    { save: {}, stage: { SAMBA_ENABLED: "true", UPGRADE_PACKAGES: "true" } })
   assert.deepEqual(rawConfigEdits(before, { ...before, MY_KEY: { value: "2", active: false } }), { save: {}, stage: {} })
 })

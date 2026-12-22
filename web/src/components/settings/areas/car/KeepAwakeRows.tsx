@@ -88,7 +88,7 @@ export function WebAppKeepAwakeRow() {
   const usesSentry = sentryCase.value === "1" || sentryCase.value === "2"
   return (
     <SettingRow id="car-web-keep-awake" label="While using this web app"
-      hint={usesSentry && mode ? "Turns Sentry Mode on. It goes off again only at home, unless it was already on." : undefined}
+      hint={usesSentry && mode ? "Turns Sentry Mode on. It goes off again only at home, and only if the Pi knows it was off before." : undefined}
       below={error && (
         <div className="flex items-center gap-2">
           <RowError>{error}</RowError>
