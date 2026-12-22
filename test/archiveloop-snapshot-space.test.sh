@@ -186,7 +186,7 @@ freespace_pass
 # Not the ones for the removable USB drive (--store=): the gadget lock is held
 # and the car may be waiting for its drive, so a cleanup can't run there. The
 # SD fallback's regular one runs the guard before it takes the lock.
-snapshot_code=$(grep -v '^ *#' "$script" | grep -v 'make_snapshot.sh.*--store=')
+snapshot_code=$(grep -v '^ *#' "$script" | grep -v 'make_snapshot.sh.*\(--store=\|store_arg\)')
 sites=$(grep -c '/root/bin/make_snapshot.sh' <<< "$snapshot_code")
 awk '/^function tidy_sd_fallback \(/ {on=1} on {print} on && /^}/ {exit}' "$script" | grep -A1 'snapshot_space_guard sd || true' | grep -q 'with_gadget_lock tidy_sd_fallback_locked' ||
   fail "the SD fallback's snapshot runs without the space guard"

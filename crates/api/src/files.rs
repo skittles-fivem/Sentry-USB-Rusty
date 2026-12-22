@@ -337,6 +337,18 @@ pub async fn delete_file(State(_s): State<AppState>, Query(params): Query<Delete
     })
 }
 
+/// Where archiveloop looks for the names of the files deleted here that the
+/// car's drive still has (its forward and reverse syncs).
+fn tombstone_dir(deleted: &str) -> Option<&'static str> {
+    if deleted.starts_with("/mutable/Wraps/") {
+        Some("/mutable/.wraps_deleted")
+    } else if deleted.starts_with("/mutable/LicensePlate/") {
+        Some("/mutable/.license_plates_deleted")
+    } else {
+        None
+    }
+}
+
 fn delete_blocking(clean: &Path) -> (StatusCode, Json<serde_json::Value>) {
     let clean_str = clean.to_str().unwrap_or("");
     let result = if clean.is_dir() {
@@ -347,9 +359,10 @@ fn delete_blocking(clean: &Path) -> (StatusCode, Json<serde_json::Value>) {
 
     match result {
         Ok(()) => {
-            // Tombstones prevent reverse-sync from restoring deleted wraps.
-            if clean_str.starts_with("/mutable/Wraps/") {
-                let tombstone_dir = std::path::Path::new("/mutable/.wraps_deleted");
+            // Tombstones prevent reverse-sync from restoring deleted wraps
+            // and license plates.
+            if let Some(tombstone_dir) = tombstone_dir(clean_str) {
+                let tombstone_dir = Path::new(tombstone_dir);
                 if std::fs::create_dir_all(tombstone_dir).is_ok() {
                     if let Some(base) = clean.file_name() {
                         let _ = std::fs::write(tombstone_dir.join(base), b"");
@@ -996,6 +1009,17 @@ mod tests {
     use std::io::Read;
     use std::path::Path;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_deleted_wrap_or_license_plate_leaves_a_tombstone_archiveloop_reads() {
+        assert_eq!(tombstone_dir("/mutable/LicensePlate/plate.png"), Some("/mutable/.license_plates_deleted"));
+        assert_eq!(tombstone_dir("/mutable/Wraps/wrap.png"), Some("/mutable/.wraps_deleted"));
+        assert_eq!(tombstone_dir("/mutable/LockChime/x.wav"), None);
+        let script = include_str!("../../../run/archiveloop");
+        for dir in ["/mutable/.license_plates_deleted", "/mutable/.wraps_deleted"] {
+            assert!(script.contains(&format!("_DELETED_PATH:-{dir}}}")), "{dir}");
+        }
+    }
 
     #[test]
     fn missing_optional_media_is_empty_without_creating_a_directory() {

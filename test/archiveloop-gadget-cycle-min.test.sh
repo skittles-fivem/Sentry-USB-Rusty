@@ -42,6 +42,7 @@ CAM_MEDIA_WATCH_PATHS=(
   "$workdir/LicensePlate"
 )
 CAM_CLEANUP_PENDING="$workdir/cam-cleanup-pending"
+CAM_LICENSE_PLATE_DELETED_PATH="$workdir/sync-plates-deleted"
 LOG_FILE="$workdir/log"
 : > "$LOG_FILE"
 connect_calls=0
@@ -314,8 +315,7 @@ sync_user_media_to_cam || {
 
 # Removing the final Wrap leaves an existing empty source directory. Wraps
 # tombstones prevent reverse-sync resurrection, so forward sync must still
-# rsync --delete the stale cam copy. LicensePlate dual-writer deletion
-# semantics are intentionally outside this focused reconnect fix.
+# rsync --delete the stale cam copy.
 rm -f "$CAM_WRAPS_PATH/wrap.png"
 mkdir -p "$CAM_LICENSE_PLATE_PATH" "$CAM_WRAPS_DELETED_PATH"
 printf 'stale-wrap\n' > "$CAM_MOUNT/Wraps/stale.png"
@@ -363,6 +363,25 @@ sync_user_media_to_cam || sync_test_failures=$((sync_test_failures + 1))
 }
 rm -rf "$CAM_WRAPS_DELETED_PATH"
 removable_mode() { return 1; }
+
+# License plates deleted in the web UI leave the car drive and stay deleted;
+# with no plate left on the Pi, one only the car drive has stays.
+cam_plates="$CAM_MOUNT/LicensePlate"
+mkdir -p "$cam_plates" "$CAM_LICENSE_PLATE_DELETED_PATH" "$workdir/mutable"
+echo a > "$cam_plates/gone one.png"; echo b > "$cam_plates/car-only.png"
+: > "$CAM_LICENSE_PLATE_DELETED_PATH/gone one.png"
+eval "$(awk '/^function sync_disk_media_to_host_mounted / {keep=1} keep {print} keep && /^}/ {exit}' "$script" | sed "s|/mutable/|$workdir/mutable/|g")"
+sync_disk_media_to_host_mounted
+[ "$(ls "$workdir/mutable/LicensePlate")" = car-only.png ] || {
+  echo "reverse sync brought back: $(ls "$workdir/mutable/LicensePlate")" >&2
+  sync_test_failures=$((sync_test_failures + 1))
+}
+# shellcheck disable=SC2218
+sync_user_media_to_cam || sync_test_failures=$((sync_test_failures + 1))
+[ "$(ls "$cam_plates")" = car-only.png ] && [ ! -e "$CAM_LICENSE_PLATE_DELETED_PATH" ] || {
+  echo "deleted plate on the car drive: $(ls "$cam_plates" "$CAM_LICENSE_PLATE_DELETED_PATH")" >&2
+  sync_test_failures=$((sync_test_failures + 1))
+}
 
 has_cam_disk() { return 1; }
 sync_rsync_calls=0

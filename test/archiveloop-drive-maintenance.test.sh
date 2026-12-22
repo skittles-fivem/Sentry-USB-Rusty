@@ -17,7 +17,7 @@ extract() {
 }
 for f in with_gadget_lock drive_down_work drive_move_to_sd_waiting clean_cam_mount copy_music_files \
          ensure_cam_file_is_mounted ensure_music_file_is_mounted cam_cleanup_stores cam_cleanup_owed \
-         cam_cleanup_is_elsewhere mark_cam_cleanup_pending clear_cam_cleanup_pending note_cycle_store cycle_snapshot_failed \
+         cam_cleanup_is_elsewhere mark_cam_cleanup_pending clear_cam_cleanup_pending note_cycle_store cycle_snapshot_failed cycle_snapshot_taken \
          snapshot_before_cleanup boot_clean_and_connect unmount_cam_file unmount_music_file
 do
   src=$(extract "$f")
@@ -39,7 +39,7 @@ source "$root/run/archive-control.sh"
 CAM_MOUNT=$work/cam MUSIC_MOUNT=$work/music
 LOG_FILE=$work/log
 GADGET_CYCLE_LOCK=$work/gadget.lock
-CAM_CLEANUP_PENDING=$work/pending CAM_CLEANUP_DEFERRED=$work/deferred
+CAM_CLEANUP_PENDING=$work/pending CAM_CLEANUP_DEFERRED=$work/deferred CAM_SNAPSHOT_OWED=$work/snapshot-owed
 SD_FALLBACK_UNSAVED=$work/unsaved
 REMOVABLE_USB_DRIVE=true DATA_DRIVE=""
 ARCHIVE_CYCLE_STORE=sd
@@ -158,7 +158,7 @@ mark_cam_cleanup_pending
 cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit 1)"
 clean_cam_mount freespace || fail "the cleanup after a failed cycle snapshot failed"
 [[ "$(ops)" == "disconnect;snapshot --store=usb nofsck;mount "* ]] || fail "after a failed cycle snapshot: $(ops)"
-[ "$(grep -c '/root/bin/make_snapshot.sh || cycle_snapshot_failed "ERROR: ' "$script")" = "$(grep -c '^ *note_cycle_store$' "$script")" ] ||
+[ "$(grep -c '/root/bin/make_snapshot.sh && cycle_snapshot_taken || cycle_snapshot_failed "ERROR: ' "$script")" = "$(grep -c '^ *note_cycle_store$' "$script")" ] ||
   fail "a cycle snapshot's failure is not noted everywhere"
 
 # 6. That snapshot fails: nothing is deleted and the cleanup stays owed.
@@ -215,6 +215,26 @@ with_gadget_lock() { echo "lock" >> "$calls"; real_with_gadget_lock "$@"; }
 clean_cam_mount freespace || fail "the cleanup outside the mode failed"
 [ "$(ops)" = "lock;disconnect;mount $CAM_MOUNT sd;unmount $CAM_MOUNT;" ] || fail "outside the mode: $(ops)"
 [ ! -e "$clip" ] && [ ! -e "$CAM_CLEANUP_PENDING" ] || fail "outside the mode: not cleaned"
+# After a failed cycle snapshot (also over a restart): its own snapshot first,
+# without the option the bash make_snapshot.sh doesn't know.
+rm -f "$DRIVE_SWITCH_DONE"
+owed_clip() { mkdir -p "${clip%/*}"; head -c 200000 /dev/zero > "$clip"; echo pending > "$CAM_CLEANUP_PENDING"; : > "$calls"; }
+owed_clip
+cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit 1)"
+snapshot_stub() { echo "snapshot $*" >> "$calls"; return 1; }
+clean_cam_mount freespace && fail "outside the mode: a cleanup without its snapshot counts as done"
+[ -e "$clip" ] && [ -e "$CAM_CLEANUP_PENDING" ] || fail "outside the mode: a clip no snapshot holds was deleted"
+snapshot_stub() { echo "snapshot $*" >> "$calls"; }
+owed_clip
+clean_cam_mount freespace || fail "outside the mode: the cleanup after a failed cycle snapshot failed"
+[[ "$(ops)" == *"disconnect;snapshot nofsck;mount "* ]] || fail "outside the mode, after a failed cycle snapshot: $(ops)"
+[ ! -e "$clip" ] || fail "outside the mode: not cleaned after its snapshot"
+owed_clip
+clean_cam_mount freespace || fail "outside the mode: the next cleanup failed"
+grep -q '^snapshot' "$calls" && fail "outside the mode: a snapshot although the last one worked"
+cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit 1)"
+cycle_snapshot_taken
+[ ! -e "$CAM_SNAPSHOT_OWED" ] || fail "a snapshot that worked is still owed"
 # Turned off with the USB drive's cleanup still owed: not on the SD card.
 echo "pending usb" > "$CAM_CLEANUP_PENDING"; : > "$calls"
 boot_clean_and_connect

@@ -513,6 +513,15 @@ impl Machine {
                             "USB drive reset {d24h} times today: staying on SD until you press Switch back now."
                         )));
                     }
+                    // Dropped out (or was unplugged) while held and is back:
+                    // still held, whatever the counts are by now. Told before.
+                    _ if self.manual_only => {
+                        if self.state != State::Held {
+                            self.state = State::Held;
+                            self.reason = "reset too often in 24 h; switch back by hand".into();
+                            out.push(Action::Event("held", self.reason.clone()));
+                        }
+                    }
                     Gate::HeldUntilQuiet if self.held_until.is_none_or(|t| t < last + HOUR_MS) => {
                         self.held_until = Some(last + HOUR_MS);
                         if self.state != State::Held {
@@ -1659,13 +1668,12 @@ pub fn run() -> i32 {
                         m.state = State::UsbActive;
                         ex.event("mounted", "at boot", &[]);
                     }
+                    // The car is on the SD drive already, and this check left
+                    // out the snapshot and the image check: the first steps
+                    // below do the full one.
                     Check::Good => {
-                        log("the USB drive was ready too late for this boot; the car goes to it once it is stable");
-                        for a in m.checked(now_ms(start), Check::Good) {
-                            if let Action::Event(e, r) = a {
-                                ex.event(e, &r, &[]);
-                            }
-                        }
+                        log("the USB drive was ready too late for this boot; the car goes to it after the full check");
+                        first_word(Store::Sd);
                     }
                     Check::Bad(why) => {
                         first_word(Store::Sd);
@@ -2163,8 +2171,22 @@ mod tests {
         assert_eq!(m.state, State::Held);
         // Never by itself, even much later.
         assert!(!has(&m.step(&Obs { car_idle: true, ..obs(14 * 3600) }), &Action::SwitchTo(Store::Usb)));
+        // One more dropout while held: held again once it is back, also when
+        // the old ones no longer count, and not announced as coming back.
+        for t in [14 * 3600 + 1, 60 * 3600] {
+            m.step(&Obs { mounted_alive: false, seen: false, ..obs(t) });
+            assert_eq!(m.state, State::Away);
+            m.step(&Obs { mounted_alive: false, ..obs(t + 1) });
+            m.checked((t + 2) * 1000, Check::Good);
+            let a = m.step(&Obs { car_idle: true, ..obs(t + 3) });
+            assert_eq!(m.state, State::Held);
+            assert!(a.iter().any(|x| matches!(x, Action::Event("held", _))), "{a:?}");
+            assert!(!a.iter().any(|x| matches!(x, Action::Notify(_))), "{a:?}");
+            assert_eq!(m.earliest_back_ms, None);
+            assert!(m.step(&Obs { car_idle: true, ..obs(t + 7200) }).is_empty());
+        }
         // Switch back now does it.
-        let a = m.step(&Obs { manual: Some(Manual::SwitchBack), ..obs(14 * 3600 + 1) });
+        let a = m.step(&Obs { manual: Some(Manual::SwitchBack), ..obs(70 * 3600) });
         assert!(has(&a, &Action::SwitchTo(Store::Usb)), "{a:?}");
     }
 

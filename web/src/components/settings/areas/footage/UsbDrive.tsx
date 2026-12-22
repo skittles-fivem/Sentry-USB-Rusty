@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Callout, RowButton, RowError, RowSwitch, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { Modal } from "@/components/ui/Modal"
 import { SelectMenu } from "@/components/ui/SelectMenu"
@@ -27,10 +27,16 @@ export function UsbDrive() {
   }
   const preparing = drives?.prepare?.running === true
   const state = drives?.state
-  const on = drives?.removable_mode === true
+  const mode = drives?.removable_mode
+  const on = mode === true
   // Preparing a drive and the switch write sentryusb.conf on the Pi: read it
-  // again, so this page's settings know the mode.
-  useEffect(() => { if (on) void configDraft.load() }, [on])
+  // again, so this page's settings know the mode, on or off.
+  const knownMode = useRef(false)
+  useEffect(() => {
+    if (mode === undefined || mode === knownMode.current) return
+    knownMode.current = mode
+    void configDraft.load()
+  }, [mode])
   const sd = drives?.stores.find((s) => s.store === "sd")
   const usb = drives?.stores.find((s) => s.store === "usb")
   // Turned off, but still connected: say when it can be unplugged.

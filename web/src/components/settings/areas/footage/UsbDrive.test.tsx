@@ -3,7 +3,7 @@ import test from "node:test"
 import { act, createElement } from "react"
 import { Window } from "happy-dom"
 import { AreaScopeContext } from "../../rows/rowContext.ts"
-import { resetConfigDraftForTests } from "../../../../lib/settings/configDraft.ts"
+import { configDraft, resetConfigDraftForTests } from "../../../../lib/settings/configDraft.ts"
 
 const DISK = {
   path: "/dev/sda", id: "usb-Fixture_1-0:0", model: "Fixture SSD", serial: "S1", size_bytes: 2_000_365_289_472, tran: "usb",
@@ -118,6 +118,26 @@ test("turned off, the page says when the drive can be unplugged", async () => {
     assert.ok(page.doc.body.textContent?.includes("safe to unplug"))
     assert.ok(!page.doc.body.textContent?.includes("Switch back now"))
   })
+})
+
+test("switching the mode off reads the settings again, as switching it on does", async () => {
+  const answer = { ...BASE, removable_mode: true, prepared: true }
+  let loads = 0
+  const load = configDraft.load
+  configDraft.load = async () => { loads += 1; return true }
+  try {
+    await withDrive(answer, [], async (page) => {
+      assert.equal(loads, 1)
+      answer.removable_mode = false
+      await page.click("Use another drive")
+      await page.click("Cancel")
+      assert.equal(loads, 2)
+    })
+    loads = 0
+    await withDrive({ ...BASE }, [], async () => assert.equal(loads, 0))
+  } finally {
+    configDraft.load = load
+  }
 })
 
 test("a data-drive Pi is told why it can't", async () => withDrive({ ...BASE, unsupported: "Everything is on your data drive." }, [], async (page) => {

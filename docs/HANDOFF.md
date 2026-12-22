@@ -345,7 +345,8 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   or on the SD fallback it first takes a snapshot; no snapshot, no deletion.
 - **SD fallback footage** (`sentryusb_sd_fallback_unsaved`): once the car has the USB drive, a
   snapshot first, then the SD image's check, tried again until both worked. Not kept by the time
-  the car needs the SD drive again: a snapshot right before it gets it.
+  the car needs the SD drive again: a snapshot right before it gets it. The marker goes only after
+  `sync -f` put the snapshot on the card.
 - **Return:** by-uuid link seen, label/fstype/uuid checked, mounted (log replay), marker, image
   size and boot sector checked, return snapshot, `fsck -p` of the image, then stable for 60 s
   (10 min after a 2nd dropout in an hour; held for a quiet hour after a 3rd; only by hand after 6
@@ -380,7 +381,13 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   from one queue.
 - **Clips archived while the car was writing them** (every install): `/mutable/sentry_files_sent_sizes`
   has the size each file was sent with; when a newer snapshot's file list has a larger one, the file is
-  sent again.
+  sent again, and what was known about the check of its first copy is forgotten.
+- **Checks of archived clips on an away USB drive** wait in the queue until it is back.
+- **A failed cycle or boot snapshot** (every install) is noted in `/mutable/sentryusb_cam_snapshot_owed`: the
+  free-space cleanup then takes its own snapshot first; no snapshot, no deletion.
+- **License plates** deleted in the web UI leave tombstones in `/mutable/.license_plates_deleted`, as wraps do.
+- **Lock chime sync** (every install): the car gets its drive back only once the Pi has let go of the image;
+  after 10 s of a reader keeping it busy, the Pi's mount is made read-only first.
 - **Legacy bash** make/release/manage scripts and the bash setup know nothing of this mode: it
   needs the Rust install.
 

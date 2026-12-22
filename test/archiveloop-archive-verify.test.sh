@@ -26,7 +26,7 @@ for fn in sortfile prunefile archive_conf_value archive_verify_enabled archive_a
   archive_work_progress archive_work_done archive_verify_methods archive_verify_gone_through \
   requeue_unconfirmed_for_basic_rule archive_basic_describe archive_current_source archive_resolve_batch_sources requeue_nosource_with_copy archive_verify_parallel archive_remote_quick_fingerprints archive_lowprio_fn archive_verify_basic_mode archive_basic_fingerprints archive_basic_result verify_archive_batch_basic archive_verify_finish_batch \
   archive_stream_is_reencoded archive_local_is_reencoded archive_remote_is_reencoded archive_manager_original_sums archive_manager_record_present \
-  queue_unverified_archived queue_archive_rechecks snapshot_verified_twice auto_delete_verified_snapshots auto_delete_verified_snapshots_in verify_archived_clips \
+  queue_unverified_archived queue_archive_rechecks snapshot_verified_twice auto_delete_verified_snapshots auto_delete_verified_snapshots_in verify_archived_clips archive_verify_hold_away_store \
   json_string json_int json_bool snapshot_log_json build_share_status_json plan_share_transfer record_archive_throughput \
   write_share_status record_sent_sizes archive_requeue_grown_files
 do
@@ -288,6 +288,20 @@ verify_archived_clips
 grep -q "re-encoded $r17 from a copy that doesn't match" "$workdir/log" || fail "bad-source re-encode not explained: $(cat "$workdir/log")"
 ls "$workdir/share/RecentClips/2026-11-07/" | grep -q '17-00-00-front.mp4.mismatch' || fail "bad-source re-encode not renamed aside"
 grep -q 17-00-00 "$workdir/mutable/sentry_files_archived" && fail "bad-source re-encode not queued for re-send"
+
+# The original sent again is on the share (H.264), and the record still has
+# only the old line: the server copy itself is checked, not set aside again.
+cp -L "$lower/$r17" "$workdir/share/$r17"
+echo "$r17" >> "$workdir/mutable/sentry_files_archived"
+echo "$r17" > "$workdir/r17"; queue_archived_for_verification "$workdir/r17" /dev/null "$lower"
+verify_archived_clips
+[[ "$(status_of $r17)" == ok*/1 ]] || fail "a good re-sent original was judged by Manager's old line: $(status_of $r17)"
+[ -e "$workdir/share/$r17" ] || fail "a good re-sent original was renamed aside"
+# Damaged on the way: still a mismatch.
+corrupt_byte "$workdir/share/$r17"
+echo "$r17" > "$workdir/r17"; queue_archived_for_verification "$workdir/r17" /dev/null "$lower"
+verify_archived_clips
+[ "$(status_of $r17)" = mismatch/0 ] || fail "a damaged re-sent original passed: $(status_of $r17)"
 
 # --- Manager's record verifies without reading the clip back ----------------
 # The record now exists. A clip with a matching line is verified from it:
@@ -910,8 +924,59 @@ steps=$(awk '/^function archive_teslacam_clips / { on = 1 } on && /^}/ { exit }
   on && /^ *record_sent_sizes / { print "sizes" }
   on && /^ *mv "\$\{sentrylist_previously_archived\}.new"/ { print "list" }' "$script" | paste -sd' ')
 [ "$steps" = "requeue prune sizes list" ] || fail "archive step order: $steps"
+# The checks of the cut-short copy are forgotten with it, not those of others.
+point_at "$SD_AUTOFS_ROOT/snap-000902"
+printf '%s\t-\t150000\n' "$gday/$gcut" "$gday/$gwhole" > "$ARCHIVE_SENT_SIZES"
+printf '%s\t150000\tabc\t1\tok\t1\t/x\n' "$gday/$gcut" "$gday/$gwhole" > "$ARCHIVE_VERIFY_LEDGER"
+printf '%s\t/x\t-\t-\t1\n' "$gday/$gcut" other > "$ARCHIVE_VERIFY_QUEUE"
+printf '%s\n' "300000 TeslaCam/RecentClips/$gcut" "150000 TeslaCam/RecentClips/$gwhole" > "$snaps/snap-000902/snap.bin.toc"
+printf '%s\n' "$gday/$gwhole" "$gday/$gcut" > "$gdone"
+SD_STORE_ROOT="$workdir/backingfiles" archive_requeue_grown_files "$gfarm" "$gdone"
+[ "$(cut -f1 "$ARCHIVE_VERIFY_LEDGER")" = "$gday/$gwhole" ] || fail "ledger after a grown clip: $(cat "$ARCHIVE_VERIFY_LEDGER")"
+[ "$(cut -f1 "$ARCHIVE_VERIFY_QUEUE")" = other ] || fail "queue after a grown clip: $(cat "$ARCHIVE_VERIFY_QUEUE")"
+# A clip with a line in the queue gets no second check line about its older copy.
+echo 'export ARCHIVE_AUTO_DELETE_VERIFIED=true' > "$workdir/sentryusb.conf"
+printf '%s\t150000\tabc\t1\tok\t1\t/old\n' sent-again.mp4 due.mp4 > "$ARCHIVE_VERIFY_LEDGER"
+printf 'sent-again.mp4\t/new\t-\t-\t1\n' > "$ARCHIVE_VERIFY_QUEUE"
+queue_archive_rechecks
+[ "$(cut -f1,2 "$ARCHIVE_VERIFY_QUEUE" | tr '\t\n' ' ;')" = "sent-again.mp4 /new;due.mp4 /old;" ] ||
+  fail "re-checks queued over a newer upload: $(cat "$ARCHIVE_VERIFY_QUEUE")"
 SD_AUTOFS_ROOT=/tmp/snapshots
 rm -rf "$snaps/snap-000901" "$snaps/snap-000902"
+
+# --- removable USB drive away: its clips wait, and are checked once it is back --
+rm -rf "$lower" "$ARCHIVE_VERIFY_QUEUE" "$ARCHIVE_VERIFY_LEDGER" "$ARCHIVE_LOCAL_SUMS" "$workdir/share/$ARCHIVE_MANAGER_CHECKSUMS"
+REMOVABLE_USB_DRIVE=true DATA_DRIVE=""
+PROC_MOUNTS="$workdir/mounts"
+: > "$workdir/sentryusb.conf"; : > "$workdir/mutable/sentry_files_archived"
+usbsnap="$USB_STORE_ROOT/snapshots/snap-000001"
+a_usb=RecentClips/2026-12-05/usb.mp4 a_sd=RecentClips/2026-12-05/sd.mp4
+mkdir -p "$lower/${a_usb%/*}" "$workdir/share/${a_usb%/*}" "$usbsnap/mnt" "$snaps/snap-000950/mnt"
+head -c 150000 /dev/urandom > "$usbsnap/mnt/usb.mp4"
+head -c 150000 /dev/urandom > "$snaps/snap-000950/mnt/sd.mp4"
+echo "150000 TeslaCam/RecentClips/usb.mp4" > "$usbsnap/snap.bin.toc"; echo "150000 TeslaCam/RecentClips/sd.mp4" > "$snaps/snap-000950/snap.bin.toc"
+ln -s "$usbsnap/mnt/usb.mp4" "$lower/$a_usb"; ln -s "$snaps/snap-000950/mnt/sd.mp4" "$lower/$a_sd"
+for c in "$a_usb" "$a_sd"; do cp -L "$lower/$c" "$workdir/share/$c"; echo "$c" >> "$workdir/mutable/sentry_files_archived"; done
+printf '%s\t150000\tabc\t-\n' "$usbsnap/mnt/usb.mp4" "$snaps/snap-000949/mnt/x.mp4" > "$ARCHIVE_LOCAL_SUMS"
+# Away.
+: > "$PROC_MOUNTS"; mv "$USB_STORE_ROOT" "$workdir/unplugged"
+logs=""
+verify_archived_clips || fail "a pass with the USB drive away failed: $logs"
+[ -z "$(status_of "$a_usb")" ] || fail "a clip on the away drive was checked: $(status_of "$a_usb")"
+[ "$(cut -f1 "$ARCHIVE_VERIFY_QUEUE")" = "$a_usb" ] || fail "queue with the drive away: $(cat "$ARCHIVE_VERIFY_QUEUE")"
+[[ "$(status_of "$a_sd")" == ok*/1 ]] || fail "a clip on the SD card waited too: $(status_of "$a_sd")"
+precompute_local_hashes
+grep -q "^$usbsnap/" "$ARCHIVE_LOCAL_SUMS" || fail "stored hashes of the away drive dropped"
+grep -q "snap-000949" "$ARCHIVE_LOCAL_SUMS" && fail "stored hashes of a released snapshot kept"
+: > "$ARCHIVE_LOCAL_SUMS"
+# Back; and one that dropped out in the middle of its check is checked again.
+mv "$workdir/unplugged" "$USB_STORE_ROOT"
+echo "/dev/sda1 $USB_STORE_ROOT xfs rw 0 0" > "$PROC_MOUNTS"
+verify_archived_clips || fail "the pass with the USB drive back failed: $logs"
+[[ "$(status_of "$a_usb")" == ok*/1 ]] || fail "not checked once the drive was back: $(status_of "$a_usb")"
+printf '%s\t-\t-\t1\tnosource\t0\t%s\n' "$a_usb" "$usbsnap/mnt/usb.mp4" >> "$ARCHIVE_VERIFY_LEDGER"
+verify_archived_clips || fail "the pass after a dropout failed: $logs"
+[[ "$(status_of "$a_usb")" == ok*/1 ]] || fail "a clip without a Pi copy because of a dropout stays unchecked: $(status_of "$a_usb")"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)" >&2

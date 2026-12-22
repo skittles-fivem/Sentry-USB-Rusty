@@ -34,6 +34,7 @@ log() { logs+="$*"$'\n'; }
 CAM_MOUNT="$work/cam"
 CAM_CLEANUP_PENDING="$work/pending"
 CAM_CLEANUP_DEFERRED="$work/deferred"
+CAM_SNAPSHOT_OWED="$work/snapshot-owed"
 CAM_TRIM_STAMP="$work/trim_stamp"
 LOG_FILE="$work/log"
 ARCHIVE_ALL_STAGES_OK=1

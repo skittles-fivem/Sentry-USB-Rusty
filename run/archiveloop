@@ -539,20 +539,21 @@ function sync_user_media_to_cam () {
   fi
 }
 
-# The wraps deleted in the web UI are gone from the car drive just synced, so
-# their tombstones are no longer needed. In removable USB drive mode the other
-# car drive still has them: a tombstone names the drive that is done, and goes
-# once both are. (Deleting the wrap again empties it.)
-function wraps_deletions_synced () {
+# The wraps or license plates deleted in the web UI (tombstones in folder $1)
+# are gone from the car drive just synced, so their tombstones are no longer
+# needed. In removable USB drive mode the other car drive still has them: a
+# tombstone names the drive that is done, and goes once both are. (Deleting the
+# file again empties it.)
+function media_deletions_synced () {
   local f
   if ! removable_mode
   then
-    rm -rf "$CAM_WRAPS_DELETED_PATH" 2>/dev/null || true
+    rm -rf "$1" 2>/dev/null || true
     return 0
   fi
   # The car moves to the other drive now: which one was synced is unclear.
   [ "$(active_store)" = "$ACTIVE_STORE" ] || return 0
-  for f in "$CAM_WRAPS_DELETED_PATH"/*
+  for f in "$1"/*
   do
     [ -f "$f" ] || continue
     if grep -qvx "$ACTIVE_STORE" "$f"
@@ -574,20 +575,36 @@ function sync_user_media_to_cam_mounted () {
     mkdir -p "$CAM_MOUNT/Wraps"
     if rsync -a --delete "$CAM_WRAPS_PATH/" "$CAM_MOUNT/Wraps/" >> "$LOG_FILE" 2>&1
     then
-      wraps_deletions_synced
+      media_deletions_synced "$CAM_WRAPS_DELETED_PATH"
     else
       log "Failed to sync Wraps to cam drive"
       sync_ok=false
     fi
   fi
-  # LicensePlate has no deletion tombstones; an empty host directory is not
-  # authoritative because reverse sync may still restore media from cam.
+  # An empty host directory is not authoritative (reverse sync may still
+  # restore media from cam): then only the plates deleted in the web UI go.
   if [ -d "$CAM_LICENSE_PLATE_PATH" ] && [ -n "$(ls -A "$CAM_LICENSE_PLATE_PATH" 2>/dev/null)" ]
   then
     mkdir -p "$CAM_MOUNT/LicensePlate"
-    if ! rsync -a --delete "$CAM_LICENSE_PLATE_PATH/" "$CAM_MOUNT/LicensePlate/" >> "$LOG_FILE" 2>&1
+    if rsync -a --delete "$CAM_LICENSE_PLATE_PATH/" "$CAM_MOUNT/LicensePlate/" >> "$LOG_FILE" 2>&1
     then
+      media_deletions_synced "$CAM_LICENSE_PLATE_DELETED_PATH"
+    else
       log "Failed to sync LicensePlate to cam drive"
+      sync_ok=false
+    fi
+  elif [ -n "$(ls -A "$CAM_LICENSE_PLATE_DELETED_PATH" 2>/dev/null)" ]
+  then
+    local _plate _plates_gone=true
+    for _plate in "$CAM_LICENSE_PLATE_DELETED_PATH"/*
+    do
+      rm -rf -- "$CAM_MOUNT/LicensePlate/${_plate##*/}" >> "$LOG_FILE" 2>&1 || _plates_gone=false
+    done
+    if [ "$_plates_gone" = true ]
+    then
+      media_deletions_synced "$CAM_LICENSE_PLATE_DELETED_PATH"
+    else
+      log "Failed to delete license plates from cam drive"
       sync_ok=false
     fi
   fi
@@ -668,8 +685,14 @@ function sync_disk_media_to_host_mounted () {
   if [ -d "$CAM_MOUNT/LicensePlate" ] && [ -n "$(ls -A "$CAM_MOUNT/LicensePlate" 2>/dev/null)" ]
   then
     mkdir -p /mutable/LicensePlate
-    rsync -a --ignore-existing "$CAM_MOUNT/LicensePlate/" "/mutable/LicensePlate/" >> "$LOG_FILE" 2>&1 \
+    # Not the ones deleted in the web UI (tombstones), as with wraps.
+    _plates_exclude_file=$(mktemp)
+    for _tombstone in "$CAM_LICENSE_PLATE_DELETED_PATH"/*; do
+      [ -e "$_tombstone" ] && basename "$_tombstone" >> "$_plates_exclude_file"
+    done
+    rsync -a --ignore-existing --exclude-from="$_plates_exclude_file" "$CAM_MOUNT/LicensePlate/" "/mutable/LicensePlate/" >> "$LOG_FILE" 2>&1 \
       || log "Failed to reverse-sync LicensePlate from cam drive"
+    rm -f "$_plates_exclude_file"
     log "Reverse-synced LicensePlate from cam drive."
   fi
   return 0
@@ -816,6 +839,7 @@ CAM_MEDIA_SYNC_STAMP=/tmp/sentryusb_cam_media_sync_stamp
 CAM_WRAPS_PATH=${CAM_WRAPS_PATH:-/mutable/Wraps}
 CAM_LICENSE_PLATE_PATH=${CAM_LICENSE_PLATE_PATH:-/mutable/LicensePlate}
 CAM_WRAPS_DELETED_PATH=${CAM_WRAPS_DELETED_PATH:-/mutable/.wraps_deleted}
+CAM_LICENSE_PLATE_DELETED_PATH=${CAM_LICENSE_PLATE_DELETED_PATH:-/mutable/.license_plates_deleted}
 CAM_MEDIA_WATCH_PATHS=(
   "$CAM_WRAPS_PATH"
   "$CAM_LICENSE_PLATE_PATH"
@@ -824,6 +848,9 @@ CAM_MEDIA_WATCH_PATHS=(
 # zero-clip skips cannot permanently drop free-space work across restarts.
 CAM_CLEANUP_PENDING=/mutable/sentryusb_cam_cleanup_pending
 CAM_CLEANUP_DEFERRED=/mutable/sentryusb_cam_cleanup_deferred
+# Durable: the last archive cycle's or boot's snapshot failed, so the car's
+# drive may hold clips no snapshot has.
+CAM_SNAPSHOT_OWED=/mutable/sentryusb_cam_snapshot_owed
 
 # Run "$@" holding the gadget-cycle lock. Single definition so the fd
 # number and lock path can never drift between call sites — a mismatch
@@ -1483,13 +1510,20 @@ function note_cycle_store () {
 function cycle_snapshot_failed () {
   log "$1"
   unset ARCHIVE_CYCLE_SWITCH
+  : > "$CAM_SNAPSHOT_OWED" || log "WARNING: could not note the failed snapshot"
 }
 
-# Removable USB drive mode, with the car's drive down and before its cleanup
-# deletes anything: snapshot what the car recorded since the last snapshot,
-# unless this cycle's snapshot is of this drive with no switch since. Always
-# on the SD fallback while it holds footage no snapshot is known to have.
+function cycle_snapshot_taken () {
+  rm -f "$CAM_SNAPSHOT_OWED" || true
+}
+
+# With the car's drive down and before its cleanup deletes anything: snapshot
+# what the car recorded since the last snapshot. After a failed cycle snapshot,
+# and in removable USB drive mode unless this cycle's snapshot is of this drive
+# with no switch since. Always on the SD fallback while it holds footage no
+# snapshot is known to have.
 function snapshot_before_cleanup () {
+  local -a store_arg=()
   load_active_store
   if [ -n "${ARCHIVE_CYCLE_SWITCH+x}" ] && [ "$ACTIVE_STORE" = "$ARCHIVE_CYCLE_STORE" ] &&
      [ "$ARCHIVE_CYCLE_SWITCH" = "$(cat "$DRIVE_SWITCH_DONE" 2>/dev/null || true)" ] &&
@@ -1498,7 +1532,10 @@ function snapshot_before_cleanup () {
     return 0
   fi
   log "Taking a snapshot of the $ACTIVE_STORE drive before its cleanup"
-  timeout -k 5 120 /root/bin/make_snapshot.sh "--store=$ACTIVE_STORE" nofsck >> "$LOG_FILE" 2>&1 209>&-
+  # The bash make_snapshot.sh doesn't know --store.
+  if removable_mode; then store_arg=("--store=$ACTIVE_STORE"); fi
+  timeout -k 5 120 /root/bin/make_snapshot.sh "${store_arg[@]}" nofsck >> "$LOG_FILE" 2>&1 209>&- || return 1
+  cycle_snapshot_taken
 }
 
 function away_mode_active () {
@@ -3171,9 +3208,15 @@ function precompute_local_hashes () {
     deadline=$(( $(uptime_seconds) + max ))
     rm -rf "$work"; mkdir -p "$work" || exit 0
     [ -e "$ARCHIVE_LOCAL_SUMS" ] || : > "$ARCHIVE_LOCAL_SUMS" || exit 0
-    # Drop lines for snapshots that are gone.
+    # Drop lines for snapshots that are gone, not those on a USB drive that is
+    # only away.
+    local usb_away=0
+    if removable_mode && ! store_is_mounted usb; then usb_away=1; fi
     awk -F'\t' '{ d = $1; sub(/\/mnt\/.*/, "", d); print d }' "$ARCHIVE_LOCAL_SUMS" | sort -u |
-      while IFS= read -r d; do [ -d "$d" ] || echo "$d"; done > "$work/gone"
+      while IFS= read -r d
+      do
+        [ -d "$d" ] || { [ "$usb_away" = 1 ] && [ "$(store_of_link_target "$d/")" = usb ]; } || echo "$d"
+      done > "$work/gone"
     if [ -s "$work/gone" ]
     then
       awk -F'\t' -v gone="$work/gone" 'FILENAME == gone { g[$0] = 1; next }
@@ -3744,6 +3787,25 @@ function verify_archive_batch () {
     mv "$still" "$readback"
   fi
 
+  # Manager's line differs from the Pi's hash while the server copy isn't its
+  # re-encode: the line is about an earlier upload, and the original sent again
+  # since then has none yet. Check the server copy itself.
+  awk -F'\t' -v pre="$pre" 'FILENAME == pre { m[$2] = $1; next }
+    ($1 in m) && $3 != "-" && m[$1] != $3 { print $1 "\t" $4 }' "$pre" "$localsums" > "$ARCHIVE_VERIFY_WORK/pre-differs"
+  : > "$ARCHIVE_VERIFY_WORK/pre-old"
+  while IFS=$'\t' read -r rel src
+  do
+    if archive_remote_is_reencoded "$rel" < /dev/null && ! archive_local_is_reencoded "$src"; then continue; fi
+    echo "$rel" >> "$ARCHIVE_VERIFY_WORK/pre-old"
+  done < "$ARCHIVE_VERIFY_WORK/pre-differs"
+  if [ -s "$ARCHIVE_VERIFY_WORK/pre-old" ]
+  then
+    cat "$ARCHIVE_VERIFY_WORK/pre-old" >> "$readback"
+    awk -F'\t' -v old="$ARCHIVE_VERIFY_WORK/pre-old" 'FILENAME == old { o[$0] = 1; next } !($2 in o)' \
+      "$ARCHIVE_VERIFY_WORK/pre-old" "$pre" > "$pre.new"
+    mv "$pre.new" "$pre"
+  fi
+
   # Quick check (SMB/NFS): fingerprint both copies instead of reading the
   # share's copy back. Needs the Pi's copy; a re-check whose snapshot is gone
   # stays on the full read-back.
@@ -3829,8 +3891,9 @@ function verify_archive_batch () {
 
   # Manager's line (pre) decides clips that have one: equal to the Pi's hash
   # means the share held exactly the uploaded bytes when Manager converted
-  # them ("converted"); different goes on as a mismatch, which the
-  # reclassification below explains as a bad-source conversion.
+  # them ("converted"); different (only re-encodes are left here) goes on as a
+  # mismatch, which the reclassification below explains as a bad-source
+  # conversion.
   awk -F'\t' -v now="$(date +%s)" -v remote="$ARCHIVE_VERIFY_WORK/remote" -v prev="$ARCHIVE_VERIFY_WORK/prev" -v pre="$pre" -v codec="$codec_only" -v quick="$quick" '
     FILENAME == prev   { ps[$1] = $5; ph[$1] = $3; pc[$1] = $6 + 0; next }
     FILENAME == pre    { m[$2] = $1; next }
@@ -3992,15 +4055,22 @@ function queue_archive_rechecks () {
     sync
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
   fi
-  awk -F'\t' -v cutoff="$(( $(date +%s) - gap ))" -v now="$(date +%s)" '
+  # A clip still in the queue is checked by its line there: that one may be
+  # about a newer upload than the ledger is.
+  { cut -f1 "$ARCHIVE_VERIFY_QUEUE" 2>/dev/null || true; } |
+    awk -F'\t' -v cutoff="$(( $(date +%s) - gap ))" -v now="$(date +%s)" '
+    FILENAME == "-" { q[$0] = 1; next }
     { last[$1] = $0 }
     END {
       for (r in last) {
+        if (r in q) continue
         split(last[r], f, "\t")
         if ((f[5] == "ok" || f[5] == "ok_quick" || f[5] == "converted" || f[5] == "ok_basic" || f[5] == "converted_basic") && f[6] + 0 == 1 && f[4] + 0 <= cutoff)
           print f[1] "\t" f[7] "\t" f[2] "\t" f[3] "\t" now
       }
-    }' "$ARCHIVE_VERIFY_LEDGER" >> "$ARCHIVE_VERIFY_QUEUE"
+    }' - "$ARCHIVE_VERIFY_LEDGER" > "$ARCHIVE_VERIFY_QUEUE.add"
+  cat "$ARCHIVE_VERIFY_QUEUE.add" >> "$ARCHIVE_VERIFY_QUEUE"
+  rm -f "$ARCHIVE_VERIFY_QUEUE.add"
 }
 
 # Decide whether one snapshot's footage is all verified twice on the archive
@@ -4195,7 +4265,8 @@ function requeue_unconfirmed_for_basic_rule () {
 # Clips whose latest check found no Pi copy ("nosource"), because the
 # snapshot they were sent from was released, are checked again when the Pi
 # still holds them in another snapshot. Only when that copy is a different
-# file from the one recorded, so a clip really gone isn't queued forever.
+# file from the one recorded, so a clip really gone isn't queued forever; or on
+# the removable USB drive, which was away or dropped out during that check.
 function requeue_nosource_with_copy () {
   [ -s "$ARCHIVE_VERIFY_LEDGER" ] || return 0
   local work=/tmp/archive-verify-nosource rel src alt n=0
@@ -4217,7 +4288,7 @@ function requeue_nosource_with_copy () {
   do
     [ -n "$rel" ] || continue
     alt=$(archive_current_source "$rel") || continue
-    [ "$alt" != "$src" ] || continue
+    [ "$alt" != "$src" ] || [ "$(store_of_link_target "$alt")" = usb ] || continue
     printf '%s\t%s\t-\t-\t%s\n' "$rel" "$alt" "$now" >> "$ARCHIVE_VERIFY_QUEUE"
     n=$((n + 1))
   done < "$work/nosource"
@@ -4351,6 +4422,24 @@ function archive_verify_gone_through () {
   echo $(( checked + waiting ))
 }
 
+# Removable USB drive mode: while the USB drive is away, its clips can't be
+# checked ("nosource" would be wrong). They leave this pass's queue for
+# $ARCHIVE_VERIFY_WORK/away and stay queued until it is back.
+function archive_verify_hold_away_store () {
+  local w="$ARCHIVE_VERIFY_WORK"
+  : > "$w/away"
+  removable_mode && ! store_is_mounted usb || return 0
+  cut -f1 "$w/queue" > "$w/queued-rels"
+  record_archive_link_targets /mutable/TeslaCam "$w/queued-rels" "$w/queued-targets"
+  awk -F'\t' -v targets="$w/queued-targets" -v away="$w/away" \
+      -v auto="$USB_AUTOFS_ROOT/" -v snaps="$USB_STORE_ROOT/snapshots/" '
+    function on_usb(p) { return index(p, auto) == 1 || index(p, snaps) == 1 }
+    FILENAME == targets { if (on_usb($2)) t[$1] = 1; next }
+    on_usb($2) || ($1 in t) { print > away; next }
+    { print }' "$w/queued-targets" "$w/queue" > "$w/queue.new" && mv "$w/queue.new" "$w/queue"
+  [ ! -s "$w/away" ] || log "Waiting for the USB drive: $(wc -l < "$w/away") archived file(s) on it are checked when it is back"
+}
+
 # Verify queued archived clips against the archive server, then (if turned
 # on) release snapshots verified twice. Runs with the archive connected and
 # the car's USB drive already back online.
@@ -4402,6 +4491,7 @@ function verify_archived_clips () {
   awk -F'\t' 'NF >= 2 && $1 != "" { last[$1] = $0; order[$1] = NR }
     END { for (r in last) print order[r] "\t" last[r] }' "$ARCHIVE_VERIFY_QUEUE" |
     sort -n | cut -f2- > "$ARCHIVE_VERIFY_WORK/queue"
+  archive_verify_hold_away_store
   local total
   total=$(wc -l < "$ARCHIVE_VERIFY_WORK/queue")
   local method="SHA-256"
@@ -4440,8 +4530,9 @@ function verify_archived_clips () {
       "$(archive_verify_methods "$ARCHIVE_VERIFY_WORK/results-all" "$ARCHIVE_VERIFY_WORK/deferred")"
   done
 
-  # Whatever wasn't checked, or is waiting for Manager's line, stays queued.
-  cat "$ARCHIVE_VERIFY_WORK"/batch-* "$ARCHIVE_VERIFY_WORK/deferred" > "$ARCHIVE_VERIFY_QUEUE.new" 2>/dev/null || true
+  # Whatever wasn't checked, or is waiting for Manager's line or the USB
+  # drive, stays queued.
+  cat "$ARCHIVE_VERIFY_WORK"/batch-* "$ARCHIVE_VERIFY_WORK/deferred" "$ARCHIVE_VERIFY_WORK/away" > "$ARCHIVE_VERIFY_QUEUE.new" 2>/dev/null || true
   if [ -s "$ARCHIVE_VERIFY_QUEUE.new" ]
   then
     mv "$ARCHIVE_VERIFY_QUEUE.new" "$ARCHIVE_VERIFY_QUEUE"
@@ -5165,6 +5256,9 @@ function clean_cam_mount {
       fi
       CAM_SNAPSHOT_FIRST=1
     fi
+  elif [ "$mode" = freespace ] && [ -e "$CAM_SNAPSHOT_OWED" ]
+  then
+    CAM_SNAPSHOT_FIRST=1
   fi
 
   if [ "$mode" = "freespace" ]
@@ -5188,7 +5282,7 @@ function clean_cam_mount {
   if [ "$CAM_SNAPSHOT_FIRST" = failed ]
   then
     # No clip goes without a snapshot of it. The cleanup stays owed.
-    log "ERROR: no snapshot of the $store drive; not deleting anything on it"
+    log "ERROR: no snapshot of the ${store:-car} drive; not deleting anything on it"
     unmount_cam_file
     return 1
   fi
@@ -5479,6 +5573,15 @@ function archive_requeue_grown_files () {
   [ -s "$grown" ] || return 0
   n=$(wc -l < "$grown")
   prunefile "$archived" "$grown"
+  # What is known and queued about their cut-short copies is about files the
+  # whole ones replace on the server.
+  local f
+  for f in "$ARCHIVE_VERIFY_LEDGER" "$ARCHIVE_VERIFY_QUEUE"
+  do
+    [ -s "$f" ] || continue
+    awk -F'\t' -v grown="$grown" 'FILENAME == grown { g[$0] = 1; next } !($1 in g)' "$grown" "$f" > "$f.new" &&
+      mv "$f.new" "$f" || log "WARNING: could not drop the old checks of files sent again from ${f##*/}"
+  done
   log "$n file(s) were archived while the car was still writing them; sending them again"
 }
 
@@ -6188,6 +6291,22 @@ function note_car_store () {
   fi
 }
 
+# Get the SD store's file system (a snapshot just made) onto the card, waiting
+# at most $1 seconds: the gadget lock is held meanwhile. The marker above is on another file system, which could
+# reach the card first.
+function sync_sd_store () {
+  local pid tries=0
+  sync -f "$SD_STORE_ROOT" >> "$LOG_FILE" 2>&1 209>&- &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null
+  do
+    [ "$tries" -lt $(($1 * 10)) ] || return 1
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  wait "$pid"
+}
+
 # Last line of defence, right before the car gets the SD drive again while an
 # earlier recording there was never kept: the car would overwrite it. A
 # reflink copy, a few seconds, and never a reason to leave the car without a
@@ -6197,6 +6316,11 @@ function keep_sd_fallback_before_reuse () {
   if timeout -k 5 40 /root/bin/make_snapshot.sh --store=sd --fallback nofsck >> "$LOG_FILE" 2>&1 209>&-
   then
     log "Drive switch: kept the earlier recording on the SD drive in a snapshot"
+    if ! sync_sd_store 10
+    then
+      log "WARNING: Drive switch: that snapshot may not be on the SD card yet; another one follows at the next chance"
+      return 0
+    fi
   else
     log "ERROR: Drive switch: the earlier recording on the SD drive could not be kept in a snapshot (exit $?); the car needs its drive now"
   fi
@@ -6222,8 +6346,14 @@ function tidy_sd_fallback_locked () {
   then
     if /root/bin/make_snapshot.sh --store=sd --fallback nofsck >> "$LOG_FILE" 2>&1 209>&-
     then
-      log "Drive switch: kept what the car recorded on the SD drive in a snapshot"
-      rm -f "$SD_FALLBACK_UNSAVED"
+      if sync_sd_store 10
+      then
+        log "Drive switch: kept what the car recorded on the SD drive in a snapshot"
+        rm -f "$SD_FALLBACK_UNSAVED"
+      else
+        log "ERROR: Drive switch: the snapshot of the SD drive is not known to be on the card; trying again"
+        rc=1
+      fi
     else
       log "ERROR: Drive switch: the snapshot of the SD drive failed (exit $?); trying again"
       rc=1
@@ -10633,7 +10763,7 @@ then
     # the live image — same as every mid-loop snapshot while the car records
     note_cycle_store
     snapshot_space_guard || true
-    /root/bin/make_snapshot.sh || cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit $?)"
+    /root/bin/make_snapshot.sh && cycle_snapshot_taken || cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit $?)"
   fi
 else
   # Cleanup/connect below check images only after successful USB teardown.
@@ -10661,7 +10791,7 @@ else
     # power-loss boundary anyway.
     note_cycle_store
     snapshot_space_guard || true
-    /root/bin/make_snapshot.sh || cycle_snapshot_failed "ERROR: boot make_snapshot.sh failed (exit $?)"
+    /root/bin/make_snapshot.sh && cycle_snapshot_taken || cycle_snapshot_failed "ERROR: boot make_snapshot.sh failed (exit $?)"
     save_clock_checkpoint || true
     # Once per boot (its marker lives in /tmp); after the boot snapshot.
     recover_snapshot_toc_at_low_priority
@@ -10753,7 +10883,7 @@ do
   then
     note_cycle_store
     snapshot_space_guard || true
-    /root/bin/make_snapshot.sh || cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit $?)"
+    /root/bin/make_snapshot.sh && cycle_snapshot_taken || cycle_snapshot_failed "ERROR: make_snapshot.sh failed (exit $?)"
   fi
 
   run_archive_cycle

@@ -16,7 +16,7 @@ extract() {
   awk -v f="$1" '$0 ~ "^function " f "[ (]" {keep=1} keep {print} keep && /^}/ {exit}' "$script"
 }
 for f in drive_switch_locked drive_switch_answer release_usb_store_mounts release_usb_store_mounts_bounded \
-         note_sd_fallback_in_use note_car_store keep_sd_fallback_before_reuse presented_cam_image \
+         note_sd_fallback_in_use note_car_store sync_sd_store keep_sd_fallback_before_reuse presented_cam_image \
          tidy_sd_fallback tidy_sd_fallback_locked sd_fallback_untidy image_loops car_image_free \
          drive_switch_watcher wait_for_active_store \
          uptime_ms has_cam_disk usb_storage_ready archive_list_add_fallback_recents \
@@ -164,6 +164,14 @@ tidy_sd_fallback
 grep -q "^fsck" "$calls" && fail "the only copy was repaired before a snapshot kept it"
 sd_fallback_untidy || fail "a failed fallback snapshot is not tried again"
 snapshot_stub() { echo "snapshot $*" >> "$calls"; }
+# The snapshot is not known to be on the card: still to keep.
+sync() { [ "$1 $2" = "-f $SD_STORE_ROOT" ] || return 0; echo "sync" >> "$calls"; return "$sync_rc"; }
+sync_rc=1
+: > "$calls"
+tidy_sd_fallback
+[ "$(ops)" = "snapshot --store=sd --fallback nofsck;sync;" ] || fail "after a failed sync: $(ops)"
+[ -e "$SD_FALLBACK_UNSAVED" ] || fail "footage marked as kept before its snapshot was on the card"
+sync_rc=0
 # The car went back to the SD drive meanwhile: its image is left alone.
 : > "$calls"
 echo "$sdcam" > "$work/lun0"
@@ -214,6 +222,14 @@ drive_switch_locked 83
 [[ "$(ops)" == *"snapshot --store=sd --fallback nofsck;"* ]] || fail "the earlier SD recording was not kept: $(ops)"
 [ "$(cat "$work/lun0")" = "$sdcam" ] || fail "no SD drive after keeping its recording"
 [ -e "$SD_FALLBACK_UNSAVED" ] || fail "the new SD recording is not marked as still to keep"
+# That snapshot didn't reach the card: kept again at the next chance.
+echo left > "$SD_FALLBACK_UNSAVED"
+sync_rc=1
+connect_usb_drives_to_host_locked
+grep -qx left "$SD_FALLBACK_UNSAVED" || fail "an earlier SD recording marked as kept before its snapshot was on the card"
+[ "$(cat "$work/lun0")" = "$sdcam" ] || fail "a failed sync kept the SD drive from the car"
+sync_rc=0
+connect_usb_drives_to_host_locked
 # In use all along: no snapshot at every reconnect.
 : > "$calls"
 connect_usb_drives_to_host_locked

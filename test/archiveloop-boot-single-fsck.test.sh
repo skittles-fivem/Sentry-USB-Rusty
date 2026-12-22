@@ -365,7 +365,7 @@ fi
 # 12. TOC recovery runs once, in the main boot path after the boot snapshot,
 # outside the gadget lock, at the lowest best-effort I/O priority.
 main_boot=$(awk '/^  boot_clean_and_connect$/ {k=1} k {print} k && /^fi$/ {exit}' "$script")
-[[ "$main_boot" == *'make_snapshot.sh || cycle_snapshot_failed "ERROR: boot make_snapshot.sh failed'*'recover_snapshot_toc_at_low_priority'* ]] ||
+[[ "$main_boot" == *'make_snapshot.sh && cycle_snapshot_taken || cycle_snapshot_failed "ERROR: boot make_snapshot.sh failed'*'recover_snapshot_toc_at_low_priority'* ]] ||
   fail "TOC recovery is not after the boot snapshot"
 [ "$(grep -c '^ *recover_snapshot_toc_at_low_priority$' "$script")" = 1 ] || fail "TOC recovery should have one call site"
 [ "$(grep -c '^ *recover_one_snapshot_toc$' "$script")" = 1 ] || fail "recover_one_snapshot_toc should only run from the low-priority wrapper"

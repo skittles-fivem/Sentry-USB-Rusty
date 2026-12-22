@@ -192,68 +192,123 @@ fn is_mount_point_active(mount_point: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Mount the car's drive for a sync: the fstab line names the SD image, so
-/// the removable USB drive's is mounted with the same helper by name.
-async fn mount_cam_disk() -> anyhow::Result<String> {
-    let limit = Duration::from_secs(10);
-    if stores::active_store() == stores::Store::Usb {
+/// the removable USB drive's is mounted with the same helper by name. Under
+/// `timeout`, which also ends the helper's own `mount` when it takes too long.
+async fn mount_cam_disk(store: stores::Store) -> anyhow::Result<String> {
+    let limit = Duration::from_secs(15);
+    if store == stores::Store::Usb {
         return sentryusb_shell::run_with_timeout(
             limit,
-            "/root/bin/mountimage",
-            &[stores::active_cam_image(), CAM_MOUNT_POINT, "-o", "rw"],
+            "timeout",
+            &["10", "/root/bin/mountimage", stores::cam_image(store), CAM_MOUNT_POINT, "-o", "rw"],
         )
         .await;
     }
-    sentryusb_shell::run_with_timeout(limit, "mount", &[CAM_MOUNT_POINT]).await
+    sentryusb_shell::run_with_timeout(limit, "timeout", &["10", "mount", CAM_MOUNT_POINT]).await
 }
 
-async fn copy_chime_to_cam_mount(
-    staged_target: &'static str,
-    usb_filename: &'static str,
-) -> Result<(), String> {
-    let data = match std::fs::read(staged_target) {
-        Ok(d) => d,
-        Err(_) => return Ok(()),
+/// How long the Pi tries to let go of the car's drive image before it settles
+/// for making a mount that is still in use read-only.
+const CAM_RELEASE_WAIT: Duration = Duration::from_secs(10);
+
+/// What [`release_cam_image`] does to the system.
+trait CamImage {
+    async fn umount(&self);
+    /// Nothing on the Pi has the image: no mount, no loop device.
+    async fn is_free(&self) -> bool;
+    /// Make the mount read-only and detach it. Its readers keep their files.
+    async fn stop_writing(&self) -> bool;
+}
+
+struct RealCamImage(stores::Store);
+
+impl CamImage for RealCamImage {
+    async fn umount(&self) {
+        if !is_mount_point_active(CAM_MOUNT_POINT) {
+            return;
+        }
+        if let Err(e) = sentryusb_shell::run_with_timeout(Duration::from_secs(10), "umount", &[CAM_MOUNT_POINT]).await {
+            info!("lockchime: umount cam disk failed: {}", e);
+        }
+    }
+
+    async fn is_free(&self) -> bool {
+        if is_mount_point_active(CAM_MOUNT_POINT) {
+            return false;
+        }
+        let image = stores::cam_image(self.0);
+        if !Path::new(image).exists() {
+            return true;
+        }
+        // Not known counts as in use.
+        sentryusb_shell::run_with_timeout(Duration::from_secs(10), "losetup", &["-j", image])
+            .await
+            .is_ok_and(|out| out.trim().is_empty())
+    }
+
+    async fn stop_writing(&self) -> bool {
+        if !is_mount_point_active(CAM_MOUNT_POINT) {
+            return false;
+        }
+        // Not `mount -o remount`: that goes through the fstab line's helper.
+        let remount = tokio::task::spawn_blocking(remount_cam_read_only);
+        match tokio::time::timeout(Duration::from_secs(10), remount).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => {
+                info!("lockchime: cam disk could not be made read-only: {}", e);
+                return false;
+            }
+            _ => return false,
+        }
+        let _ = sentryusb_shell::run_with_timeout(Duration::from_secs(10), "umount", &["-l", CAM_MOUNT_POINT]).await;
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remount_cam_read_only() -> std::io::Result<()> {
+    let target = std::ffi::CString::new(CAM_MOUNT_POINT)?;
+    // Fails while a file on it is open for writing.
+    let rc = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_RDONLY,
+            std::ptr::null(),
+        )
     };
-
-    if !Path::new(stores::active_cam_image()).exists() {
-        info!("lockchime: cam disk image not found, skipping cam sync");
-        return Ok(());
-    }
-
-    if is_mount_point_active(CAM_MOUNT_POINT) {
-        info!("lockchime: cam disk already mounted (archiveloop?), skipping to avoid conflict");
-        return Ok(());
-    }
-
-    mount_cam_disk()
-        .await
-        .map_err(|e| format!("mount cam disk: {}", e))?;
-
-    let cam_target = PathBuf::from(CAM_MOUNT_POINT).join(usb_filename);
-    // write_chime_file_atomic ends in a full-system `sync` — seconds on
-    // a busy SD card — so keep it off the async workers.
-    let data_len = data.len();
-    let write_err = tokio::task::spawn_blocking(move || {
-        write_chime_file_atomic(cam_target.to_str().unwrap_or(""), &data)
-    })
-    .await
-    .unwrap_or_else(|e| Err(format!("write task panicked: {e}")));
-
-    if let Err(e) = sentryusb_shell::run_with_timeout(Duration::from_secs(10), "umount", &[CAM_MOUNT_POINT]).await {
-        info!("lockchime: umount cam disk failed: {}", e);
-    }
-
-    if let Err(e) = write_err {
-        return Err(format!("write {} to cam disk: {}", usb_filename, e));
-    }
-
-    info!("lockchime: synced {} to cam disk ({} bytes)", usb_filename, data_len);
-    Ok(())
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
-async fn sync_chime_to_cam_disk(
-    staged_target: &'static str,
-    usb_filename: &'static str,
+#[cfg(not(target_os = "linux"))]
+fn remount_cam_read_only() -> std::io::Result<()> {
+    Err(std::io::Error::other("not supported"))
+}
+
+/// Unmount the car's drive image. True once the car can have it: nothing on
+/// the Pi writes to it any more. A download from it can keep it mounted for
+/// long; then it goes on reading only. A mount that timed out can still land.
+async fn release_cam_image(image: &impl CamImage, wait: Duration) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        image.umount().await;
+        if image.is_free().await {
+            return true;
+        }
+        if started.elapsed() >= wait {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500).min(wait)).await;
+    }
+    image.stop_writing().await
+}
+
+/// Take the car's drive down, run `work` with it mounted at
+/// [`CAM_MOUNT_POINT`], and give it back, but never while the Pi may still
+/// write to it: two writers corrupt the file system the car records on.
+async fn with_cam_disk(
+    work: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     // The flock keeps archiveloop's gadget cycles (and its stall watchdog)
     // out of our disable→mount→write→umount→enable window; without it a
@@ -262,82 +317,80 @@ async fn sync_chime_to_cam_disk(
     let _cycle = acquire_gadget_cycle_lock().await?;
     let _guard = CAM_DISK_MU.lock().await;
 
-    if !Path::new(stores::active_cam_image()).exists() {
+    let store = stores::active_store();
+    if !Path::new(stores::cam_image(store)).exists() {
         info!("lockchime: cam disk image not found, skipping cam sync");
         return Ok(());
+    }
+    // Before the car loses its drive: it could not get it back.
+    let image = RealCamImage(store);
+    if !image.is_free().await {
+        return Err("the cam disk is in use on the Pi; left it alone".into());
     }
 
     let gadget_was_active = is_gadget_active();
 
     if gadget_was_active {
         if let Err(e) = gadget_disable().await {
-            info!("lockchime: gadget disable failed: {}", e);
+            // The car may still have it: don't mount it. Nor leave it half gone.
+            let _ = gadget_enable().await;
+            return Err(format!("disable gadget: {}", e));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    let copy_err = copy_chime_to_cam_mount(staged_target, usb_filename).await;
+    let result = match mount_cam_disk(store).await {
+        // Keep the writes and syncs, seconds on a busy SD card, off the
+        // async workers.
+        Ok(_) => tokio::task::spawn_blocking(work)
+            .await
+            .unwrap_or_else(|e| Err(format!("write task panicked: {e}"))),
+        Err(e) => Err(format!("mount cam disk: {}", e)),
+    };
+
+    if !release_cam_image(&image, CAM_RELEASE_WAIT).await {
+        // archiveloop reconnects a drive that stays away.
+        return Err("the cam disk is still in use on the Pi; not giving it to the car now".into());
+    }
 
     if gadget_was_active {
         if let Err(e) = gadget_enable().await {
             info!("lockchime: gadget enable failed: {}", e);
             return Err(format!("re-enable gadget: {}", e));
         }
-        info!("lockchime: USB gadget re-enabled -- Tesla will read the new {}", usb_filename);
+        info!("lockchime: USB gadget re-enabled");
     }
 
-    copy_err
+    result
+}
+
+async fn sync_chime_to_cam_disk(
+    staged_target: &'static str,
+    usb_filename: &'static str,
+) -> Result<(), String> {
+    with_cam_disk(move || {
+        let Ok(data) = std::fs::read(staged_target) else {
+            return Ok(());
+        };
+        let cam_target = PathBuf::from(CAM_MOUNT_POINT).join(usb_filename);
+        write_chime_file_atomic(cam_target.to_str().unwrap_or(""), &data)
+            .map_err(|e| format!("write {} to cam disk: {}", usb_filename, e))?;
+        info!("lockchime: synced {} to cam disk ({} bytes)", usb_filename, data.len());
+        Ok(())
+    })
+    .await
 }
 
 async fn clear_chimes_from_cam_disk(usb_filenames: Vec<&'static str>) -> Result<(), String> {
-    // Same flock-then-mutex order as sync_chime_to_cam_disk.
-    let _cycle = acquire_gadget_cycle_lock().await?;
-    let _guard = CAM_DISK_MU.lock().await;
-
-    if !Path::new(stores::active_cam_image()).exists() {
-        return Ok(());
-    }
-
-    let gadget_was_active = is_gadget_active();
-
-    if gadget_was_active {
-        if let Err(e) = gadget_disable().await {
-            info!("lockchime: gadget disable failed: {}", e);
+    with_cam_disk(move || {
+        for usb_filename in &usb_filenames {
+            let _ = std::fs::remove_file(PathBuf::from(CAM_MOUNT_POINT).join(usb_filename));
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    if let Err(e) =
-        mount_cam_disk().await
-    {
-        if gadget_was_active {
-            let _ = gadget_enable().await;
-        }
-        return Err(format!("mount cam disk: {}", e));
-    }
-
-    for usb_filename in &usb_filenames {
-        let cam_target = PathBuf::from(CAM_MOUNT_POINT).join(usb_filename);
-        let _ = std::fs::remove_file(&cam_target);
-    }
-    // Async `sync` — the blocking std variant stalls a runtime worker
-    // for however long the kernel takes to flush every filesystem.
-    let _ = sentryusb_shell::run_with_timeout(Duration::from_secs(60), "sync", &[]).await;
-
-    if let Err(e) =
-        sentryusb_shell::run_with_timeout(Duration::from_secs(10), "umount", &[CAM_MOUNT_POINT]).await
-    {
-        info!("lockchime: umount cam disk failed: {}", e);
-    }
-
-    if gadget_was_active {
-        if let Err(e) = gadget_enable().await {
-            return Err(format!("re-enable gadget: {}", e));
-        }
-    }
-
-    info!("lockchime: cleared {} from cam disk", usb_filenames.join(", "));
-    Ok(())
+        let _ = std::process::Command::new("sync").status();
+        info!("lockchime: cleared {} from cam disk", usb_filenames.join(", "));
+        Ok(())
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -898,11 +951,45 @@ pub fn start_lock_chime_scheduler() {
     });
 }
 
+/// How long smart mode waits before it asks a car that was asleep or driving
+/// again.
+const SMART_RETRY_MINUTES: i64 = 15;
+
+/// The change window `now` is in (each is one minute long), as the key of the
+/// run it is for.
+fn schedule_window(cfg: &RandomConfig, now: &chrono::DateTime<chrono::Local>) -> Option<String> {
+    if now.minute() != 0 {
+        return None;
+    }
+    let hour_matches = now.hour() as i32 == cfg.hour;
+    let key = match cfg.interval.as_str() {
+        "hourly" => "%Y-%m-%d-%H",
+        "daily" if hour_matches => "%Y-%m-%d",
+        "weekly" if hour_matches && now.weekday().num_days_from_sunday() as i32 == cfg.day => "%Y-W%W",
+        _ => return None,
+    };
+    Some(now.format(key).to_string())
+}
+
+/// The run due now: a window that had none yet, or (smart mode) the last one
+/// again while the car could not take it (`retry_since`: when it was asked).
+fn due_run(
+    cfg: &RandomConfig,
+    now: &chrono::DateTime<chrono::Local>,
+    last_key: &str,
+    retry_since: Option<chrono::DateTime<chrono::Local>>,
+) -> Option<String> {
+    if let Some(key) = schedule_window(cfg, now).filter(|k| k != last_key) {
+        return Some(key);
+    }
+    let since = retry_since.filter(|_| cfg.mode == "smart")?;
+    (now.signed_duration_since(since) >= chrono::Duration::minutes(SMART_RETRY_MINUTES)).then(|| last_key.to_string())
+}
+
 async fn lock_chime_scheduler_loop() {
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     let mut last_scheduled_key = String::new();
-    let mut smart_pending = false;
-    let mut last_smart_retry: Option<chrono::DateTime<chrono::Local>> = None;
+    let mut smart_retry_since: Option<chrono::DateTime<chrono::Local>> = None;
 
     loop {
         interval.tick().await;
@@ -910,48 +997,20 @@ async fn lock_chime_scheduler_loop() {
         let cfg = load_random_config();
         if !cfg.enabled {
             last_scheduled_key.clear();
+            smart_retry_since = None;
             continue;
+        }
+        if cfg.mode != "smart" {
+            smart_retry_since = None;
         }
 
         if cfg.mode == "scheduled" || cfg.mode == "smart" {
             let now = chrono::Local::now();
-
-            let run_key = match cfg.interval.as_str() {
-                "hourly" => {
-                    if now.format("%M").to_string() != "00" {
-                        continue;
-                    }
-                    now.format("%Y-%m-%d-%H").to_string()
-                }
-                "daily" => {
-                    if now.hour() as i32 != cfg.hour || now.format("%M").to_string() != "00" {
-                        continue;
-                    }
-                    now.format("%Y-%m-%d").to_string()
-                }
-                "weekly" => {
-                    if now.weekday().num_days_from_sunday() as i32 != cfg.day
-                        || now.hour() as i32 != cfg.hour
-                        || now.format("%M").to_string() != "00"
-                    {
-                        continue;
-                    }
-                    now.format("%Y-W%W").to_string()
-                }
-                _ => continue,
+            let Some(run_key) = due_run(&cfg, &now, &last_scheduled_key, smart_retry_since) else {
+                continue;
             };
 
             if cfg.mode == "smart" {
-                let is_new_window = run_key != last_scheduled_key;
-                let is_retry = smart_pending
-                    && last_smart_retry.is_some()
-                    && now.signed_duration_since(last_smart_retry.unwrap())
-                        >= chrono::Duration::minutes(15);
-
-                if !is_new_window && !is_retry {
-                    continue;
-                }
-
                 match query_ble_shift_state().await {
                     Err(e) => {
                         info!("lockchime: smart mode -- BLE query failed: {}, will retry in 15 min", e);
@@ -959,8 +1018,7 @@ async fn lock_chime_scheduler_loop() {
                             "smart mode -- BLE query failed: {}, will retry in 15 min",
                             e
                         ));
-                        smart_pending = true;
-                        last_smart_retry = Some(now);
+                        smart_retry_since = Some(now);
                         last_scheduled_key = run_key;
                         continue;
                     }
@@ -970,21 +1028,15 @@ async fn lock_chime_scheduler_loop() {
                             "smart mode -- vehicle in {}, will retry in 15 min",
                             state
                         ));
-                        smart_pending = true;
-                        last_smart_retry = Some(now);
+                        smart_retry_since = Some(now);
                         last_scheduled_key = run_key;
                         continue;
                     }
                     Ok(_) => {
                         info!("lockchime: smart mode -- vehicle in Park, proceeding with chime change");
                         lock_chime_log("smart mode -- vehicle in Park, proceeding with chime change");
-                        smart_pending = false;
+                        smart_retry_since = None;
                     }
-                }
-            } else {
-                // Scheduled mode: simple dedup
-                if run_key == last_scheduled_key {
-                    continue;
                 }
             }
 
@@ -1812,6 +1864,57 @@ mod tests {
             out[44 + i * 2..46 + i * 2].copy_from_slice(&s.to_le_bytes());
         }
         out
+    }
+
+    struct FakeImage {
+        /// `umount` works from this call on (0: never).
+        free_after: usize,
+        umounts: std::cell::Cell<usize>,
+        read_only: bool,
+    }
+
+    impl CamImage for FakeImage {
+        async fn umount(&self) {
+            self.umounts.set(self.umounts.get() + 1);
+        }
+        async fn is_free(&self) -> bool {
+            self.free_after != 0 && self.umounts.get() >= self.free_after
+        }
+        async fn stop_writing(&self) -> bool {
+            self.read_only
+        }
+    }
+
+    #[tokio::test]
+    async fn the_car_gets_its_drive_only_once_the_pi_stopped_writing_to_it() {
+        let image = |free_after, read_only| FakeImage { free_after, umounts: Default::default(), read_only };
+        let wait = Duration::from_millis(30);
+        assert!(release_cam_image(&image(1, false), wait).await);
+        // Busy at first: tried again.
+        let busy = image(2, false);
+        assert!(release_cam_image(&busy, wait).await);
+        assert_eq!(busy.umounts.get(), 2);
+        // Busy for good: only when it could be made read-only.
+        assert!(release_cam_image(&image(0, true), wait).await);
+        assert!(!release_cam_image(&image(0, false), wait).await);
+    }
+
+    #[test]
+    fn smart_mode_asks_a_sleeping_car_again_outside_the_window() {
+        use chrono::TimeZone;
+        let at = |d, h, m| chrono::Local.with_ymd_and_hms(2026, 6, d, h, m, 20).unwrap();
+        let mut cfg = RandomConfig { enabled: true, mode: "smart".into(), interval: "daily".into(), hour: 3, ..Default::default() };
+        let key = due_run(&cfg, &at(10, 3, 0), "", None).unwrap();
+        assert_eq!(due_run(&cfg, &at(10, 3, 0), &key, None), None);
+        let asked = Some(at(10, 3, 0));
+        assert_eq!(due_run(&cfg, &at(10, 3, 14), &key, asked), None);
+        assert_eq!(due_run(&cfg, &at(10, 3, 15), &key, asked).as_ref(), Some(&key));
+        assert_eq!(due_run(&cfg, &at(10, 9, 41), &key, asked).as_ref(), Some(&key));
+        // Changed meanwhile: nothing until the next window.
+        assert_eq!(due_run(&cfg, &at(10, 9, 41), &key, None), None);
+        assert!(due_run(&cfg, &at(11, 3, 0), &key, None).is_some_and(|k| k != key));
+        cfg.mode = "scheduled".into();
+        assert_eq!(due_run(&cfg, &at(10, 9, 41), &key, asked), None);
     }
 
     fn samples_of(wav: &[u8]) -> Vec<i16> {
