@@ -28,8 +28,8 @@
 //!
 //!   * `GET  /api/archive-verify/settings` — the two toggles + context
 //!   * `POST /api/archive-verify/settings` — `{"verify"?: bool, "auto_delete"?: bool}`
-//!   * `POST /api/archive-verify/now` — "Verify now": run the second check at
-//!     once (no waiting out ARCHIVE_VERIFY_RECHECK_SECONDS) and release the
+//!   * `POST /api/archive-verify/now` — "Verify now": only check, without
+//!     archiving; run the second check at once (no waiting out ARCHIVE_VERIFY_RECHECK_SECONDS) and release the
 //!     snapshots it fully verifies
 
 use std::collections::{HashMap, HashSet};
@@ -446,7 +446,7 @@ pub async fn get_settings(State(_s): State<AppState>) -> (StatusCode, Json<serde
 #[derive(Debug, PartialEq, Eq)]
 enum VerifyNow {
     Refuse(&'static str),
-    StartCycle,
+    Start,
     AfterCurrentCycle,
 }
 
@@ -460,13 +460,14 @@ fn verify_now_plan(s: &ArchiveSettings, cycle_active: bool) -> VerifyNow {
     if !s.auto_delete {
         return VerifyNow::Refuse("Turn on \"Delete snapshots once verified twice\" first");
     }
-    if cycle_active { VerifyNow::AfterCurrentCycle } else { VerifyNow::StartCycle }
+    if cycle_active { VerifyNow::AfterCurrentCycle } else { VerifyNow::Start }
 }
 
 /// POST /api/archive-verify/now — check clips verified once a second time
 /// straight away, then release the snapshots that are fully verified twice.
-/// Leaves a one-shot flag for archiveloop and starts an archive cycle (or,
-/// when one is already running, leaves the flag for the next one).
+/// Leaves a one-shot flag that archiveloop's wait at home picks up within a
+/// second or so. It never starts an archive. While a cycle runs, or the server
+/// is out of reach, the flag waits.
 pub async fn verify_now(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     let Ok(Some(settings)) = tokio::task::spawn_blocking(ArchiveSettings::read).await else {
         return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the configuration");
@@ -480,17 +481,26 @@ pub async fn verify_now(State(_s): State<AppState>) -> (StatusCode, Json<serde_j
     if let Err(e) = std::fs::write(VERIFY_NOW_FLAG, format!("{now}\n")) {
         return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not save the request: {e}"));
     }
-    let started = plan == VerifyNow::StartCycle;
-    if started {
-        crate::system::start_archive_cycle();
+    let mut started = false;
+    if plan == VerifyNow::Start {
+        for _ in 0..12 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            started = !Path::new(VERIFY_NOW_FLAG).exists()
+                || sentryusb_drives::archive_control::ArchiveControl::default().active_cycle().is_some();
+            if started {
+                break;
+            }
+        }
     }
     (StatusCode::OK, Json(serde_json::json!({
         "success": true,
         "started": started,
         "message": if started {
-            "Verifying now. Snapshots verified twice are removed from the Pi when it finishes."
+            "Verifying now, without archiving. Snapshots verified twice are removed from the Pi when it finishes."
+        } else if plan == VerifyNow::AfterCurrentCycle {
+            "An archive or check is running. Verifying starts when it finishes."
         } else {
-            "An archive is running. Verify now runs with the next one."
+            "Saved. Verifying starts as soon as the Pi is free and can reach the archive server."
         },
     })))
 }
@@ -631,7 +641,7 @@ mod tests {
     fn verify_now_needs_verify_and_auto_delete() {
         let mut s = settings(false, true);
         s.archive_system = "cifs".into();
-        assert_eq!(verify_now_plan(&s, false), VerifyNow::StartCycle);
+        assert_eq!(verify_now_plan(&s, false), VerifyNow::Start);
         assert_eq!(verify_now_plan(&s, true), VerifyNow::AfterCurrentCycle);
         s.auto_delete = false;
         assert!(matches!(verify_now_plan(&s, false), VerifyNow::Refuse(_)));

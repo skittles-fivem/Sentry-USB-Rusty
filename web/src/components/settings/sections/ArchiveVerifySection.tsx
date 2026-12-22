@@ -148,7 +148,7 @@ export function ArchiveVerifySection() {
         id="archive-verify-now"
         label="Verify now"
         hint={settings?.auto_delete
-          ? "Run the second check now instead of waiting an hour, then delete snapshots verified twice."
+          ? "Check archived clips twice now, without archiving, then delete snapshots verified twice."
           : "Turn on “Delete snapshots once verified twice” to use this."}
         below={verifyNow.message && (verifyNow.failed
           ? <RowError>{verifyNow.message}</RowError>

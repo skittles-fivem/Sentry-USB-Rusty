@@ -1850,6 +1850,7 @@ function wait_for_departure_or_manual_sync () {
     fi
     if archive_is_reachable; then
       unreachable=0
+      verify_now_if_requested
     else
       unreachable=$((unreachable + 1))
       if [ "$unreachable" -ge 3 ]; then
@@ -1943,25 +1944,41 @@ function home_archive_retry_pace () {
 # when a slice checks nothing (the server can't be read; retried next
 # cycle). Verification doesn't hold the snapshots lock, so the hourly
 # snapshot carries on as usual.
+#
+# A "Verify now" request runs the same way, even with nothing queued: it only
+# checks, it never takes a snapshot or archives. Clips it checks for the first
+# time get their second check straight after, in one more pass.
 function home_verify_backlog () {
   archive_verify_enabled || return 0
-  while [ -s "$ARCHIVE_VERIFY_QUEUE" ]
+  local requested second_pass=0 verify_now_again=0
+  while [ -s "$ARCHIVE_VERIFY_QUEUE" ] || [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ]
   do
     archive_is_reachable || return 0
     [ ! -e /tmp/archive_is_unreachable ] || return 0
-    log "Parked at home: checking more of the archive backlog ($(wc -l < "$ARCHIVE_VERIFY_QUEUE") file(s) queued)"
+    requested=0
+    if [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ]
+    then
+      requested=1
+      log "Verify now: checking archived clips only, without archiving"
+    else
+      log "Parked at home: checking more of the archive backlog ($(wc -l < "$ARCHIVE_VERIFY_QUEUE") file(s) queued)"
+    fi
     archive_cycle_begin
+    [ "$requested" = 0 ] || archive_work_progress verifying "Verifying archived clips" 0 0
     ARCHIVE_VERIFY_RAN=0 ARCHIVE_VERIFY_STOPPED="" ARCHIVE_VERIFY_MATCHED=0
     ARCHIVE_VERIFY_RESEND=0 ARCHIVE_VERIFY_NOSOURCE=0 ARCHIVE_VERIFY_LEFT=0 ARCHIVE_VERIFY_CONVERTED=0
     ARCHIVE_VERIFY_WAITING=0
     if ! ARCHIVE_MOUNT_REFRESH=1 archive_run_command /root/bin/connect-archive.sh
     then
       log "Couldn't connect to the archive to check the backlog; trying again next cycle"
-      archive_cycle_end || true
+      archive_work_done verifying
+      # Cancelled: forget a "Verify now" request too. Otherwise it stays.
+      archive_cycle_end || rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
       return 0
     fi
     write_device_status || log "WARNING: could not write $SHARE_STATUS_DIR/$DEVICE_STATUS_NAME to the archive"
     verify_archived_clips || true
+    archive_work_done verifying
     if archive_is_reachable
     then
       ARCHIVE_SHARE_STATE=idle
@@ -1972,6 +1989,19 @@ function home_verify_backlog () {
     if ! archive_cycle_end
     then
       log "Backlog check stopped by user; it continues at the next archive cycle"
+      return 0
+    fi
+    [ "$requested" = 0 ] || second_pass=1
+    if [ "$second_pass" = 1 ] && [ ! -s "$ARCHIVE_VERIFY_QUEUE" ] && [ -z "$ARCHIVE_VERIFY_STOPPED" ]
+    then
+      second_pass=0
+      if [ $((ARCHIVE_VERIFY_MATCHED + ARCHIVE_VERIFY_CONVERTED)) -gt 0 ] && [ "$verify_now_again" = 0 ]
+      then
+        verify_now_again=1
+        date +%s > "$ARCHIVE_VERIFY_NOW_FLAG" || true
+        continue
+      fi
+      log "Verify now: finished"
       return 0
     fi
     if [ $((ARCHIVE_VERIFY_MATCHED + ARCHIVE_VERIFY_CONVERTED + ARCHIVE_VERIFY_RESEND + ARCHIVE_VERIFY_NOSOURCE)) -eq 0 ]
@@ -1985,7 +2015,7 @@ function home_verify_backlog () {
         archive_work_progress waiting_manager "Waiting for Sentry Manager's checksums" 0 "$ARCHIVE_VERIFY_WAITING" "" \
           "$(( $(date +%s) + ${ARCHIVE_VERIFY_MANAGER_POLL_SECONDS:-900} ))"
         local waited=0
-        while [ "$waited" -lt "${ARCHIVE_VERIFY_MANAGER_POLL_SECONDS:-900}" ]
+        while [ "$waited" -lt "${ARCHIVE_VERIFY_MANAGER_POLL_SECONDS:-900}" ] && [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ]
         do
           sleep 30
           waited=$((waited + 30))
@@ -2002,6 +2032,21 @@ function home_verify_backlog () {
       return 0
     fi
   done
+}
+
+# Called every second while waiting at home: run a "Verify now" request.
+# One that couldn't connect stays, and is tried again a minute later.
+function verify_now_if_requested () {
+  [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || return 0
+  [ "$SECONDS" -ge "${ARCHIVE_VERIFY_NOW_RETRY_AT:-0}" ] || return 0
+  if ! archive_verify_enabled
+  then
+    rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
+    return 0
+  fi
+  home_verify_backlog || log "WARNING: Verify now stopped unexpectedly"
+  ARCHIVE_VERIFY_NOW_RETRY_AT=0
+  [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || ARCHIVE_VERIFY_NOW_RETRY_AT=$((SECONDS + 60))
 }
 
 function wait_after_archive_cycle () {
@@ -2319,6 +2364,7 @@ function wait_for_archive_to_be_unreachable () {
         rm /tmp/archive_is_unreachable
         break
       fi
+      verify_now_if_requested
       sleep 1
   done
 }

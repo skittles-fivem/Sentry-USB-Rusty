@@ -17,6 +17,7 @@ fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
 LOG_FILE="$workdir/log"
 log() { echo "$*" >> "$LOG_FILE"; }
 ARCHIVE_VERIFY_QUEUE="$workdir/queue"
+ARCHIVE_VERIFY_NOW_FLAG="$workdir/verify-now"
 SHARE_STATUS_DIR=.sentryusb SHARE_STATUS_NAME=archive-status.json
 
 # Stubs: each verify slice checks up to $per_slice queue lines.
@@ -39,6 +40,9 @@ sleep() { sleeps=$((sleeps + 1)); }
 waiting_slices=0   # this many first slices find only clips waiting for Manager
 verify_archived_clips() {
   slices=$((slices + 1))
+  rm -f "$ARCHIVE_VERIFY_NOW_FLAG"
+  ARCHIVE_VERIFY_MATCHED=0
+  [ -s "$ARCHIVE_VERIFY_QUEUE" ] || return 0
   if [ "$slices" -le "$waiting_slices" ]; then
     ARCHIVE_VERIFY_MATCHED=0 ARCHIVE_VERIFY_WAITING=$(wc -l < "$ARCHIVE_VERIFY_QUEUE")
     return 0
@@ -120,6 +124,39 @@ verify_on=true
 rm -f "$ARCHIVE_VERIFY_QUEUE"; slices=0
 home_verify_backlog
 [ "$slices" = 0 ] || fail "ran with an empty queue"
+
+# "Verify now": checks without archiving, even with nothing queued.
+: > "$ARCHIVE_VERIFY_NOW_FLAG"; slices=0; : > "$LOG_FILE"
+home_verify_backlog
+[ "$slices" = 1 ] || fail "Verify now with nothing left should be one pass, got $slices"
+[ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "the request was not used up"
+grep -q "Verify now: finished" "$LOG_FILE" || fail "end not logged"
+
+# First checks are followed by one more pass for the second check, once.
+reset 5; : > "$ARCHIVE_VERIFY_NOW_FLAG"
+home_verify_backlog
+[ "$slices" = 3 ] || fail "expected two slices and one second pass, got $slices"
+[ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request left behind after the second pass"
+
+# The waits at home run a request; one that can't connect is kept and is not
+# retried every second; a cancelled one is dropped.
+eval "$(awk '/^function verify_now_if_requested /{keep=1} keep {print} keep && /^}/ {exit}' "$script")"
+grep -A20 '^function wait_for_archive_to_be_unreachable ' "$script" | grep -q verify_now_if_requested ||
+  fail "the wait at home does not look for a request"
+rm -f "$ARCHIVE_VERIFY_QUEUE"; : > "$ARCHIVE_VERIFY_NOW_FLAG"; cycles=0 slices=0 connect_ok=false
+verify_now_if_requested; verify_now_if_requested
+[ "$cycles" = 1 ] && [ -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "failed connect: $cycles tries, or request lost"
+connect_ok=true ARCHIVE_VERIFY_NOW_RETRY_AT=0
+verify_now_if_requested
+[ "$slices" = 1 ] && [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request not run once connected"
+: > "$ARCHIVE_VERIFY_NOW_FLAG"; connect_ok=false cancel_after=1 slices=1
+verify_now_if_requested
+[ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "cancelled request kept"
+connect_ok=true cancel_after=0
+: > "$ARCHIVE_VERIFY_NOW_FLAG"; verify_on=false cycles=0
+verify_now_if_requested
+[ "$cycles" = 0 ] && [ ! -e "$ARCHIVE_VERIFY_NOW_FLAG" ] || fail "request with verification off"
+verify_on=true
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)" >&2
