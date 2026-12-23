@@ -376,19 +376,23 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   partition's `SETUP_FINISHED_ONCE` stays when `SENTRYUSB_SETUP_FINISHED` goes. The refusal puts
   FINISHED back and is never resumed by itself. Changing or clearing `DATA_DRIVE` still erases the
   new drive after the web's warning; without a `last-data-drive` record nothing is erased.
-- **Archive from both drives at once** (`run/archive-two-drives.sh`, cifs/nfs/rsync): a first pass
+- **Archive from both drives at once** (`run/archive-two-drives.sh`, nfs/rsync; cifs see below): a first pass
   with one rsync per drive, then the usual pass for whatever is left; only the usual pass decides
   success. `ARCHIVE_TWO_DRIVES=no` turns it off. rclone goes one after the other. The CIFS
   dual-link pass (both Wi-Fi links) runs first when it is on and still takes both drives' clips
   from one queue.
 - **Several clips at once** (`run/cifs_archive/archive-parallel.sh`, CIFS only): a first pass over the
-  share's one connection. One rsync worker, then one more for as long as each makes the network's tx
-  bytes 10% faster (up to 6; 2 when the clips are on the SD card); one that does not is taken back and
-  tried again after a minute, and a stall while measuring starts the measurement again. It runs after
-  the dual-link pass on what that left, and not at all after the two-drives pass, a failed or stuck
-  dual-link copy, in Travel Mode or under 500 MB. A failed copy, 30 s without progress, a Wi-Fi link
-  switch or low voltage (kernel log: now, or from a minute before the copy began) ends it and the
-  usual pass copies the rest one at a time. `ARCHIVE_PARALLEL_CLIPS=<most at once>|no`.
+  share's one connection. rsync workers in steps of 1, 2, 4, 8, 12, 16, 24, for as long as a step makes
+  the network's tx bytes faster (10% for twice as many, 5% at least), then a step up or down is tried
+  now and then (30 s, up to 4 min apart). At most 2 for clips on the SD card; with clips on both drives
+  these 2 have their own queue and count in the 24, and `archive-two-drives.sh` is only used when this
+  pass is not. Fewer on a Pi with little free memory (8 MB each out of half of what is free). It runs
+  after the dual-link pass on what that left, and not after a failed or stuck dual-link copy, in Travel
+  Mode or under 500 MB. A failed copy: its clips go back in line, half as many at a time (or up to 2) for 5 minutes;
+  the third one in that time, a share that is gone, 30 s without progress or a Wi-Fi link switch ends the
+  pass and the usual pass copies the rest one at a time. `ARCHIVE_PARALLEL_CLIPS=<most at once>|no`.
+  Low voltage does not slow it down (owner's decision). `grep 'at a time' /mutable/archiveloop.log`
+  shows the number used, the speed of each step, or why it was not used.
 - **Clips archived while the car was writing them** (every install): `/mutable/sentry_files_sent_sizes`
   has the size each file was sent with; when a newer snapshot's file list has a larger one, the file is
   sent again, and what was known about the check of its first copy is forgotten.

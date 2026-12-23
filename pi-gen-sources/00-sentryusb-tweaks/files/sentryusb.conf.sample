@@ -30,8 +30,9 @@ export SHARE_PASSWORD='password'
 # export SHARE_DOMAIN=domain
 # export CIFS_VERSION="3.0"
 # export CIFS_SEC="ntlm"
-# Several clips are copied at once when that is measured to be faster. The most
-# at a time (auto is 6), or "no" for always one after the other.
+# Several clips are copied at once, as many as are measured to be faster. The
+# most at a time (auto is 24, also the highest), or "no" for always one after
+# the other.
 # export ARCHIVE_PARALLEL_CLIPS=auto
 
 # Variables for rsync archiving

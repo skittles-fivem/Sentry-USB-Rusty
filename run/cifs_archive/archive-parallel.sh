@@ -5,30 +5,36 @@
 # MOUNTED_ARCHIVE_PARALLEL: several clips at once over the share's one usual
 # connection. One rsync copies one clip after the other, and the pauses
 # between them (flush, close, rename, open) cost about half the speed of a
-# fast link. Here several workers take small chunks of the clip list from one
+# fast link. Here several workers take small chunks of the clip list from a
 # queue, each chunk claimed by an atomic rename, and copy them with the same
 # rsync as the usual pass, each through its own temp dir.
 #
-# Measured, not assumed: one worker first, then one more at a time, up to 6,
-# for as long as each makes the network's tx bytes at least 10% faster. The
-# first one that does not is taken back and tried again a minute later, as the
-# share may only have been slow for a moment. A time in which nothing was sent
-# is not measured.
+# Measured, not assumed, by the network's tx bytes: 1 at a time, then 2, 4, 8,
+# 12, 16 and 24, for as long as a step is worth it: 10% faster for twice as
+# many, less for a smaller step, 5% at least. A step that is not, measured
+# twice, is taken back. From then on one step up and one step down are tried in
+# turn, 30 s later at first, then ever less often (4 min), sooner when the
+# speed changes; fewer at a time are kept when they are less than 5% slower. A
+# time in which nothing was sent is not measured.
+#
+# Clips on the SD card (slow, and the car may be writing to it): 2 at a time
+# at most. With clips on both drives the SD card's have a queue and 2 workers
+# of their own, next to the search for the USB drive's.
 #
 # Safety: like the dual-link pass, this one only ever moves files and never
-# decides the outcome; whatever it leaves, the usual pass copies as always. A
-# failed copy ends the pass once the others have finished their chunk. No
-# progress for 30 s, a Wi-Fi link switch or low voltage ends it at once
-# (unfinished clips keep their source). All workers log to the usual pass's
-# --log-file, so its connection monitor counts and stops all of them.
+# decides the outcome; whatever it leaves, the usual pass copies as always.
+# After a failed copy what is left of its chunk goes back in line (once), and
+# it goes on with half as many or fewer, and no more than that (or 2) for 5
+# minutes.
+# The third failure within that time, or a share that is gone, ends the pass
+# once the others have finished their chunk. No progress for 30 s or a Wi-Fi
+# link switch ends it at once (unfinished clips keep their source). All
+# workers log to the usual pass's --log-file, so its connection monitor counts
+# and stops all of them.
 #
-# Low voltage now, or since a minute before the copy began (as the drive
-# watcher counts it, from the kernel log): one at a time for this run. The
-# firmware's "since boot" flags don't count, they stay until the next start.
-#
-# Clips on the SD card (the car may be writing to it): two at once at most.
-# Not used in Travel Mode or for less than 500 MB. ARCHIVE_PARALLEL_CLIPS sets
-# the most clips at once; "no" (or 1) turns the pass off.
+# Not used in Travel Mode or for less than 500 MB; the log says why.
+# ARCHIVE_PARALLEL_CLIPS sets the most clips at a time (24 at most); "no" (or
+# 1) turns the pass off. $PARALLEL_DIR.ran tells archive-clips.sh that it ran.
 
 PARALLEL_DIR=${ARCHIVE_PARALLEL_DIR:-/tmp/archive-parallel}
 PARALLEL_RSYNC_LOG=${ARCHIVE_PARALLEL_LOG:-/tmp/archive-rsync-cmd.log}
@@ -38,6 +44,11 @@ PARALLEL_TMP=.sentryusbtmp
 
 function parallel_log {
   if declare -F log > /dev/null; then log "Archive: $*"; fi
+}
+
+function parallel_not_used {
+  parallel_log "not copying several clips at a time: $1"
+  rm -rf "${PARALLEL_DIR:?}"
 }
 
 # Bytes sent over all network interfaces.
@@ -60,43 +71,45 @@ function parallel_done_files {
   grep -c ' >f' "$PARALLEL_RSYNC_LOG" 2> /dev/null || true
 }
 
-# Low voltage now, or since $1 (seconds after the start of the kernel).
-function parallel_low_voltage {
-  local flags
-  if timeout -k 1 3 dmesg 2> /dev/null | awk -v since="$1" '
-    /Undervoltage detected/ { low = 1; t = $0; sub(/^\[ */, "", t); if (t + 0 >= since) seen = 1 }
-    /Voltage normali[sz]ed/ { low = 0 }
-    END { exit !(low || seen) }'
-  then
-    return 0
-  fi
-  # Bit 0 is low voltage right now.
-  flags=$(timeout -k 1 2 vcgencmd get_throttled 2> /dev/null) || return 1
-  flags=${flags#throttled=}
-  [[ $flags =~ ^0x[0-9a-fA-F]+$ ]] && [ $((flags & 1)) = 1 ]
-}
-
 function parallel_mounted {
   timeout -k 1 5 findmnt -n -t cifs --mountpoint "$ARCHIVE_MOUNT" > /dev/null 2>&1
 }
 
-# Clips of $1 are read from the system's own store, and that is an SD card.
-function parallel_from_sd {
-  [[ $(findmnt -n -o SOURCE --mountpoint /backingfiles 2> /dev/null) == /dev/mmcblk* ]] || return 1
-  (cd "$1" && cut -f2- "$PARALLEL_DIR/sizes" | xargs -r -d '\n' readlink -- 2> /dev/null) |
-    grep -E '^(/tmp|/backingfiles)/snapshots/' > /dev/null
+# From "sizes" (size<TAB>clip in $1): the clips read from the system's own
+# store, when that is an SD card, go to sizes-sd, all others to sizes-usb.
+function parallel_split {
+  : > "$PARALLEL_DIR/sd"
+  : > "$PARALLEL_DIR/sizes-sd"
+  : > "$PARALLEL_DIR/sizes-usb"
+  if [[ $(findmnt -n -o SOURCE --mountpoint /backingfiles 2> /dev/null) == /dev/mmcblk* ]]; then
+    (cd "$1" && cut -f2- "$PARALLEL_DIR/sizes" | xargs -r -d '\n' stat -c $'%N\t%n' -- 2> /dev/null) |
+      awk '{
+        tab = index($0, "\t"); quoted = substr($0, 1, tab - 1); at = index(quoted, " -> "); if (!at) next
+        target = substr(quoted, at + 5)
+        if (index(target, "/tmp/snapshots/") == 1 || index(target, "/backingfiles/snapshots/") == 1) print substr($0, tab + 1)
+      }' > "$PARALLEL_DIR/sd" || true
+  fi
+  awk -v dir="$PARALLEL_DIR" '
+    FILENAME == dir "/sd" { sd[$0] = 1; next }
+    substr($0, index($0, "\t") + 1) in sd { print > (dir "/sizes-sd"); next }
+    { print > (dir "/sizes-usb") }' "$PARALLEL_DIR/sd" "$PARALLEL_DIR/sizes"
 }
 
-# Chunks of about 200 MB (or 50 files) in queue/00001..., in the list's order.
+# The clips of $1 in chunks $2/00001..., in the list's order: 100 MB (or 50
+# files) at most, ever smaller towards the end (but no less than a third of
+# that), so that all workers finish at about the same time.
 function parallel_make_queue {
-  awk -F'\t' -v max="${ARCHIVE_PARALLEL_CHUNK_BYTES:-200000000}" -v dir="$PARALLEL_DIR/queue" '
+  mkdir -p "$2"
+  awk -F'\t' -v most="${ARCHIVE_PARALLEL_CHUNK_BYTES:-100000000}" -v dir="$2" '
+    NR == FNR { left += $1; next }
     {
       if (n == 0 || count >= 50 || (acc > 0 && acc + $1 > max)) {
         if (n) close(out)
         n++; acc = 0; count = 0; out = sprintf("%s/%05d", dir, n)
+        max = left / 48; if (max > most) max = most; if (max < most / 3) max = most / 3
       }
-      print substr($0, index($0, "\t") + 1) > out; acc += $1; count++
-    }' "$PARALLEL_DIR/sizes"
+      print substr($0, index($0, "\t") + 1) > out; acc += $1; count++; left -= $1
+    }' "$1" "$1"
 }
 
 # The clips' folders, made once up front: two rsyncs creating one at the same
@@ -106,29 +119,54 @@ function parallel_make_folders {
   (cd "$ARCHIVE_MOUNT" && timeout -k 1 60 xargs -r -d '\n' -a "$PARALLEL_DIR/folders" mkdir -p --) 2> /dev/null
 }
 
-# Worker $1 copying from $2: chunk after chunk until the queue is empty, it is
-# told to stop, or a copy fails.
+# Chunks are waiting in queue $1.
+function parallel_waiting {
+  compgen -G "$PARALLEL_DIR/$1/*" > /dev/null
+}
+
+# What is left of the failed chunk of worker $1 goes back in queue $2, first
+# in line.
+function parallel_put_back {
+  local rest="$PARALLEL_DIR/$1.rest" f
+  while IFS= read -r f; do
+    if [ -L "$3/$f" ] || [ -e "$3/$f" ]; then printf '%s\n' "$f"; fi
+  done < "$PARALLEL_DIR/$1.current" > "$rest"
+  if [ -s "$rest" ]; then mv "$rest" "$PARALLEL_DIR/$2/00000-again-$1-$(date +%s%N)"; fi
+}
+
+# Worker $1 (1, 2, ... or s1, s2) copying from $2: one chunk of queue $3 after
+# the other until the queue is empty, $3.want says fewer workers, the pass
+# stops, or a copy fails.
 function parallel_worker {
-  local id=$1 src=$2 cur="$PARALLEL_DIR/$1.current" c rc claimed
-  while [ ! -e "$PARALLEL_DIR/stop" ] && [ ! -e "$PARALLEL_DIR/$id.stop" ]; do
+  local id=$1 src=$2 queue=$3 cur="$PARALLEL_DIR/$1.current" c rc want
+  while [ ! -e "$PARALLEL_DIR/stop" ]; do
+    read -r want 2> /dev/null < "$PARALLEL_DIR/$queue.want" || want=''
+    [ "${id#s}" -le "${want:-99}" ] || return 0
     # The script was killed: nobody waits for this copy any more.
     kill -0 "$$" 2> /dev/null || return 1
     # Never onto the bare mountpoint (the SD card, when the root is writable).
-    if ! parallel_mounted || ! timeout -k 1 10 mkdir -p "$ARCHIVE_MOUNT/$PARALLEL_TMP/$id" 2> /dev/null; then
-      echo 'share not there' > "$PARALLEL_DIR/failed"
+    if ! parallel_mounted; then
+      touch "$PARALLEL_DIR/gone"
+      echo 'share not there' > "$PARALLEL_DIR/$id.failed"
       return 1
     fi
-    claimed=no
-    for c in "$PARALLEL_DIR"/queue/*; do
-      if mv "$c" "$cur" 2> /dev/null; then claimed=yes; break; fi
+    if ! timeout -k 1 10 mkdir -p "$ARCHIVE_MOUNT/$PARALLEL_TMP/$id" 2> /dev/null; then
+      echo 'no temp folder on the share' > "$PARALLEL_DIR/$id.failed"
+      return 1
+    fi
+    for c in "$PARALLEL_DIR/$queue"/*; do
+      if mv "$c" "$cur" 2> /dev/null; then break; fi
+      c=''
     done
-    [ "$claimed" = yes ] || return 0
+    [ -n "$c" ] || return 0
     rc=0
     ionice -c2 -n7 nice -n19 rsync -avhRL --no-o --no-g --remove-source-files --temp-dir="$PARALLEL_TMP/$id" --no-perms --omit-dir-times \
       --log-file="$PARALLEL_RSYNC_LOG" --log-file-format='%i %b %n%L' --ignore-missing-args \
       --files-from="$cur" "$src/" "$ARCHIVE_MOUNT" > "$PARALLEL_DIR/$id.out" 2>&1 || rc=$?
     if [ "$rc" != 0 ] && [ "$rc" != 24 ]; then
-      echo "rsync $rc: $(grep -m 1 '^rsync' "$PARALLEL_DIR/$id.out" 2> /dev/null | cut -c1-160)" > "$PARALLEL_DIR/failed"
+      # A clip that fails twice waits for the usual pass.
+      case $c in */00000-again-*) ;; *) parallel_put_back "$id" "$queue" "$src" ;; esac
+      echo "rsync $rc: $(grep -m 1 '^rsync' "$PARALLEL_DIR/$id.out" 2> /dev/null | cut -c1-160)" > "$PARALLEL_DIR/$id.failed"
       return 1
     fi
   done
@@ -163,106 +201,237 @@ function parallel_stop_now {
   kill -KILL "$@" 2> /dev/null || true
 }
 
+# The functions below work on parallel_prepass's variables.
+
+# Forgets the workers in "pids" that have ended and counts the others.
+function parallel_count {
+  local id
+  alive=0 alive_sd=0
+  for id in "${!pids[@]}"; do
+    if ! kill -0 "${pids[$id]}" 2> /dev/null; then unset "pids[$id]"; continue; fi
+    case $id in s*) alive_sd=$((alive_sd + 1)) ;; *) alive=$((alive + 1)) ;; esac
+  done
+}
+
+# $2 workers for queue $1, named $3 and a number: starts the missing ones;
+# those too many end after their chunk.
+function parallel_set {
+  local k
+  echo "$2" > "$PARALLEL_DIR/$1.want"
+  # Right after a failure none is started.
+  if [ "$fails" != 0 ] && [ $((now - failed_at)) -lt "$fail_group" ]; then return 0; fi
+  for ((k = 1; k <= $2; k++)); do
+    if [ -z "${pids[$3$k]:-}" ] && parallel_waiting "$1"; then
+      parallel_worker "$3$k" "$src" "$1" 2> /dev/null &
+      pids[$3$k]=$!
+    fi
+  done
+}
+
+# The speeds measured, by the number of clips at a time.
+function parallel_tried {
+  local k out=''
+  for k in $(printf '%s\n' "${!speeds[@]}" | sort -n); do out+="${out:+, }$k: $(parallel_mbps "${speeds[$k]}")"; done
+  printf '%s' "${out:+MB/s by clips at a time: $out}" "${limit:+${out:+; }limit: $limit}"
+}
+
+# A copy has failed: about half as many from now on, and no more for a while.
+# Several failures at about the same time count as one.
+function parallel_failure {
+  local msg half
+  msg=$(cat "$PARALLEL_DIR"/*.failed 2> /dev/null | head -n 1)
+  rm -f "${PARALLEL_DIR:?}"/*.failed
+  [ -z "$why" ] || return 0
+  if [ -e "$PARALLEL_DIR/gone" ]; then why="a copy failed ($msg)"; return 0; fi
+  if [ "$fails" != 0 ] && [ $((now - failed_at)) -lt "$fail_group" ]; then return 0; fi
+  fails=$((fails + 1)) failed_at=$now
+  if [ "$fails" -ge 3 ]; then why="a copy failed ($msg), for the third time"; return 0; fi
+  half=$((steps[i] / 2))
+  while [ "$i" -gt 0 ] && [ "${steps[i]}" -gt "$half" ]; do i=$((i - 1)); done
+  if [ "$sd_max" -gt 1 ]; then sd_max=1; fi
+  top=$i best=$i mode=hold dir=up held=0 from_ms=0 hold_ms=$first_hold_ms due_ms=$((now_ms + first_hold_ms))
+  if [ "$top" = 0 ] && [ "$last" -gt 0 ]; then top=1; fi
+  parallel_log "a copy failed ($msg); its clips are tried again, going on with $((steps[i] + sd_max)) at a time"
+}
+
+# Measures the speed, and changes "i" (the step in use) by it.
+function parallel_tune {
+  local n=${steps[i]} speed bar
+  # The SD card's workers came or went: speeds from before don't compare.
+  if [ "$alive_sd" != "$seen_sd" ]; then seen_sd=$alive_sd mode=hold held=0 from_ms=0 since_ms=$now_ms; fi
+  # Measured only while exactly the workers wanted run (one that was taken
+  # back first finishes its chunk), and not at the end.
+  if [ "$alive" != "$n" ] || ! parallel_waiting queue; then from_ms=0 since_ms=$now_ms; return 0; fi
+  if [ "$from_ms" = 0 ]; then
+    if [ $((now_ms - since_ms)) -ge "$settle_ms" ]; then from_ms=$now_ms from_tx=$tx; fi
+    return 0
+  fi
+  [ $((now_ms - from_ms)) -ge "$window_ms" ] || return 0
+  speed=$(((tx - from_tx) * 1000 / (now_ms - from_ms)))
+  from_ms=$now_ms from_tx=$tx
+  [ "$speed" -gt 0 ] || return 0
+  speeds[$((n + alive_sd))]=$speed
+
+  case $mode in
+    hold)
+      best=$i ref=$speed
+      if [ "$held" = 0 ]; then
+        held=$speed held_ms=$now_ms
+      elif [ $((speed * 4)) -lt $((held * 3)) ] || [ $((speed * 3)) -gt $((held * 4)) ]; then
+        # The link or the server got slower or faster.
+        if [ $((held_ms + first_hold_ms)) -lt "$due_ms" ]; then
+          hold_ms=$first_hold_ms due_ms=$((held_ms + first_hold_ms)) dir=up
+        fi
+      fi
+      [ "$now_ms" -ge "$due_ms" ] || return 0
+      from_i=$i
+      if [ "$i" -lt "$top" ] && { [ "$dir" = up ] || [ "$i" = 0 ]; }; then
+        mode=up again=no i=$((i + 1)) from_ms=0 since_ms=$now_ms
+        return 0
+      elif [ "$i" -gt 0 ] && [ "$searching" = no ]; then
+        mode=down i=$((i - 1)) from_ms=0 since_ms=$now_ms
+        return 0
+      fi ;;
+    up)
+      bar=$((10 * (n - steps[i - 1]) / steps[i - 1]))
+      if [ "$bar" -lt 5 ]; then bar=5; fi
+      if [ $((speed * 100)) -ge $((ref * (100 + bar))) ]; then
+        ref=$speed best=$i again=no from_ms=0 since_ms=$now_ms
+        if [ "$i" -lt "$top" ]; then i=$((i + 1)); return 0; fi
+      elif [ "$again" = no ]; then
+        # Measured a second time before it is taken back: one slow moment
+        # must not decide.
+        again=yes
+        return 0
+      else
+        i=$((i - 1)) from_ms=0 since_ms=$now_ms
+      fi ;;
+    down)
+      from_ms=0 since_ms=$now_ms
+      if [ $((speed * 100)) -ge $((ref * 95)) ]; then
+        if [ "$speed" -gt "$ref" ]; then ref=$speed; fi
+        best=$i
+        if [ "$i" -gt 0 ]; then i=$((i - 1)); return 0; fi
+      else
+        i=$((i + 1))
+      fi ;;
+  esac
+  # A search has ended: stay here for a while, longer when nothing changed.
+  if [ "$searching" = yes ] || [ "$i" != "$from_i" ]; then
+    hold_ms=$first_hold_ms dir=up
+  else
+    hold_ms=$((hold_ms * 2 < first_hold_ms * 8 ? hold_ms * 2 : first_hold_ms * 8))
+    if [ "$mode" = up ]; then dir=down; else dir=up; fi
+  fi
+  mode=hold held=0 due_ms=$((now_ms + hold_ms))
+  if [ "$searching" = yes ]; then
+    searching=no
+    parallel_log "going on with $((steps[i] + alive_sd)) at a time ($(parallel_tried))"
+  fi
+}
+
 function parallel_prepass {
   local src=$1 list=$2 started=$3 max=${ARCHIVE_PARALLEL_CLIPS:-auto} poll=${ARCHIVE_PARALLEL_POLL:-2}
-  local settle_ms=${ARCHIVE_PARALLEL_SETTLE_MS:-2000} window_ms=${ARCHIVE_PARALLEL_WINDOW_MS:-8000}
-  local stall=${ARCHIVE_PARALLEL_STALL_SECONDS:-30} gain=${ARCHIVE_PARALLEL_GAIN_PERCENT:-110}
-  local retry_ms=${ARCHIVE_PARALLEL_RETRY_MS:-60000}
-  local up low_since bytes n=1 adding=yes why='' pids=() speed prev=0 base=0
-  local now now_ms added_ms from_ms=0 from_tx=0 t0_ms tx tx0 seen_tx files files0 seen_files last ms
-  case "$max" in
-    no|false|off|0|1) return 0 ;;
-    *[!0-9]*|'') max=6 ;;
-  esac
-  [ "${TRAVEL_MODE_ACTIVE:-0}" != 1 ] || return 0
-  rm -rf "${PARALLEL_DIR:?}"
-  mkdir -p "$PARALLEL_DIR/queue" || return 0
-  (cd "$src" && xargs -r -d '\n' -a "$list" stat -L -c $'%s\t%n' -- 2> /dev/null) > "$PARALLEL_DIR/sizes" || true
-  bytes=$(awk -F'\t' '{ s += $1 } END { printf "%d", s }' "$PARALLEL_DIR/sizes")
-  parallel_make_queue
-  if [ "$bytes" -lt "${ARCHIVE_PARALLEL_MIN_BYTES:-500000000}" ] || [ ! -e "$PARALLEL_DIR/queue/00002" ]; then
-    rm -rf "${PARALLEL_DIR:?}"
-    return 0
-  fi
-  read -r up _ < /proc/uptime
-  low_since=$((${up%.*} - ($(date +%s) - started) - 60))
-  if parallel_low_voltage "$low_since"; then
-    parallel_log 'low voltage: copying one clip at a time'
-    rm -rf "${PARALLEL_DIR:?}"
-    return 0
-  fi
-  if [ "$max" -gt 2 ] && parallel_from_sd "$src"; then max=2; fi
-  # After a link switch the usual pass has to reconnect the share first.
-  if mounted_link_switched_since "$started" 2> /dev/null || ! parallel_mounted || ! parallel_make_folders; then
-    rm -rf "${PARALLEL_DIR:?}"
-    return 0
-  fi
+  local settle_ms=${ARCHIVE_PARALLEL_SETTLE_MS:-2000} window_ms=${ARCHIVE_PARALLEL_WINDOW_MS:-6000}
+  local stall=${ARCHIVE_PARALLEL_STALL_SECONDS:-30} first_hold_ms=${ARCHIVE_PARALLEL_HOLD_MS:-30000}
+  local fail_group=${ARCHIVE_PARALLEL_FAIL_GROUP_SECONDS:-10} fail_reset=${ARCHIVE_PARALLEL_FAIL_RESET_SECONDS:-300}
+  local limit='' bytes mem k why='' end_now=no sd_max=0 sd_most
+  local steps=() i=0 best=0 top last mode=hold dir=up searching=yes again=no from_i=0 ref=0 held=0 held_ms=0 hold_ms=$first_hold_ms due_ms=0
+  local now now_ms since_ms from_ms=0 from_tx=0 t0_ms tx tx0 seen_tx files files0 seen_files seen_at ms speed
+  local fails=0 failed_at=0 alive=0 alive_sd=0 seen_sd
+  local -A pids=() speeds=()
 
+  rm -rf "${PARALLEL_DIR:?}"
+  mkdir -p "$PARALLEL_DIR" || return 0
+  (cd "$src" && xargs -r -d '\n' -a "$list" stat -L -c $'%s\t%n' -- 2> /dev/null) > "$PARALLEL_DIR/sizes" || true
+  # Nothing left to copy (the dual-link pass has copied everything).
+  if [ ! -s "$PARALLEL_DIR/sizes" ]; then rm -rf "${PARALLEL_DIR:?}"; return 0; fi
+  bytes=$(awk -F'\t' '{ s += $1 } END { printf "%d", s / 1000000 }' "$PARALLEL_DIR/sizes")
+  case "$max" in
+    no|false|off|0|1) parallel_not_used "turned off (ARCHIVE_PARALLEL_CLIPS=$max)"; return 0 ;;
+    [2-9]|1[0-9]|2[0-3]) limit="ARCHIVE_PARALLEL_CLIPS=$max" ;;
+    *) max=24 ;;
+  esac
+  if [ "${TRAVEL_MODE_ACTIVE:-0}" = 1 ]; then parallel_not_used 'Travel Mode is on'; return 0; fi
+  if [ "$bytes" -lt "${ARCHIVE_PARALLEL_MIN_MB:-500}" ]; then parallel_not_used "only $bytes MB to copy"; return 0; fi
+  # One copy (rsync's three processes) takes about 3 MB of its own. 8 MB for
+  # each, with its shell, out of half the free memory.
+  mem=$(awk '$1 == "MemAvailable:" { print int($2 / 16000) }' "${ARCHIVE_PARALLEL_MEMINFO:-/proc/meminfo}" 2> /dev/null) || mem=''
+  if [ -n "$mem" ] && [ "$mem" -lt "$max" ]; then
+    max=$((mem > 2 ? mem : 2)) limit='little free memory'
+  fi
+  parallel_split "$src"
+  k=usb
+  if [ -s "$PARALLEL_DIR/sizes-sd" ]; then
+    case "${ARCHIVE_TWO_DRIVES:-auto}" in no|false|off|0) k='' ;; esac
+    if [ -n "$k" ] && [ -s "$PARALLEL_DIR/sizes-usb" ]; then
+      # Of the most at a time, 2 (or 1) are for the SD card.
+      sd_max=$((max >= 4 ? 2 : 1))
+      max=$((max - sd_max))
+      parallel_make_queue "$PARALLEL_DIR/sizes-sd" "$PARALLEL_DIR/queue-sd"
+    else
+      max=2 limit='clips on the SD card' k=''
+    fi
+  fi
+  parallel_make_queue "$PARALLEL_DIR/sizes${k:+-usb}" "$PARALLEL_DIR/queue"
+  if [ "$sd_max" = 0 ] && [ ! -e "$PARALLEL_DIR/queue/00002" ]; then parallel_not_used 'only one large file'; return 0; fi
+  # After a link switch the usual pass has to reconnect the share first.
+  if mounted_link_switched_since "$started" 2> /dev/null; then parallel_not_used 'the Wi-Fi link has just switched'; return 0; fi
+  if ! parallel_mounted; then parallel_not_used 'the share is not mounted'; return 0; fi
+  if ! parallel_make_folders; then parallel_not_used 'could not make the folders on the share'; return 0; fi
+
+  for k in 1 2 4 8 12 16 24; do
+    if [ "$k" -lt "$max" ]; then steps+=("$k"); fi
+  done
+  steps+=("$max")
+  last=$((${#steps[@]} - 1)) top=$last sd_most=$sd_max seen_sd=$sd_max
+  if [ "$sd_max" != 0 ]; then
+    parallel_log "copying from both drives at once ($(wc -l < "$PARALLEL_DIR/sizes-usb") files on the USB drive, $(wc -l < "$PARALLEL_DIR/sizes-sd") on the SD card, those $sd_max at a time)"
+  fi
+  touch "$PARALLEL_DIR.ran"
   t0_ms=$(date +%s%3N) tx0=$(parallel_tx) files0=$(parallel_done_files)
-  added_ms=$t0_ms last=$((t0_ms / 1000)) seen_tx=$tx0 seen_files=$files0
-  parallel_worker 1 "$src" 2> /dev/null &
-  pids+=("$!")
+  now=$((t0_ms / 1000)) since_ms=$t0_ms seen_at=$now seen_tx=$tx0 seen_files=$files0
+  parallel_set queue 1 ''
+  parallel_set queue-sd "$sd_max" s
+
   while :; do
     sleep "$poll"
-    [ "$(parallel_alive "${pids[@]}")" != 0 ] || break
-    if [ -z "$why" ] && [ -e "$PARALLEL_DIR/failed" ]; then
-      why="a copy failed ($(cat "$PARALLEL_DIR/failed"))" adding=no
-      touch "$PARALLEL_DIR/stop"
-    fi
+    # First who has ended, then why: a worker says so before it ends.
+    parallel_count
     now_ms=$(date +%s%3N) tx=$(parallel_tx) files=$(parallel_done_files)
     now=$((now_ms / 1000))
+    if [ "$fails" != 0 ] && [ $((now - failed_at)) -ge "$fail_reset" ]; then fails=0 top=$last sd_max=$sd_most; fi
+    if compgen -G "$PARALLEL_DIR/*.failed" > /dev/null; then parallel_failure; fi
+    if [ -n "$why" ]; then touch "$PARALLEL_DIR/stop"; fi
+    if [ "$alive" = 0 ] && [ "$alive_sd" = 0 ]; then
+      if [ -n "$why" ] || { ! parallel_waiting queue && ! parallel_waiting queue-sd; }; then break; fi
+    fi
     # A few keep-alive packets are no progress.
     if [ "${files:-0}" != "${seen_files:-0}" ] || [ "$tx" -lt "$seen_tx" ] || [ $((tx - seen_tx)) -ge 1000000 ]; then
-      seen_files=$files seen_tx=$tx last=$now
-    elif [ "$from_ms" != 0 ]; then
+      seen_files=$files seen_tx=$tx seen_at=$now
+    else
       # A stall says nothing about the number of workers: measure again.
-      from_ms=0 added_ms=$now_ms
+      from_ms=0 since_ms=$now_ms
     fi
-    if [ $((now - last)) -ge "$stall" ]; then
-      why="no progress for $((now - last)) s"
+    if [ $((now - seen_at)) -ge "$stall" ]; then
+      why="no progress for $((now - seen_at)) s" end_now=yes
     elif mounted_link_switched_since "$started" 2> /dev/null; then
-      why='the Wi-Fi link switched'
-    elif parallel_low_voltage "$low_since"; then
-      why='low voltage'
-    elif kill -0 "$$" 2> /dev/null; then
-      [ "$adding" = yes ] || continue
-      # The last chunks are running: nothing left to measure.
-      if [ "$(parallel_alive "${pids[@]}")" -lt "$n" ]; then adding=no; continue; fi
-      if [ "$from_ms" = 0 ]; then
-        # Not while a worker that was taken back finishes its chunk.
-        if [ $((now_ms - added_ms)) -ge "$settle_ms" ] && [ "$(parallel_alive "${pids[@]}")" = "$n" ]; then
-          from_ms=$now_ms from_tx=$tx
-        fi
-        continue
-      fi
-      [ $((now_ms - from_ms)) -ge "$window_ms" ] || continue
-      speed=$(((tx - from_tx) * 1000 / (now_ms - from_ms)))
-      if [ "$n" = 1 ]; then
-        base=$speed
-      elif [ $((speed * 100)) -lt $((prev * gain)) ]; then
-        touch "$PARALLEL_DIR/$n.stop"
-        # Later: the speed without it afresh, then with it.
-        n=$((n - 1)) prev=0 from_ms=0 added_ms=$((now_ms + retry_ms))
-        continue
-      fi
-      prev=$speed
-      if [ "$speed" -le 0 ] || [ "$n" -ge "$max" ]; then adding=no; continue; fi
-      n=$((n + 1)) added_ms=$now_ms from_ms=0
-      rm -f "$PARALLEL_DIR/$n.stop"
-      parallel_worker "$n" "$src" 2> /dev/null &
-      pids[n - 1]=$!
-      continue
+      why='the Wi-Fi link switched' end_now=yes
+    elif ! kill -0 "$$" 2> /dev/null; then
+      end_now=yes
     fi
-    parallel_stop_now "${pids[@]}"
-    break
+    if [ "$end_now" = yes ]; then parallel_stop_now "${pids[@]}"; break; fi
+    [ -z "$why" ] || continue
+    parallel_tune
+    parallel_set queue "${steps[i]}" ''
+    parallel_set queue-sd "$sd_max" s
   done
-  if [ -z "$why" ] && [ -e "$PARALLEL_DIR/failed" ]; then why="a copy failed ($(cat "$PARALLEL_DIR/failed"))"; fi
 
   ms=$(($(date +%s%3N) - t0_ms)) files=$(parallel_done_files)
   speed=$((($(parallel_tx) - tx0) * 1000 / (ms > 0 ? ms : 1)))
-  if [ "$base" -gt 0 ]; then base=" ($(parallel_mbps "$base") MB/s one at a time)"; else base=''; fi
-  parallel_log "copied $((${files:-0} - ${files0:-0})) files, up to $n at a time, at $(parallel_mbps "$speed") MB/s$base${why:+; stopped: $why; going on one at a time}"
-  (cd "$ARCHIVE_MOUNT/$PARALLEL_TMP" 2> /dev/null && timeout -k 1 15 rm -rf $(seq "$max")) 2> /dev/null || true
+  k=$(parallel_tried)
+  parallel_log "copied $((${files:-0} - ${files0:-0})) files, $((steps[best] + sd_max)) at a time, at $(parallel_mbps "$speed") MB/s (${k:-too short to measure})${why:+; stopped: $why; going on one at a time}"
+  (cd "$ARCHIVE_MOUNT/$PARALLEL_TMP" 2> /dev/null && timeout -k 1 15 rm -rf $(seq "$max") s1 s2) 2> /dev/null || true
   rm -rf "${PARALLEL_DIR:?}"
   return 0
 }
