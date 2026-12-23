@@ -84,6 +84,24 @@ pub const USB_ROOT: &str = "/backingfiles-usb";
 /// XFS label of the USB store (12 characters at most; must not start with
 /// `backingfiles`, which every SD label lookup matches).
 pub const USB_LABEL: &str = "backingusb";
+
+/// Where the first partition of a drive image starts, in bytes, from its MBR
+/// (setup writes one, with 512-byte sectors).
+///
+/// Attach an image at this offset (`losetup -o`) rather than with `-P`: the
+/// `loopNp1` node of a partition scan can be missing or go away again while
+/// udev has the loop device open or scans it once more.
+pub fn image_partition_offset(image: &std::path::Path) -> std::io::Result<u64> {
+    use std::io::Read;
+    let mut mbr = [0u8; 512];
+    std::fs::File::open(image)?.read_exact(&mut mbr)?;
+    let start = u32::from_le_bytes([mbr[454], mbr[455], mbr[456], mbr[457]]);
+    // Type 0 is an empty entry, 0xee the stand-in entry of a GPT disk.
+    if mbr[510..] != [0x55, 0xaa] || matches!(mbr[450], 0 | 0xee) || start == 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the drive image has no partition"));
+    }
+    Ok(u64::from(start) * 512)
+}
 /// Marker file that proves a mounted `backingusb` filesystem is ours.
 pub const USB_MARKER: &str = "/backingfiles-usb/.sentryusb-store.json";
 
@@ -312,6 +330,26 @@ mod tests {
 
     fn conf(pairs: &[(&str, &str)]) -> SetupConfig {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn the_partition_offset_comes_from_the_image_itself() {
+        let path = std::env::temp_dir().join(format!("sentryusb-mbr-{}", std::process::id()));
+        let mut mbr = [0u8; 512];
+        mbr[450] = 7;
+        mbr[454..458].copy_from_slice(&2048u32.to_le_bytes());
+        mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+        std::fs::write(&path, mbr).unwrap();
+        assert_eq!(image_partition_offset(&path).unwrap(), 1024 * 1024);
+        for (at, value) in [(450, 0), (450, 0xee), (455, 0), (510, 0)] {
+            let mut bad = mbr;
+            bad[at] = value;
+            std::fs::write(&path, bad).unwrap();
+            assert!(image_partition_offset(&path).is_err(), "byte {at} = {value}");
+        }
+        std::fs::write(&path, [0u8; 100]).unwrap();
+        assert!(image_partition_offset(&path).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

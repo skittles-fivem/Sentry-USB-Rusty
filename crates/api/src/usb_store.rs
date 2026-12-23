@@ -825,18 +825,12 @@ async fn format_and_fill(req: &PrepareRequest) -> Result<Vec<(&'static str, Stri
 
 /// The folders the car looks for on its drive.
 async fn make_car_folders(image: &Path) -> Result<()> {
+    let offset = stores::image_partition_offset(image).context("the car's drive could not be read back")?.to_string();
     let image = image.to_string_lossy().into_owned();
-    let looped = cmd("losetup", &["-f", "--show", "-P", &image]).await?.trim().to_string();
+    let looped = cmd("losetup", &["-f", "--show", "-o", &offset, &image]).await?.trim().to_string();
     let result = async {
-        let part = format!("{looped}p1");
-        for _ in 0..25 {
-            if Path::new(&part).exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
         std::fs::create_dir_all(PREPARE_CAM_MOUNT)?;
-        cmd("mount", &[&part, PREPARE_CAM_MOUNT]).await?;
+        cmd("mount", &[&looped, PREPARE_CAM_MOUNT]).await?;
         let made = ["TeslaCam", "TeslaTrackMode", "Wraps", "LicensePlate"]
             .iter()
             .try_for_each(|dir| std::fs::create_dir_all(Path::new(PREPARE_CAM_MOUNT).join(dir)))

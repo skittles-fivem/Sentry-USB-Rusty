@@ -1194,17 +1194,12 @@ fn run_status(program: &str, args: &[&str], timeout: Duration) -> Option<i32> {
 /// left to check.
 fn check_image() -> Result<(), String> {
     let image = stores::cam_image(Store::Usb);
-    let looped = run_cmd("losetup", &["-f", "--show", "-P", image], Duration::from_secs(30))?;
+    let offset = stores::image_partition_offset(Path::new(image))
+        .map_err(|e| format!("drive image damaged: {e}"))?
+        .to_string();
+    let looped = run_cmd("losetup", &["-f", "--show", "-o", &offset, image], Duration::from_secs(30))?;
     let looped = looped.trim();
-    let part = format!("{looped}p1");
-    // The partition node can take a moment to appear.
-    for _ in 0..20 {
-        if Path::new(&part).exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let status = run_status("/sbin/fsck", &[&part, "--", "-p"], Duration::from_secs(1800));
+    let status = run_status("/sbin/fsck", &[looped, "--", "-p"], Duration::from_secs(1800));
     let detached = run_cmd("losetup", &["-d", looped], Duration::from_secs(30));
     // 0 clean, 1 repaired; 4 errors left, 8 could not check.
     match status {
