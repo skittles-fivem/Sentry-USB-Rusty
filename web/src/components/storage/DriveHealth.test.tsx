@@ -54,6 +54,9 @@ test("the API body is read defensively", () => {
   const disk = diskHealthOf({ disk_health: { checked_at: 1, drives: [SD, BRIDGE] } })
   assert.equal(footageDrive(disk)?.device, "sda")
   assert.equal(footageDrive({ checked_at: null, drives: [SD] }), null)
+  // Removable USB car drive: its health, not that of the SD card behind it.
+  const usb: DriveHealthInfo = { ...NVME, device: "sda", roles: ["usb"], transport: "usb" }
+  assert.equal(footageDrive({ checked_at: 1, drives: [{ ...SD, roles: ["footage", "system"] }, usb] })?.device, "sda")
 })
 
 test("the UI asks again while the first check or a Check again is still running", () => {

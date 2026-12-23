@@ -62,9 +62,13 @@ export function diskHealthOf(body: unknown): DiskHealth | null {
   return d && Array.isArray(d.drives) ? d : null
 }
 
-/** The drive that holds the car's footage, if it was checked. */
+/**
+ * The drive that holds the car's footage, if it was checked. With a removable
+ * USB car drive that is the USB drive: the SD card behind it is only the
+ * fallback, and SD cards report no health.
+ */
 export function footageDrive(disk: DiskHealth | null): DriveHealthInfo | null {
-  return disk?.drives.find((d) => d.roles.includes("footage")) ?? null
+  return disk?.drives.find((d) => d.roles.includes("usb")) ?? disk?.drives.find((d) => d.roles.includes("footage")) ?? null
 }
 
 const KIND: Record<string, string> = {
