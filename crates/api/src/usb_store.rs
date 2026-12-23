@@ -396,6 +396,12 @@ pub async fn drives(Query(q): Query<DrivesQuery>) -> (StatusCode, Json<Value>) {
     .await
     .unwrap_or_else(|_| json!({}));
     if q.disks.is_some() {
+        // A leftover of a run that was cut off must not show as "in use".
+        if mounted(PREPARE_MOUNT) {
+            if let Some(_slot) = PreparingSlot::take() {
+                release_prepare_mounts().await;
+            }
+        }
         match list_disks().await {
             Ok(disks) => {
                 let system = system_disk();
@@ -670,6 +676,8 @@ pub async fn prepare(Json(req): Json<PrepareRequest>) -> (StatusCode, Json<Value
 
 /// Everything that can be refused before the drive is touched.
 async fn precheck(req: &PrepareRequest) -> Result<Disk> {
+    // What a run that was cut off left mounted would read as "in use".
+    release_prepare_mounts().await;
     let c = read_config().context("the settings could not be read")?;
     if let Some(why) = unsupported(&c) {
         bail!("{why}");
@@ -718,10 +726,7 @@ async fn run_prepare(req: &PrepareRequest) -> Result<()> {
     let was_watching = stores::removable_mode_configured();
     let _ = cmd("systemctl", &["stop", WATCH_UNIT]).await;
     let result = format_and_fill(req).await;
-    let _ = cmd("umount", &[PREPARE_CAM_MOUNT]).await;
-    if mounted(PREPARE_MOUNT) {
-        let _ = cmd("umount", &[PREPARE_MOUNT]).await;
-    }
+    release_prepare_mounts().await;
     let settings = match result {
         Ok(s) => s,
         Err(e) => {
@@ -744,6 +749,40 @@ async fn run_prepare(req: &PrepareRequest) -> Result<()> {
     }
     tracing::info!("[usb-store] the USB drive is ready; the car moves to it once it is checked and stable");
     Ok(())
+}
+
+/// Unmount what preparing a drive mounted, the car's drive first. Only for
+/// the holder of the [`PreparingSlot`].
+async fn release_prepare_mounts() {
+    for root in [PREPARE_CAM_MOUNT, PREPARE_MOUNT] {
+        if !mounted(root) {
+            continue;
+        }
+        if root == PREPARE_MOUNT {
+            // A run that was killed never detached its loop device.
+            let image = format!("{PREPARE_MOUNT}/cam_disk.bin");
+            let loops = cmd("losetup", &["-n", "-O", "NAME", "-j", &image]).await.unwrap_or_default();
+            for dev in loops.split_whitespace() {
+                let _ = cmd("losetup", &["-d", dev]).await;
+            }
+        }
+        if let Err(e) = unmount(root).await {
+            tracing::warn!("[usb-store] {root} is still mounted: {e:#}");
+        }
+    }
+}
+
+/// Unmount, for a few seconds if need be: udev can hold a detached loop
+/// device, and with it the image on the drive, for a moment.
+async fn unmount(root: &str) -> Result<()> {
+    for _ in 0..10 {
+        if cmd("umount", &[root]).await.is_ok() || !mounted(root) {
+            return Ok(());
+        }
+        let _ = cmd("udevadm", &["settle", "--timeout=5"]).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    cmd("umount", &[root]).await.map(|_| ())
 }
 
 fn mounted(root: &str) -> bool {
@@ -814,7 +853,7 @@ async fn format_and_fill(req: &PrepareRequest) -> Result<Vec<(&'static str, Stri
     stores::write_atomic(&root.join(marker_name), marker.to_string().as_bytes())?;
     step("Writing everything to the drive");
     cmd("sync", &["-f", PREPARE_MOUNT]).await?;
-    cmd("umount", &[PREPARE_MOUNT]).await?;
+    unmount(PREPARE_MOUNT).await?;
     Ok(vec![
         (stores::KEY_REMOVABLE, "true".to_string()),
         (stores::KEY_USB_CAM_SIZE, req.cam_size.trim().to_string()),
@@ -835,7 +874,7 @@ async fn make_car_folders(image: &Path) -> Result<()> {
             .iter()
             .try_for_each(|dir| std::fs::create_dir_all(Path::new(PREPARE_CAM_MOUNT).join(dir)))
             .and_then(|()| std::fs::write(Path::new(PREPARE_CAM_MOUNT).join(".metadata_never_index"), ""));
-        cmd("umount", &[PREPARE_CAM_MOUNT]).await?;
+        unmount(PREPARE_CAM_MOUNT).await?;
         made.context("the car's folders could not be made")
     }
     .await;

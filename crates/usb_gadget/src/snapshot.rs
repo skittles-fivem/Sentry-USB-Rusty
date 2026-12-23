@@ -1438,14 +1438,15 @@ fn pick_next_snapshot_slot_with(
 /// fsck through a temporary loop device. Failure is logged but does not abort
 /// the archive cycle.
 async fn fsck_snapshot(snap_file: &str) -> Result<()> {
-    let loop_dev = losetup_find_show(snap_file).await?;
-    let part = format!("{}p1", loop_dev);
+    // At the partition's offset: a `-P` partition node can go away again.
+    let offset = sentryusb_config::stores::image_partition_offset(Path::new(snap_file))?;
+    let loop_dev = losetup_find_show(snap_file, offset).await?;
 
     // `-p` works for vfat and exfat; report but do not propagate failure.
     let _ = sentryusb_shell::run_with_timeout(
         Duration::from_secs(120),
         "fsck",
-        &[&part, "--", "-p"],
+        &[&loop_dev, "--", "-p"],
     )
     .await;
 
@@ -1453,10 +1454,10 @@ async fn fsck_snapshot(snap_file: &str) -> Result<()> {
     Ok(())
 }
 
-/// Retry `losetup -f -P --show` around kernels that race partition probing.
-async fn losetup_find_show(file: &str) -> Result<String> {
+/// Retry `losetup -f --show` around kernels that race loop device setup.
+async fn losetup_find_show(file: &str, offset: u64) -> Result<String> {
     for attempt in 0..5 {
-        let out = sentryusb_shell::run("losetup", &["-f", "-P", "--show", file]).await;
+        let out = sentryusb_shell::run("losetup", &["-f", "-o", &offset.to_string(), "--show", file]).await;
         match out {
             Ok(s) => {
                 let dev = s.trim().to_string();

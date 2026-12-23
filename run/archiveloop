@@ -325,6 +325,16 @@ function timestamp () {
   done
 }
 
+# Where the first partition of a drive image starts, in bytes. Attach images
+# at this offset rather than with -P: udev reads the partitions of a new loop
+# device once more, and the loopNp1 node is gone while it does.
+function image_partition_offset () {
+  local start
+  start=$(sfdisk -l -q -o START "$1" 2>/dev/null | tail -1 | tr -d ' ') || return 1
+  [[ "$start" =~ ^[1-9][0-9]*$ ]] || return 1
+  echo $((start * 512))
+}
+
 # Returns IMAGE_STILL_MOUNTED when the image may still be mounted by a
 # reclaim; callers must then neither mount it again nor present it.
 function fix_errors_in_image () {
@@ -340,20 +350,27 @@ function fix_errors_in_image () {
     log "ERROR: not checking $image while $EXFAT_RECLAIM_MOUNT is mounted"
     return "$IMAGE_STILL_MOUNTED"
   fi
-  local attach_rc=0
+  local attach_rc=0 offset suffix=""
+  local -a attach
+  if offset=$(image_partition_offset "$image")
+  then
+    attach=(-o "$offset")
+  else
+    attach=(-P) suffix=p1
+  fi
   if [ -n "${FSCK_ATTACH_LOCK:-}" ]
   then
     # Parallel workers attach one at a time (losetup -f picks a free
     # device; only the fsck itself needs to run concurrently).
-    { flock 8 || true; loopback=$(losetup_find_show -P "$image") || attach_rc=$?; } 8> "$FSCK_ATTACH_LOCK"
+    { flock 8 || true; loopback=$(losetup_find_show "${attach[@]}" "$image") || attach_rc=$?; } 8> "$FSCK_ATTACH_LOCK"
   else
-    loopback=$(losetup_find_show -P "$image") || attach_rc=$?
+    loopback=$(losetup_find_show "${attach[@]}" "$image") || attach_rc=$?
   fi
   if [ "$attach_rc" -ne 0 ]; then
     log "ERROR: losetup failed for $image"
     return 1
   fi
-  local part="${loopback}p1"
+  local part="${loopback}${suffix}"
   # Only the cam drive needs it (the car only reads the other drives), and
   # only once per period without the car: it cannot orphan anything while
   # the drive is down, so the second pass of a cycle would find nothing.
@@ -378,7 +395,7 @@ function fix_errors_in_image () {
   else
     # vfat, other drives, exfat already reclaimed this period or without
     # rescue support: -p repairs inconsistencies.
-    /sbin/fsck "${loopback}p1" -- -p |& timestamp '| ' >> "$LOG_FILE" || echo ""
+    /sbin/fsck "$part" -- -p |& timestamp '| ' >> "$LOG_FILE" || echo ""
   fi
   if ! losetup -d "$loopback"; then
     log "WARNING: failed to detach loopback $loopback for $image"
@@ -1099,18 +1116,25 @@ function kill_process_tree () {
 # The loop device is recorded next to the mount point so the caller can
 # clean up if this has to be killed.
 function scan_snapshot_image () {
-  local snapdir=$1 mnt=$2 loopdev rc=1
-  loopdev=$(timeout -k 1 3 losetup -f -P -r --show "$snapdir/snap.bin" 2>/dev/null) || return 1
+  local snapdir=$1 mnt=$2 loopdev part offset rc=1
+  local -a attach=(-P)
+  offset=$(image_partition_offset "$snapdir/snap.bin") && attach=(-o "$offset")
+  loopdev=$(timeout -k 1 3 losetup -f "${attach[@]}" -r --show "$snapdir/snap.bin" 2>/dev/null) || return 1
   [ -n "$loopdev" ] || return 1
   echo "$loopdev" > "$mnt.loop"
-  for _ in 1 2 3 4 5 6 7 8 9 10
-  do
-    [ -b "${loopdev}p1" ] && break
-    sleep 0.2
-  done
+  part=$loopdev
+  if [ -z "$offset" ]
+  then
+    part=${loopdev}p1
+    for _ in 1 2 3 4 5 6 7 8 9 10
+    do
+      [ -b "$part" ] && break
+      sleep 0.2
+    done
+  fi
   # A mount can land even when its timeout fires, so check rather than trust
   # the exit status before scanning and cleaning up.
-  timeout -k 1 4 mount -o ro "${loopdev}p1" "$mnt" 2>/dev/null || true
+  timeout -k 1 4 mount -o ro "$part" "$mnt" 2>/dev/null || true
   if mountpoint -q "$mnt" 2>/dev/null
   then
     if timeout -k 1 8 find "$mnt" -type f -printf '%s %P\n' > "$snapdir/snap.bin.toc_"
