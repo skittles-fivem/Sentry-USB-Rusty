@@ -24,7 +24,7 @@ printf '#!/bin/bash\nshift 1\nexec "$@"\n' > "$work/bin/nice"
 # ctl/<w>.fail: exit with ctl/<w>.rc (11) after that many files; ctl/hang: every
 # copy stops in the middle of a file and ignores TERM; ctl/shared:
 # all workers share one speed. ctl/at-<n>: a command to run once
-# n files are copied in all.
+# n files are copied in all; ctl/at-<w>-<n>: once worker w copied n.
 cat > "$work/bin/rsync" <<'STUB'
 #!/bin/bash
 list='' log='' tmp='' args=()
@@ -71,8 +71,9 @@ while IFS= read -r f; do
     echo "$w $f" >> "$work/copies"
     tx=$work/sys/class/net/wlan1/statistics/tx_bytes
     echo $(($(cat "$tx") + size)) > "$tx.new"; mv "$tx.new" "$tx"
-    at=$work/ctl/at-$(wc -l < "$work/copies")
-    [ ! -e "$at" ] || . "$at"
+    for at in "$work/ctl/at-$(wc -l < "$work/copies")" "$work/ctl/at-$w-$(grep -c "^$w " "$work/copies")"; do
+      [ ! -e "$at" ] || . "$at"
+    done
   ) 9> "$work/tx.lock"
   echo "2026/12/20 10:00:00 [1] >f+++++++++ $size $f" >> "$log"
   exec 8>&-
@@ -179,6 +180,19 @@ sound; [[ $(left) == 0 ]] || fail 'files left'
 [[ $(tail -n 30 "$work/copies" | grep -c '^1 ') == 30 ]] || fail 'the second worker went on'
 says 'up to 1 at a time'
 echo 'PASS: not faster: the last worker is taken back'
+
+#    Everything stands still for a while as the second worker is measured: that
+#    does not count against it.
+world 260; echo 'sleep 1.5' > "$work/ctl/at-2-10"; ARCHIVE_PARALLEL_CLIPS=3 prepass
+sound; [[ $(left) == 0 ]] || fail 'files left'
+[[ $(by 3) -gt 0 ]] || fail 'a short stall ended the adding'
+#    Taken back while the share was slow, tried again later.
+world 260; touch "$work/ctl/shared"; echo 'rm "$work/ctl/shared"' > "$work/ctl/at-90"
+ARCHIVE_PARALLEL_CLIPS=2 ARCHIVE_PARALLEL_GAIN_PERCENT=150 ARCHIVE_PARALLEL_RETRY_MS=500 prepass
+sound; [[ $(left) == 0 ]] || fail 'files left'
+[[ $(tail -n 40 "$work/copies" | grep -c '^2 ') -gt 5 ]] || fail 'not tried again'
+says 'up to 2 at a time'
+echo 'PASS: a slow moment does not keep the rest at fewer clips at once'
 
 # 3. A failed copy (11, 23): the others finish their chunk, the pass ends.
 for rc in 11 23; do

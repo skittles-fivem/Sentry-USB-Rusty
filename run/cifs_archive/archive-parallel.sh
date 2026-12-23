@@ -11,7 +11,9 @@
 #
 # Measured, not assumed: one worker first, then one more at a time, up to 6,
 # for as long as each makes the network's tx bytes at least 10% faster. The
-# first one that does not is taken back and the number stays.
+# first one that does not is taken back and tried again a minute later, as the
+# share may only have been slow for a moment. A time in which nothing was sent
+# is not measured.
 #
 # Safety: like the dual-link pass, this one only ever moves files and never
 # decides the outcome; whatever it leaves, the usual pass copies as always. A
@@ -165,6 +167,7 @@ function parallel_prepass {
   local src=$1 list=$2 started=$3 max=${ARCHIVE_PARALLEL_CLIPS:-auto} poll=${ARCHIVE_PARALLEL_POLL:-2}
   local settle_ms=${ARCHIVE_PARALLEL_SETTLE_MS:-2000} window_ms=${ARCHIVE_PARALLEL_WINDOW_MS:-8000}
   local stall=${ARCHIVE_PARALLEL_STALL_SECONDS:-30} gain=${ARCHIVE_PARALLEL_GAIN_PERCENT:-110}
+  local retry_ms=${ARCHIVE_PARALLEL_RETRY_MS:-60000}
   local up low_since bytes n=1 adding=yes why='' pids=() speed prev=0 base=0
   local now now_ms added_ms from_ms=0 from_tx=0 t0_ms tx tx0 seen_tx files files0 seen_files last ms
   case "$max" in
@@ -211,6 +214,9 @@ function parallel_prepass {
     # A few keep-alive packets are no progress.
     if [ "${files:-0}" != "${seen_files:-0}" ] || [ "$tx" -lt "$seen_tx" ] || [ $((tx - seen_tx)) -ge 1000000 ]; then
       seen_files=$files seen_tx=$tx last=$now
+    elif [ "$from_ms" != 0 ]; then
+      # A stall says nothing about the number of workers: measure again.
+      from_ms=0 added_ms=$now_ms
     fi
     if [ $((now - last)) -ge "$stall" ]; then
       why="no progress for $((now - last)) s"
@@ -223,7 +229,10 @@ function parallel_prepass {
       # The last chunks are running: nothing left to measure.
       if [ "$(parallel_alive "${pids[@]}")" -lt "$n" ]; then adding=no; continue; fi
       if [ "$from_ms" = 0 ]; then
-        if [ $((now_ms - added_ms)) -ge "$settle_ms" ]; then from_ms=$now_ms from_tx=$tx; fi
+        # Not while a worker that was taken back finishes its chunk.
+        if [ $((now_ms - added_ms)) -ge "$settle_ms" ] && [ "$(parallel_alive "${pids[@]}")" = "$n" ]; then
+          from_ms=$now_ms from_tx=$tx
+        fi
         continue
       fi
       [ $((now_ms - from_ms)) -ge "$window_ms" ] || continue
@@ -232,14 +241,16 @@ function parallel_prepass {
         base=$speed
       elif [ $((speed * 100)) -lt $((prev * gain)) ]; then
         touch "$PARALLEL_DIR/$n.stop"
-        n=$((n - 1)) adding=no
+        # Later: the speed without it afresh, then with it.
+        n=$((n - 1)) prev=0 from_ms=0 added_ms=$((now_ms + retry_ms))
         continue
       fi
       prev=$speed
       if [ "$speed" -le 0 ] || [ "$n" -ge "$max" ]; then adding=no; continue; fi
       n=$((n + 1)) added_ms=$now_ms from_ms=0
+      rm -f "$PARALLEL_DIR/$n.stop"
       parallel_worker "$n" "$src" 2> /dev/null &
-      pids+=("$!")
+      pids[n - 1]=$!
       continue
     fi
     parallel_stop_now "${pids[@]}"

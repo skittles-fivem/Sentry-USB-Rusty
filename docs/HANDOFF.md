@@ -383,11 +383,12 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   from one queue.
 - **Several clips at once** (`run/cifs_archive/archive-parallel.sh`, CIFS only): a first pass over the
   share's one connection. One rsync worker, then one more for as long as each makes the network's tx
-  bytes 10% faster (up to 6; 2 when the clips are on the SD card). It runs after the dual-link pass on
-  what that left, and not at all after the two-drives pass, a failed or stuck dual-link copy, in Travel
-  Mode or under 500 MB. A failed copy, 30 s without progress, a Wi-Fi link switch or low voltage (kernel
-  log: now, or from a minute before the copy began) ends it and the usual pass copies the rest one at a
-  time. `ARCHIVE_PARALLEL_CLIPS=<most at once>|no`.
+  bytes 10% faster (up to 6; 2 when the clips are on the SD card); one that does not is taken back and
+  tried again after a minute, and a stall while measuring starts the measurement again. It runs after
+  the dual-link pass on what that left, and not at all after the two-drives pass, a failed or stuck
+  dual-link copy, in Travel Mode or under 500 MB. A failed copy, 30 s without progress, a Wi-Fi link
+  switch or low voltage (kernel log: now, or from a minute before the copy began) ends it and the
+  usual pass copies the rest one at a time. `ARCHIVE_PARALLEL_CLIPS=<most at once>|no`.
 - **Clips archived while the car was writing them** (every install): `/mutable/sentry_files_sent_sizes`
   has the size each file was sent with; when a newer snapshot's file list has a larger one, the file is
   sent again, and what was known about the check of its first copy is forgotten.
