@@ -17,6 +17,8 @@ export interface PackagesStatus {
   progress: number
   checked_at: number
   pending: PendingPackage[]
+  /** The last install after an archive (Unix time, 0 before the first), and why the next one waits. */
+  automatic?: { installed_at: number; installed: number; waits: { restart: boolean; reason: string } | null }
 }
 
 export interface SystemPackages {
@@ -57,7 +59,7 @@ export function useSystemPackages(): SystemPackages {
   useEffect(() => {
     refresh()
     return wsClient.subscribe("system_packages_status", (data: unknown) => {
-      setStatus((old) => ({ supported: old?.supported ?? true, ...(data as Omit<PackagesStatus, "supported">) }))
+      setStatus((old) => ({ supported: old?.supported ?? true, automatic: old?.automatic, ...(data as Omit<PackagesStatus, "supported" | "automatic">) }))
     })
   }, [refresh])
 

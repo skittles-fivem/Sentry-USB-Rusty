@@ -52,7 +52,7 @@ A developer build is a test version that Scott or Jhoan gives to someone to try,
 
 - **Install after archiving** does this by itself. It's off until you turn it on. At most once a day, after an archive that copied new footage, it checks and installs what is waiting, then restarts the Pi. Kernel and firmware updates are never installed this way: they wait for **Install**.
 
-Automatic installs need the same as [automatic Sentry USB updates](#install-updates-automatically), and those go first. If the car isn't ready, the install or the restart waits for a later archive; until then the page says **Restart to finish**. After a failure it waits a day before trying again. The reason is on the page and in the update log.
+Automatic installs need the same as [automatic Sentry USB updates](#install-updates-automatically), and those go first. If the car isn't ready, the install or the restart waits for a later archive; until then the page says why, and **Restart to finish** after an install. After a failure it waits a day before trying again. The reason is on the page and in the update log.
 
 After an install with **Install**, kernels that are no longer needed are removed. The one that was running and the newest one are kept.
 

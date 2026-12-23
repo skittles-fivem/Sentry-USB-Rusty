@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react"
 import { ProgressActivityIcon } from "@/components/icons"
 import { RowButton, RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { PrefSwitch } from "@/components/settings/areas/updates/PrefSwitch"
-import { useSystemPackages, type PendingPackage } from "@/components/settings/areas/updates/useSystemPackages"
+import { useSystemPackages, type PackagesStatus, type PendingPackage } from "@/components/settings/areas/updates/useSystemPackages"
 import { api } from "@/lib/api"
 import { archiveRunning, restartNote } from "@/lib/restartNote"
+import { agoText } from "@/lib/schedules"
 import { cn } from "@/lib/utils"
 
 function count(n: number, word: string) {
@@ -29,6 +30,13 @@ function PendingList({ pending, includeBoot }: { pending: PendingPackage[]; incl
       </ul>
     </details>
   )
+}
+
+/** What installing after an archive last did, or what it waits for. */
+function automaticText(automatic: PackagesStatus["automatic"]): string | null {
+  if (automatic?.waits) return `${automatic.waits.restart ? "The restart" : "The install"} waits for a later archive: ${automatic.waits.reason}`
+  if (!automatic?.installed_at) return null
+  return `${automatic.installed ? `${automatic.installed} installed` : "Installed"} ${agoText(automatic.installed_at * 1000, Date.now())}`
 }
 
 interface PackagesLog {
@@ -106,6 +114,7 @@ export function SystemPackages() {
       : !checked ? undefined
         : status.pending.length === 0 ? "Up to date"
           : boot.length ? `${count(regular, "update")} · ${boot.length} kernel & firmware` : count(regular, "update")
+  const automatic = automaticText(status.automatic)
   const failure = packages.error ?? (status.state === "failed" ? status.message : null)
 
   return (
@@ -164,6 +173,7 @@ export function SystemPackages() {
       )}
       <PrefSwitch settingKey="auto_install_os_packages" label="Install after archiving" hint="Restarts the Pi. Kernel & firmware wait for the Install button."
         on="enabled" off="disabled" isOn={(value) => value === "enabled"}
+        below={automatic && <p className="text-xs text-slate-500">{automatic}</p>}
         info={{
           title: "Automatic package updates",
           body: <>

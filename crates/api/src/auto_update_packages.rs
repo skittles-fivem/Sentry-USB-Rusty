@@ -31,6 +31,31 @@ struct Run {
     /// The run was already one to finish another that was cut off.
     #[serde(default)]
     finishing: bool,
+    /// The last install that succeeded: Unix time (0: none yet) and packages.
+    #[serde(default)]
+    installed_at: i64,
+    #[serde(default)]
+    installed: usize,
+    #[serde(default)]
+    waits: Option<Waits>,
+}
+
+/// Why the install, or the restart after one, waits for a later archive.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Waits {
+    restart: bool,
+    reason: String,
+}
+
+/// What the page says about automatic installs.
+pub(crate) fn for_page(state: &AppState, page: &PackagesState) -> serde_json::Value {
+    shown(&load_from(Path::new(RUN_FILE)), enabled(state).unwrap_or(false), page)
+}
+
+fn shown(run: &Run, on: bool, page: &PackagesState) -> serde_json::Value {
+    // (one for a restart is over once the Pi has restarted)
+    let waits = run.waits.as_ref().filter(|w| on && w.restart == (page.state == "restart_needed"));
+    serde_json::json!({"installed_at": run.installed_at, "installed": run.installed, "waits": waits})
 }
 
 #[derive(Debug, PartialEq)]
@@ -105,19 +130,36 @@ fn enabled(state: &AppState) -> Result<bool> {
     Ok(prefs(state)?.get(SETTING).and_then(|v| v.as_str()) == Some("enabled"))
 }
 
-/// Not an error: the next archive goes on from here.
-fn wait(what: &str, reason: &anyhow::Error) {
+/// Not an error: the next archive goes on from here. The page says why.
+fn wait<P: Pi>(pi: &P, restart: bool, reason: &anyhow::Error) {
+    let what = if restart { "the restart" } else { "the install" };
     tracing::info!("[auto-update] Raspberry Pi OS packages: {what} waits for a later archive: {reason:#}");
+    let run = pi.load();
+    let waits = Some(Waits { restart, reason: reason.to_string() });
+    if run.waits != waits {
+        note(pi, &Run { waits, ..run });
+    }
+}
+
+/// Saves what is only for the page.
+fn note<P: Pi>(pi: &P, run: &Run) {
+    if let Err(e) = pi.save(run) {
+        tracing::warn!("[auto-update] Raspberry Pi OS packages: {e:#}");
+    }
 }
 
 async fn run<P: Pi>(pi: &P) -> Result<()> {
     let (page, interrupted) = pi.page();
-    let next = next(&pi.load(), &page, interrupted, pi.now());
+    let last = pi.load();
+    let next = next(&last, &page, interrupted, pi.now());
     if next == Next::Nothing {
+        if last.waits.is_some() {
+            note(pi, &Run { waits: None, ..last });
+        }
         return Ok(());
     }
     if let Err(reason) = pi.ready().await {
-        wait(if next == Next::Restart { "the restart" } else { "the install" }, &reason);
+        wait(pi, next == Next::Restart, &reason);
         return Ok(());
     }
     if next == Next::Restart {
@@ -126,7 +168,7 @@ async fn run<P: Pi>(pi: &P) -> Result<()> {
     let apt = match pi.take_apt() {
         Ok(apt) => apt,
         Err(reason) => {
-            wait("the install", &reason);
+            wait(pi, false, &reason);
             return Ok(());
         }
     };
@@ -143,7 +185,7 @@ async fn run<P: Pi>(pi: &P) -> Result<()> {
 async fn install<P: Pi>(pi: &P, next: Next, page: &PackagesState) -> Result<bool> {
     let finishing = next == Next::Finish;
     // Saved first: a power cut must not make the next archive start over.
-    pi.save(&Run { at: pi.now(), waiting: false, finishing })?;
+    pi.save(&Run { at: pi.now(), waiting: false, finishing, waits: None, ..pi.load() })?;
     if next == Next::Check {
         let found = os::automatic_count(&pi.check().await?);
         if found == 0 {
@@ -152,7 +194,7 @@ async fn install<P: Pi>(pi: &P, next: Next, page: &PackagesState) -> Result<bool
         }
         // The car may have left during the check.
         if let Err(reason) = pi.ready().await {
-            wait("the install", &reason);
+            wait(pi, false, &reason);
             pi.save(&Run { waiting: true, ..pi.load() })?;
             return Ok(false);
         }
@@ -164,6 +206,7 @@ async fn install<P: Pi>(pi: &P, next: Next, page: &PackagesState) -> Result<bool
     tracing::info!("[auto-update] Raspberry Pi OS packages: {}", if finishing { "finishing the last install" } else { "installing" });
     let installed = pi.install(if finishing { Install::FinishAutomatic } else { Install::Automatic }).await?;
     tracing::info!("[auto-update] Raspberry Pi OS packages: {installed} installed");
+    note(pi, &Run { installed_at: pi.now(), installed, ..pi.load() });
     Ok(true)
 }
 
@@ -177,7 +220,7 @@ async fn restart<P: Pi>(pi: &P) -> Result<()> {
         // Held until the Pi goes down.
         Ok(_hold) => Err(pi.restart().await),
         Err(reason) => {
-            wait("the restart", &reason);
+            wait(pi, true, &reason);
             Ok(())
         }
     }
@@ -411,7 +454,7 @@ mod tests {
         let (did, result) = pi.archive().await;
         assert_eq!(did, ["check", "Automatic", "restart"]);
         assert!(result.is_err(), "it did not restart");
-        assert_eq!(pi.load(), Run { at: NOW, ..Run::default() });
+        assert_eq!(pi.load(), Run { at: NOW, installed_at: NOW, installed: 1, ..Run::default() });
     }
 
     #[tokio::test]
@@ -428,13 +471,15 @@ mod tests {
         let pi = Fake { ready: Mutex::new(vec![Err("Vehicle is not parked")]), ..Fake::new() };
         let (did, result) = pi.archive().await;
         assert!(did.is_empty() && result.is_ok());
-        assert_eq!(pi.load(), Run::default(), "the next archive tries again");
+        let waits = Some(Waits { restart: false, reason: "Vehicle is not parked".into() });
+        assert_eq!(pi.load(), Run { waits, ..Run::default() }, "the next archive tries again");
         assert_eq!(pi.archive().await.0[0], "check");
+        assert_eq!(pi.load().waits, None, "it no longer waits");
 
         let busy = Fake { apt_busy: true, ..Fake::new() };
         let (did, result) = busy.archive().await;
         assert!(did.is_empty() && result.is_ok());
-        assert_eq!(busy.load(), Run::default());
+        assert_eq!(busy.load().at, 0);
     }
 
     #[tokio::test]
@@ -497,11 +542,30 @@ mod tests {
     }
 
     #[test]
+    fn the_page_says_what_waits_and_what_was_installed() {
+        let run = Run { installed_at: NOW, installed: 3, waits: Some(Waits { restart: true, reason: "Vehicle is not parked".into() }), ..Run::default() };
+        let v = shown(&run, true, &page("restart_needed", true));
+        assert_eq!(v["waits"], serde_json::json!({"restart": true, "reason": "Vehicle is not parked"}));
+        // Restarted since, by whoever: only the result is left.
+        let v = shown(&run, true, &page("idle", false));
+        assert_eq!((v["waits"].is_null(), v["installed"].as_u64(), v["installed_at"].as_i64()), (true, Some(3), Some(NOW)));
+        assert!(shown(&run, false, &page("restart_needed", true))["waits"].is_null(), "turned off");
+    }
+
+    #[tokio::test]
+    async fn a_reason_to_wait_is_forgotten_once_nothing_waits() {
+        let pi = Fake::new();
+        pi.save(&Run { at: NOW - HOUR, waits: Some(Waits { restart: true, reason: "x".into() }), ..Run::default() }).unwrap();
+        assert!(pi.archive().await.0.is_empty());
+        assert_eq!(pi.load(), Run { at: NOW - HOUR, ..Run::default() });
+    }
+
+    #[test]
     fn the_last_run_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("system-packages/auto.json");
         assert_eq!(load_from(&path), Run::default());
-        let run = Run { at: NOW, waiting: true, finishing: true };
+        let run = Run { at: NOW, waiting: true, finishing: true, installed_at: 5, installed: 2, waits: Some(Waits { restart: true, reason: "x".into() }) };
         save_to(&path, &run).unwrap();
         assert_eq!(load_from(&path), run);
         std::fs::write(&path, "half a fi").unwrap();

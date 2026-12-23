@@ -10,6 +10,7 @@ mod install;
 /// Raspberry Pi OS packages, after the same archives.
 #[path = "auto_update_packages.rs"]
 mod packages;
+pub(crate) use packages::for_page as packages_for_page;
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct Cycle {

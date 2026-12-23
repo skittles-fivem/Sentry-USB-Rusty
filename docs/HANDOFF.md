@@ -545,8 +545,11 @@ default). `crates/api/src/auto_update_packages.rs` runs after Sentry USB's own a
 `POST /api/system/after-archive`, and only when that had nothing to do. It uses the same archive and car
 conditions, and the check and install of `system_packages.rs`. The archive loop waits for the answer, now for up
 to 2 hours. Kernel, device firmware and boot firmware are never installed this way (`never_automatic`). The last
-run is in `/mutable/system-packages/auto.json`; its lines are in the update log. Like the button, it repairs an
-interrupted install with `dpkg --configure -a` only, not with `apt --fix-broken install`.
+run is in `/mutable/system-packages/auto.json`; its lines are in the update log. An interrupted install is repaired
+with `dpkg --configure -a` and then `apt --fix-broken install` (never removing a package). The button still does only
+the first, so it can fail where an automatic run would finish. During an automatic install `update-initramfs` does
+nothing (`keep_initramfs`), since it writes the boot partition in place: the initramfs stays as it is until a button
+install or a new kernel makes a new one.
 
 ## Setup never erases a drive without a confirmation (not run on a Pi yet)
 
