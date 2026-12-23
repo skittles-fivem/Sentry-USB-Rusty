@@ -348,6 +348,18 @@ archive_list_hold_away_store "$lower" "$list"
 [ "$ARCHIVE_WAITING_FOR_USB" = 1 ] || fail "waiting count $ARCHIVE_WAITING_FOR_USB"
 grep -q "Waiting for the USB drive: 1 file" "$calls" || fail "waiting not logged"
 grep -q "ERROR\|failed" "$calls" && fail "waiting files counted as a failure"
+# The same with the mode turned off and after a restart (no runtime files):
+# the links stay, and must not count as files to archive on every cycle.
+printf '%s\n' SavedClips/e1/a.mp4 SavedClips/e1/b.mp4 > "$list"
+rm -rf "$STORES_RUN_DIR"
+REMOVABLE_USB_DRIVE=false
+removable_mode && fail "mode still on"
+archive_list_hold_away_store "$lower" "$list" 2> "$work/err"
+[ "$(cat "$list")" = SavedClips/e1/b.mp4 ] || fail "away list with the mode off: $(tr '\n' ' ' < "$list")"
+[ -L "$lower/SavedClips/e1/a.mp4" ] || fail "a link into the away store was removed"
+[ ! -s "$work/err" ] || fail "with the mode off: $(cat "$work/err")"
+REMOVABLE_USB_DRIVE=true
+mkdir -p "$STORES_RUN_DIR"
 # Mounted: nothing held back.
 printf '%s\n' SavedClips/e1/a.mp4 SavedClips/e1/b.mp4 > "$list"
 printf '%s\n' "y $USB_STORE_ROOT xfs rw 0 0" > "$PROC_MOUNTS"

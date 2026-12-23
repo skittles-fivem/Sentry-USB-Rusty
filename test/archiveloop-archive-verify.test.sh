@@ -1095,6 +1095,12 @@ verify_archived_clips || fail "a pass with the USB drive away failed: $logs"
 [ -z "$(status_of "$a_usb")" ] || fail "a clip on the away drive was checked: $(status_of "$a_usb")"
 [ "$(cut -f1 "$ARCHIVE_VERIFY_QUEUE")" = "$a_usb" ] || fail "queue with the drive away: $(cat "$ARCHIVE_VERIFY_QUEUE")"
 [[ "$(status_of "$a_sd")" == ok*/1 ]] || fail "a clip on the SD card waited too: $(status_of "$a_sd")"
+# The same with the mode turned off since: the clips still wait.
+REMOVABLE_USB_DRIVE=false
+verify_archived_clips || fail "a pass with the mode off failed: $logs"
+REMOVABLE_USB_DRIVE=true
+[ -z "$(status_of "$a_usb")" ] || fail "mode off: a clip on the away drive was checked: $(status_of "$a_usb")"
+[ "$(cut -f1 "$ARCHIVE_VERIFY_QUEUE")" = "$a_usb" ] || fail "mode off: queue: $(cat "$ARCHIVE_VERIFY_QUEUE")"
 precompute_local_hashes
 grep -q "^$usbsnap/" "$ARCHIVE_LOCAL_SUMS" || fail "stored hashes of the away drive dropped"
 grep -q "snap-000949" "$ARCHIVE_LOCAL_SUMS" && fail "stored hashes of a released snapshot kept"

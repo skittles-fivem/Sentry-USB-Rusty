@@ -136,9 +136,8 @@ fn list_clips_in(
     let has_more = event_dirs.len() > limit;
     event_dirs.truncate(limit);
 
-    // Outside removable mode nothing links there, and nothing is checked.
-    let usb_is_away = Path::new(sentryusb_config::stores::ACTIVE_STORE_FILE).exists()
-        && !sentryusb_config::stores::is_mounted(sentryusb_config::stores::Store::Usb);
+    // Also with removable mode turned off: links into its store can remain.
+    let usb_is_away = !sentryusb_config::stores::is_mounted(sentryusb_config::stores::Store::Usb);
     let mut entries = Vec::with_capacity(event_dirs.len());
     for dir_name in event_dirs {
         let dir_path = base.join(&dir_name);

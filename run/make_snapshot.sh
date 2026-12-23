@@ -6,10 +6,49 @@ then
   return 1 # shouldn't use exit when sourced
 fi
 
+# Which car drive to snapshot: --store=sd|usb, else the one the car is on
+# (/run/sentryusb/active-store, only there in removable USB drive mode). This
+# script handles the SD drive. The USB drive's snapshots are made by the
+# sentryusb program, which takes that drive's own lock. A store this script
+# does not know is an error, never a snapshot of the wrong drive.
+ACTIVE_STORE_FILE=${ACTIVE_STORE_FILE:-/run/sentryusb/active-store}
+store="" mode="" fallback=false want_store=false
+for arg in "$@"
+do
+  if [ "$want_store" = true ]
+  then
+    store=${arg:-none} want_store=false
+    continue
+  fi
+  case "$arg" in
+    --store) want_store=true ;;
+    --store=*) store=${arg#--store=}; store=${store:-none} ;;
+    --fallback) fallback=true ;;
+    --*) echo "error: make_snapshot.sh: unknown option $arg" >&2; exit 2 ;;
+    *) mode=${mode:-$arg} ;;
+  esac
+done
+[ "$want_store" = false ] || store=none
+if [ -z "$store" ]
+then
+  { read -r store < "$ACTIVE_STORE_FILE"; } 2>/dev/null || true
+  [ "$store" = usb ] || store=sd
+fi
+case "$store" in
+  sd) ;;
+  usb)
+    sentryusb=${SENTRYUSB_BINARY:-/opt/sentryusb/sentryusb}
+    [ -x "$sentryusb" ] || sentryusb=sentryusb
+    exec "$sentryusb" snapshot make --store=usb "$@"
+    ;;
+  *) echo "error: make_snapshot.sh: --store must be sd or usb, got $store" >&2; exit 2 ;;
+esac
+
 if [ "${FLOCKED:-}" != "$0" ]
 then
   mkdir -p /backingfiles/snapshots
-  if FLOCKED="$0" flock -E 99 /backingfiles/snapshots "$0" "$@" || case "$?" in
+  # The store was decided above: the wait for the lock must not change it.
+  if FLOCKED="$0" flock -E 99 /backingfiles/snapshots "$0" --store=sd "$@" || case "$?" in
   99) echo "failed to lock snapshots dir"
       exit 99
       ;;
@@ -176,7 +215,8 @@ function rebuild_all_snapshot_links {
 
     # Check whether this snapshot still has symlinks in /mutable/TeslaCam.
     # If none exist, the links were lost and need rebuilding.
-    if find /mutable/TeslaCam/ -lname "*/${snapname}/*" -print -quit 2>/dev/null | grep -q .
+    if find /mutable/TeslaCam/ -lname "*/${snapname}/*" \
+         ! -lname '/backingfiles-usb/*' ! -lname '/tmp/snapshots-usb/*' -print -quit 2>/dev/null | grep -q .
     then
       continue
     fi
@@ -326,6 +366,9 @@ function relink_snapshot {
     fi
   fi
 }
+
+# The snapshot this run committed (its folder), if it kept one.
+COMMITTED_SNAPSHOT=""
 
 function snapshot {
   # since taking a snapshot doesn't take much extra space, do that first,
@@ -521,6 +564,7 @@ function snapshot {
       log "ERROR: could not commit the TOC for $newsnapdir"
       return 1
     fi
+    COMMITTED_SNAPSHOT=$newsnapdir
     [ -z "$newnewest" ] || printf '%s\n' "$newnewest" > "${newsnapname}.newest" 2>/dev/null || true
     # Log when it was taken (kept after the snapshot is released, for the
     # archive status file's snapshot list). Best effort.
@@ -549,11 +593,31 @@ function snapshot {
   fi
 }
 
+# Removable USB drive mode: the SD drive is the fallback, and archiveloop
+# archives the RecentClips of its snapshots by this mark (FALLBACK_MARKER in
+# usb_gadget/snapshot.rs). With --fallback also when the run was discarded as
+# identical: the newest snapshot then holds the same footage.
+function mark_fallback_snapshot {
+  local dir=$COMMITTED_SNAPSHOT d
+  if [ -z "$dir" ] && [ "$fallback" = true ]
+  then
+    for d in /backingfiles/snapshots/snap-*
+    do
+      if [ -e "$d/snap.bin" ] && [ -e "$d/snap.bin.toc" ]; then dir=$d; fi
+    done
+  fi
+  [ -n "$dir" ] || return 0
+  : > "$dir/fallback" || log "WARNING: could not mark ${dir##*/} as the SD fallback drive's snapshot"
+}
+
 status=0
-if ! snapshot "${1:-fsck}"
+if ! snapshot "${mode:-fsck}"
 then
   log "failed to take snapshot"
   status=1
+elif [ "$fallback" = true ] || [ -e "$ACTIVE_STORE_FILE" ]
+then
+  mark_fallback_snapshot
 fi
 
 # Only rebuild missing symlinks when explicitly requested via flag file.

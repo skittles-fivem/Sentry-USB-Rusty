@@ -6,6 +6,19 @@ then
   return 1 # shouldn't use exit when sourced
 fi
 
+# Which drive's snapshots to clean up: --store=sd (the default) or, in
+# removable USB drive mode, --store=usb, which the sentryusb program does.
+# Anything else is an error, never a cleanup of the wrong drive.
+case "${1:-}" in
+  --store=sd) shift ;;
+  --store=usb)
+    sentryusb=${SENTRYUSB_BINARY:-/opt/sentryusb/sentryusb}
+    [ -x "$sentryusb" ] || sentryusb=sentryusb
+    exec "$sentryusb" space manage "$@"
+    ;;
+  -*) echo "error: manage_free_space.sh: unknown option $1" >&2; exit 2 ;;
+esac
+
 if [ "${FLOCKED:-}" != "$0" ]
 then
   mkdir -p /backingfiles/snapshots

@@ -324,8 +324,21 @@ const RELINK_VERIFY_SUFFIX: &str = "snap.bin.relink_verify";
 /// pending marker).
 const RELINK_GAVE_UP_SUFFIX: &str = "snap.bin.relink_gave_up";
 const RELINK_MAX_FAILURES: usize = 5;
-const RELINK_BOOT_MARKED: &str = "/tmp/.sentryusb-relink-boot-marked";
-const RELINK_FAILED_THIS_BOOT: &str = "/tmp/.sentryusb-relink-failed";
+/// Each store has its own: the numbers of the two can be the same, and the
+/// first run after a boot on one says nothing about the other's links. The SD
+/// store's are the ones make_snapshot.sh uses.
+fn relink_boot_marked() -> &'static str {
+    match current_store() {
+        Store::Sd => "/tmp/.sentryusb-relink-boot-marked",
+        Store::Usb => "/tmp/.sentryusb-relink-boot-marked-usb",
+    }
+}
+fn relink_failed_this_boot() -> &'static str {
+    match current_store() {
+        Store::Sd => "/tmp/.sentryusb-relink-failed",
+        Store::Usb => "/tmp/.sentryusb-relink-failed-usb",
+    }
+}
 
 /// Highest-numbered snapshot with both its image and a committed TOC.
 fn newest_committed_snapshot_in(base: &Path) -> Option<String> {
@@ -402,11 +415,11 @@ fn pending_relinks_in(base: &Path, failed_this_boot: &HashSet<String>) -> Vec<(S
 /// and at low I/O priority because it walks snapshot images.
 fn relink_pending_snapshot() {
     let base = Path::new(snapshots_dir());
-    if !Path::new(RELINK_BOOT_MARKED).exists() {
+    if !Path::new(relink_boot_marked()).exists() {
         mark_relinks_for_boot_in(base);
-        let _ = std::fs::write(RELINK_BOOT_MARKED, b"");
+        let _ = std::fs::write(relink_boot_marked(), b"");
     }
-    let failed: HashSet<String> = std::fs::read_to_string(RELINK_FAILED_THIS_BOOT)
+    let failed: HashSet<String> = std::fs::read_to_string(relink_failed_this_boot())
         .unwrap_or_default()
         .lines()
         .map(str::to_string)
@@ -459,7 +472,7 @@ fn relink_snapshot(base: &Path, name: &str, fill_only: bool) {
                     let _ = writeln!(f, "{}", line);
                 }
             };
-            append_line(Path::new(RELINK_FAILED_THIS_BOOT), name);
+            append_line(Path::new(relink_failed_this_boot()), name);
             append_line(&pending, "failed");
             if relink_failures(&pending) >= RELINK_MAX_FAILURES {
                 let _ = std::fs::rename(&pending, dir.join(RELINK_GAVE_UP_SUFFIX));

@@ -41,7 +41,7 @@ fn is_current(path: &Path, content: &str) -> bool {
     fs::read(path).is_ok_and(|installed| installed == content.as_bytes())
 }
 
-fn install(directory: &Path, scripts: &[(&str, &str)]) -> Result<()> {
+pub(crate) fn install(directory: &Path, scripts: &[(&str, &str)]) -> Result<()> {
     for (name, _) in scripts {
         ensure!(!name.contains('/') && !name.starts_with('.'), "Invalid runtime script name");
     }

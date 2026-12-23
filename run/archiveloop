@@ -1556,7 +1556,6 @@ function snapshot_before_cleanup () {
     return 0
   fi
   log "Taking a snapshot of the $ACTIVE_STORE drive before its cleanup"
-  # The bash make_snapshot.sh doesn't know --store.
   if removable_mode; then store_arg=("--store=$ACTIVE_STORE"); fi
   timeout -k 5 120 /root/bin/make_snapshot.sh "${store_arg[@]}" nofsck >> "$LOG_FILE" 2>&1 209>&- || return 1
   cycle_snapshot_taken
@@ -3428,7 +3427,7 @@ function precompute_local_hashes () {
     # Drop lines for snapshots that are gone, not those on a USB drive that is
     # only away.
     local usb_away=0
-    if removable_mode && ! store_is_mounted usb; then usb_away=1; fi
+    if ! store_is_mounted usb; then usb_away=1; fi
     awk -F'\t' '{ d = $1; sub(/\/mnt\/.*/, "", d); print d }' "$ARCHIVE_LOCAL_SUMS" | sort -u |
       while IFS= read -r d
       do
@@ -4733,13 +4732,13 @@ function archive_verify_gone_through () {
   echo $(( checked + waiting ))
 }
 
-# Removable USB drive mode: while the USB drive is away, its clips can't be
+# While the removable USB drive is away (or its mode is off), its clips can't be
 # checked ("nosource" would be wrong). They leave this pass's queue for
 # $ARCHIVE_VERIFY_WORK/away and stay queued until it is back.
 function archive_verify_hold_away_store () {
   local w="$ARCHIVE_VERIFY_WORK"
   : > "$w/away"
-  removable_mode && ! store_is_mounted usb || return 0
+  ! store_is_mounted usb || return 0
   cut -f1 "$w/queue" > "$w/queued-rels"
   record_archive_link_targets /mutable/TeslaCam "$w/queued-rels" "$w/queued-targets"
   awk -F'\t' -v targets="$w/queued-targets" -v away="$w/away" \
@@ -5861,16 +5860,17 @@ function archive_list_add_fallback_recents () {
         if (s in ok) print $1 }' >> "$list"
 }
 
-# Removable USB drive mode, archive list: while the USB drive is away, links
-# into its store can't be read. They are left out of this run (never marked
-# archived or verified, never counted as failures) and counted in
-# ARCHIVE_WAITING_FOR_USB. Args: LOWER LIST.
+# Archive list: while the removable USB drive is away, links into its store
+# can't be read. They are left out of this run (never marked archived or
+# verified, never counted as failures) and counted in ARCHIVE_WAITING_FOR_USB.
+# Also with the mode turned off: the links stay, and counting them would take
+# the car's drive down after every archive for nothing. Args: LOWER LIST.
 function archive_list_hold_away_store () {
   local lower=$1 list=$2 n
   ARCHIVE_WAITING_FOR_USB=0
-  removable_mode || return 0
   # Shown on the Storage page (GET /api/storage/drives).
-  rm -f "$STORES_RUN_DIR/waiting-for-usb" 2>/dev/null || true
+  local waiting=${STORES_RUN_DIR:-/run/sentryusb}/waiting-for-usb
+  rm -f "$waiting" 2>/dev/null || true
   store_is_mounted usb && return 0
   [ -s "$list" ] || return 0
   (cd "$lower" && find . -type l -printf '%P\t%l\n' 2>/dev/null) |
@@ -5882,7 +5882,7 @@ function archive_list_hold_away_store () {
   then
     prunefile "$list" "$list.away"
     ARCHIVE_WAITING_FOR_USB=$n
-    echo "$n" 2>/dev/null > "$STORES_RUN_DIR/waiting-for-usb" || true
+    { echo "$n" > "$waiting"; } 2>/dev/null || true
     log "Waiting for the USB drive: $n file(s) on it are archived when it is back"
   fi
   rm -f "$list.away"
@@ -6035,7 +6035,7 @@ function archive_teslacam_clips () {
 
   # Remove previously-archived files from the archive candidate list
   prunefile "${sentrylist}" "${sentrylist_archived}"
-  # Removable USB drive mode: nothing on an away USB drive this time.
+  # Nothing on an away removable USB drive this time.
   archive_list_hold_away_store "$overlaylower" "${sentrylist}"
 
   # ${sentrylist} is now a list of files that haven't been archived yet.
