@@ -28,6 +28,10 @@ test("a drive with a wear reading shows its percentage, bar, kind and model", ()
   assert.match(text(out), /NVMe SSD · Samsung SSD 980 1TB/)
   assert.equal(detailsLine(NVME), "From NVMe Percentage Used · SMART passed · 4,321 h powered on")
   assert.match(out, /title="From NVMe Percentage Used/)
+  assert.equal(
+    detailsLine({ ...NVME, written_bytes: 13_318_592_512_000, temp_c: 47 }),
+    "From NVMe Percentage Used · SMART passed · 4,321 h powered on · 13.3 TB written · 47 °C",
+  )
 })
 
 test("SD cards and drives without SMART say so instead of a number", () => {

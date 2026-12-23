@@ -14,6 +14,9 @@ export interface DriveHealthInfo {
   level: "ok" | "warning" | "failed" | "unknown" | string
   smart_passed: boolean | null
   power_on_hours: number | null
+  /** Written in the drive's life, and its temperature (NVMe, newer servers only). */
+  written_bytes?: number | null
+  temp_c?: number | null
   warnings: string[]
   reason: string | null
   checked_at: number
@@ -84,12 +87,14 @@ function sourceLabel(source: string): string {
   return attr ? `SMART attribute ${attr[1]}` : source
 }
 
-/** Source, power-on hours and warnings, as one line. */
+/** Source, wear, temperature and warnings, as one line. */
 export function detailsLine(d: DriveHealthInfo): string {
   const parts: string[] = []
   if (d.source) parts.push(`From ${sourceLabel(d.source)}`)
   if (d.smart_passed != null) parts.push(`SMART ${d.smart_passed ? "passed" : "FAILED"}`)
   if (d.power_on_hours != null) parts.push(`${d.power_on_hours.toLocaleString("en-US")} h powered on`)
+  if (d.written_bytes != null) parts.push(`${(d.written_bytes / 1e12).toFixed(1)} TB written`)
+  if (d.temp_c != null) parts.push(`${d.temp_c} °C`)
   parts.push(...d.warnings)
   return parts.join(" · ")
 }

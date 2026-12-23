@@ -8,6 +8,7 @@
 //!   Media_Wearout_Indicator, 177/173 Wear_Leveling_Count), plus reallocated,
 //!   pending and uncorrectable sectors. USB bridges are asked with smartctl's
 //!   own detection first, then `-d sat`; some bridges block SMART entirely.
+//!   USB-NVMe drives smartctl doesn't know yet are in [`usb_smart_type`].
 //! - Hard drives: no wear percentage, only SMART PASSED/FAILED and sectors.
 //! - eMMC: `life_time` and `pre_eol_info` in sysfs (no tool needed).
 //! - SD cards: no standard reading, so no number is shown.
@@ -97,6 +98,11 @@ pub struct DriveHealth {
     /// SMART overall-health self-assessment, when reported.
     pub smart_passed: Option<bool>,
     pub power_on_hours: Option<u64>,
+    /// Bytes written to the drive in its life, and its temperature (NVMe).
+    #[serde(default)]
+    pub written_bytes: Option<u64>,
+    #[serde(default)]
+    pub temp_c: Option<u64>,
     pub warnings: Vec<String>,
     /// Why there is no reading, when `available` is false.
     pub reason: Option<String>,
@@ -330,6 +336,8 @@ pub struct Reading {
     pub source: Option<String>,
     pub smart_passed: Option<bool>,
     pub power_on_hours: Option<u64>,
+    pub written_bytes: Option<u64>,
+    pub temp_c: Option<u64>,
     /// Some(0) = SSD, Some(n>0) = spinning, None = unknown.
     pub rotation_rate: Option<u64>,
     pub nvme: bool,
@@ -413,6 +421,9 @@ pub fn assess_smart(v: &Value) -> Reading {
         if r.power_on_hours.is_none() {
             r.power_on_hours = u64_at(&log["power_on_hours"]);
         }
+        // One data unit is 1000 blocks of 512 bytes.
+        r.written_bytes = u64_at(&log["data_units_written"]).filter(|n| *n > 0).map(|n| n.saturating_mul(512_000));
+        r.temp_c = u64_at(&log["temperature"]).filter(|t| (1..=120).contains(t));
         let spare = u64_at(&log["available_spare"]);
         let threshold = u64_at(&log["available_spare_threshold"]);
         if let (Some(s), Some(t)) = (spare, threshold) {
@@ -548,6 +559,8 @@ pub fn finish(device: &str, transport: Transport, r: Reading, now: i64) -> Drive
         level: level.into(),
         smart_passed: r.smart_passed,
         power_on_hours: r.power_on_hours,
+        written_bytes: r.written_bytes,
+        temp_c: r.temp_c,
         warnings,
         reason,
         checked_at: now,
@@ -678,6 +691,23 @@ fn sys_id_of(disk: &str) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
+/// smartctl's `-d` type for USB-NVMe drives whose USB id its own list lacks.
+/// Only ids known to answer it: another bridge could reset, or answer with
+/// all zeros that read as a healthy new drive.
+pub fn usb_smart_type(disk: &str) -> Option<&'static str> {
+    let dev = std::fs::canonicalize(sys_block(disk).join("device")).ok()?;
+    let usb = dev.ancestors().find(|p| p.join("idVendor").exists())?;
+    smart_type_of_usb_id(&read_trim(usb.join("idVendor"))?, &read_trim(usb.join("idProduct"))?)
+}
+
+fn smart_type_of_usb_id(vendor: &str, product: &str) -> Option<&'static str> {
+    match (vendor, product) {
+        // SanDisk Portable SSD and Extreme Portable SSD (NVMe inside).
+        ("0781", "55bb" | "55ae") => Some("sntasmedia"),
+        _ => None,
+    }
+}
+
 /// Whether a bridge that refused SMART last time should be left alone now.
 pub fn skip_refused_bridge(prev: &DriveHealth, sys_id: Option<&str>, now: i64) -> bool {
     let Some(since) = prev.no_smart_since else { return false };
@@ -728,7 +758,9 @@ async fn check_drive(disk: &str, prev: Option<&DriveHealth>, now: i64) -> DriveH
     // A bridge that refused SMART with every type isn't asked again for a
     // while: some bridges reset on pass-through they don't support, and
     // the reset's kernel lines look like drive errors.
-    if let Some(p) = prev.filter(|p| skip_refused_bridge(p, sys_id.as_deref(), now)) {
+    // One whose type is known by now is asked again.
+    let known = (transport == Transport::Usb).then(|| usb_smart_type(disk)).flatten();
+    if let Some(p) = prev.filter(|p| known.is_none() && skip_refused_bridge(p, sys_id.as_deref(), now)) {
         let mut d = p.clone();
         d.checked_at = now;
         return d;
@@ -741,6 +773,9 @@ async fn check_drive(disk: &str, prev: Option<&DriveHealth>, now: i64) -> DriveH
         .filter(|t| t != "none");
     if let Some(t) = remembered.as_deref() {
         tries.push(if t.is_empty() { None } else { Some(t) });
+    }
+    if known.is_some() && !tries.contains(&known) {
+        tries.insert(0, known);
     }
     for t in [None, Some("sat")] {
         if transport == Transport::Nvme && t.is_some() {
@@ -1254,6 +1289,34 @@ mod tests {
         assert!(!skip_refused_bridge(&prev, Some("JMicron Generic"), NOW - 60), "clock went back");
         prev.smartctl_type = Some("sat".into());
         assert!(!skip_refused_bridge(&prev, Some("JMicron Generic"), NOW + 60));
+    }
+
+    #[test]
+    fn usb_nvme_types_only_for_known_ids() {
+        assert_eq!(smart_type_of_usb_id("0781", "55bb"), Some("sntasmedia"));
+        assert_eq!(smart_type_of_usb_id("0781", "55ae"), Some("sntasmedia"));
+        // The older Portable SSD is SATA inside: smartctl knows it.
+        assert_eq!(smart_type_of_usb_id("0781", "55b0"), None);
+        assert_eq!(smart_type_of_usb_id("152d", "0578"), None);
+    }
+
+    /// The SanDisk Portable SSD (0781:55bb), as `-d sntasmedia` reads it.
+    #[test]
+    fn sandisk_portable_ssd_reading() {
+        let v = json!({
+            "device": {"name": "/dev/sda", "type": "sntasmedia", "protocol": "NVMe"},
+            "model_name": "WDC SN350QE 2TB",
+            "smart_status": {"passed": true, "nvme": {"value": 0}},
+            "nvme_smart_health_information_log": {
+                "critical_warning": 0, "temperature": 47, "available_spare": 100,
+                "available_spare_threshold": 10, "percentage_used": 9, "media_errors": 0,
+                "data_units_written": 26_012_876
+            },
+            "temperature": {"current": 47}
+        });
+        let d = finish("sda", Transport::Usb, assess_smart(&v), NOW);
+        assert_eq!((d.available, d.health_percent, d.level.as_str()), (true, Some(91), "ok"));
+        assert_eq!((d.temp_c, d.written_bytes), (Some(47), Some(13_318_592_512_000)));
     }
 
     #[test]

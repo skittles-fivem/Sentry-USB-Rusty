@@ -1064,14 +1064,20 @@ fn throttled() -> String {
         .unwrap_or_default()
 }
 
-/// The SSD's temperature through smartctl (`-d sat` tried after the default).
+/// The SSD's temperature through smartctl (`-d sat` tried after the default;
+/// a drive with a known type of its own is asked with that alone).
 fn smart_temp(disk: &str) -> Option<i32> {
     let dev = format!("/dev/{disk}");
-    for extra in [&[][..], &["-d", "sat"][..]] {
+    let known = sentryusb_api::storage_health::disk_wear::usb_smart_type(disk).map(|t| ["-d", t]);
+    let tries: &[&[&str]] = match &known {
+        Some(t) => &[t],
+        None => &[&[], &["-d", "sat"]],
+    };
+    for extra in tries {
         // smartctl's exit status carries bits for findings: read the output
         // whatever it is.
         let out = std::process::Command::new("timeout")
-            .args(["-k", "2", "10", "smartctl", "-j", "-A"]).args(extra).arg(&dev)
+            .args(["-k", "2", "10", "smartctl", "-j", "-A"]).args(*extra).arg(&dev)
             .stdin(std::process::Stdio::null())
             .output();
         if let Some(t) = out.ok().and_then(|o| parse_smart_temp(&o.stdout)) {
