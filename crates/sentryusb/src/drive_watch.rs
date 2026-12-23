@@ -226,6 +226,11 @@ pub fn boot_wait_left(setting: Duration, uptime: Duration, was_away: bool) -> Du
     if was_away { short } else { setting.saturating_sub(uptime).max(short) }
 }
 
+/// The pushes for a switch to the USB drive that worked: again, and the first
+/// time since it was set up.
+const USB_BACK: &str = "USB drive is back: the car records on it again.";
+const USB_FIRST: &str = "USB drive ready: the car records on it now.";
+
 const FOREIGN: &str = "another USB drive is connected; it is not your car drive";
 
 /// The decision logic.
@@ -270,6 +275,8 @@ pub struct Machine {
     /// Why the last one failed, until the car is on the drive again: a restart
     /// meanwhile must not give it the drive straight away.
     failing: Option<String>,
+    /// The car recorded on the USB drive before.
+    used: bool,
 }
 
 impl Machine {
@@ -297,7 +304,13 @@ impl Machine {
             retry_at: 0,
             put_off: 0,
             failing: None,
+            used: false,
         }
+    }
+
+    /// The car recorded on the USB drive before this start.
+    pub fn restore_used(&mut self) {
+        self.used = true;
     }
 
     /// Why the drive failed last, if it has not worked since.
@@ -346,6 +359,8 @@ impl Machine {
             self.dropouts.pop_front();
         }
         let was_active = self.state == State::UsbActive;
+        // Not while the switch to it was still under way.
+        self.used |= was_active && self.pending.is_none();
         self.dropouts.push_back(now);
         self.state = State::Away;
         self.reason = why.to_string();
@@ -439,7 +454,6 @@ impl Machine {
     /// to it.
     fn not_presented(&mut self, now: u64, out: &mut Vec<Action>) {
         self.later_or_attention(now, "its car drive image could not be checked or presented".into(), out);
-        // The push before the switch said that the car is back on it.
         if self.state == State::Away {
             out.push(Action::Notify("The car could not switch to the USB drive yet; trying again in a few minutes. Recording to the SD card.".into()));
         }
@@ -481,6 +495,13 @@ impl Machine {
                 if to == Store::Usb {
                     self.put_off = 0;
                     self.failing = None;
+                    // Told only now: the switch could still have failed.
+                    // Gone again already: the loss below says so.
+                    if o.mounted_alive && !o.hard_error {
+                        out.push(Action::Event("returned", String::new()));
+                        out.push(Action::Notify(if self.used { USB_BACK } else { USB_FIRST }.into()));
+                    }
+                    self.used = true;
                 }
                 if to == Store::Sd && self.parked {
                     out.push(Action::Unmount);
@@ -667,8 +688,6 @@ impl Machine {
         self.idle_wait_since = None;
         self.earliest_back_ms = None;
         self.switch(now, Store::Usb, out);
-        out.push(Action::Event("returned", String::new()));
-        out.push(Action::Notify("USB drive is back: the car records on it again.".into()));
     }
 }
 
@@ -876,6 +895,15 @@ pub fn returned_since_loss(text: &str) -> bool {
         .filter_map(|l| l.split('\t').nth(1))
         .find(|e| matches!(*e, "lost" | "returned"))
         .is_some_and(|e| e == "returned")
+}
+
+/// Whether the dropout log says that the car recorded on the USB drive before:
+/// it was switched there, or started on it.
+pub fn used_before(text: &str) -> bool {
+    text.lines().any(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        matches!((f.get(1), f.get(4)), (Some(&"returned"), _) | (Some(&"mounted"), Some(&"at boot")))
+    })
 }
 
 fn clean(field: &str) -> String {
@@ -1483,7 +1511,7 @@ fn notify(text: &str) {
     let _ = std::process::Command::new("/root/bin/send-push-message")
         .arg(format!("{title}:"))
         .arg(text)
-        .arg(if text.starts_with("USB drive is back") { "info" } else { "warning" })
+        .arg(if text == USB_BACK || text == USB_FIRST { "info" } else { "warning" })
         .arg("usb_drive")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1721,6 +1749,10 @@ pub fn run() -> i32 {
             .into_iter()
             .map(|t| base.saturating_sub((now_unix - t) * 1000)),
     );
+
+    if used_before(&history) {
+        m.restore_used();
+    }
 
     // The first word stands: archiveloop writes "sd" itself when it stopped
     // waiting for this watcher, and then the car is (about to be) on SD.
@@ -2413,6 +2445,69 @@ mod tests {
         assert!(m.pending() && m.failing().is_some());
         m.step(&Obs { switch_acked: true, ..obs(due + 4) });
         assert_eq!((m.state, m.failing()), (State::UsbActive, None));
+    }
+
+    fn told_back(a: &[Action]) -> Vec<&str> {
+        a.iter()
+            .filter_map(|x| match x {
+                Action::Notify(t) if t == USB_BACK || t == USB_FIRST => Some(t.as_str()),
+                Action::Event("returned", _) => Some("returned"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_car_being_back_is_told_once_the_switch_worked() {
+        let mut m = Machine::new(State::UsbActive, 65);
+        lose_and_return(&mut m, 100);
+        let a = m.step(&Obs { car_idle: true, ..obs(170) });
+        assert!(has(&a, &Action::SwitchTo(Store::Usb)));
+        assert!(told_back(&a).is_empty(), "{a:?}");
+        assert!(told_back(&m.step(&obs(171))).is_empty());
+        let a = m.step(&Obs { switch_acked: true, ..obs(172) });
+        assert_eq!(told_back(&a), ["returned", USB_BACK]);
+        assert!(m.step(&obs(173)).is_empty());
+
+        // It failed: only that is told.
+        let mut m = Machine::new(State::UsbActive, 65);
+        lose_and_return(&mut m, 100);
+        m.step(&Obs { manual: Some(Manual::SwitchBack), ..obs(110) });
+        let a = m.step(&Obs { switch_acked: true, switch_failed: true, ..obs(111) });
+        assert!(told_back(&a).is_empty(), "{a:?}");
+        assert!(a.iter().any(|x| matches!(x, Action::Notify(t) if t.contains("could not switch"))), "{a:?}");
+
+        // Gone by the time the answer comes: only the loss is told.
+        let mut m = Machine::new(State::UsbActive, 65);
+        lose_and_return(&mut m, 100);
+        m.step(&Obs { manual: Some(Manual::SwitchBack), ..obs(110) });
+        let a = m.step(&Obs { switch_acked: true, mounted_alive: false, seen: false, ..obs(111) });
+        assert!(told_back(&a).is_empty(), "{a:?}");
+        assert!(has(&a, &Action::SwitchTo(Store::Sd)));
+
+        // The car going to the SD card is no return.
+        let mut m = Machine::new(State::UsbActive, 65);
+        m.step(&Obs { manual: Some(Manual::ToSd), ..obs(10) });
+        assert!(told_back(&m.step(&Obs { switch_acked: true, ..obs(11) })).is_empty());
+    }
+
+    #[test]
+    fn the_first_switch_after_setup_is_not_called_a_return() {
+        let first = |history: &str| {
+            let mut m = Machine::new(State::Away, 65);
+            if used_before(history) {
+                m.restore_used();
+            }
+            m.step(&Obs { mounted_alive: false, ..obs(100) });
+            m.checked(101_000, Check::Good);
+            m.step(&Obs { car_idle: true, ..obs(170) });
+            let a = m.step(&Obs { switch_acked: true, ..obs(171) });
+            told_back(&a).last().map(|t| t.to_string()).unwrap()
+        };
+        assert_eq!(first(""), USB_FIRST);
+        assert_eq!(first(&format!("{EVENTS_HEADER}\n1\tseen\tusb\tsda\t\n2\tmounted\tusb\tsda\t\n")), USB_FIRST);
+        assert_eq!(first("1\tmounted\tusb\tsda\tat boot\n"), USB_BACK);
+        assert_eq!(first("1\treturned\tusb\tsda\t\n"), USB_BACK);
     }
 
     #[test]
