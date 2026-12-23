@@ -17,6 +17,9 @@
 //!
 //! A power cut mid-install leaves dpkg half done. Every install starts with
 //! `dpkg --configure -a`, so running it again finishes what was interrupted.
+//!
+//! With "Install after archiving" on, `auto_update_packages.rs` runs the same
+//! check and install after an archive, never for the kernel and firmware.
 
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,10 +102,19 @@ pub(crate) fn take_unless(own: &AtomicBool, other: &AtomicBool) -> bool {
     true
 }
 
-/// Takes the busy flag for a check or an install from Settings, or says why not.
-fn take_running() -> Result<(), &'static str> {
+/// The busy flag of a check or an install. Released when dropped.
+pub(crate) struct Running(());
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Takes the busy flag for a check or an install, or says why not.
+pub(crate) fn take_running() -> Result<Running, &'static str> {
     if take_unless(&RUNNING, crate::update::running_flag()) {
-        return Ok(());
+        return Ok(Running(()));
     }
     if crate::update::update_running() && !RUNNING.load(Ordering::SeqCst) {
         return Err("A Sentry USB update is installing. Try again after it restarts.");
@@ -142,11 +154,15 @@ pub struct PackagesState {
     /// Unix time of the last finished check; 0 before the first.
     pub checked_at: i64,
     pub pending: Vec<Pending>,
+    /// The last install was an automatic one, and the restart that finishes
+    /// it has not happened yet. A check leaves this as it is.
+    #[serde(default)]
+    pub auto_install: bool,
 }
 
 impl Default for PackagesState {
     fn default() -> Self {
-        PackagesState { state: "idle".into(), message: String::new(), progress: 0, updated_at: 0, checked_at: 0, pending: Vec::new() }
+        PackagesState { state: "idle".into(), message: String::new(), progress: 0, updated_at: 0, checked_at: 0, pending: Vec::new(), auto_install: false }
     }
 }
 
@@ -186,6 +202,28 @@ pub fn is_boot_package(name: &str) -> bool {
         "raspi-firmware", "raspberrypi-bootloader", "raspberrypi-kernel", "rpi-eeprom",
     ];
     PREFIXES.iter().any(|p| name.starts_with(p)) || matches!(name, "bluez-firmware" | "wireless-regdb")
+}
+
+/// What an automatic install leaves for the button: [`is_boot_package`], and
+/// what other boards (Armbian) start from.
+pub fn never_automatic(name: &str) -> bool {
+    const PREFIXES: [&str; 5] = ["linux-dtb", "linux-u-boot", "u-boot", "armbian-firmware", "armbian-bsp"];
+    is_boot_package(name) || PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// How many of the pending packages an automatic install would upgrade.
+pub(crate) fn automatic_count(pending: &[Pending]) -> usize {
+    pending.iter().filter(|p| !never_automatic(&p.name)).count()
+}
+
+/// The packages in a simulated run, new ones too, that an automatic install
+/// must not touch.
+fn kept_for_the_button(simulation: &str) -> Vec<&str> {
+    simulation
+        .lines()
+        .filter_map(|l| l.strip_prefix("Inst ")?.split_whitespace().next())
+        .filter(|name| never_automatic(name))
+        .collect()
 }
 
 /// The upgrades in `apt-get -s --with-new-pkgs upgrade` output (what `apt
@@ -292,16 +330,26 @@ pub(crate) async fn run_to_log(
 }
 
 async fn simulate() -> anyhow::Result<Vec<Pending>> {
+    Ok(parse_simulation(&simulation().await?))
+}
+
+async fn simulation() -> anyhow::Result<String> {
     let out = apt_command(&["-s".into(), "--with-new-pkgs".into(), "upgrade".into()]).stdin(Stdio::null()).output().await?;
     if !out.status.success() {
         anyhow::bail!(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("apt could not work out the upgrades").to_string());
     }
-    Ok(parse_simulation(&String::from_utf8_lossy(&out.stdout)))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether an install was cut off (a power cut, a restart) and nothing has
+/// run since.
+pub(crate) fn install_interrupted() -> bool {
+    !busy() && read_state().state == "installing"
 }
 
 /// What the page shows: the saved state, corrected for an install that a
 /// restart or a power cut ended.
-fn current_state() -> PackagesState {
+pub(crate) fn current_state() -> PackagesState {
     let mut s = read_state();
     let busy = matches!(s.state.as_str(), "checking" | "installing");
     if busy && !RUNNING.load(Ordering::SeqCst) {
@@ -313,7 +361,8 @@ fn current_state() -> PackagesState {
             s.message.clear();
         }
     }
-    if s.state == "idle" && s.checked_at > 0 && chrono::Utc::now().timestamp() - s.checked_at > CHECK_KEPT && !RUNNING.load(Ordering::SeqCst) {
+    // (kept while an automatic install still has to be finished)
+    if s.state == "idle" && !s.auto_install && s.checked_at > 0 && chrono::Utc::now().timestamp() - s.checked_at > CHECK_KEPT && !RUNNING.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(WORK_DIR);
         let _ = std::fs::remove_file(STATE_FILE);
         s = PackagesState::default();
@@ -365,45 +414,80 @@ pub async fn check(State(s): State<AppState>) -> (StatusCode, Json<serde_json::V
     if !apt_available() {
         return crate::json_error(StatusCode::BAD_REQUEST, "This system has no apt package manager.");
     }
-    if let Err(why) = take_running() {
-        return crate::json_error(StatusCode::CONFLICT, why);
-    }
+    let running = match take_running() {
+        Ok(running) => running,
+        Err(why) => return crate::json_error(StatusCode::CONFLICT, why),
+    };
     let hub = s.hub.clone();
     tokio::spawn(async move {
-        let base = current_state();
-        let base = step(&hub, &base, "checking", 0, "Checking");
-        // Holds an install cut off left would keep their upgrades off the list.
-        if !recorded_holds(HELD_FILE).is_empty() {
-            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
-            let _ = release_leftover_holds(HELD_FILE).await;
-        }
-        let result: anyhow::Result<Vec<Pending>> = async {
-            for dir in ["lists/partial", "cache/archives/partial"] {
-                std::fs::create_dir_all(format!("{WORK_DIR}/{dir}"))?;
-            }
-            let _ = std::fs::create_dir_all(STATE_DIR);
-            let _ = std::fs::write(LOG_FILE, "");
-            run_logged(apt_command(&["update".into()]), CHECK_TIMEOUT, |_| {}).await?;
-            simulate().await
-        }
-        .await;
-        match result {
-            Ok(pending) => {
-                if pending.is_empty() {
-                    // Nothing to install, so the lists have no further use.
-                    let _ = std::fs::remove_dir_all(WORK_DIR);
-                }
-                let done = PackagesState { pending, checked_at: chrono::Utc::now().timestamp(), ..base };
-                step(&hub, &done, "idle", 0, "");
-            }
-            Err(e) => {
-                warn!("[packages] check failed: {e}");
-                step(&hub, &base, "failed", 0, &format!("Check failed: {e}"));
-            }
-        }
-        RUNNING.store(false, Ordering::SeqCst);
+        let _ = run_check(&hub).await;
+        drop(running);
     });
     (StatusCode::ACCEPTED, Json(serde_json::json!({"started": true})))
+}
+
+/// Downloads the package lists, to the footage partition.
+pub(crate) async fn refresh_lists() -> anyhow::Result<()> {
+    for dir in ["lists/partial", "cache/archives/partial"] {
+        std::fs::create_dir_all(format!("{WORK_DIR}/{dir}"))?;
+    }
+    let _ = std::fs::create_dir_all(STATE_DIR);
+    let _ = std::fs::write(LOG_FILE, "");
+    run_logged(apt_command(&["update".into()]), CHECK_TIMEOUT, |_| {}).await
+}
+
+/// The check, from the button or after an archive. The caller holds the busy
+/// flag. What it found or why it failed is on the page when it returns.
+pub(crate) async fn run_check(hub: &sentryusb_ws::Hub) -> anyhow::Result<Vec<Pending>> {
+    let base = current_state();
+    let base = step(hub, &base, "checking", 0, "Checking");
+    // Holds an install cut off left would keep their upgrades off the list.
+    if !recorded_holds(HELD_FILE).is_empty() {
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        let _ = release_leftover_holds(HELD_FILE).await;
+    }
+    let result = async {
+        refresh_lists().await?;
+        simulate().await
+    }
+    .await;
+    match result {
+        Ok(pending) => {
+            if pending.is_empty() {
+                // Nothing to install, so the lists have no further use.
+                let _ = std::fs::remove_dir_all(WORK_DIR);
+            }
+            let done = PackagesState { pending: pending.clone(), checked_at: chrono::Utc::now().timestamp(), ..base };
+            step(hub, &done, "idle", 0, "");
+            Ok(pending)
+        }
+        Err(e) => {
+            warn!("[packages] check failed: {e}");
+            let message = format!("Check failed: {e}");
+            step(hub, &base, "failed", 0, &message);
+            anyhow::bail!(message)
+        }
+    }
+}
+
+/// What asked for an install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Install {
+    Button { include_boot: bool },
+    /// After an archive. Never the kernel, device firmware or boot firmware.
+    Automatic,
+    /// The same, for an automatic one that was cut off or failed: it is done
+    /// too when no package is left to upgrade.
+    FinishAutomatic,
+}
+
+impl Install {
+    fn include_boot(self) -> bool {
+        self == Install::Button { include_boot: true }
+    }
+    fn automatic(self) -> bool {
+        !matches!(self, Install::Button { .. })
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -422,43 +506,63 @@ pub async fn install(State(s): State<AppState>, body: String) -> (StatusCode, Js
     if crate::drives_handler::is_archiving() {
         return crate::json_error(StatusCode::CONFLICT, "An archive is running. Install after it finishes.");
     }
-    if let Err(why) = take_running() {
-        return crate::json_error(StatusCode::CONFLICT, why);
-    }
+    let running = match take_running() {
+        Ok(running) => running,
+        Err(why) => return crate::json_error(StatusCode::CONFLICT, why),
+    };
     let hub = s.hub.clone();
     let keep_awake = s.keep_awake.clone();
     tokio::spawn(async move {
-        let base = current_state();
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(LOG_FILE) {
-                let _ = writeln!(f, "===== Install started {} =====", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
-            }
-        }
-        // A session already on (the owner's, or another feature's) is made
-        // to last the install, never shortened or taken over; only one the
-        // install started itself is ended.
-        let ours = keep_awake.start_or_extend_to_at_least(KEEP_AWAKE_MODE.into(), KEEP_AWAKE).await;
-        let result = run_install(&hub, &base, req.include_boot).await;
-        if keep_awake_is_ours_to_stop(ours, &keep_awake.status().await) {
-            keep_awake.stop().await;
-        }
-        match result {
-            Ok(installed) => {
-                let done = PackagesState { pending: Vec::new(), ..base };
-                step(&hub, &done, "restart_needed", 100, &format!("{installed} installed. Restart to finish."));
-            }
-            Err(e) => {
-                warn!("[packages] install failed: {e}");
-                step(&hub, &base, "failed", 0, &format!("Install failed: {e}"));
-            }
-        }
-        RUNNING.store(false, Ordering::SeqCst);
+        let _ = run_whole_install(&hub, &keep_awake, Install::Button { include_boot: req.include_boot }).await;
+        drop(running);
     });
     (StatusCode::ACCEPTED, Json(serde_json::json!({"started": true})))
 }
 
-async fn run_install(hub: &sentryusb_ws::Hub, base: &PackagesState, include_boot: bool) -> anyhow::Result<usize> {
+/// The install, from the button or after an archive, with the car kept awake.
+/// The caller holds the busy flag. How it went is on the page when it returns.
+pub(crate) async fn run_whole_install(
+    hub: &sentryusb_ws::Hub,
+    keep_awake: &std::sync::Arc<crate::keep_awake::KeepAwakeManager>,
+    kind: Install,
+) -> anyhow::Result<usize> {
+    let base = PackagesState { auto_install: kind.automatic(), ..current_state() };
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(LOG_FILE) {
+            let _ = writeln!(f, "===== Install started {} =====", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+        }
+    }
+    // A session already on (the owner's, or another feature's) is made
+    // to last the install, never shortened or taken over; only one the
+    // install started itself is ended.
+    let ours = keep_awake.start_or_extend_to_at_least(KEEP_AWAKE_MODE.into(), KEEP_AWAKE).await;
+    let result = run_install(hub, &base, kind).await;
+    if keep_awake_is_ours_to_stop(ours, &keep_awake.status().await) {
+        keep_awake.stop().await;
+    }
+    match result {
+        Ok(installed) => {
+            let done = PackagesState { pending: Vec::new(), ..base };
+            step(hub, &done, "restart_needed", 100, &installed_message(installed));
+            Ok(installed)
+        }
+        Err(e) => {
+            warn!("[packages] install failed: {e}");
+            let message = format!("Install failed: {e}");
+            step(hub, &base, "failed", 0, &message);
+            anyhow::bail!(message)
+        }
+    }
+}
+
+/// None are counted when only the end of an interrupted install was missing.
+fn installed_message(installed: usize) -> String {
+    if installed == 0 { "Installed. Restart to finish.".into() } else { format!("{installed} installed. Restart to finish.") }
+}
+
+async fn run_install(hub: &sentryusb_ws::Hub, base: &PackagesState, kind: Install) -> anyhow::Result<usize> {
+    let include_boot = kind.include_boot();
     step(hub, base, "installing", 1, "Preparing");
     // Held to the end of the function; the partition is locked again by the
     // restart, since replaced libraries stay open in running programs.
@@ -478,8 +582,18 @@ async fn run_install(hub: &sentryusb_ws::Hub, base: &PackagesState, include_boot
         anyhow::bail!("Could not release the kernel and firmware holds an interrupted install left.");
     }
 
-    let pending = simulate().await?;
+    let mut pending = simulate().await?;
+    if kind.automatic() {
+        for p in &mut pending {
+            p.boot = never_automatic(&p.name);
+        }
+    }
     let wanted = pending.iter().filter(|p| include_boot || !p.boot).count();
+    if wanted == 0 && kind == Install::FinishAutomatic {
+        let _ = std::fs::remove_dir_all(WORK_DIR);
+        let _ = sentryusb_shell::run("sync", &[]).await;
+        return Ok(0);
+    }
     if wanted == 0 {
         anyhow::bail!("Nothing to install. Check again.");
     }
@@ -489,7 +603,16 @@ async fn run_install(hub: &sentryusb_ws::Hub, base: &PackagesState, include_boot
     // the same thing: that resolves like a full upgrade and can ask to
     // remove packages, which a plain upgrade never does.
     let held = if include_boot { Vec::new() } else { hold_boot_packages(&pending, &leftover, HELD_FILE).await? };
-    let result = upgrade(hub, base, wanted).await;
+    let result = async {
+        if kind.automatic() {
+            // The holds can fail, and an upgrade can bring in a new package.
+            let simulation = simulation().await?;
+            let found = kept_for_the_button(&simulation);
+            anyhow::ensure!(found.is_empty(), "The kernel and firmware could not be left out ({}).", found.join(", "));
+        }
+        upgrade(hub, base, wanted).await
+    }
+    .await;
     if !held.is_empty() {
         let mut args = vec!["unhold"];
         args.extend(held.iter().map(String::as_str));
@@ -503,9 +626,12 @@ async fn run_install(hub: &sentryusb_ws::Hub, base: &PackagesState, include_boot
     }
     let installed = result?;
 
-    step(hub, base, "installing", 99, "Removing old kernels");
-    if let Err(e) = remove_old_kernels().await {
-        warn!("[packages] old kernels were left in place: {e}");
+    // An automatic install brought no kernel, so it leaves the old ones too.
+    if !kind.automatic() {
+        step(hub, base, "installing", 99, "Removing old kernels");
+        if let Err(e) = remove_old_kernels().await {
+            warn!("[packages] old kernels were left in place: {e}");
+        }
     }
 
     // Lists and downloads are a few hundred megabytes of footage space.
@@ -766,6 +892,45 @@ Conf openssl (3.5.4-1~deb13u1 Debian-Security:13/stable-security [arm64])
         for name in ["openssl", "rsync", "libc6", "sudo", "wpasupplicant", "linux-libc-dev", "raspi-utils-eeprom", "rpieepromab"] {
             assert!(!is_boot_package(name), "{name}");
         }
+    }
+
+    #[test]
+    fn an_automatic_install_leaves_out_what_the_pi_starts_from() {
+        let pending = parse_simulation(SIMULATION);
+        assert_eq!(automatic_count(&pending), 3, "libssl3t64, openssl and rsync");
+        // The new kernel has no `[old]`, so only this list shows it.
+        assert_eq!(kept_for_the_button(SIMULATION), ["linux-image-6.18.65+rpt-rpi-2712", "linux-image-rpi-2712", "firmware-brcm80211"]);
+        assert!(kept_for_the_button("Inst openssl [1] (2 x [arm64])\nConf linux-image-rpi-2712 (1 x [arm64])\n").is_empty());
+        for name in ["linux-dtb-current-rockchip64", "linux-u-boot-rock-4cplus-current", "armbian-firmware", "rpi-eeprom", "linux-image-current-rockchip64"] {
+            assert!(never_automatic(name), "{name}");
+        }
+        for name in ["openssl", "linux-libc-dev", "libc6"] {
+            assert!(!never_automatic(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_button_can_include_the_kernel() {
+        for kind in [Install::Automatic, Install::FinishAutomatic, Install::Button { include_boot: false }] {
+            assert!(!kind.include_boot(), "{kind:?}");
+        }
+        assert!(Install::Button { include_boot: true }.include_boot());
+        // Checked with the holds in place, right before the upgrade.
+        let body = source_of("run_install");
+        let hold = body.find("hold_boot_packages(").unwrap();
+        let guard = body.find("kept_for_the_button(").unwrap();
+        let upgrade = body.find("upgrade(hub, base, wanted)").unwrap();
+        assert!(hold < guard && guard < upgrade);
+        let kernels = body.find("remove_old_kernels()").unwrap();
+        assert!(body[..kernels].trim_end().contains("if !kind.automatic() {"));
+    }
+
+    #[test]
+    fn a_state_saved_before_automatic_installs_is_the_owners() {
+        let old = r#"{"state":"restart_needed","message":"3 installed. Restart to finish.","progress":100,"updated_at":5,"checked_at":4,"pending":[]}"#;
+        assert!(!serde_json::from_str::<PackagesState>(old).unwrap().auto_install);
+        assert_eq!(installed_message(3), "3 installed. Restart to finish.");
+        assert_eq!(installed_message(0), "Installed. Restart to finish.");
     }
 
     #[test]

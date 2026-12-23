@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { ProgressActivityIcon } from "@/components/icons"
 import { RowButton, RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
+import { PrefSwitch } from "@/components/settings/areas/updates/PrefSwitch"
 import { useSystemPackages, type PendingPackage } from "@/components/settings/areas/updates/useSystemPackages"
 import { api } from "@/lib/api"
 import { archiveRunning, restartNote } from "@/lib/restartNote"
@@ -161,6 +162,17 @@ export function SystemPackages() {
             onChange={(next) => { setIncludeBoot(next); setConfirming(false) }} />
         </SettingRow>
       )}
+      <PrefSwitch settingKey="auto_install_os_packages" label="Install after archiving" hint="Restarts the Pi. Kernel & firmware wait for the Install button."
+        on="enabled" off="disabled" isOn={(value) => value === "enabled"}
+        info={{
+          title: "Automatic package updates",
+          body: <>
+            <p>Checks at most once a day, after archiving new footage, and installs what is waiting. Then the Pi restarts.</p>
+            <p>The car must be ready, as for automatic Sentry USB updates, and those go first. Until it is, the install or the restart waits for a later archive.</p>
+            <p>Kernel and firmware updates are never installed automatically. Use the Install button for those.</p>
+            <p>After a failure it waits a day before it tries again.</p>
+          </>,
+        }} />
     </SettingsGroup>
   )
 }

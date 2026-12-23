@@ -1,19 +1,19 @@
-import { useRef, useState, type ReactNode } from "react"
+import { useRef, useState } from "react"
 import { Link } from "react-router-dom"
 import { ProgressActivityIcon } from "@/components/icons"
 import { useAreaScope } from "@/components/settings/rows/rowContext"
 import {
-  AreaActions, Callout, RowButton, RowError, RowSwitch, SettingRow, SettingsBlock, SettingsGroup,
+  AreaActions, Callout, RowButton, RowError, SettingRow, SettingsBlock, SettingsGroup,
 } from "@/components/settings/rows/SettingsRows"
 import { LinkButton } from "@/components/settings/areas/system/parts"
 import { InstallFromFile } from "@/components/settings/areas/updates/InstallFromFile"
 import { UpdateSourceControl } from "@/components/settings/sections/UpdateSourceControl"
+import { PrefSwitch } from "@/components/settings/areas/updates/PrefSwitch"
 import { ReleaseNotes } from "@/components/settings/areas/updates/ReleaseNotes"
 import { SystemPackages } from "@/components/settings/areas/updates/SystemPackages"
 import { UpdateProgressModal } from "@/components/settings/areas/updates/UpdateProgressModal"
 import { useUpdates, type ReleaseInfo, type Updates } from "@/components/settings/areas/updates/useUpdates"
 import { api } from "@/lib/api"
-import { InfoButton } from "@/components/ui/InfoButton"
 import { formatRelativeTime } from "@/lib/drive-format"
 import { usePref } from "@/lib/settings/configDraft"
 import { cn } from "@/lib/utils"
@@ -146,25 +146,6 @@ function ThisVersion({ updates }: { updates: Updates }) {
         </SettingRow>
       )}
     </SettingsGroup>
-  )
-}
-
-/** A preference switch stored as two words ("enabled"/"disabled", "prerelease"/"stable"). */
-function PrefSwitch({ settingKey, label, hint, on, off, isOn, info }: {
-  settingKey: string
-  label: string
-  hint?: string
-  on: string
-  off: string
-  isOn: (value: unknown) => boolean
-  info: { title: string; body: ReactNode }
-}) {
-  const pref = usePref(settingKey)
-  return (
-    <SettingRow settingKey={settingKey} label={label} hint={hint}>
-      <InfoButton title={info.title}>{info.body}</InfoButton>
-      <RowSwitch label={label} checked={isOn(pref.value)} disabled={!pref.ready} onChange={(next) => { void pref.set(next ? on : off) }} />
-    </SettingRow>
   )
 }
 

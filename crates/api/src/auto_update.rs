@@ -7,6 +7,9 @@ use crate::{router::AppState, update_attempt::{self, Attempt, StartCounter}};
 
 #[path = "auto_update_install.rs"]
 mod install;
+/// Raspberry Pi OS packages, after the same archives.
+#[path = "auto_update_packages.rs"]
+mod packages;
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct Cycle {
@@ -216,7 +219,14 @@ result=$?
 }
 
 pub(crate) async fn recheck(state: &AppState, c: &Cycle) -> Result<()> {
-    ensure!(enabled(state)? && valid_cycle(c) && c.eligible && c.newly_archived_files > 0,
+    ensure!(enabled(state)?, "Archive cycle no longer eligible for automatic update");
+    still_eligible(state, c).await
+}
+
+/// What every automatic install needs of the archive cycle it follows, and
+/// of the rest of the Pi.
+async fn still_eligible(state: &AppState, c: &Cycle) -> Result<()> {
+    ensure!(valid_cycle(c) && c.eligible && c.newly_archived_files > 0,
         "Archive cycle no longer eligible for automatic update");
     ensure!(!Path::new(&format!("/tmp/archive-stage-failed-{}", c.cycle_id)).exists(), "Archive stage failed");
     ensure!(!state.drives.processor.is_running() && !state.drives.importing.load(std::sync::atomic::Ordering::SeqCst), "Drive work is active");
@@ -329,7 +339,14 @@ async fn available_notification(state: &AppState) -> Result<()> {
 pub async fn after_archive(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> (StatusCode, Json<serde_json::Value>) {
     if !peer.ip().to_canonical().is_loopback() { return crate::json_error(StatusCode::FORBIDDEN, "Local archive coordinator only"); }
     // Own the task even if the HTTP connection goes away during installation.
-    match tokio::spawn(async move { coordinate(&state).await }).await {
+    let run = async move {
+        // Its own update first; the packages take an archive without one.
+        match coordinate(&state).await? {
+            Some(cycle) => packages::after_archive(&state, &cycle).await,
+            None => Ok(()),
+        }
+    };
+    match tokio::spawn(run).await {
         Ok(Ok(())) => crate::json_ok(),
         Ok(Err(e)) => after_archive_error(&e),
         Err(_) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Update task interrupted"),
@@ -341,16 +358,23 @@ fn after_archive_error(e: &anyhow::Error) -> (StatusCode, Json<serde_json::Value
     crate::json_error(StatusCode::CONFLICT, &crate::update_log::without_private_data(&format!("{e:#}")))
 }
 
-async fn coordinate(state: &AppState) -> Result<()> {
+/// Sentry USB's own update. Returns the cycle when the operating system
+/// packages may use it: it is eligible, and no own update waits or was tried.
+async fn coordinate(state: &AppState) -> Result<Option<Cycle>> {
     ensure!(STARTUP_READY.load(std::sync::atomic::Ordering::SeqCst), "Startup update verification is not finished");
     let c = read_cycle()?;
     ensure!(valid_cycle(&c), "Archive cycle ended or cancelled");
     let _guard = crate::update::acquire_update().await?;
-    if !claim_cycle(Path::new("/tmp"), &c.cycle_id)? { return Ok(()); }
+    if !claim_cycle(Path::new("/tmp"), &c.cycle_id)? { return Ok(None); }
     if !enabled(state)? || !c.eligible || c.newly_archived_files == 0 {
-        return available_notification(state).await;
+        available_notification(state).await?;
+        let open = update_attempt::load(&update_attempt::current_path())?.is_some_and(|a| !a.terminal());
+        return Ok(packages_may_follow(&c, open).then_some(c));
     }
-    if recheck(state, &c).await.is_err() { return available_notification(state).await; }
+    if recheck(state, &c).await.is_err() {
+        available_notification(state).await?;
+        return Ok(None);
+    }
     let recorded_version = crate::update::read_current_version();
     let previous = update_attempt::load(&update_attempt::current_path())?;
     if let Some(previous) = &previous {
@@ -361,13 +385,6 @@ async fn coordinate(state: &AppState) -> Result<()> {
     attempt.follow(previous.as_ref(), &recorded_version);
     let paired = Path::new("/root/.ble/paired").try_exists()?;
     let (config, _) = sentryusb_config::parse_file(sentryusb_config::find_config_path())?;
-    let ble = |action: &'static str| async move {
-        sentryusb_shell::run_with_timeout(Duration::from_secs(65), "/root/bin/sentryusb-ble-action", &[action]).await
-    };
-    // Body controller only: answers without waking the car.
-    let ble_asleep = || async {
-        sentryusb_shell::run_with_timeout(Duration::from_secs(30), "/root/bin/sentryusb-ble-action", &["sleep-state"]).await
-    };
     let mut car_not_ready = false;
     let result = async {
         let Some(target) = latest_stable(&current).await? else { return Ok(()); };
@@ -396,15 +413,8 @@ async fn coordinate(state: &AppState) -> Result<()> {
         // Query the car after downloads and provider delivery, never use a
         // cached Park sample as authorization. Recheck reachability afterward
         // too: the car may leave while a slow BLE query is completing.
-        final_install_gate(paired, sentry_keep_awake(&config), async {
-            let script = checked_awake_stop_script(Path::new(&format!("/tmp/archive-stage-failed-{}", c.cycle_id)));
-            sentryusb_shell::run_with_timeout(Duration::from_secs(120), "bash", &["-c", &script])
-                .await.context("Could not finish archive keep-awake cleanup")?;
-            Ok(())
-        }, ble("sentry-state"), ble("drive-state"), ble_asleep, plugged_in_now, recheck(state, &c)).await?;
-        let _cycle_lock = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
-            Path::new("/tmp/archive-cycle.lock"), Duration::from_secs(5))).await??;
-        ensure!(valid_cycle(&c), "Archive cancellation accepted before installation");
+        final_install_gate(paired, sentry_keep_awake(&config), stop_keep_awake(&c), ble("sentry-state"), ble("drive-state"), ble_asleep, plugged_in_now, recheck(state, &c)).await?;
+        let _cycle_lock = lock_cycle(&c).await?;
         install::commit(&staged, &mut attempt, &update_attempt::current_path()).await?;
         // No automatic replay after power loss; only the restart is missing
         // now, and the next start must still run the migration. So there is
@@ -447,8 +457,41 @@ async fn coordinate(state: &AppState) -> Result<()> {
         deliver_pending().await;
         return Err(e);
     }
+    let up_to_date = attempt.target.is_empty() && !car_not_ready;
     if attempt.target.is_empty() || car_not_ready { available_notification(state).await?; }
+    Ok(up_to_date.then_some(c))
+}
+
+/// With Sentry USB's own automatic updates off (or the cycle not eligible):
+/// whether the packages may use the cycle. `open` is an own update that was
+/// installed or cut off and still needs its restart.
+fn packages_may_follow(c: &Cycle, open: bool) -> bool {
+    c.eligible && c.newly_archived_files > 0 && !open
+}
+
+async fn ble(action: &'static str) -> Result<String> {
+    sentryusb_shell::run_with_timeout(Duration::from_secs(65), "/root/bin/sentryusb-ble-action", &[action]).await
+}
+
+/// Body controller only: answers without waking the car.
+async fn ble_asleep() -> Result<String> {
+    sentryusb_shell::run_with_timeout(Duration::from_secs(30), "/root/bin/sentryusb-ble-action", &["sleep-state"]).await
+}
+
+/// The archive's own keep-awake teardown, for a restart it will not live to do.
+async fn stop_keep_awake(c: &Cycle) -> Result<()> {
+    let script = checked_awake_stop_script(Path::new(&format!("/tmp/archive-stage-failed-{}", c.cycle_id)));
+    sentryusb_shell::run_with_timeout(Duration::from_secs(120), "bash", &["-c", &script])
+        .await.context("Could not finish archive keep-awake cleanup")?;
     Ok(())
+}
+
+/// No cancellation is accepted, and the cycle does not end, while this is held.
+async fn lock_cycle(c: &Cycle) -> Result<sentryusb_drives::archive_mount_lock::ArchiveMountGuard> {
+    let lock = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
+        Path::new("/tmp/archive-cycle.lock"), Duration::from_secs(5))).await??;
+    ensure!(valid_cycle(c), "Archive cancellation accepted before installation");
+    Ok(lock)
 }
 
 fn comparison_version<'a>(recorded: &'a str, previous: Option<&'a Attempt>) -> &'a str {
@@ -668,6 +711,19 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn packages_follow_only_an_eligible_archive_without_an_open_update() {
+        let cycle = |eligible, newly_archived_files| Cycle { cycle_id: "1:a".into(), boot_id: "b".into(), eligible, newly_archived_files };
+        assert!(packages_may_follow(&cycle(true, 3), false));
+        assert!(!packages_may_follow(&cycle(true, 3), true), "an own update still needs its restart");
+        assert!(!packages_may_follow(&cycle(false, 3), false));
+        assert!(!packages_may_follow(&cycle(true, 0), false));
+        // An own update that is on offer, tried or failed ends the cycle.
+        let source = include_str!("auto_update.rs");
+        let own = &source[source.find("async fn coordinate(").unwrap()..source.find("fn packages_may_follow(").unwrap()];
+        assert!(own.contains("let up_to_date = attempt.target.is_empty() && !car_not_ready;"));
+        assert_eq!(own.matches("then_some(c)").count(), 2);
+    }
     #[test]
     fn the_archive_loop_gets_no_private_data_to_log() {
         let e = anyhow::anyhow!("connected peer=AA:BB:CC:DD:EE:FF\nbeacon S0123456789abcdefC, vin=1FA\u{2026}0001").context("The car is not parked");

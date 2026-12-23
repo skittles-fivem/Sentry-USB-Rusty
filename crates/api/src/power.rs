@@ -736,7 +736,8 @@ mod tests {
             }
             assert!(src.contains("crate::power::request_"), "{name} does not use crate::power");
         }
-        for (name, src) in [("update.rs", include_str!("update.rs")), ("auto_update.rs", include_str!("auto_update.rs"))] {
+        for (name, src) in [("update.rs", include_str!("update.rs")), ("auto_update.rs", include_str!("auto_update.rs")),
+            ("auto_update_packages.rs", include_str!("auto_update_packages.rs"))] {
             assert!(src.contains("crate::update_restart::restart("), "{name} does not restart through crate::update_restart");
         }
         let system = include_str!("system.rs");

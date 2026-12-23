@@ -50,9 +50,13 @@ A developer build is a test version that Scott or Jhoan gives to someone to try,
 - **Install** installs them, then asks for a restart. It waits for a running archive to finish first, and keeps the car awake while it works.
 - **Include kernel & firmware** adds the kernel, device firmware and boot firmware. These are off by default: a bad one can stop the Pi from starting. Sentry USB's own Wi-Fi firmware is kept either way.
 
-After an install, kernels that are no longer needed are removed. The one that was running and the newest one are kept.
+- **Install after archiving** does this by itself. It's off until you turn it on. At most once a day, after an archive that copied new footage, it checks and installs what is waiting, then restarts the Pi. Kernel and firmware updates are never installed this way: they wait for **Install**.
 
-If the Pi loses power during an install, press **Install** again after it is back; it finishes what was interrupted.
+Automatic installs need the same as [automatic Sentry USB updates](#install-updates-automatically), and those go first. If the car isn't ready, the install or the restart waits for a later archive; until then the page says **Restart to finish**. After a failure it waits a day before trying again. The reason is on the page and in the update log.
+
+After an install with **Install**, kernels that are no longer needed are removed. The one that was running and the newest one are kept.
+
+If the Pi loses power during an install, press **Install** again after it is back; it finishes what was interrupted. An automatic install is finished after the next archive.
 
 ## Install from a file
 

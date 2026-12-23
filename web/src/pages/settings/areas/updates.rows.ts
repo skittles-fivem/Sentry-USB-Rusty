@@ -14,6 +14,10 @@ export const rows: SearchRow[] = [
     keywords: "apt upgrade security updates debian kernel firmware system packages",
   },
   {
+    id: "auto_install_os_packages", label: "Install after archiving", hint: "Restarts the Pi. Kernel & firmware wait for the Install button.",
+    group: "Operating system", keywords: "automatic apt upgrade raspberry pi os packages",
+  },
+  {
     id: "update-source", label: "Update source", group: "Update source",
     keywords: "repo repository github fork official custom test builds download updates from",
   },
