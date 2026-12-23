@@ -123,6 +123,53 @@ pub(crate) fn archive_runtime_scripts() -> &'static [(&'static str, &'static str
     ]
 }
 
+/// The snapshot scripts for a script that cannot tell the two car drives
+/// apart: the run/ versions, which keep handling the SD drive as before and
+/// hand the USB drive to `sentryusb`. (An update installs these too, over
+/// the wrappers above; either kind works.) With each, what shows that an
+/// installed script is store-aware.
+const STORE_SCRIPTS: &[(&str, &str, &[&str])] = &[
+    ("stores.sh", STORES_SH, &["function active_store"]),
+    ("release_snapshot.sh", include_str!("../../../run/release_snapshot.sh"), &[" snapshot release "]),
+    ("make_snapshot.sh", include_str!("../../../run/make_snapshot.sh"), &[" snapshot make "]),
+    ("manage_free_space.sh", include_str!("../../../run/manage_free_space.sh"), &[" space manage "]),
+    ("enable_gadget.sh", include_str!("../../../run/enable_gadget.sh"), &["stores.sh", "sentryusb gadget enable", "/gadget-enable"]),
+];
+
+fn stale_store_scripts(dir: &std::path::Path) -> Vec<(&'static str, &'static str)> {
+    let knows = |line: &str, marks: &[&str]| !line.trim_start().starts_with('#') && marks.iter().any(|m| line.contains(m));
+    STORE_SCRIPTS
+        .iter()
+        .filter(|(name, _, marks)| {
+            !std::fs::read_to_string(dir.join(name)).is_ok_and(|t| t.lines().any(|l| knows(l, marks)))
+        })
+        .map(|(name, content, _)| (*name, *content))
+        .collect()
+}
+
+/// Before the car may use the removable USB drive, and after an update: the
+/// installed scripts must know the two car drives apart. One that does not
+/// would snapshot the SD drive in place of the USB drive, whose clips would
+/// never be archived. Only such a script is replaced. Makes the root writable
+/// itself, and only when there is something to replace. Returns the names of
+/// the scripts it replaced.
+pub fn ensure_store_scripts() -> Result<Vec<&'static str>> {
+    let dir = std::path::Path::new("/root/bin");
+    if stale_store_scripts(dir).is_empty() {
+        return Ok(Vec::new());
+    }
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    ensure_store_scripts_in(dir)
+}
+
+fn ensure_store_scripts_in(dir: &std::path::Path) -> Result<Vec<&'static str>> {
+    let stale = stale_store_scripts(dir);
+    if !stale.is_empty() {
+        crate::archive_runtime::install(dir, &stale)?;
+    }
+    Ok(stale.into_iter().map(|(name, _)| name).collect())
+}
+
 /// Install all runtime helper scripts to /root/bin/.
 ///
 /// Only announces a phase if at least one script is missing or has changed —
@@ -211,6 +258,42 @@ async fn prepare_xfs_repair_tool(emitter: &crate::SetupEmitter) {
 
 #[cfg(test)]
 mod tests {
+    /// Both kinds of script an install can have are left alone; one from
+    /// before the two car drives is replaced by the run/ version.
+    #[test]
+    fn scripts_that_do_not_know_the_usb_drive_are_replaced() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sentryusb-store-scripts-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        // Nothing there: everything is installed, executable.
+        assert_eq!(super::ensure_store_scripts_in(&dir).unwrap().len(), super::STORE_SCRIPTS.len());
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("make_snapshot.sh")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        // The run/ versions, as an update leaves them.
+        assert!(super::ensure_store_scripts_in(&dir).unwrap().is_empty());
+        // The wrappers of a fresh install.
+        for (name, text) in [
+            ("make_snapshot.sh", super::MAKE_SNAPSHOT),
+            ("release_snapshot.sh", super::RELEASE_SNAPSHOT),
+            ("manage_free_space.sh", super::MANAGE_FREE_SPACE),
+            ("enable_gadget.sh", super::ENABLE_GADGET),
+        ] {
+            write(name, text);
+        }
+        assert!(super::ensure_store_scripts_in(&dir).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("make_snapshot.sh")).unwrap(), super::MAKE_SNAPSHOT);
+        // Older bash ones, of which only a comment names the command.
+        write("make_snapshot.sh", "#!/bin/bash -eu\n# as sentryusb snapshot make does\ncp /backingfiles/cam_disk.bin x\n");
+        write("manage_free_space.sh", "#!/bin/bash -eu\nreserve=$1\n");
+        assert_eq!(super::ensure_store_scripts_in(&dir).unwrap(), ["make_snapshot.sh", "manage_free_space.sh"]);
+        assert_eq!(std::fs::read_to_string(dir.join("make_snapshot.sh")).unwrap(), include_str!("../../../run/make_snapshot.sh"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Fresh installs get the autofs map that refuses media mounts while
     /// archiveloop holds the images, at the same path archiveloop creates.
     #[test]

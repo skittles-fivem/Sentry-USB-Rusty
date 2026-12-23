@@ -138,7 +138,11 @@ pub enum Check {
     /// The kernel still holds the filesystem from before the dropout (a
     /// snapshot of it is in use): try again until it is gone.
     Wait(String),
-    /// Not ours, or damaged: leave it alone.
+    /// Its image check found damage it could not repair. That can be a bad
+    /// moment of the drive's power, so it gets a few more checks later
+    /// ([`LATER_MS`]) before it counts.
+    Damaged(String),
+    /// Not ours, or not the image it was made with: leave it alone.
     Bad(String),
 }
 
@@ -162,6 +166,11 @@ pub const MAX_IDLE_WAIT_MS: u64 = 15 * 60_000;
 /// Wait before a failed mount is tried again, and how many tries it gets.
 pub const RETRY_MS: u64 = 30_000;
 const RETRY_TRIES: u32 = 4;
+/// After a failed switch to the drive, or a check that failed (not one that
+/// says whose drive it is): the full check again after 2 and then 10 minutes,
+/// before the drive needs the owner. A failed switch costs the car a short
+/// gap, so no more than this.
+pub const LATER_MS: [u64; 2] = [2 * 60_000, 10 * 60_000];
 /// At most one dropout push per this long; later ones fold into the next.
 pub const NOTIFY_EVERY_MS: u64 = 10 * 60_000;
 
@@ -254,6 +263,11 @@ pub struct Machine {
     /// Failed mounts in a row, and when the next is due.
     retries: u32,
     retry_at: u64,
+    /// Failures in a row that were put off ([`LATER_MS`]).
+    put_off: usize,
+    /// Why the last one failed, until a full check passes: a restart meanwhile
+    /// must not give the car the drive unchecked.
+    failing: Option<String>,
 }
 
 impl Machine {
@@ -279,7 +293,14 @@ impl Machine {
             held_notified: false,
             retries: 0,
             retry_at: 0,
+            put_off: 0,
+            failing: None,
         }
+    }
+
+    /// Why the drive is being tried again later, if it is.
+    pub fn failing(&self) -> Option<&str> {
+        self.failing.as_deref()
     }
 
     /// Dropouts restored from the log at start (ms on the same clock).
@@ -367,6 +388,7 @@ impl Machine {
         match result {
             Check::Good => {
                 self.retries = 0;
+                self.failing = None;
                 self.state = State::Returning;
                 self.stable_since = now;
                 self.idle_wait_since = None;
@@ -385,16 +407,37 @@ impl Machine {
                 self.reason = format!("{why}; trying again");
                 out.push(Action::Unmount);
             }
-            Check::Retry(why) | Check::Bad(why) => {
-                self.retries = 0;
-                self.attention(why, &mut out);
-            }
+            Check::Retry(why) | Check::Damaged(why) => self.later_or_attention(now, why, &mut out),
+            Check::Bad(why) => self.attention(why, &mut out),
         }
         out
     }
 
+    /// A failure that need not be the drive's fault: check it all again
+    /// later, a few times, before the owner has to look.
+    fn later_or_attention(&mut self, now: u64, why: String, out: &mut Vec<Action>) {
+        let Some(wait) = LATER_MS.get(self.put_off).copied() else {
+            self.attention(why, out);
+            return;
+        };
+        self.put_off += 1;
+        self.retries = 0;
+        self.retry_at = now + wait;
+        self.state = State::Away;
+        self.manual_back = false;
+        self.idle_wait_since = None;
+        self.earliest_back_ms = None;
+        self.reason = format!("{why}; trying again in {} minutes", wait / 60_000);
+        out.push(Action::Event("retry", self.reason.clone()));
+        out.push(Action::Unmount);
+        self.failing = Some(why);
+    }
+
     fn attention(&mut self, why: String, out: &mut Vec<Action>) {
         self.state = State::NeedsAttention;
+        self.retries = 0;
+        self.put_off = 0;
+        self.failing = None;
         self.manual_back = false;
         self.reason = why.clone();
         out.push(Action::Event("needs_attention", why.clone()));
@@ -412,8 +455,15 @@ impl Machine {
             if o.switch_acked {
                 self.pending = None;
                 if to == Store::Usb && o.switch_failed {
-                    self.attention("its car drive image could not be checked or presented".into(), &mut out);
+                    self.later_or_attention(now, "its car drive image could not be checked or presented".into(), &mut out);
+                    // The push before the switch said that the car is back on it.
+                    if self.state == State::Away {
+                        out.push(Action::Notify("The car could not switch to the USB drive yet; trying again in a few minutes. Recording to the SD card.".into()));
+                    }
                     return out;
+                }
+                if to == Store::Usb {
+                    self.put_off = 0;
                 }
                 if to == Store::Sd && self.parked {
                     out.push(Action::Unmount);
@@ -448,6 +498,8 @@ impl Machine {
                 self.manual_back = true;
                 out.push(Action::Event("switch", "manual: switch back".into()));
                 self.retry_at = 0;
+                self.retries = 0;
+                self.put_off = 0;
                 if self.state == State::NeedsAttention {
                     // Only the mount checks: try them again.
                     self.state = State::Away;
@@ -472,6 +524,8 @@ impl Machine {
                     self.manual_back = false;
                     self.retries = 0;
                     self.retry_at = 0;
+                    self.put_off = 0;
+                    self.failing = None;
                     if o.foreign && self.reason != FOREIGN {
                         self.reason = FOREIGN.into();
                         out.push(Action::Event("other_drive", String::new()));
@@ -1192,20 +1246,36 @@ fn run_status(program: &str, args: &[&str], timeout: Duration) -> Option<i32> {
 /// Check (and repair, `-p`) the filesystem inside the USB car drive image
 /// while the car is still on the SD card, so the switch itself has nothing
 /// left to check.
-fn check_image() -> Result<(), String> {
+fn check_image() -> Result<(), Check> {
     let image = stores::cam_image(Store::Usb);
     let offset = stores::image_partition_offset(Path::new(image))
-        .map_err(|e| format!("drive image damaged: {e}"))?
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => Check::Damaged(format!("drive image damaged: {e}")),
+            _ => Check::Retry(format!("the drive could not be read ({e})")),
+        })?
         .to_string();
-    let looped = run_cmd("losetup", &["-f", "--show", "-o", &offset, image], Duration::from_secs(30))?;
+    let not_run = |e: String| Check::Retry(format!("its image check could not run ({e})"));
+    let looped = run_cmd("losetup", &["-f", "--show", "-o", &offset, image], Duration::from_secs(30)).map_err(not_run)?;
     let looped = looped.trim();
     let status = run_status("/sbin/fsck", &[looped, "--", "-p"], Duration::from_secs(1800));
     let detached = run_cmd("losetup", &["-d", looped], Duration::from_secs(30));
-    // 0 clean, 1 repaired; 4 errors left, 8 could not check.
+    fsck_verdict(status)?;
+    detached.map(|_| ()).map_err(not_run)
+}
+
+/// What the image check's exit status says. Only "errors left" (4) is about
+/// the image; a check that could not run (8), was cut off (124, 137) or never
+/// started says nothing about it.
+fn fsck_verdict(status: Option<i32>) -> Result<(), Check> {
     match status {
-        Some(0 | 1) => detached.map(|_| ()),
-        other => Err(format!("drive image damaged: its check could not repair it (exit {})",
-            other.map(|c| c.to_string()).unwrap_or_else(|| "none".into()))),
+        Some(0 | 1) => Ok(()),
+        Some(c) if c < 64 && c & 4 != 0 => {
+            Err(Check::Damaged(format!("drive image damaged: its check could not repair it (exit {c})")))
+        }
+        other => Err(Check::Retry(format!(
+            "its image check could not run (exit {})",
+            other.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
+        ))),
     }
 }
 
@@ -1221,6 +1291,16 @@ fn still_there(uuid: &str) -> bool {
 ///
 /// Not for a drive whose last check failed: that one gets the full check.
 fn mount_and_check(s: &Settings, at_boot: bool, mut mounted: impl FnMut()) -> Check {
+    // Scripts from before this mode would snapshot the SD drive instead, and
+    // nothing the car records on this one would be archived.
+    match sentryusb_setup::scripts::ensure_store_scripts() {
+        Ok(names) if names.is_empty() => {}
+        Ok(names) => log(&format!("updated {}: the installed ones did not know the USB drive", names.join(", "))),
+        Err(e) => {
+            log(&format!("the snapshot scripts do not know the USB drive and could not be updated: {e:#}"));
+            return Check::Retry("the snapshot scripts could not be updated for it".into());
+        }
+    }
     let dev = by_uuid(&s.uuid);
     let dev_s = dev.to_string_lossy().into_owned();
     let b = match run_cmd("blkid", &["-p", "-o", "export", &dev_s], Duration::from_secs(10)) {
@@ -1287,11 +1367,8 @@ fn mount_and_check(s: &Settings, at_boot: bool, mut mounted: impl FnMut()) -> Ch
     }
     if !stores::image_checked(Store::Usb) {
         let t = Instant::now();
-        if let Err(why) = check_image() {
-            if !still_there(&s.uuid) {
-                return Check::Gone;
-            }
-            return Check::Bad(why);
+        if let Err(failed) = check_image() {
+            return if still_there(&s.uuid) { failed } else { Check::Gone };
         }
         stores::record_image_checked(Store::Usb);
         log(&format!("checked the USB car drive image in {} ms", t.elapsed().as_millis()));
@@ -1550,6 +1627,12 @@ fn take_manual() -> Option<Manual> {
 fn refresh_installed_files() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(90));
+        // Also when the car was on the drive already as this service started.
+        match sentryusb_setup::scripts::ensure_store_scripts() {
+            Ok(names) if names.is_empty() => {}
+            Ok(names) => log(&format!("updated {}: the installed ones did not know the USB drive", names.join(", "))),
+            Err(e) => log(&format!("the snapshot scripts do not know the USB drive and could not be updated: {e:#}")),
+        }
         if sentryusb_setup::automount::usb_snapshot_map_current() && sentryusb_setup::system::drive_watch_unit_current() {
             return;
         }
@@ -1681,7 +1764,7 @@ pub fn run() -> i32 {
                         notify(&format!("USB drive needs attention: {why}. The car records on the SD card."));
                     }
                     // Tried again by the first steps below.
-                    Check::Gone | Check::Retry(_) | Check::Wait(_) => {
+                    Check::Gone | Check::Retry(_) | Check::Wait(_) | Check::Damaged(_) => {
                         first_word(Store::Sd);
                     }
                 }
@@ -1860,7 +1943,7 @@ pub fn run() -> i32 {
         if !mode_off {
             set_flag(stores::USB_PARKED_FILE, m.parked());
         }
-        let note = failed_note(failed.clone(), m.state, &m.reason);
+        let note = m.failing().map(str::to_string).or_else(|| failed_note(failed.clone(), m.state, &m.reason));
         if note != failed {
             let path = mutable_file(stores::USB_FAILED_FILE);
             let done = match &note {
@@ -2238,13 +2321,77 @@ mod tests {
     }
 
     #[test]
-    fn a_usb_image_archiveloop_could_not_present_needs_attention() {
+    fn a_failed_switch_is_tried_twice_more_then_needs_attention() {
         let mut m = Machine::new(State::UsbActive, 65);
         lose_and_return(&mut m, 100);
-        m.step(&Obs { car_idle: true, ..obs(170) });
-        let a = m.step(&Obs { switch_acked: true, switch_failed: true, ..obs(175) });
+        let away = |t| Obs { mounted_alive: false, ..obs(t) };
+        let mut switches = 0;
+        // From the return at `t` to the failed switch.
+        let mut fail = |m: &mut Machine, t: u64| {
+            let mut a = Vec::new();
+            for s in t..t + 700 {
+                a = m.step(&Obs { car_idle: true, ..obs(s) });
+                if has(&a, &Action::SwitchTo(Store::Usb)) {
+                    switches += 1;
+                    a = m.step(&Obs { switch_acked: true, switch_failed: true, ..obs(s + 5) });
+                    return (a, s + 5);
+                }
+            }
+            panic!("no switch: {a:?}");
+        };
+        let mut t = 104;
+        for wait in LATER_MS {
+            let (a, failed) = fail(&mut m, t);
+            assert_eq!(m.state, State::Away);
+            assert!(m.failing().is_some());
+            assert!(has(&a, &Action::Unmount), "{a:?}");
+            assert!(!a.iter().any(|x| matches!(x, Action::Notify(t) if t.contains("needs attention"))), "{a:?}");
+            // Left alone until then, and all checks again after.
+            let due = failed + wait / 1000;
+            assert!(m.step(&away(due - 1)).is_empty());
+            assert!(has(&m.step(&away(due)), &Action::MountAndCheck));
+            m.checked((due + 1) * 1000, Check::Good);
+            assert_eq!(m.failing(), None);
+            t = due + 2;
+        }
+        let (a, failed) = fail(&mut m, t);
         assert_eq!(m.state, State::NeedsAttention);
-        assert!(has(&a, &Action::Unmount));
+        assert!(a.iter().any(|x| matches!(x, Action::Notify(t) if t.contains("needs attention"))), "{a:?}");
+        assert!(m.step(&away(failed + 86_400)).is_empty());
+        assert_eq!(switches, 3);
+        // Switch back now starts over.
+        assert!(has(&m.step(&Obs { manual: Some(Manual::SwitchBack), ..away(failed + 86_401) }), &Action::MountAndCheck));
+        m.checked((failed + 86_402) * 1000, Check::Damaged("x".into()));
+        assert_eq!(m.state, State::Away);
+    }
+
+    #[test]
+    fn a_switch_that_worked_ends_the_count_of_failures() {
+        let mut m = Machine::new(State::Away, 65);
+        for t in [1000, 2000, 3000, 4000] {
+            assert!(has(&m.step(&Obs { mounted_alive: false, ..obs(t) }), &Action::MountAndCheck));
+            m.checked(t * 1000, Check::Damaged("errors left".into()));
+            assert_eq!(m.state, State::Away, "at {t}");
+            assert!(has(&m.step(&Obs { mounted_alive: false, ..obs(t + 120) }), &Action::MountAndCheck));
+            m.checked((t + 121) * 1000, Check::Good);
+            m.step(&Obs { manual: Some(Manual::SwitchBack), ..obs(t + 122) });
+            m.step(&Obs { switch_acked: true, ..obs(t + 123) });
+            assert_eq!(m.state, State::UsbActive);
+            m.state = State::Away;
+        }
+    }
+
+    #[test]
+    fn only_errors_left_in_the_image_count_as_damage() {
+        assert_eq!(fsck_verdict(Some(0)), Ok(()));
+        assert_eq!(fsck_verdict(Some(1)), Ok(()));
+        for damaged in [4, 5, 12] {
+            assert!(matches!(fsck_verdict(Some(damaged)), Err(Check::Damaged(_))), "{damaged}");
+        }
+        // Could not run, bad usage, cut off by its time limit, never started.
+        for unknown in [Some(2), Some(8), Some(16), Some(124), Some(127), Some(137), None] {
+            assert!(matches!(fsck_verdict(unknown), Err(Check::Retry(_))), "{unknown:?}");
+        }
     }
 
     #[test]
@@ -2266,12 +2413,13 @@ mod tests {
         let mut m = Machine::new(State::Away, 65);
         let away = |t| Obs { mounted_alive: false, ..obs(t) };
         let mut t = 100;
-        for _ in 0..3 {
+        // Four tries 30 s apart, then the same again 2 and 10 minutes later.
+        for wait in [30, 30, 30, 120, 30, 30, 30, 600, 30, 30, 30] {
             assert!(has(&m.step(&away(t)), &Action::MountAndCheck), "try at {t}");
             m.checked(t * 1000, Check::Retry("busy".into()));
             assert_eq!(m.state, State::Away);
-            assert!(!has(&m.step(&away(t + 29)), &Action::MountAndCheck));
-            t += 30;
+            assert!(!has(&m.step(&away(t + wait - 1)), &Action::MountAndCheck));
+            t += wait;
         }
         m.step(&away(t));
         m.checked(t * 1000, Check::Retry("busy".into()));

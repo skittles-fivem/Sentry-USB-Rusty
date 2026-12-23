@@ -314,6 +314,14 @@ async fn migrate(
                     refresh_tzdata(TZDATA_REFRESH, Duration::from_secs(600)).await;
                     tool
                 };
+                // The scripts came from the source above. If that was another
+                // version's (the tag was missing and the branch was used),
+                // they may not know the removable USB drive.
+                match tokio::task::spawn_blocking(sentryusb_setup::scripts::ensure_store_scripts).await {
+                    Ok(Ok(names)) if !names.is_empty() => info!("[migrate] replaced {} (did not know the USB drive)", names.join(", ")),
+                    Ok(Err(e)) => warn!("[migrate] the snapshot scripts could not be updated: {e:#}"),
+                    _ => {}
+                }
                 if !finish_migration(marker_file, preparation).await {
                     return false;
                 }

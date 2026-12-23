@@ -5,13 +5,29 @@ function log () {
   echo "$( date ):" "$@" >> "$LOG_FILE" 2>/dev/null || true
 }
 
-NAME=$(basename "$1")
+# A snapshot of the removable USB drive (usb/snap-N, or its path): released by
+# the sentryusb program, under that drive's lock. The SD drive can have a
+# snapshot with the same number, so never by the name alone.
+case "$1" in
+  usb/*|/backingfiles-usb/*|/tmp/snapshots-usb/*)
+    sentryusb=${SENTRYUSB_BINARY:-/opt/sentryusb/sentryusb}
+    [ -x "$sentryusb" ] || sentryusb=sentryusb
+    exec "$sentryusb" snapshot release "usb/$(basename "$1")"
+    ;;
+esac
+
+NAME=$(basename -- "$1")
 
 if [[ "$NAME" != snap-* ]]
 then
   log "invalid snapshot name"
-  exit
+  echo "error: release_snapshot.sh: invalid snapshot name $1" >&2
+  exit 1
 fi
+
+# The links into this snapshot, not those into the USB drive's one of the same
+# number.
+LINKS_HERE=(-lname "*/${NAME}/*" ! -lname '/backingfiles-usb/*' ! -lname '/tmp/snapshots-usb/*')
 
 # The car's USB reads and writes share this SSD and must always win: run the
 # whole release (and its children) at the lowest best-effort I/O and CPU
@@ -25,7 +41,7 @@ IMAGE="/backingfiles/snapshots/$NAME/snap.bin"
 # Remember the links into this snapshot (path<TAB>target) before deleting it,
 # so clips that another snapshot still holds can be re-pointed there instead
 # of being orphaned (and then never archived).
-ORPHANS=$(find /mutable/TeslaCam/ -lname "*/${NAME}/*" -printf '%p\t%l\n' 2>/dev/null || true)
+ORPHANS=$(find /mutable/TeslaCam/ "${LINKS_HERE[@]}" -printf '%p\t%l\n' 2>/dev/null || true)
 
 # Plan each re-point before deleting anything, from the surviving snapshots'
 # TOCs ("<size> <path>" per file) in one pass. Never look inside a survivor's
@@ -105,7 +121,7 @@ umount "$IMAGE" 2>/dev/null || true
 rm -rf "/backingfiles/snapshots/$NAME"
 
 # delete all obsolete links
-find /mutable/TeslaCam/ -lname "*/${NAME}/*" -delete || true
+find /mutable/TeslaCam/ "${LINKS_HERE[@]}" -delete || true
 
 relinked=0
 skipped=0
