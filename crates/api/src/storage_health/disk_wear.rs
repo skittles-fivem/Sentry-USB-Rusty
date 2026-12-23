@@ -98,6 +98,11 @@ pub struct DriveHealth {
     /// SMART overall-health self-assessment, when reported.
     pub smart_passed: Option<bool>,
     pub power_on_hours: Option<u64>,
+    /// Bytes written to the drive in its life, and its temperature (NVMe).
+    #[serde(default)]
+    pub written_bytes: Option<u64>,
+    #[serde(default)]
+    pub temp_c: Option<u64>,
     pub warnings: Vec<String>,
     /// Why there is no reading, when `available` is false.
     pub reason: Option<String>,
@@ -331,6 +336,8 @@ pub struct Reading {
     pub source: Option<String>,
     pub smart_passed: Option<bool>,
     pub power_on_hours: Option<u64>,
+    pub written_bytes: Option<u64>,
+    pub temp_c: Option<u64>,
     /// Some(0) = SSD, Some(n>0) = spinning, None = unknown.
     pub rotation_rate: Option<u64>,
     pub nvme: bool,
@@ -414,6 +421,9 @@ pub fn assess_smart(v: &Value) -> Reading {
         if r.power_on_hours.is_none() {
             r.power_on_hours = u64_at(&log["power_on_hours"]);
         }
+        // One data unit is 1000 blocks of 512 bytes.
+        r.written_bytes = u64_at(&log["data_units_written"]).filter(|n| *n > 0).map(|n| n.saturating_mul(512_000));
+        r.temp_c = u64_at(&log["temperature"]).filter(|t| (1..=120).contains(t));
         let spare = u64_at(&log["available_spare"]);
         let threshold = u64_at(&log["available_spare_threshold"]);
         if let (Some(s), Some(t)) = (spare, threshold) {
@@ -549,6 +559,8 @@ pub fn finish(device: &str, transport: Transport, r: Reading, now: i64) -> Drive
         level: level.into(),
         smart_passed: r.smart_passed,
         power_on_hours: r.power_on_hours,
+        written_bytes: r.written_bytes,
+        temp_c: r.temp_c,
         warnings,
         reason,
         checked_at: now,
@@ -1297,12 +1309,14 @@ mod tests {
             "smart_status": {"passed": true, "nvme": {"value": 0}},
             "nvme_smart_health_information_log": {
                 "critical_warning": 0, "temperature": 47, "available_spare": 100,
-                "available_spare_threshold": 10, "percentage_used": 9, "media_errors": 0
+                "available_spare_threshold": 10, "percentage_used": 9, "media_errors": 0,
+                "data_units_written": 26_012_876
             },
             "temperature": {"current": 47}
         });
         let d = finish("sda", Transport::Usb, assess_smart(&v), NOW);
         assert_eq!((d.available, d.health_percent, d.level.as_str()), (true, Some(91), "ok"));
+        assert_eq!((d.temp_c, d.written_bytes), (Some(47), Some(13_318_592_512_000)));
     }
 
     #[test]
