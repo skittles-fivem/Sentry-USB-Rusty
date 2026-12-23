@@ -475,6 +475,8 @@ const CIFS_VERIFY_CONFIGURE: &str = include_str!("../../../run/cifs_archive/veri
 // Archiving over both Wi-Fi links (Preferred Wi-Fi adapter: Both); sourced
 // by the CIFS archive-clips.sh, which works the same without it.
 const CIFS_ARCHIVE_DUAL_LINK: &str = include_str!("../../../run/cifs_archive/archive-dual-link.sh");
+// Several clips at once over the one connection; sourced the same way.
+const CIFS_ARCHIVE_PARALLEL: &str = include_str!("../../../run/cifs_archive/archive-parallel.sh");
 
 const NFS_ARCHIVE_CLIPS: &str = include_str!("../../../run/nfs_archive/archive-clips.sh");
 const NFS_ARCHIVE_IS_REACHABLE: &str = include_str!("../../../run/nfs_archive/archive-is-reachable.sh");
@@ -509,6 +511,7 @@ pub(crate) fn archive_scripts(system: ArchiveSystem) -> &'static [(&'static str,
             ("archive-two-drives.sh", ARCHIVE_TWO_DRIVES),
             ("mounted-archive-monitor.sh", MOUNTED_ARCHIVE_MONITOR),
             ("archive-dual-link.sh", CIFS_ARCHIVE_DUAL_LINK),
+            ("archive-parallel.sh", CIFS_ARCHIVE_PARALLEL),
             ("archive-is-reachable.sh", CIFS_ARCHIVE_IS_REACHABLE),
             ("connect-archive.sh", CIFS_CONNECT_ARCHIVE),
             ("copy-music.sh", CIFS_COPY_MUSIC),
