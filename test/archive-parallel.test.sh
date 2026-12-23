@@ -25,7 +25,8 @@ printf '#!/bin/bash\nshift 1\nexec "$@"\n' > "$work/bin/nice"
 # one worker can do (else $PER, or 20), ctl/total what all can do together (the link).
 # ctl/<w>.fail: exit with ctl/<w>.rc (11) after that many files, in every copy
 # or, with ctl/<w>.once, only in the first; ctl/hang: every copy stops in the
-# middle of a file and ignores TERM. ctl/at-<n>: a command to run once n files
+# middle of a file and ignores TERM. ctl/bad: a clip that can't be read: the
+# others are copied, then exit 23. ctl/at-<n>: a command to run once n files
 # are copied in all.
 cat > "$work/bin/rsync" <<'STUB'
 #!/usr/bin/env python3
@@ -61,11 +62,12 @@ def link(size, total):
     os.replace(counter + '.new', counter)
     fcntl.flock(state, fcntl.LOCK_UN)
     return free
-n = 0
+n, bad = 0, False
 with open(lst) as f: names = f.read().splitlines()
 for f in names:
     s, d = f'{src}/{f}', f'{dest}/{f}'
     if not os.path.islink(s): continue
+    if f == read('bad', ''): bad = True; continue
     limit = read(w + '.fail', '')
     if limit and n >= int(limit):
         rc = int(read(w + '.rc', '11'))
@@ -99,14 +101,24 @@ for f in names:
     with open(opts['--log-file'], 'a') as o: o.write(f'2026/12/20 10:00:00 [1] >f+++++++++ {size} {f}\n')
     signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM])
     n += 1
+if bad:
+    print('rsync: [sender] read errors mapping: Input/output error (5)', file=sys.stderr)
+    sys.exit(23)
 STUB
+# ctl/frozen-findmnt, ctl/frozen-mkdir: no answer to that while it exists.
 cat > "$work/bin/findmnt" <<'STUB'
 #!/bin/bash
+case "$*" in *"--mountpoint $ARCHIVE_MOUNT") while [ -e "$work/ctl/frozen-findmnt" ]; do echo x >> "$work/ctl/waited"; sleep 0.1; done ;; esac
 case "$*" in
   *"--mountpoint $ARCHIVE_MOUNT") [ ! -e "$work/ctl/unmounted" ] ;;
   *"--mountpoint /backingfiles") cat "$work/ctl/store" 2>/dev/null || echo /dev/sda2 ;;
   *) exit 1 ;;
 esac
+STUB
+cat > "$work/bin/mkdir" <<'STUB'
+#!/bin/bash
+case "$*" in *"$ARCHIVE_MOUNT/.sentryusbtmp/"*) while [ -e "$work/ctl/frozen-mkdir" ]; do echo x >> "$work/ctl/waited"; sleep 0.1; done ;; esac
+exec /bin/mkdir "$@"
 STUB
 # Low voltage, now and all the time.
 printf '#!/bin/bash\necho "[%%5d.000001] hwmon hwmon3: Undervoltage detected!"\n' > "$work/bin/dmesg"
@@ -134,7 +146,8 @@ export -f log ensure_mountpoint_is_mounted
 for f in cifs_archive/archive-clips.sh cifs_archive/archive-dual-link.sh cifs_archive/archive-parallel.sh archive-two-drives.sh mounted-archive-monitor.sh; do
   sed -e "s#/tmp/archive#$work/tmp/archive#g" -e "s#/tmp/rsynclog#$work/tmp/rsynclog#g" -e "s#/tmp/sentryusb#$work/tmp/sentryusb#g" \
     -e "s#/tmp/snapshots-usb/#$work/snap/#g" -e "s#/tmp/snapshots/#$work/sdcard/#g" \
-    -e "s#/root/bin/#$work/real/#g" -e 's#"$grace" -lt 30#"$grace" -lt 1#' -e 's#sleep 5$#sleep 1#' "$root/run/$f" > "$work/real/${f##*/}"
+    -e "s#/root/bin/#$work/real/#g" -e 's#"$grace" -lt 30#"$grace" -lt 1#' -e 's#sleep 5$#sleep 1#' \
+    -e 's#timeout -k 1 [0-9]* \(findmnt\|mkdir\)#timeout -k 1 1 \1#' "$root/run/$f" > "$work/real/${f##*/}"
 done
 printf '#!/bin/bash\n[ ! -e "$work/ctl/unreachable" ]\n' > "$work/real/archive-is-reachable.sh"
 chmod +x "$work/real/archive-is-reachable.sh"
@@ -272,6 +285,31 @@ one_failure() {
 }
 tries one_failure 11
 tries one_failure 23
+#    A clip that can't be read is not the link's fault: the rest goes on as fast
+#    as before, and that clip waits for the usual pass.
+a_bad_clip() {
+  world 700; head -n 1 "$work/list" > "$work/ctl/bad"; prepass
+  sound; [[ $(left) == 1 ]] || fail 'only the bad clip must be left'
+  ! grep -q stopped "$work/log" || fail 'one bad clip ended the pass'
+  [[ $(grep -c 'a copy failed (rsync 23' "$work/log") == 1 ]] || fail 'the second failure of a clip counts'
+  says '^Archive: a clip failed twice \(rsync 23: .*Input/output error \(5\)\) and waits for the usual pass; the others may go up to 24 at a time again$'
+  [[ $(final) -ge 12 ]]
+}
+tries a_bad_clip
+#    The share doesn't answer for a while: no failure, also not when it takes
+#    longer than the time a check or a new temp folder has.
+a_frozen_share() {
+  world 500; echo 40 > "$work/ctl/per"; echo "(touch \"\$work/ctl/frozen-$1\"; sleep 4; rm \"\$work/ctl/frozen-$1\") &" > "$work/ctl/at-100"; prepass
+  all_copied
+  ! grep -qE 'failed|stopped' "$work/log" || fail 'a slow answer counts as a failure'
+  [[ -e $work/ctl/waited ]]
+}
+tries a_frozen_share mkdir
+tries a_frozen_share findmnt
+#    When it stays that way, the pass ends as after any stall.
+world 500; echo 'touch "$work/ctl/frozen-mkdir"' > "$work/ctl/at-90"
+ARCHIVE_PARALLEL_STALL_SECONDS=3 prepass
+sound; says 'stopped: no progress for [0-9]+ s; going on one at a time$'
 #    Later it may be more again.
 more_again() {
   world 800; echo 40 > "$work/ctl/per"; echo 3 > "$work/ctl/7.fail"; touch "$work/ctl/7.once"; ARCHIVE_PARALLEL_FAIL_RESET_SECONDS=4 prepass
@@ -339,6 +377,20 @@ both_drives() {
 }
 tries both_drives
 says '^Archive: copying from both drives at once \(800 files on the USB drive, 100 on the SD card, those 2 at a time\)$'
+#    The search starts at 2 from the USB drive, next to those 2.
+says '\(MB/s by clips at a time: 4: '
+#    A step is judged by all copies: 6% more is enough from 4 to 6, not from 2 to 4.
+step() {
+  (
+    . "$work/real/archive-parallel.sh"
+    parallel_waiting() { :; }
+    declare -A speeds=()
+    steps=(1 2 4 8) i=2 top=3 best=1 mode=up again=no ref=1000 searching=yes alive=4 alive_sd=$1 seen_sd=$1
+    from_ms=1000 from_tx=0 now_ms=2000 tx=1060 since_ms=0 settle_ms=0 window_ms=1000
+    parallel_tune; echo "$i"
+  )
+}
+[[ $(step 2) == 3 && $(step 0) == 2 ]] || fail 'the bar for a step'
 #    One of the SD card's copies fails: tried again, still from there.
 both 150 60; echo 60 > "$work/ctl/per"; echo 1 > "$work/ctl/s2.fail"; touch "$work/ctl/s2.once"; prepass
 all_copied; which_drive; says 'its clips are tried again'

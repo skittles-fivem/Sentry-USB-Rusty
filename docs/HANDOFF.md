@@ -385,11 +385,13 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   share's one connection. rsync workers in steps of 1, 2, 4, 8, 12, 16, 24, for as long as a step makes
   the network's tx bytes faster (10% for twice as many, 5% at least), then a step up or down is tried
   now and then (30 s, up to 4 min apart). At most 2 for clips on the SD card; with clips on both drives
-  these 2 have their own queue and count in the 24, and `archive-two-drives.sh` is only used when this
+  these 2 have their own queue and count in the 24, the search starts at 2 + 2, and `archive-two-drives.sh` is only used when this
   pass is not. Fewer on a Pi with little free memory (8 MB each out of half of what is free). It runs
   after the dual-link pass on what that left, and not after a failed or stuck dual-link copy, in Travel
-  Mode or under 500 MB. A failed copy: its clips go back in line, half as many at a time (or up to 2) for 5 minutes;
-  the third one in that time, a share that is gone, 30 s without progress or a Wi-Fi link switch ends the
+  Mode or under 500 MB. A failed copy: its clips go back in line, half as many at a time (or up to 2) for 5 minutes.
+  Clips that fail again wait for the usual pass, and if rsync copied the others (23) it may be as many as
+  before again. A share that answers slowly (no temp folder within 10 s) is asked again, not a failure. The
+  third failure in that time, a share that is gone, 30 s without progress or a Wi-Fi link switch ends the
   pass and the usual pass copies the rest one at a time. `ARCHIVE_PARALLEL_CLIPS=<most at once>|no`.
   Low voltage does not slow it down (owner's decision). `grep 'at a time' /mutable/archiveloop.log`
   shows the number used, the speed of each step, or why it was not used.
