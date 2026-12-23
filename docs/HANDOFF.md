@@ -538,6 +538,19 @@ airtime); unplug the USB adapter during an archive and watch
   re-pairing. Sentry Connect 2.0.3 (139) crashes on iOS 27.3 in
   BLEManager.swift:654 (`-[CBService properties]`): an app bug.
 
+## OS packages after an archive (not run on a Pi yet)
+
+Settings > Updates > Operating system > "Install after archiving" (preference `auto_install_os_packages`, off by
+default). `crates/api/src/auto_update_packages.rs` runs after Sentry USB's own automatic update in the same
+`POST /api/system/after-archive`, and only when that had nothing to do. It uses the same archive and car
+conditions, and the check and install of `system_packages.rs`. The archive loop waits for the answer, now for up
+to 2 hours. Kernel, device firmware and boot firmware are never installed this way (`never_automatic`). The last
+run is in `/mutable/system-packages/auto.json`; its lines are in the update log. An interrupted install is repaired
+with `dpkg --configure -a` and then `apt --fix-broken install` (never removing a package). The button still does only
+the first, so it can fail where an automatic run would finish. During an automatic install `update-initramfs` does
+nothing (`keep_initramfs`), since it writes the boot partition in place: the initramfs stays as it is until a button
+install or a new kernel makes a new one.
+
 ## Setup never erases a drive without a confirmation (not run on a Pi yet)
 
 `crates/setup/src/erase_check.rs` lists what a run with a given config would

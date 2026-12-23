@@ -188,6 +188,7 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   auto_install_stable_updates: pref("updates", "Install stable updates automatically"),
   auto_update_check: pref("updates", "Check after archiving"),
   update_channel: pref("updates", "Include pre-releases"),
+  auto_install_os_packages: pref("updates", "Install after archiving"),
 
   // ── Security & Privacy ──
   WEB_USERNAME: setup("security", "Web username", { secret: true }),

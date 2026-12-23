@@ -1878,7 +1878,9 @@ PY
   log "Archive work finished; checking updates before waiting for archive to be unreachable"
   local response code
   response=$(mktemp /tmp/sentryusb-after-archive.XXXXXX) || return 0
-  code=$(curl -sS --max-time 1800 -o "$response" -w '%{http_code}' -X POST "$api/api/system/after-archive" -d '') || {
+  # Long enough for a slow install of OS packages: no archive starts, and the
+  # car is kept awake, until dpkg is done.
+  code=$(curl -sS --max-time 7200 -o "$response" -w '%{http_code}' -X POST "$api/api/system/after-archive" -d '') || {
     rm -f "$response"
     log "Post-archive update check unavailable or failed"; return 0;
   }
