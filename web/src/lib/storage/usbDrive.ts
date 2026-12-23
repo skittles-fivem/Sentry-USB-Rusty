@@ -216,6 +216,7 @@ const EVENTS: Record<string, string> = {
   needs_attention: "Needs attention",
   switch: "Car switched",
   away: "Not connected",
+  retry: "Trying again later",
   other_drive: "Another USB drive",
 }
 export const eventName = (event: string) => EVENTS[event] ?? event

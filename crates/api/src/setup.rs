@@ -43,6 +43,21 @@ const SETUP_STARTED_PATHS: &[&str] = &[
 /// root.
 const APPLY_ON_RESTART_MARKER: &str = "/mutable/sentryusb-apply-on-restart";
 
+/// A run left for this start is being checked, before it counts as running.
+static STARTING_AT_BOOT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn starting_at_boot() -> bool {
+    STARTING_AT_BOOT.load(Ordering::SeqCst)
+}
+
+struct StartingAtBoot;
+
+impl Drop for StartingAtBoot {
+    fn drop(&mut self) {
+        STARTING_AT_BOOT.store(false, Ordering::SeqCst);
+    }
+}
+
 pub(crate) fn apply_on_restart_pending() -> bool {
     std::path::Path::new(APPLY_ON_RESTART_MARKER).exists()
 }
@@ -167,7 +182,9 @@ async fn unconfirmed_erasures(confirmed: &[String]) -> anyhow::Result<Vec<Erasur
 /// `pending`: a run left for this restart. Refused, it stays pending, so that
 /// Settings goes on saying that the changes are not applied.
 fn spawn_setup_at_boot(hub: sentryusb_ws::Hub, confirmed: Vec<String>, pending: bool) {
+    STARTING_AT_BOOT.store(true, Ordering::SeqCst);
     tokio::spawn(async move {
+        let _starting = StartingAtBoot;
         let problem = match unconfirmed_erasures(&confirmed).await {
             Ok(left) if left.is_empty() => return spawn_setup(hub, confirmed),
             Ok(left) => {

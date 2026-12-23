@@ -275,10 +275,20 @@ pub fn choose<'a>(disks: &'a [Disk], chosen: &Chosen, system_disk: Option<&str>)
     if d.serial != chosen.serial || d.size_bytes != chosen.size_bytes {
         return Err("The drive changed since you chose it. Choose it again.".into());
     }
-    match refusal(d, system_disk) {
+    match refusal(d, system_disk).or_else(|| twin_refusal(disks, d)) {
         Some(why) => Err(why),
         None => Ok(d),
     }
+}
+
+/// Another connected disk that can't be told from `d`: many adapters report
+/// the same serial. If `d` dropped off, the other would take its by-id name
+/// and be erased in its place.
+fn twin_refusal(disks: &[Disk], d: &Disk) -> Option<String> {
+    disks
+        .iter()
+        .any(|o| o.path != d.path && o.serial == d.serial && o.size_bytes == d.size_bytes)
+        .then(|| "Another connected drive has the same serial number and size. Unplug the other one, then try again.".into())
 }
 
 /// The size of the car drive in KB, checked against a store of `store_kb`.
@@ -476,7 +486,7 @@ pub async fn drives(Query(q): Query<DrivesQuery>) -> (StatusCode, Json<Value>) {
                     .filter(|d| d.tran == "usb" && d.size_bytes > 0 && system.as_deref() != Some(d.path.as_str()))
                     .map(|d| {
                         let mut v = json!(d);
-                        v["refusal"] = json!(refusal(d, system.as_deref()));
+                        v["refusal"] = json!(refusal(d, system.as_deref()).or_else(|| twin_refusal(&disks, d)));
                         v["suggested_gb"] = json!(suggested_cam_gb(d.size_bytes));
                         v["is_car_drive"] = json!(d.parts.iter().any(|p| p.label == stores::USB_LABEL));
                         v
@@ -550,6 +560,8 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
     if preparing() {
         return crate::json_error(StatusCode::CONFLICT, "A drive is being prepared.");
     }
+    // Not together with the check at server start.
+    let _checked = WATCHER_CHECK.lock().await;
     // Whether the mode was turned on by this.
     let done = tokio::task::spawn_blocking(move || -> Result<bool> {
         let c = read_config()?;
@@ -597,6 +609,17 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
 fn install_watching() -> Result<()> {
     sentryusb_setup::automount::ensure_usb_snapshot_map().context("could not install the snapshot map")?;
     sentryusb_setup::system::enable_drive_watch_blocking().context("could not install the drive watcher")?;
+    update_scripts()
+}
+
+/// The watcher does this as well before it mounts the drive; here a failure
+/// is told to the owner at the button. Makes the root writable itself.
+fn update_scripts() -> Result<()> {
+    let updated = sentryusb_setup::scripts::ensure_store_scripts()
+        .context("the Pi's snapshot programs do not know the USB drive and could not be updated")?;
+    if !updated.is_empty() {
+        tracing::info!("[usb-store] updated {}", updated.join(", "));
+    }
     Ok(())
 }
 
@@ -629,33 +652,61 @@ fn start_watching() -> Result<()> {
     Ok(())
 }
 
+/// Held while the check at server start, a prepared drive or the mode switch
+/// installs, starts or stops the watcher.
+static WATCHER_CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Why the check at server start must wait, if it must. Setup installs the
+/// watcher itself, late in its run, and must find nothing in its way: this
+/// check never takes the [`PreparingSlot`], which setup would give up on.
+fn watcher_check_waits(resuming: bool, setup: std::io::Result<(bool, bool)>, preparing: bool) -> bool {
+    resuming || preparing || crate::uas_quirk::setup_busy(setup, false, Duration::MAX).is_some()
+}
+
 /// At server start: the mode is on with a prepared drive, but its watcher is
 /// missing or not running (a power cut or a crash while it was being set up).
-/// Without it nothing would ever bring the USB drive in, or say so.
+/// Without it nothing would ever bring the USB drive in, or say so. Called
+/// after setup had its chance to resume; waits until setup is over.
 pub fn spawn_watcher_check() {
-    tokio::task::spawn_blocking(|| {
-        let Ok(c) = read_config() else { return };
-        if !stores::removable_mode(&c) || !prepared(&c) {
-            return;
-        }
-        let installed = Path::new(sentryusb_setup::system::DRIVE_WATCH_UNIT).exists()
-            && systemctl(&["is-enabled", "--quiet", WATCH_UNIT]);
-        if installed && systemctl(&["is-active", "--quiet", WATCH_UNIT]) {
-            return;
-        }
-        // A drive being prepared starts the watcher itself when it is done.
-        let Some(_slot) = PreparingSlot::take() else { return };
-        tracing::warn!("[usb-store] the drive watcher is not running; starting it");
-        if !installed {
-            let _rw = WritableRoot::acquire();
-            if let Err(e) = install_watching() {
-                tracing::error!("[usb-store] {e:#}");
+    tokio::spawn(async {
+        loop {
+            {
+                let _checking = WATCHER_CHECK.lock().await;
+                let waits = watcher_check_waits(
+                    crate::setup::starting_at_boot(),
+                    crate::setup::background_view(),
+                    preparing(),
+                );
+                if !waits {
+                    let _ = tokio::task::spawn_blocking(check_watcher).await;
+                    return;
+                }
             }
-        }
-        if !systemctl(&["start", WATCH_UNIT]) {
-            tracing::error!("[usb-store] could not start the drive watcher");
+            tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });
+}
+
+fn check_watcher() {
+    let Ok(c) = read_config() else { return };
+    if !stores::removable_mode(&c) || !prepared(&c) {
+        return;
+    }
+    let installed = Path::new(sentryusb_setup::system::DRIVE_WATCH_UNIT).exists()
+        && systemctl(&["is-enabled", "--quiet", WATCH_UNIT]);
+    if installed && systemctl(&["is-active", "--quiet", WATCH_UNIT]) {
+        return;
+    }
+    tracing::warn!("[usb-store] the drive watcher is not running; starting it");
+    if !installed {
+        let _rw = WritableRoot::acquire();
+        if let Err(e) = install_watching() {
+            tracing::error!("[usb-store] {e:#}");
+        }
+    }
+    if !systemctl(&["start", WATCH_UNIT]) {
+        tracing::error!("[usb-store] could not start the drive watcher");
+    }
 }
 
 /// Remove what a watcher keeps while the drive is parked. A watcher still
@@ -763,7 +814,8 @@ pub async fn prepare(Json(req): Json<PrepareRequest>) -> (StatusCode, Json<Value
     if crate::update::update_running() {
         return crate::json_error(
             StatusCode::CONFLICT,
-            "Not now: a software update is running. The drive was not touched. Try again after the restart.",
+            "Not now: a software update or update check is running. The drive was not touched. Try again in a few \
+             minutes.",
         );
     }
     let busy = crate::uas_quirk::setup_busy(
@@ -933,10 +985,17 @@ async fn run_prepare(req: &PrepareRequest, run: &mut Run) -> Result<()> {
     if !disk_images::ensure_exfat_tools(true, &emitter).await? {
         bail!("this Pi can't make an exFAT drive");
     }
+    // Before anything is erased: without them the drive could not be used.
+    tokio::task::spawn_blocking(update_scripts).await.context("the last step stopped")??;
     // An older USB car drive is being replaced: its watcher must not mount
     // anything meanwhile. It is started again whatever happens.
     let was_watching = stores::removable_mode_configured();
-    let _ = cmd("systemctl", &["stop", WATCH_UNIT]).await;
+    {
+        // The check at server start may be starting it just now; it does
+        // nothing once a drive is being prepared.
+        let _checked = WATCHER_CHECK.lock().await;
+        let _ = cmd("systemctl", &["stop", WATCH_UNIT]).await;
+    }
     let result = format_and_fill(req, run).await;
     release_prepare_mounts().await;
     let result = match result {
@@ -1010,22 +1069,10 @@ fn mounted(root: &str) -> bool {
 
 /// The chosen disk again, right before something is written to it: it may
 /// have been swapped, renamed or mounted since.
-async fn still_the_disk(req: &PrepareRequest, erased: bool) -> Result<String> {
-    let mut disks = list_disks().await?;
-    if erased {
-        ignore_old_labels(&mut disks);
-    }
+async fn still_the_disk(req: &PrepareRequest) -> Result<String> {
+    let disks = list_disks().await?;
     let d = choose(&disks, &req.chosen, system_disk().as_deref()).map_err(anyhow::Error::msg)?;
     Ok(d.path.clone())
-}
-
-/// Until the new filesystem is made, a partition in the place of an old one
-/// shows the old one's label. The owner agreed to erase that, and it was
-/// checked before; everything else about the disk is still checked.
-fn ignore_old_labels(disks: &mut [Disk]) {
-    for p in disks.iter_mut().flat_map(|d| &mut d.parts) {
-        p.label.clear();
-    }
 }
 
 /// How long the drive may take to come back, or whoever has it open (udev
@@ -1049,7 +1096,7 @@ fn not_there(e: &anyhow::Error) -> bool {
 async fn on_the_disk(req: &PrepareRequest, run: &mut Run, tool: &str, args: impl Fn(&str) -> Vec<String>) -> Result<()> {
     let mut until = None;
     loop {
-        let failed = match still_the_disk(req, run.erased).await {
+        let failed = match still_the_disk(req).await {
             Ok(disk) => {
                 run.on(&disk);
                 let args = args(&disk);
@@ -1080,6 +1127,16 @@ async fn on_the_disk(req: &PrepareRequest, run: &mut Run, tool: &str, args: impl
     }
 }
 
+/// Clear the start of the disk, where the new partition will begin. A
+/// filesystem that was there before the partitions were deleted (on a PC, say)
+/// would show up in the new partition with its old label, and a "mutable" one
+/// would be refused on the next try. The partition begins at 1 MiB, or at up to
+/// 32 MiB where the adapter reports a large transfer size.
+fn clear_start_args(disk: &str) -> Vec<String> {
+    // nocreat: never make a plain file of a drive that just went away.
+    ["if=/dev/zero", &format!("of={disk}"), "bs=1M", "count=64", "conv=nocreat,notrunc,fsync"].map(String::from).to_vec()
+}
+
 /// Erase, partition, format and fill the drive. Returns the settings to save.
 async fn format_and_fill(req: &PrepareRequest, run: &mut Run) -> Result<Vec<(&'static str, String)>> {
     // Labels are known once udev has looked at the drive.
@@ -1089,6 +1146,7 @@ async fn format_and_fill(req: &PrepareRequest, run: &mut Run) -> Result<Vec<(&'s
     let to_args = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     // Neither is forced: both refuse a disk the kernel still has in use.
     on_the_disk(req, run, "wipefs", |disk| to_args(&["-a", disk])).await?;
+    on_the_disk(req, run, "dd", clear_start_args).await?;
     on_the_disk(req, run, "parted", |disk| {
         to_args(&[disk, "--script", "mklabel", "gpt", "mkpart", "backingusb", "xfs", "0%", "100%"])
     })
@@ -1314,19 +1372,54 @@ mod tests {
     }
 
     #[test]
-    fn after_the_erase_only_old_labels_are_let_through() {
-        let mut old = usb();
-        old.parts[0].label = "backingfiles".into();
-        assert!(choose(std::slice::from_ref(&old), &chosen(), None).is_err());
-        let mut disks = [old.clone()];
-        ignore_old_labels(&mut disks);
-        assert!(choose(&disks, &chosen(), None).is_ok());
-        for change in [|d: &mut Disk| d.serial = "S2".into(), |d: &mut Disk| d.parts[0].mounts.push("/x".into())] {
-            let mut disks = [old.clone()];
-            change(&mut disks[0]);
-            ignore_old_labels(&mut disks);
-            assert!(choose(&disks, &chosen(), None).is_err());
+    fn a_disk_with_a_twin_is_refused() {
+        let root = Some("/dev/mmcblk0");
+        let mut twin = usb();
+        twin.path = "/dev/sdb".into();
+        twin.id = String::new();
+        // udev gives the shared by-id name to one of them.
+        assert!(choose(&[usb(), twin.clone()], &chosen(), root).unwrap_err().contains("same serial number"));
+        assert!(choose(&[twin.clone(), usb()], &chosen(), root).is_err());
+        for change in [|d: &mut Disk| d.serial = "S2".into(), |d: &mut Disk| d.size_bytes += 512] {
+            let mut other = twin.clone();
+            change(&mut other);
+            assert!(choose(&[usb(), other], &chosen(), root).is_ok());
         }
+        // The chosen one dropped off and the other took its name: its labels
+        // are always looked at.
+        twin.id = usb().id;
+        twin.parts[0].label = "backingfiles".into();
+        assert!(choose(&[twin], &chosen(), root).unwrap_err().contains("not erased"));
+    }
+
+    #[test]
+    fn the_start_of_the_disk_is_cleared_and_no_file_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk");
+        let run = |disk: &Path| {
+            std::process::Command::new("dd").args(clear_start_args(disk.to_str().unwrap())).output().unwrap()
+        };
+        // Gone meanwhile: an error that is tried again, and no file in its place.
+        let out = run(&disk);
+        assert!(!out.status.success() && !disk.exists());
+        assert!(not_there(&anyhow::anyhow!("{}", String::from_utf8_lossy(&out.stderr))));
+        const MIB: usize = 1024 * 1024;
+        std::fs::write(&disk, vec![7u8; 65 * MIB]).unwrap();
+        assert!(run(&disk).status.success());
+        let now = std::fs::read(&disk).unwrap();
+        assert_eq!(now.len(), 65 * MIB);
+        assert!(now[..64 * MIB].iter().all(|b| *b == 0) && now[64 * MIB..].iter().all(|b| *b == 7));
+    }
+
+    #[test]
+    fn the_watcher_check_stays_out_of_setups_way() {
+        let idle = || Ok((true, false));
+        assert!(!watcher_check_waits(false, idle(), false));
+        // Resumed at boot, but not running yet.
+        assert!(watcher_check_waits(true, idle(), false));
+        assert!(watcher_check_waits(false, Ok((false, true)), false));
+        assert!(watcher_check_waits(false, Err(std::io::Error::other("x")), false));
+        assert!(watcher_check_waits(false, idle(), true));
     }
 
     #[test]

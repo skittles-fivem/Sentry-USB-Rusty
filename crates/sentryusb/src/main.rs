@@ -325,9 +325,6 @@ async fn main() {
         // resetting under UAS (2 episodes within 15 minutes). Waits while
         // setup runs. Never reboots.
         sentryusb_api::uas_quirk::spawn();
-        // Removable USB drive mode without its watcher (a power cut while it
-        // was being set up): install and start it.
-        sentryusb_api::usb_store::spawn_watcher_check();
         // Warms a plugged-in car's battery in winter when the owner turned
         // it on (Settings, Winter precondition). Idle otherwise.
         sentryusb_api::winter_precondition::spawn();
@@ -516,6 +513,12 @@ async fn main() {
 
     // Resume setup if it was interrupted by a reboot (e.g. dwc2 overlay, root shrink)
     sentryusb_api::setup::auto_resume_setup(hub.clone());
+    // Removable USB drive mode without its watcher (a power cut while it was
+    // being set up): install and start it. After the line above, as a setup
+    // that resumes goes first.
+    if !args.dev {
+        sentryusb_api::usb_store::spawn_watcher_check();
+    }
 
     // Resume Away Mode if the flag file still has time remaining.
     sentryusb_api::away_mode::restore_from_file();

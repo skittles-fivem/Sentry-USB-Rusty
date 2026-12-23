@@ -250,6 +250,12 @@ pub fn record_image_checked(store: Store) {
     }
 }
 
+/// The store's image must be checked again before the car gets it, also when
+/// nothing was written to it since.
+pub fn forget_image_checked(store: Store) {
+    let _ = std::fs::remove_file(checked_stamp_file(store));
+}
+
 /// Write `data` to `path` through a temp file and rename, so readers see the
 /// old or the new content, never a half.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {

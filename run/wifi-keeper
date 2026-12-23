@@ -425,7 +425,7 @@ restart_blocked() {
   elif setup_running unfinished; then echo 'setup is not finished'
   elif travel_mode; then echo 'Travel Mode is on'
   elif held "$now"; then echo 'storage work is running'
-  elif pgrep -f '/make_snapshot\.sh' >/dev/null || pgrep -x '(e2|exfat|xfs_|dos)?fsck.*|xfs_repair|mkfs.*' >/dev/null; then echo 'a snapshot or a disk check is running'
+  elif pgrep -f '/make_snapshot\.sh|sentryusb snapshot make' >/dev/null || pgrep -x '(e2|exfat|xfs_|dos)?fsck.*|xfs_repair|mkfs.*' >/dev/null; then echo 'a snapshot or a disk check is running'
   # Nothing is sent without a link; two hours is more than the rest takes.
   elif [ -e "$TMP_DIR/archive-cycle" ] && [ $((now - OFFLINE_SINCE)) -lt 7200 ]; then echo 'an archive is running'
   elif driving; then echo 'the car is being driven'

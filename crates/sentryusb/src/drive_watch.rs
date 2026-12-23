@@ -86,8 +86,8 @@ pub struct Obs {
     pub undervoltage: bool,
     /// archiveloop answered the newest switch request.
     pub switch_acked: bool,
-    /// archiveloop's result of the last switch to the USB drive failed
-    /// (its image could not be checked or presented).
+    /// The car is on SD after a switch to the USB drive: its image could not
+    /// be checked or presented.
     pub switch_failed: bool,
     /// A manual request from the API.
     pub manual: Option<Manual>,
@@ -205,14 +205,16 @@ pub fn failed_reason(text: &str, uuid: &str) -> Option<String> {
 }
 
 /// What the note about a failed check says from now on, given what it says
-/// (`noted`): a failed check is noted, and only a full check that passed (the
-/// car may go back to the drive) ends it. Unplugging does not: the drive may
-/// be plugged in again while the Pi is off.
-pub fn failed_note(noted: Option<String>, state: State, reason: &str) -> Option<String> {
+/// (`noted`): a failed check is noted, and only the car being on the drive
+/// again ends it, not a switch still under way (`switching`). A check that
+/// passed does not: it never tests presenting the image, and a boot in
+/// between must not give the car a drive that failed just that. Unplugging
+/// does not either: the drive may be plugged in again while the Pi is off.
+pub fn failed_note(noted: Option<String>, state: State, switching: bool, reason: &str) -> Option<String> {
     match state {
         State::NeedsAttention => Some(reason.to_string()),
-        State::Returning | State::Held => None,
-        State::UsbActive | State::Away => noted,
+        State::UsbActive if !switching => None,
+        _ => noted,
     }
 }
 
@@ -265,8 +267,8 @@ pub struct Machine {
     retry_at: u64,
     /// Failures in a row that were put off ([`LATER_MS`]).
     put_off: usize,
-    /// Why the last one failed, until a full check passes: a restart meanwhile
-    /// must not give the car the drive unchecked.
+    /// Why the last one failed, until the car is on the drive again: a restart
+    /// meanwhile must not give it the drive straight away.
     failing: Option<String>,
 }
 
@@ -298,7 +300,7 @@ impl Machine {
         }
     }
 
-    /// Why the drive is being tried again later, if it is.
+    /// Why the drive failed last, if it has not worked since.
     pub fn failing(&self) -> Option<&str> {
         self.failing.as_deref()
     }
@@ -387,8 +389,8 @@ impl Machine {
         self.checking = false;
         match result {
             Check::Good => {
+                // `failing` stays: only a switch that works ends it.
                 self.retries = 0;
-                self.failing = None;
                 self.state = State::Returning;
                 self.stable_since = now;
                 self.idle_wait_since = None;
@@ -433,6 +435,24 @@ impl Machine {
         self.failing = Some(why);
     }
 
+    /// The car is back on SD because the USB drive's image could not be given
+    /// to it.
+    fn not_presented(&mut self, now: u64, out: &mut Vec<Action>) {
+        self.later_or_attention(now, "its car drive image could not be checked or presented".into(), out);
+        // The push before the switch said that the car is back on it.
+        if self.state == State::Away {
+            out.push(Action::Notify("The car could not switch to the USB drive yet; trying again in a few minutes. Recording to the SD card.".into()));
+        }
+    }
+
+    /// archiveloop gave up on the USB drive by itself, without a request (at
+    /// the start-up, or while this watcher was not running).
+    pub fn fell_back(&mut self, now: u64) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.not_presented(now, &mut out);
+        out
+    }
+
     fn attention(&mut self, why: String, out: &mut Vec<Action>) {
         self.state = State::NeedsAttention;
         self.retries = 0;
@@ -455,15 +475,12 @@ impl Machine {
             if o.switch_acked {
                 self.pending = None;
                 if to == Store::Usb && o.switch_failed {
-                    self.later_or_attention(now, "its car drive image could not be checked or presented".into(), &mut out);
-                    // The push before the switch said that the car is back on it.
-                    if self.state == State::Away {
-                        out.push(Action::Notify("The car could not switch to the USB drive yet; trying again in a few minutes. Recording to the SD card.".into()));
-                    }
+                    self.not_presented(now, &mut out);
                     return out;
                 }
                 if to == Store::Usb {
                     self.put_off = 0;
+                    self.failing = None;
                 }
                 if to == Store::Sd && self.parked {
                     out.push(Action::Unmount);
@@ -1846,10 +1863,14 @@ pub fn run() -> i32 {
         if m.pending() && done.is_none() && !Path::new(stores::DRIVE_SWITCH_REQUEST).exists() {
             write_request(stores::active_store(), &req);
         }
-        // Not on the USB drive although this watcher thought so (archiveloop
-        // gave up on it while the watcher was restarting).
-        if m.state == State::UsbActive && !m.pending() && stores::active_store() == Store::Sd {
-            m.state = State::Away;
+        // Not on the USB drive although this watcher thought so: archiveloop
+        // gave up on it at the start-up, or while the watcher was restarting.
+        let fell_back = m.state == State::UsbActive && !m.pending() && stores::active_store() == Store::Sd;
+        let mut actions: VecDeque<Action> = if fell_back { m.fell_back(now).into() } else { VecDeque::new() };
+        if fell_back || done.as_ref().is_some_and(|(_, ok, _)| !ok) {
+            // The next check looks at the whole image again, though nothing
+            // was written to it.
+            stores::forget_image_checked(Store::Usb);
         }
         let mut manual = take_manual();
         if !mode_off && mode_checked.elapsed() >= Duration::from_secs(20) {
@@ -1895,7 +1916,7 @@ pub fn run() -> i32 {
             temp_c: ex.temp_c(),
             car_idle: if matches!(m.state, State::Returning | State::Held) { ex.car_idle() } else { false },
             switch_acked: done.is_some(),
-            switch_failed: done.as_ref().is_some_and(|(s, ok, _)| *s == Store::Sd && !ok),
+            switch_failed: done.as_ref().is_some_and(|(s, _, _)| *s == Store::Sd),
             manual,
             foreign,
             settling: boot && start.elapsed() < Duration::from_secs(30),
@@ -1905,7 +1926,7 @@ pub fn run() -> i32 {
         }
         hard = false;
         soft = false;
-        let mut actions: std::collections::VecDeque<Action> = m.step(&o).into();
+        actions.extend(m.step(&o));
         while let Some(a) = actions.pop_front() {
             match a {
                 Action::SwitchTo(s) => req = request_switch(s),
@@ -1943,7 +1964,7 @@ pub fn run() -> i32 {
         if !mode_off {
             set_flag(stores::USB_PARKED_FILE, m.parked());
         }
-        let note = m.failing().map(str::to_string).or_else(|| failed_note(failed.clone(), m.state, &m.reason));
+        let note = m.failing().map(str::to_string).or_else(|| failed_note(failed.clone(), m.state, m.pending(), &m.reason));
         if note != failed {
             let path = mutable_file(stores::USB_FAILED_FILE);
             let done = match &note {
@@ -2020,11 +2041,11 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_check_is_remembered_until_a_full_check_passes() {
+    fn a_failed_check_is_remembered_until_the_car_is_on_the_drive_again() {
         let mut m = Machine::new(State::Away, 65);
         let mut note = None;
         let mut look = |m: &Machine| {
-            note = failed_note(note.clone(), m.state, &m.reason);
+            note = failed_note(note.clone(), m.state, m.pending(), &m.reason);
             note.clone()
         };
         m.step(&Obs { mounted_alive: false, ..obs(100) });
@@ -2036,7 +2057,14 @@ mod tests {
         assert_eq!(m.state, State::Away);
         assert_eq!(look(&m).as_deref(), Some("image damaged"));
         m.step(&Obs { mounted_alive: false, ..obs(120) });
+        // A check that passed is not enough, nor is asking for the switch.
         m.checked(121_000, Check::Good);
+        assert_eq!(m.state, State::Returning);
+        assert_eq!(look(&m).as_deref(), Some("image damaged"));
+        m.step(&Obs { manual: Some(Manual::SwitchBack), ..obs(122) });
+        assert!(m.state == State::UsbActive && m.pending());
+        assert_eq!(look(&m).as_deref(), Some("image damaged"));
+        m.step(&Obs { switch_acked: true, ..obs(123) });
         assert_eq!(look(&m), None);
         // Only for the drive it is about.
         assert_eq!(failed_reason("AB-1\nimage damaged\n", "ab-1").as_deref(), Some("image damaged"));
@@ -2351,7 +2379,9 @@ mod tests {
             assert!(m.step(&away(due - 1)).is_empty());
             assert!(has(&m.step(&away(due)), &Action::MountAndCheck));
             m.checked((due + 1) * 1000, Check::Good);
-            assert_eq!(m.failing(), None);
+            // A power cut now must not start the car on this drive.
+            assert_eq!(m.state, State::Returning);
+            assert!(m.failing().is_some());
             t = due + 2;
         }
         let (a, failed) = fail(&mut m, t);
@@ -2363,6 +2393,39 @@ mod tests {
         assert!(has(&m.step(&Obs { manual: Some(Manual::SwitchBack), ..away(failed + 86_401) }), &Action::MountAndCheck));
         m.checked((failed + 86_402) * 1000, Check::Damaged("x".into()));
         assert_eq!(m.state, State::Away);
+    }
+
+    #[test]
+    fn a_failed_switch_is_noted_until_one_worked() {
+        let mut m = Machine::new(State::UsbActive, 65);
+        lose_and_return(&mut m, 100);
+        m.step(&Obs { manual: Some(Manual::SwitchBack), ..obs(110) });
+        m.step(&Obs { switch_acked: true, switch_failed: true, ..obs(111) });
+        assert!(m.failing().is_some());
+        let due = 111 + LATER_MS[0] / 1000;
+        assert!(has(&m.step(&Obs { mounted_alive: false, ..obs(due) }), &Action::MountAndCheck));
+        m.checked((due + 1) * 1000, Check::Good);
+        assert!(m.failing().is_some());
+        let a = m.step(&Obs { manual: Some(Manual::SwitchBack), ..obs(due + 2) });
+        assert!(has(&a, &Action::SwitchTo(Store::Usb)));
+        // Asked for, not answered yet.
+        m.step(&obs(due + 3));
+        assert!(m.pending() && m.failing().is_some());
+        m.step(&Obs { switch_acked: true, ..obs(due + 4) });
+        assert_eq!((m.state, m.failing()), (State::UsbActive, None));
+    }
+
+    #[test]
+    fn a_boot_that_fell_back_to_sd_counts_as_a_failed_switch() {
+        let mut m = Machine::new(State::UsbActive, 65);
+        let a = m.fell_back(100_000);
+        assert_eq!(m.state, State::Away);
+        assert!(m.failing().is_some());
+        assert!(has(&a, &Action::Unmount));
+        let away = |t| Obs { mounted_alive: false, ..obs(t) };
+        let due = 100 + LATER_MS[0] / 1000;
+        assert!(m.step(&away(due - 1)).is_empty());
+        assert!(has(&m.step(&away(due)), &Action::MountAndCheck));
     }
 
     #[test]

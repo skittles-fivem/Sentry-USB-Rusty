@@ -83,6 +83,46 @@ api_bound=true
 connect_usb_at_startup
 [[ $attempts == 1 && $logs == *'binding verified after retry'* ]]
 
+# Removable USB drive mode: a USB drive that can't be presented gives way to
+# the SD drive after 3 tries, but not while a drive switch waits.
+usb_connects=0
+sd_connects=0
+connect_usb_drives_to_host() {
+  if [[ $(active_store) == sd ]]; then sd_connects=$((sd_connects + 1)); return 0; fi
+  usb_connects=$((usb_connects + 1))
+  [[ $usb_connects -lt 6 ]] || rm -f "$DRIVE_SWITCH_REQUEST"
+  return 1
+}
+usb_gadget_is_active() { false; }
+wait_for_usb_storage() { :; }
+sleep() { :; }
+mkdir -p "$STORES_RUN_DIR"
+echo usb > "$ACTIVE_STORE_FILE"
+logs=""
+connect_usb_at_startup
+[[ $usb_connects == 3 && $sd_connects == 1 && $(active_store) == sd ]]
+[[ $logs == *'giving the car the SD drive'* ]]
+echo usb > "$ACTIVE_STORE_FILE"
+echo 'usb 1' > "$DRIVE_SWITCH_REQUEST"
+usb_connects=0
+connect_usb_at_startup
+[[ $usb_connects == 8 && $(active_store) == sd ]]
+# It was presented after all: left alone.
+echo usb > "$ACTIVE_STORE_FILE"
+usb_connects=0
+usb_gadget_is_active() { [[ $usb_connects -ge 3 ]]; }
+connect_usb_at_startup
+[[ $usb_connects == 3 && $(active_store) == usb ]]
+# No SD drive to fall back to: goes on trying.
+rm "$scratch/backingfiles/cam_disk.bin"
+usb_connects=0
+usb_gadget_is_active() { [[ $usb_connects -ge 9 ]]; }
+connect_usb_at_startup
+[[ $usb_connects == 9 && $(active_store) == usb ]]
+printf image > "$scratch/backingfiles/cam_disk.bin"
+rm -f "$ACTIVE_STORE_FILE"
+eval "$(sed -n '/^function wait_for_usb_storage/,/^}/p' "$scratch/helpers.sh")"
+
 # Run the legacy enabler on fake configfs. Kernel-created LUN attributes
 # and controller discovery are mocked; real hardware tools are never run.
 modprobe() { printf 'module\n' >> "$scratch/modules"; }

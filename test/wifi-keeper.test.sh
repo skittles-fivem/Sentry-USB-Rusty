@@ -33,7 +33,7 @@ ping() { [[ $gateway == yes ]]; }
 pgrep() {
   case "$*" in
     '-x file-storage') [[ -z $storage_pid ]] || echo "$storage_pid" ;;
-    '-f '*) [[ $snapshot == yes ]] ;;
+    '-f '*) [[ $snapshot != no && $snapshot =~ $2 ]] ;;
     *) return 1 ;;
   esac
 }
@@ -221,7 +221,9 @@ wedged; echo 'shift_state=D' > "$D/sentryusb-ble-gate.txt"; stays_up driving
 wedged; printf 'shift_state=D\nshift_state_stale=true\n' > "$D/sentryusb-ble-gate.txt"; minutes 46; [[ $(restarts) == 1 ]] || fail 'an old gear kept it up'
 wedged; echo 'export TRAVEL_MODE_ENABLED=yes' > "$work/sentryusb.conf"; stays_up 'Travel Mode'
 wedged; : > "$work/SENTRYUSB_SETUP_STARTED"; : > "$work/SENTRYUSB_SETUP_ERROR"; stays_up 'unfinished setup'
-wedged; snapshot=yes; stays_up snapshot
+wedged; snapshot='/bin/bash /root/bin/make_snapshot.sh nofsck'; stays_up snapshot
+# The bash script hands a snapshot of the removable USB drive to the program.
+wedged; snapshot='/opt/sentryusb/sentryusb snapshot make --store=usb'; stays_up snapshot
 wedged; mkdir "$R/sentryusb-health-hold"; echo 17000 > "$R/sentryusb-health-hold/fsck"; stays_up 'storage work'
 wedged; mkdir "$S/class/net/ap0"; stays_up hotspot
 wedged; devices="${devices/unavailable/connected}"; stays_up 'wired connection'

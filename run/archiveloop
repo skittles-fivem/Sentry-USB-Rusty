@@ -6603,7 +6603,12 @@ function wait_for_usb_storage () {
   if (( waited > 0 )); then log "USB storage ready after ${waited}s; continuing startup"; fi
 }
 
+# Removable USB drive mode: a USB drive that can't be presented must not
+# leave the car without any. After 3 tries the car gets the SD drive, as
+# after a failed drive switch, and the drive watcher takes it from there. Not
+# while a drive switch waits: that one decides.
 function connect_usb_at_startup () {
+  local usb_tries=0
   until connect_usb_drives_to_host; do
     status_led_archive fault 2>/dev/null || true
     log "USB startup did not complete; retrying in 10 seconds"
@@ -6614,6 +6619,16 @@ function connect_usb_at_startup () {
     if usb_gadget_is_active; then
       log "USB startup binding verified after retry"
       return 0
+    fi
+    load_active_store
+    if [ "$ACTIVE_STORE" = usb ] && [ -s "$SD_STORE_ROOT/cam_disk.bin" ] && [ ! -e "$DRIVE_SWITCH_REQUEST" ]
+    then
+      usb_tries=$((usb_tries + 1))
+      if [ "$usb_tries" -ge 3 ] &&
+        { printf 'sd\n' > "$ACTIVE_STORE_FILE.tmp" && mv -f "$ACTIVE_STORE_FILE.tmp" "$ACTIVE_STORE_FILE"; } 2>/dev/null
+      then
+        log "ERROR: the USB drive's car drive could not be presented; giving the car the SD drive"
+      fi
     fi
   done
 }
