@@ -26,7 +26,7 @@ for fn in sortfile prunefile archive_conf_value archive_verify_enabled archive_a
   archive_work_progress archive_work_done archive_verify_methods archive_verify_gone_through \
   requeue_unconfirmed_for_basic_rule archive_basic_describe archive_current_source archive_resolve_batch_sources requeue_nosource_with_copy archive_verify_parallel archive_remote_quick_fingerprints archive_lowprio_fn archive_verify_basic_mode archive_basic_fingerprints archive_basic_result verify_archive_batch_basic archive_verify_finish_batch \
   archive_stream_is_reencoded archive_local_is_reencoded archive_remote_is_reencoded archive_manager_original_sums archive_manager_record_present \
-  queue_unverified_archived queue_archive_rechecks snapshot_verified_twice auto_delete_verified_snapshots auto_delete_verified_snapshots_in verify_archived_clips archive_verify_hold_away_store \
+  queue_unverified_archived queue_archive_rechecks snapshot_verified_twice snapshot_owes_nothing auto_delete_verified_snapshots auto_delete_verified_snapshots_in verify_archived_clips archive_verify_hold_away_store \
   json_string json_int json_bool snapshot_log_json build_share_status_json plan_share_transfer record_archive_throughput \
   write_share_status record_sent_sizes archive_requeue_grown_files
 do
@@ -1113,6 +1113,46 @@ verify_archived_clips || fail "the pass with the USB drive back failed: $logs"
 printf '%s\t-\t-\t1\tnosource\t0\t%s\n' "$a_usb" "$usbsnap/mnt/usb.mp4" >> "$ARCHIVE_VERIFY_LEDGER"
 verify_archived_clips || fail "the pass after a dropout failed: $logs"
 [[ "$(status_of "$a_usb")" == ok*/1 ]] || fail "a clip without a Pi copy because of a dropout stays unchecked: $(status_of "$a_usb")"
+
+# Snapshots that still owe links, with every clip verified twice. The car
+# records to the USB drive, so nothing retries them on the SD card.
+export ARCHIVE_SAVEDCLIPS=true ARCHIVE_SENTRYCLIPS=true
+sed -i '/ARCHIVE_AUTO_DELETE_VERIFIED/d' "$workdir/sentryusb.conf"
+echo 'export ARCHIVE_AUTO_DELETE_VERIFIED=true' >> "$workdir/sentryusb.conf"
+for d in "$snaps"/snap-* "$USB_STORE_ROOT/snapshots"/snap-*; do rm -rf "${d:?}"; done
+ev=SentryClips/2026-12-22_16-00-00 clip=2026-12-22_15-59-00-front.mp4
+rm -rf "$workdir/mutable/TeslaCam/${ev:?}"; mkdir -p "$workdir/mutable/TeslaCam/$ev"
+printf '%s\t200000\tx\t1\tok\t2\tsrc\n' "$ev/$clip" "RecentClips/$clip" "RecentClips/gone.mp4" > "$ARCHIVE_VERIFY_LEDGER"
+owing_snapshot() {
+  mkdir -p "$1"; echo image > "$1/snap.bin"; : > "$1/snap.bin.relink_pending"
+  printf '200000 TeslaCam/%s\n90 TeslaCam/%s\n' "$ev/$clip" "$ev/event.json" > "$1/snap.bin.toc"
+}
+owing_snapshot "$snaps/snap-000970"; owing_snapshot "$snaps/snap-000971"
+touch -d '-1 hour' "$snaps/snap-000970/snap.bin"
+mkdir -p "${ACTIVE_STORE_FILE%/*}"; echo usb > "$ACTIVE_STORE_FILE"
+ln -s "/x/snap-000971/$clip" "$workdir/mutable/TeslaCam/$ev/$clip"
+grep -vF "$ev/event.json" "$workdir/mutable/sentry_files_archived" > "$workdir/fa" 2> /dev/null || true
+cp "$workdir/fa" "$workdir/mutable/sentry_files_archived"
+auto_delete_verified_snapshots
+[ -e "$snaps/snap-000970" ] || fail "released a snapshot with an event file neither linked nor archived"
+echo "$ev/event.json" >> "$workdir/mutable/sentry_files_archived"
+auto_delete_verified_snapshots
+[ ! -e "$snaps/snap-000970" ] || fail "a snapshot that owes nothing any more was kept: $logs"
+[ -e "$snaps/snap-000971" ] || fail "the newest snapshot was released"
+# A try that failed there before: released on the drive not in use, kept on the car's own.
+cp "$workdir/fa" "$workdir/mutable/sentry_files_archived"
+owing_snapshot "$snaps/snap-000970"; date > "$snaps/snap-000970/snap.bin.relink_pending"
+touch -d '-1 hour' "$snaps/snap-000970/snap.bin"
+echo sd > "$ACTIVE_STORE_FILE"
+auto_delete_verified_snapshots
+[ -e "$snaps/snap-000970" ] || fail "the drive in use still retries its links; released too early"
+echo usb > "$ACTIVE_STORE_FILE"
+auto_delete_verified_snapshots
+[ ! -e "$snaps/snap-000970" ] || fail "a snapshot on the drive not in use stays for good"
+# An event's clip archived as a rolling clip too keeps its result.
+prune_archive_verify_ledger
+[ "$(cut -f1 "$ARCHIVE_VERIFY_LEDGER" | sort | tr '\n' ' ')" = "RecentClips/$clip $ev/$clip " ] ||
+  fail "results after pruning: $(cat "$ARCHIVE_VERIFY_LEDGER")"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)" >&2

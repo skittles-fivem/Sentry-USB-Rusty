@@ -4339,7 +4339,9 @@ function prune_archive_verify_ledger () {
       if (p ~ /^RecentClips\//) { n = split(p, a, "/"); p = "RecentClips/" a[n] }
       return p
     }
-    FILENAME != ledger { p = $0; sub(/^[0-9]+ /, "", p); keep[key(p)] = 1; next }
+    # A clip of an event can also be archived as a rolling clip (a gap filled
+    # in RecentClips), which no TOC lists under that name.
+    FILENAME != ledger { p = $0; sub(/^[0-9]+ /, "", p); keep[key(p)] = 1; sub(/.*\//, "", p); keep["RecentClips/" p] = 1; next }
     key($1) in keep { last[$1] = $0; order[$1] = FNR }
     END { for (r in last) print order[r] "\t" last[r] }' "${tocs[@]}" "$ARCHIVE_VERIFY_LEDGER" |
     sort -n | cut -f2- > "$ARCHIVE_VERIFY_LEDGER.new" &&
@@ -4434,6 +4436,30 @@ function snapshot_verified_twice () {
     }' "$ARCHIVE_VERIFY_LEDGER" "$toc"
 }
 
+# Whether snapshot $1, marked as still owing links (snap.bin.relink_pending),
+# can be released all the same once its clips are verified twice. Links are
+# only made up on the drive the car records to, so on the other one the mark
+# would stay for good. Yes if every file of its archived events is linked or
+# archived already, or, on the other drive, once making the links has failed
+# there before (one line per try, the last on that drive).
+function snapshot_owes_nothing () {
+  local dir=$1 rel
+  local -r archived=/mutable/sentry_files_archived
+  if [ -s "$dir/snap.bin.relink_pending" ] && [ "${dir%/*}" != "$(store_snapshots_dir "${ACTIVE_STORE:-sd}")" ]
+  then
+    return 0
+  fi
+  while IFS= read -r rel
+  do
+    if [ -L "/mutable/TeslaCam/$rel" ] || grep -qxF -- "$rel" "$archived" 2> /dev/null; then continue; fi
+    return 1
+  done < <(awk -v saved="${ARCHIVE_SAVEDCLIPS:-true}" -v sentry="${ARCHIVE_SENTRYCLIPS:-true}" '
+    {
+      sub(/^[0-9]+ /, ""); sub(/^TeslaCam\//, "")
+      if ((/^SavedClips\/.*\// && saved == "true") || (/^SentryClips\/.*\// && sentry == "true")) print
+    }' "$dir/snap.bin.toc")
+}
+
 # Release snapshots whose footage is all verified twice on the archive
 # server (only with ARCHIVE_AUTO_DELETE_VERIFIED=true).
 #
@@ -4448,12 +4474,14 @@ function snapshot_verified_twice () {
 #
 # Never released: the newest snapshot (by slot and by time, the one the
 # next snapshot is compared against), a snapshot still owed links
-# (snap.bin.relink_pending), and any snapshot without a TOC.
+# (snap.bin.relink_pending; see snapshot_owes_nothing), and any snapshot
+# without a TOC.
 # Each drive on its own: its snapshots, its lock, its newest snapshot.
 function auto_delete_verified_snapshots () {
   archive_auto_delete_enabled || return 0
   [ -s "$ARCHIVE_VERIFY_LEDGER" ] || return 0
   local store failed=0
+  load_active_store
   for store in $(mounted_stores)
   do
     auto_delete_verified_snapshots_in "$(store_snapshots_dir "$store")" || failed=1
@@ -4487,11 +4515,11 @@ function auto_delete_verified_snapshots_in () {
     do
       if [ "$dir" = "$newest_slot" ] || [ "$dir" = "$newest_time" ]; then continue; fi
       if [ ! -e "$dir/snap.bin" ] || [ ! -s "$dir/snap.bin.toc" ]; then continue; fi
-      if [ -e "$dir/snap.bin.relink_pending" ]; then continue; fi
       archive_cancel_requested && break
       verdict=$(snapshot_verified_twice "$dir/snap.bin.toc")
       case "$verdict" in
         yes\ *)
+          if [ -e "$dir/snap.bin.relink_pending" ] && ! snapshot_owes_nothing "$dir"; then continue; fi
           log "Auto-delete: releasing ${dir##*/}; all ${verdict#yes } clip(s) in it are verified twice on the archive server"
           # FLOCKED: this shell holds the lock that a release takes.
           if FLOCKED=/root/bin/release_snapshot.sh /root/bin/release_snapshot.sh "$dir"
