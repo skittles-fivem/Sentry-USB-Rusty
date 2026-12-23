@@ -56,7 +56,7 @@ export function UsbDrive() {
           <div className="space-y-2">
             {preparing && drives?.prepare && <PrepareSteps step={drives.prepare.step} elapsed={drives.prepare.elapsed_s} onSd={drives.active === "sd"} />}
             {error && <RowError>{error}</RowError>}
-            {drives?.prepare?.error && <RowError>The drive could not be prepared: {drives.prepare.error}</RowError>}
+            {drives?.prepare?.error && <RowError>{!drives.prepare.drive_ready && "The drive could not be prepared: "}{drives.prepare.error}</RowError>}
             {drives?.unsupported && <p className="t-xs">{drives.unsupported}</p>}
           </div>
         )}>

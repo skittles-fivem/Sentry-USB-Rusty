@@ -162,3 +162,12 @@ test("setting up a drive shows its steps, then that it is ready until the car ha
     await withDrive({ ...on, prepare: done, ...moved }, [], async (page) => assert.doesNotMatch(page.doc.body.textContent ?? "", /The USB drive is ready/))
   }
 })
+
+test("a drive that is ready but not turned on isn't called unprepared", async () => {
+  const prepare = { running: false, step: "", error: "The USB drive is ready but could not be turned on.", done: false, finished: 1000 }
+  await withDrive({ ...BASE, prepare: { ...prepare, drive_ready: true } }, [], async (page) => {
+    assert.match(page.doc.body.textContent ?? "", /ready but could not be turned on/)
+    assert.doesNotMatch(page.doc.body.textContent ?? "", /could not be prepared/)
+  })
+  await withDrive({ ...BASE, prepare: { ...prepare, error: "It broke." } }, [], async (page) => assert.match(page.doc.body.textContent ?? "", /The drive could not be prepared: It broke\./))
+})

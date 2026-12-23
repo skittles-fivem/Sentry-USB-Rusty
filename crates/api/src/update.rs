@@ -36,6 +36,12 @@ pub(crate) async fn acquire_update() -> anyhow::Result<UpdateGuard> {
         }
         anyhow::bail!("Update already in progress");
     }
+    // The restart would cut off a USB drive being prepared. Preparing takes
+    // its own slot before it looks at this flag.
+    if crate::usb_store::preparing() {
+        UPDATE_RUNNING.store(false, Ordering::SeqCst);
+        anyhow::bail!("A USB drive is being prepared. Update after it finishes.");
+    }
     let result = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
         std::path::Path::new("/tmp/sentryusb-update.lock"), std::time::Duration::ZERO)).await;
     match result {

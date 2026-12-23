@@ -626,17 +626,28 @@ pub fn write_drive_watch_unit() -> Result<bool> {
     Ok(true)
 }
 
+fn drive_watch_systemctl(verb: &str) -> Result<()> {
+    let status = std::process::Command::new("systemctl").args([verb, DRIVE_WATCH_NAME]).status()?;
+    if !status.success() {
+        anyhow::bail!("systemctl {verb} {DRIVE_WATCH_NAME} failed ({status})");
+    }
+    Ok(())
+}
+
+/// Write and enable the watcher without starting it (the caller holds the
+/// root writable). It does nothing while the mode is off.
+pub fn enable_drive_watch_blocking() -> Result<bool> {
+    let changed = write_drive_watch_unit()?;
+    drive_watch_systemctl("enable")?;
+    Ok(changed)
+}
+
 /// Write, enable and (re)start the watcher (the caller holds the root
 /// writable). A restart picks up where it was: the active store and any
 /// outstanding switch are read back.
 pub fn install_drive_watch_blocking() -> Result<bool> {
-    let changed = write_drive_watch_unit()?;
-    for args in [["enable", DRIVE_WATCH_NAME], ["restart", DRIVE_WATCH_NAME]] {
-        let status = std::process::Command::new("systemctl").args(args).status()?;
-        if !status.success() {
-            anyhow::bail!("systemctl {} {} failed ({status})", args[0], args[1]);
-        }
-    }
+    let changed = enable_drive_watch_blocking()?;
+    drive_watch_systemctl("restart")?;
     Ok(changed)
 }
 

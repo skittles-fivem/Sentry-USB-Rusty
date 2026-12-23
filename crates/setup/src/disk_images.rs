@@ -581,6 +581,14 @@ async fn create_drive(
     create_drive_in(Path::new(BACKINGFILES), name, label, size_kb, use_exfat, emitter).await
 }
 
+/// How long one step of making a drive image may take. A USB drive that the
+/// kernel resets answers again only after 30 s.
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn image_cmd(name: &str, args: &[&str]) -> Result<String> {
+    sentryusb_shell::run_with_timeout(IMAGE_TIMEOUT, name, args).await
+}
+
 /// [`create_drive`] in another store directory (the removable USB store's
 /// `/backingfiles-usb`).
 pub async fn create_drive_in(
@@ -608,12 +616,12 @@ pub async fn create_drive_in(
     // newer than it, so drop it here rather than rely on mtimes alone (a
     // clock stepped back can make a recreated image look older).
     let _ = std::fs::remove_file(format!("{}.opts", filename));
-    sentryusb_shell::run("truncate", &["--size", &format!("{}K", size_kb), &filename]).await
+    image_cmd("truncate", &["--size", &format!("{}K", size_kb), &filename]).await
         .context("truncate failed")?;
 
     // Create partition table
     let sfdisk_type = if use_exfat { "type=7" } else { "type=c" };
-    sentryusb_shell::run(
+    image_cmd(
         "bash", &["-c", &format!("echo '{}' | sfdisk '{}'", sfdisk_type, filename)],
     ).await.context("sfdisk failed on disk image")?;
 
@@ -621,21 +629,21 @@ pub async fn create_drive_in(
     let offset = get_partition_offset(&filename).await?;
 
     // Set up loop device
-    let loopdev = sentryusb_shell::run(
+    let loopdev = image_cmd(
         "losetup", &["-f", "--show", "-o", &offset.to_string(), &filename],
     ).await.context("losetup failed")?.trim().to_string();
 
-    let _ = sentryusb_shell::run("udevadm", &["settle", "--timeout=5"]).await;
+    let _ = image_cmd("udevadm", &["settle", "--timeout=5"]).await;
 
     // Format
     emitter.progress(&format!("Creating filesystem with label '{}'", label));
     let format_result = if use_exfat {
-        sentryusb_shell::run("mkfs.exfat", &[&loopdev, "-L", label]).await
+        image_cmd("mkfs.exfat", &[&loopdev, "-L", label]).await
     } else {
-        sentryusb_shell::run("mkfs.vfat", &[&loopdev, "-F", "32", "-n", label]).await
+        image_cmd("mkfs.vfat", &[&loopdev, "-F", "32", "-n", label]).await
     };
 
-    let _ = sentryusb_shell::run("losetup", &["-d", &loopdev]).await;
+    let _ = image_cmd("losetup", &["-d", &loopdev]).await;
     format_result.context("filesystem creation failed")?;
 
     let _ = std::fs::create_dir_all(&mountpoint);
@@ -645,19 +653,19 @@ pub async fn create_drive_in(
 
 /// Get the byte offset of the first partition in a disk image.
 async fn get_partition_offset(filename: &str) -> Result<u64> {
-    let bytes_out = sentryusb_shell::run(
+    let bytes_out = image_cmd(
         "bash", &["-c", &format!("sfdisk -l -o Size -q --bytes '{}' | tail -1", filename)],
     ).await?;
     let size_in_bytes: u64 = bytes_out.trim().parse().context("parse size")?;
 
-    let sectors_out = sentryusb_shell::run(
+    let sectors_out = image_cmd(
         "bash", &["-c", &format!("sfdisk -l -o Sectors -q '{}' | tail -1", filename)],
     ).await?;
     let size_in_sectors: u64 = sectors_out.trim().parse().context("parse sectors")?;
 
     let sector_size = size_in_bytes / size_in_sectors;
 
-    let start_out = sentryusb_shell::run(
+    let start_out = image_cmd(
         "bash", &["-c", &format!("sfdisk -l -o Start -q '{}' | tail -1", filename)],
     ).await?;
     let start_sector: u64 = start_out.trim().parse().context("parse start")?;

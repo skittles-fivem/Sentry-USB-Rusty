@@ -565,7 +565,22 @@ mod tests {
         crate::update::running_flag().store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(system_packages::Busy::try_take_for_background().is_none());
         assert!(!system_packages::busy());
+        // Nor is a USB drive prepared then: the restart would cut it off.
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "usb-none", "size_bytes": 1, "cam_size": "1100G", "confirm": "ERASE"
+        }))
+        .unwrap();
+        let answer = crate::usb_store::prepare(axum::Json(request)).await;
+        assert_eq!(answer.0, axum::http::StatusCode::CONFLICT);
+        assert!(answer.1.0.to_string().contains("software update"), "{}", answer.1.0);
+        assert!(!crate::usb_store::preparing());
         crate::update::running_flag().store(false, std::sync::atomic::Ordering::SeqCst);
+        // And the other way round.
+        let slot = crate::usb_store::PreparingSlot::take().expect("free");
+        let refused = crate::update::acquire_update().await.err().expect("refused while a drive is prepared");
+        assert!(refused.to_string().contains("USB drive"), "{refused}");
+        assert!(!crate::update::update_running());
+        drop(slot);
     }
 
     #[test]

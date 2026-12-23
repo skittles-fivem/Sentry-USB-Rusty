@@ -325,6 +325,9 @@ async fn main() {
         // resetting under UAS (2 episodes within 15 minutes). Waits while
         // setup runs. Never reboots.
         sentryusb_api::uas_quirk::spawn();
+        // Removable USB drive mode without its watcher (a power cut while it
+        // was being set up): install and start it.
+        sentryusb_api::usb_store::spawn_watcher_check();
         // Warms a plugged-in car's battery in winter when the owner turned
         // it on (Settings, Winter precondition). Idle otherwise.
         sentryusb_api::winter_precondition::spawn();

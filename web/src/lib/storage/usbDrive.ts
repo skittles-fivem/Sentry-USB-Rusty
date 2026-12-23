@@ -67,6 +67,8 @@ export interface Drives {
     /** Seconds since it started, and the Unix time it ended (newer Pis). */
     elapsed_s?: number
     finished?: number
+    /** With an error: the drive is ready, only turning it on failed. */
+    drive_ready?: boolean
   } | null
   /** Files on the away USB drive, archived once it is back. */
   waiting_files?: number

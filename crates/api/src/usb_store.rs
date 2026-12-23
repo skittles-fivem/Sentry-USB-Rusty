@@ -65,6 +65,10 @@ pub struct Disk {
     /// `usb`, `nvme`, …
     pub tran: String,
     pub parts: Vec<Partition>,
+    /// The kernel has partitions here that `parts` doesn't: what the drive
+    /// holds is not known, so it must not be erased.
+    #[serde(skip)]
+    pub parts_unknown: bool,
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -98,18 +102,48 @@ fn part_of(v: &Value) -> Partition {
     }
 }
 
-fn collect_children(v: &Value, out: &mut Vec<Partition>) {
-    for child in v.get("children").and_then(Value::as_array).into_iter().flatten() {
-        out.push(part_of(child));
-        collect_children(child, out);
+/// The kernel's name of a device (`sda1`, `dm-0`).
+fn kernel_name(v: &Value) -> String {
+    let name = text(v, "kname");
+    if !name.is_empty() {
+        return name;
+    }
+    text(v, "path").rsplit('/').next().unwrap_or_default().to_string()
+}
+
+/// Whether the top-level entry `v` is stacked on `parent`.
+fn is_on(v: &Value, parent: &str) -> bool {
+    let on = text(v, "pkname");
+    if on.is_empty() {
+        return text(v, "type") == "part" && crate::storage_repair::disk_of(&kernel_name(v)) == parent;
+    }
+    on.rsplit('/').next() == Some(parent)
+}
+
+/// Everything on `v`: its nested `children`, and the entries of a flat list
+/// (`flat`) that name it as their parent.
+fn collect_stacked(v: &Value, flat: &[Value], out: &mut Vec<Partition>) {
+    let name = kernel_name(v);
+    let nested = v.get("children").and_then(Value::as_array).into_iter().flatten();
+    for child in nested.chain(flat.iter().filter(|c| is_on(c, &name))) {
+        let part = part_of(child);
+        // A volume over two partitions is listed under each.
+        if out.iter().any(|p| p.path == part.path) {
+            continue;
+        }
+        out.push(part);
+        collect_stacked(child, flat, out);
     }
 }
 
-/// The disks in `lsblk --json` output, without by-id names.
+/// The disks in `lsblk --json` output, without by-id names. lsblk nests what
+/// is on a disk under it, or (util-linux 2.41 without the NAME column) puts
+/// everything next to each other; both are read.
 pub fn parse_lsblk(out: &str) -> Vec<Disk> {
     let Ok(v) = serde_json::from_str::<Value>(out) else { return Vec::new() };
+    let listed = v.get("blockdevices").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let mut disks = Vec::new();
-    for d in v.get("blockdevices").and_then(Value::as_array).into_iter().flatten() {
+    for d in listed {
         if text(d, "type") != "disk" {
             continue;
         }
@@ -118,7 +152,7 @@ pub fn parse_lsblk(out: &str) -> Vec<Disk> {
         if !own.fstype.is_empty() || !own.label.is_empty() || !own.mounts.is_empty() {
             parts.push(own);
         }
-        collect_children(d, &mut parts);
+        collect_stacked(d, listed, &mut parts);
         disks.push(Disk {
             path: text(d, "path"),
             id: String::new(),
@@ -127,9 +161,21 @@ pub fn parse_lsblk(out: &str) -> Vec<Disk> {
             size_bytes: number(d, "size"),
             tran: text(d, "tran"),
             parts,
+            parts_unknown: false,
         });
     }
     disks
+}
+
+/// Whether the kernel has partitions on the disk that `lsblk` did not list,
+/// or can't say. `sys_block` is `/sys/class/block`.
+fn parts_missing(sys_block: &Path, d: &Disk) -> bool {
+    let Some(name) = Path::new(&d.path).file_name() else { return true };
+    let Ok(entries) = std::fs::read_dir(sys_block.join(name)) else { return true };
+    entries.flatten().filter(|e| e.path().join("partition").exists()).any(|e| {
+        let name = e.file_name();
+        !d.parts.iter().any(|p| Path::new(&p.path).file_name() == Some(name.as_os_str()))
+    })
 }
 
 /// The whole-disk `/dev/disk/by-id` names (`usb-…`), by kernel path.
@@ -152,7 +198,8 @@ async fn list_disks() -> Result<Vec<Disk>> {
     let out = sentryusb_shell::run_with_timeout(
         Duration::from_secs(15),
         "lsblk",
-        &["--json", "--bytes", "-o", "PATH,TYPE,SIZE,TRAN,MODEL,SERIAL,FSTYPE,LABEL,UUID,MOUNTPOINTS"],
+        // With NAME the list is nested, whatever the util-linux version.
+        &["--json", "--bytes", "-o", "NAME,KNAME,PKNAME,PATH,TYPE,SIZE,TRAN,MODEL,SERIAL,FSTYPE,LABEL,UUID,MOUNTPOINTS"],
     )
     .await
     .context("the drives could not be listed")?;
@@ -161,6 +208,7 @@ async fn list_disks() -> Result<Vec<Disk>> {
     for d in &mut disks {
         let mine = || names.iter().filter(|(dev, _)| *dev == d.path).map(|(_, n)| n);
         d.id = mine().find(|n| n.starts_with("usb-")).or_else(|| mine().next()).cloned().unwrap_or_default();
+        d.parts_unknown = parts_missing(Path::new("/sys/class/block"), d);
     }
     Ok(disks)
 }
@@ -181,7 +229,20 @@ pub fn refusal(d: &Disk, system_disk: Option<&str>) -> Option<String> {
             p.path, p.label,
         ));
     }
+    if d.parts_unknown {
+        return Some("What is on this drive could not be read. Unplug it, plug it in again, then look again.".into());
+    }
     if let Some((p, m)) = d.parts.iter().find_map(|p| p.mounts.first().map(|m| (p, m))) {
+        if m == stores::store_root(Store::Usb) {
+            return Some(RELEASE_FIRST.into());
+        }
+        if m == PREPARE_MOUNT || m == PREPARE_CAM_MOUNT {
+            return Some(
+                "The Pi still has this drive open from the last try. Wait a minute, then try again. If that does not \
+                 help, restart the Pi."
+                    .into(),
+            );
+        }
         return Some(format!("This drive is in use ({} is mounted at {m}).", p.path));
     }
     if d.id.is_empty() {
@@ -189,6 +250,11 @@ pub fn refusal(d: &Disk, system_disk: Option<&str>) -> Option<String> {
     }
     None
 }
+
+/// The drive is the car's USB drive and the watcher has it mounted, whether
+/// the car records on it or waits to go back to it.
+const RELEASE_FIRST: &str = "This is the car's USB drive now. Turn the \"Removable USB drive\" switch off, wait half a \
+                             minute, then try again.";
 
 /// What the dialog showed of the disk. All of it must still be true.
 #[derive(Debug, Clone, Deserialize)]
@@ -205,9 +271,9 @@ pub fn choose<'a>(disks: &'a [Disk], chosen: &Chosen, system_disk: Option<&str>)
     let d = disks
         .iter()
         .find(|d| !chosen.id.is_empty() && d.id == chosen.id)
-        .ok_or("The drive you chose is not connected any more. Nothing was changed.")?;
+        .ok_or("The drive you chose is not connected any more.")?;
     if d.serial != chosen.serial || d.size_bytes != chosen.size_bytes {
-        return Err("The drive changed since you chose it. Nothing was changed; choose it again.".into());
+        return Err("The drive changed since you chose it. Choose it again.".into());
     }
     match refusal(d, system_disk) {
         Some(why) => Err(why),
@@ -496,6 +562,9 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
             }
         }
         let _rw = WritableRoot::acquire();
+        if m.on {
+            install_watching()?;
+        }
         set_config(&[(stores::KEY_REMOVABLE, m.on.to_string())])?;
         if m.on {
             start_watching()?;
@@ -510,6 +579,7 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
     .await;
     match done {
         Ok(Ok(turned_on)) => {
+            forget_failure();
             if turned_on {
                 // The UAS check ends when it finds the mode off.
                 crate::uas_quirk::spawn_if_ended();
@@ -521,32 +591,71 @@ pub async fn set_mode(Json(m): Json<Mode>) -> (StatusCode, Json<Value>) {
     }
 }
 
-/// Install the snapshot map and the drive watcher and start it. The car is on
-/// the SD drive now, and that is written down first: the watcher then brings
-/// the USB drive in through its normal checks and a real switch. The caller
-/// holds the root writable.
+/// Install the snapshot map and the drive watcher, without starting it. Done
+/// before the settings turn the mode on, so the mode is never on without
+/// them, not even after a power cut. The caller holds the root writable.
+fn install_watching() -> Result<()> {
+    sentryusb_setup::automount::ensure_usb_snapshot_map().context("could not install the snapshot map")?;
+    sentryusb_setup::system::enable_drive_watch_blocking().context("could not install the drive watcher")?;
+    Ok(())
+}
+
+fn systemctl(args: &[&str]) -> bool {
+    std::process::Command::new("systemctl").args(args).status().is_ok_and(|s| s.success())
+}
+
+/// (Re)start the watcher after [`install_watching`] and the settings. The car
+/// is on the SD drive now, and that is written down first: the watcher then
+/// brings the USB drive in through its normal checks and a real switch.
 fn start_watching() -> Result<()> {
     std::fs::create_dir_all(stores::RUN_DIR)?;
     stores::write_active_store_if_unset(Path::new(stores::ACTIVE_STORE_FILE), Store::Sd)
         .context("could not record the car's drive")?;
-    sentryusb_setup::automount::ensure_usb_snapshot_map().context("could not install the snapshot map")?;
-    let systemctl = |verb: &str| {
-        let _ = std::process::Command::new("systemctl").args([verb, WATCH_UNIT]).status();
-    };
     // Left from turning the mode off: the drive may come back by itself.
     forget_parked(
-        || systemctl("stop"),
+        || {
+            systemctl(&["stop", WATCH_UNIT]);
+        },
         &[
             PathBuf::from(stores::DRIVE_MANUAL_REQUEST),
             Path::new(sentryusb_config::mutable_dir()).join(stores::USB_PARKED_FILE),
         ],
     );
-    let started = sentryusb_setup::system::install_drive_watch_blocking().context("could not start the drive watcher");
-    if started.is_err() {
-        // The car may still be on the USB drive: never leave it unwatched.
-        systemctl("start");
+    // A second try: the car may still be on the USB drive, never leave it
+    // unwatched.
+    if !systemctl(&["restart", WATCH_UNIT]) && !systemctl(&["start", WATCH_UNIT]) {
+        bail!("could not start the drive watcher");
     }
-    started.map(|_| ())
+    Ok(())
+}
+
+/// At server start: the mode is on with a prepared drive, but its watcher is
+/// missing or not running (a power cut or a crash while it was being set up).
+/// Without it nothing would ever bring the USB drive in, or say so.
+pub fn spawn_watcher_check() {
+    tokio::task::spawn_blocking(|| {
+        let Ok(c) = read_config() else { return };
+        if !stores::removable_mode(&c) || !prepared(&c) {
+            return;
+        }
+        let installed = Path::new(sentryusb_setup::system::DRIVE_WATCH_UNIT).exists()
+            && systemctl(&["is-enabled", "--quiet", WATCH_UNIT]);
+        if installed && systemctl(&["is-active", "--quiet", WATCH_UNIT]) {
+            return;
+        }
+        // A drive being prepared starts the watcher itself when it is done.
+        let Some(_slot) = PreparingSlot::take() else { return };
+        tracing::warn!("[usb-store] the drive watcher is not running; starting it");
+        if !installed {
+            let _rw = WritableRoot::acquire();
+            if let Err(e) = install_watching() {
+                tracing::error!("[usb-store] {e:#}");
+            }
+        }
+        if !systemctl(&["start", WATCH_UNIT]) {
+            tracing::error!("[usb-store] could not start the drive watcher");
+        }
+    });
 }
 
 /// Remove what a watcher keeps while the drive is parked. A watcher still
@@ -564,14 +673,15 @@ static PREPARING: AtomicBool = AtomicBool::new(false);
 
 /// A drive is being prepared: setup must not start (it checks this after
 /// taking its own slot, and [`prepare`] checks setup after taking this one).
+/// The same goes for a software update, which ends in a restart.
 pub fn preparing() -> bool {
     PREPARING.load(Ordering::SeqCst)
 }
 
-struct PreparingSlot;
+pub(crate) struct PreparingSlot;
 
 impl PreparingSlot {
-    fn take() -> Option<Self> {
+    pub(crate) fn take() -> Option<Self> {
         (!PREPARING.swap(true, Ordering::SeqCst)).then_some(PreparingSlot)
     }
 }
@@ -587,6 +697,8 @@ struct Progress {
     running: bool,
     step: String,
     error: Option<String>,
+    /// With an error: the drive itself is ready, only turning it on failed.
+    drive_ready: bool,
     done: bool,
     /// Seconds since it started.
     elapsed_s: u64,
@@ -615,6 +727,15 @@ fn set_progress(p: Progress) {
     }
 }
 
+/// The mode was turned on or off since: an error of the last run is old news.
+fn forget_failure() {
+    if let Ok(mut g) = PROGRESS.lock() {
+        if g.as_ref().is_some_and(|p| !p.running && p.error.is_some()) {
+            *g = None;
+        }
+    }
+}
+
 fn step(text: &str) {
     tracing::info!("[usb-store] {text}");
     set_progress(Progress { running: true, step: text.to_string(), ..Default::default() });
@@ -639,6 +760,12 @@ pub async fn prepare(Json(req): Json<PrepareRequest>) -> (StatusCode, Json<Value
     let Some(slot) = PreparingSlot::take() else {
         return crate::json_error(StatusCode::CONFLICT, "A drive is already being prepared.");
     };
+    if crate::update::update_running() {
+        return crate::json_error(
+            StatusCode::CONFLICT,
+            "Not now: a software update is running. The drive was not touched. Try again after the restart.",
+        );
+    }
     let busy = crate::uas_quirk::setup_busy(
         crate::setup::background_view(),
         // Settings left for the next restart don't run before it.
@@ -653,25 +780,102 @@ pub async fn prepare(Json(req): Json<PrepareRequest>) -> (StatusCode, Json<Value
         return crate::json_error(StatusCode::CONFLICT, "Not now: a storage repair is running. The drive was not touched.");
     };
     if let Err(e) = precheck(&req).await {
-        return crate::json_error(StatusCode::CONFLICT, &format!("{e:#}"));
+        return crate::json_error(StatusCode::CONFLICT, &failure_text(&e, &Run::default(), false));
     }
     step("Starting");
     tokio::spawn(async move {
         let _held = (slot, repairs_paused);
-        let result = run_prepare(&req).await;
+        let mut run = Run::default();
+        let result = run_prepare(&req, &mut run).await;
+        let mut error = None;
         if let Err(e) = &result {
+            // The tools' own words, all of them, are for the log.
             tracing::error!("[usb-store] preparing the USB drive failed: {e:#}");
+            error = Some(failure_text(e, &run, run.dropped().await));
         }
         set_progress(Progress {
             running: false,
             step: String::new(),
-            error: result.as_ref().err().map(|e| format!("{e:#}")),
+            error,
+            drive_ready: run.saved && result.is_err(),
             done: result.is_ok(),
             finished: Some(chrono::Utc::now().timestamp()),
             ..Default::default()
         });
     });
     (StatusCode::ACCEPTED, Json(json!({"status": "started"})))
+}
+
+/// How far a run got, for the words of its error.
+#[derive(Debug, Default)]
+struct Run {
+    /// The first write to the drive may have happened.
+    erased: bool,
+    /// The settings name the new drive.
+    saved: bool,
+    /// The disk last worked on, and which connection of it that was.
+    disk: String,
+    connection: Option<u64>,
+}
+
+impl Run {
+    fn on(&mut self, disk: &str) {
+        self.disk = disk.to_string();
+        self.connection = connection(disk);
+    }
+
+    fn gone(&self) -> bool {
+        !self.disk.is_empty() && connection(&self.disk) != self.connection
+    }
+
+    /// Whether the drive left the USB bus under the run, even if it is back.
+    /// The tools fail a moment before the kernel has let go of it.
+    async fn dropped(&self) -> bool {
+        for _ in 0..15 {
+            if self.gone() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        false
+    }
+}
+
+/// Which connection of the disk this is: its sysfs directory is a new one
+/// each time the drive comes back, also under the same name.
+fn connection(disk: &str) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let name = Path::new(disk).file_name()?;
+    std::fs::metadata(Path::new("/sys/class/block").join(name)).ok().map(|m| m.ino())
+}
+
+/// What the page says about a failed run.
+fn failure_text(e: &anyhow::Error, run: &Run, dropped: bool) -> String {
+    let what = format!("{e:#}");
+    // Some tools add their whole usage text.
+    let what = what.lines().next().unwrap_or_default().trim().trim_end_matches('.');
+    if run.saved {
+        return format!(
+            "The USB drive is ready but could not be turned on: {what}. Turn the \"Removable USB drive\" switch off and \
+             on again.",
+        );
+    }
+    let state = if run.erased {
+        "The drive was already erased, so just set it up again."
+    } else {
+        "Nothing on the drive was changed."
+    };
+    if dropped {
+        return format!(
+            "The USB drive disconnected. Check its cable and plug, and that the Pi's power supply is strong enough. {state}",
+        );
+    }
+    if is_busy(e) {
+        return format!(
+            "Something on the Pi still has the drive open. Unplug it, plug it in again, then try again. {state}",
+        );
+    }
+    format!("{what}. {state}")
 }
 
 /// Everything that can be refused before the drive is touched.
@@ -689,11 +893,19 @@ async fn precheck(req: &PrepareRequest) -> Result<Disk> {
     } else {
         bail!("The SD card's recording storage is not mounted.");
     }
-    if stores::active_store() != Store::Sd || Path::new(stores::DRIVE_SWITCH_REQUEST).exists() {
-        bail!("The car is on the USB drive. Use \"Switch to SD now\" first.");
+    if stores::active_store() != Store::Sd {
+        bail!(
+            "The car is on the USB drive. Turn the \"Removable USB drive\" switch off, wait half a minute, then try again."
+        );
+    }
+    if Path::new(stores::DRIVE_SWITCH_REQUEST).exists() {
+        bail!("The car is changing drives. Try again in a minute.");
     }
     if stores::is_mounted(Store::Usb) {
-        bail!("The current USB car drive is still in use. Use \"Switch to SD now\" first.");
+        bail!(
+            "The Pi still has the current USB drive open. Turn the \"Removable USB drive\" switch off, wait half a \
+             minute, then try again."
+        );
     }
     let disks = list_disks().await?;
     let d = choose(&disks, &req.chosen, system_disk().as_deref()).map_err(anyhow::Error::msg)?;
@@ -711,38 +923,45 @@ fn first_partition(disk: &str) -> String {
     format!("{disk}{p}1")
 }
 
-async fn run_prepare(req: &PrepareRequest) -> Result<()> {
+async fn run_prepare(req: &PrepareRequest, run: &mut Run) -> Result<()> {
     let rw = WritableRoot::acquire();
     if !rw.is_held() {
-        bail!("the system disk could not be made writable; the drive was not touched");
+        bail!("the system disk could not be made writable");
     }
     step("Checking the tools");
     let emitter = sentryusb_setup::runner::make_emitter(|_| {}, |_, _| {});
     if !disk_images::ensure_exfat_tools(true, &emitter).await? {
-        bail!("this Pi can't make an exFAT drive; the USB drive was not touched");
+        bail!("this Pi can't make an exFAT drive");
     }
     // An older USB car drive is being replaced: its watcher must not mount
     // anything meanwhile. It is started again whatever happens.
     let was_watching = stores::removable_mode_configured();
     let _ = cmd("systemctl", &["stop", WATCH_UNIT]).await;
-    let result = format_and_fill(req).await;
+    let result = format_and_fill(req, run).await;
     release_prepare_mounts().await;
-    let settings = match result {
-        Ok(s) => s,
-        Err(e) => {
-            if was_watching {
-                let _ = cmd("systemctl", &["start", WATCH_UNIT]).await;
-            }
-            return Err(e);
+    let result = match result {
+        Ok(settings) => {
+            step("Turning the drive on");
+            // The watcher first: the settings must not name a drive that
+            // nothing looks after.
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                install_watching()?;
+                set_config(&settings).context("could not save the settings")
+            })
+            .await
+            .context("the last step stopped")
+            .and_then(|saved| saved)
         }
+        Err(e) => Err(e),
     };
-    step("Turning the drive on");
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        set_config(&settings).context("could not save the settings")?;
-        start_watching()
-    })
-    .await
-    .context("the last step stopped")??;
+    if let Err(e) = result {
+        if was_watching {
+            let _ = cmd("systemctl", &["start", WATCH_UNIT]).await;
+        }
+        return Err(e);
+    }
+    run.saved = true;
+    tokio::task::spawn_blocking(start_watching).await.context("the last step stopped")??;
     if !was_watching {
         // The UAS check found no data drive at start; there is one now.
         crate::uas_quirk::spawn();
@@ -791,32 +1010,103 @@ fn mounted(root: &str) -> bool {
 
 /// The chosen disk again, right before something is written to it: it may
 /// have been swapped, renamed or mounted since.
-async fn still_the_disk(req: &PrepareRequest) -> Result<String> {
-    let disks = list_disks().await?;
+async fn still_the_disk(req: &PrepareRequest, erased: bool) -> Result<String> {
+    let mut disks = list_disks().await?;
+    if erased {
+        ignore_old_labels(&mut disks);
+    }
     let d = choose(&disks, &req.chosen, system_disk().as_deref()).map_err(anyhow::Error::msg)?;
     Ok(d.path.clone())
 }
 
+/// Until the new filesystem is made, a partition in the place of an old one
+/// shows the old one's label. The owner agreed to erase that, and it was
+/// checked before; everything else about the disk is still checked.
+fn ignore_old_labels(disks: &mut [Disk]) {
+    for p in disks.iter_mut().flat_map(|d| &mut d.parts) {
+        p.label.clear();
+    }
+}
+
+/// How long the drive may take to come back, or whoever has it open (udev
+/// looks at every new partition) to let go of it.
+const DISK_WAIT: Duration = Duration::from_secs(20);
+
+/// The kernel says someone has the disk open.
+fn is_busy(e: &anyhow::Error) -> bool {
+    let e = format!("{e:#}");
+    e.contains("resource busy") || e.contains("unable to inform the kernel")
+}
+
+/// The disk went away, or udev has not made its new partition yet.
+fn not_there(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("No such file or directory")
+}
+
+/// Run one of the steps that write to the bare disk (each may be repeated),
+/// on the disk as it is found and checked right before every try. Tried again
+/// for [`DISK_WAIT`] while the disk is held or away.
+async fn on_the_disk(req: &PrepareRequest, run: &mut Run, tool: &str, args: impl Fn(&str) -> Vec<String>) -> Result<()> {
+    let mut until = None;
+    loop {
+        let failed = match still_the_disk(req, run.erased).await {
+            Ok(disk) => {
+                run.on(&disk);
+                let args = args(&disk);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                match cmd(tool, &args).await {
+                    Ok(_) => {
+                        run.erased = true;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        // A held disk was not opened, so not written to.
+                        run.erased |= !is_busy(&e);
+                        if !is_busy(&e) && !not_there(&e) && !run.dropped().await {
+                            return Err(e);
+                        }
+                        e
+                    }
+                }
+            }
+            Err(e) => e,
+        };
+        if tokio::time::Instant::now() >= *until.get_or_insert_with(|| tokio::time::Instant::now() + DISK_WAIT) {
+            return Err(failed);
+        }
+        tracing::info!("[usb-store] trying again: {failed:#}");
+        let _ = cmd("udevadm", &["settle", "--timeout=5"]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Erase, partition, format and fill the drive. Returns the settings to save.
-async fn format_and_fill(req: &PrepareRequest) -> Result<Vec<(&'static str, String)>> {
-    precheck(req).await?;
-    let disk = still_the_disk(req).await?;
+async fn format_and_fill(req: &PrepareRequest, run: &mut Run) -> Result<Vec<(&'static str, String)>> {
+    // Labels are known once udev has looked at the drive.
+    let _ = cmd("udevadm", &["settle", "--timeout=10"]).await;
+    let disk = precheck(req).await?.path;
     step(&format!("Erasing {disk}"));
+    let to_args = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     // Neither is forced: both refuse a disk the kernel still has in use.
-    cmd("wipefs", &["-a", &disk]).await?;
-    cmd("parted", &[&disk, "--script", "mklabel", "gpt", "mkpart", "backingusb", "xfs", "0%", "100%"]).await?;
+    on_the_disk(req, run, "wipefs", |disk| to_args(&["-a", disk])).await?;
+    on_the_disk(req, run, "parted", |disk| {
+        to_args(&[disk, "--script", "mklabel", "gpt", "mkpart", "backingusb", "xfs", "0%", "100%"])
+    })
+    .await?;
     let _ = cmd("udevadm", &["settle", "--timeout=30"]).await;
-    let disk = still_the_disk(req).await?;
-    let part = first_partition(&disk);
     for _ in 0..50 {
-        if Path::new(&part).exists() {
+        if Path::new(&first_partition(&run.disk)).exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     step("Formatting the drive");
     // -K: no full-device TRIM (slow on large media, no use on a new partition).
-    cmd("mkfs.xfs", &["-f", "-K", "-m", "reflink=1", "-L", stores::USB_LABEL, &part]).await?;
+    on_the_disk(req, run, "mkfs.xfs", |disk| {
+        to_args(&["-f", "-K", "-m", "reflink=1", "-L", stores::USB_LABEL, &first_partition(disk)])
+    })
+    .await?;
+    let part = first_partition(&run.disk);
     let _ = cmd("udevadm", &["settle", "--timeout=30"]).await;
     let fs_uuid = cmd("blkid", &["-p", "-s", "UUID", "-o", "value", &part]).await?.trim().to_string();
     if fs_uuid.is_empty() {
@@ -965,6 +1255,117 @@ mod tests {
         let d = parse_lsblk(nested).remove(0);
         assert_eq!(d.size_bytes, 100);
         assert!(refusal(&d, None).unwrap().contains("/mnt/secret"));
+    }
+
+    // util-linux 2.41 with PATH but not NAME, as on Debian 13.
+    const FLAT: &str = r#"{"blockdevices": [
+      {"path": "/dev/sda","type": "disk","size": 2000398934016,"tran": "usb","model": "PortableSSD","serial": "S1","fstype": null,"label": null,"uuid": null,"mountpoints": []},
+      {"path": "/dev/sda1","type": "part","size": 2000397795328,"tran": null,"model": null,"serial": null,"fstype": "xfs","label": "backingfiles","uuid": "2bada2a6-9549-4c9c-b799-9fed675e052b","mountpoints": ["/run/x"]},
+      {"path": "/dev/sdb","type": "disk","size": 5,"tran": "usb","serial": "S2","fstype": null,"label": null,"mountpoints": []}
+    ]}"#;
+
+    #[test]
+    fn a_flat_list_and_a_nested_one_are_read_the_same() {
+        let nested = r#"{"blockdevices":[{"name":"sda","kname":"sda","pkname":null,"path":"/dev/sda","type":"disk","size":2000398934016,
+            "tran":"usb","model":"PortableSSD","serial":"S1","fstype":null,"label":null,"uuid":null,"mountpoints":[null],
+            "children":[{"name":"sda1","kname":"sda1","pkname":"sda","path":"/dev/sda1","type":"part","size":2000397795328,"tran":null,
+              "fstype":"xfs","label":"backingfiles","uuid":"2bada2a6-9549-4c9c-b799-9fed675e052b","mountpoints":["/run/x"]}]},
+            {"name":"sdb","kname":"sdb","pkname":null,"path":"/dev/sdb","type":"disk","size":5,"tran":"usb","serial":"S2","mountpoints":[null]}]}"#;
+        let flat = parse_lsblk(FLAT);
+        assert_eq!(flat, parse_lsblk(nested));
+        assert_eq!(flat[0].parts.len(), 1);
+        assert_eq!(flat[0].parts[0].mounts, vec!["/run/x"]);
+        assert!(flat[1].parts.is_empty());
+        assert!(refusal(&flat[0], None).unwrap().contains("not erased"));
+    }
+
+    #[test]
+    fn a_flat_list_of_volumes_on_volumes_belongs_to_the_disk() {
+        // LVM in a crypt container, by the kernel names of their parents.
+        let flat = r#"{"blockdevices":[
+            {"kname":"sda","pkname":null,"path":"/dev/sda","type":"disk","size":9,"tran":"usb","serial":"S1","mountpoints":[]},
+            {"kname":"sda3","pkname":"sda","path":"/dev/sda3","type":"part","fstype":"crypto_LUKS","mountpoints":[]},
+            {"kname":"dm-0","pkname":"sda3","path":"/dev/mapper/safe","type":"crypt","fstype":"LVM2_member","mountpoints":[]},
+            {"kname":"dm-1","pkname":"dm-0","path":"/dev/mapper/vg-home","type":"lvm","fstype":"ext4","mountpoints":["/home"]},
+            {"kname":"sdb","pkname":null,"path":"/dev/sdb","type":"disk","size":9,"tran":"usb","serial":"S2","mountpoints":[]}]}"#;
+        let disks = parse_lsblk(flat);
+        let paths: Vec<&str> = disks[0].parts.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, ["/dev/sda3", "/dev/mapper/safe", "/dev/mapper/vg-home"]);
+        assert!(refusal(&disks[0], None).unwrap().contains("/home"));
+        assert!(disks[1].parts.is_empty());
+    }
+
+    #[test]
+    fn a_disk_with_unlisted_partitions_is_refused() {
+        let sys = tempfile::tempdir().unwrap();
+        let mut d = usb();
+        // The kernel can't say.
+        assert!(parts_missing(sys.path(), &d));
+        for part in ["sda1", "sda2"] {
+            std::fs::create_dir_all(sys.path().join("sda").join(part)).unwrap();
+            std::fs::write(sys.path().join("sda").join(part).join("partition"), "1").unwrap();
+        }
+        std::fs::create_dir_all(sys.path().join("sda/queue")).unwrap();
+        assert!(parts_missing(sys.path(), &d));
+        d.parts.push(Partition { path: "/dev/sda2".into(), ..Default::default() });
+        assert!(!parts_missing(sys.path(), &d));
+        d.parts_unknown = true;
+        assert!(choose(&[d], &chosen(), None).unwrap_err().contains("could not be read"));
+    }
+
+    #[test]
+    fn after_the_erase_only_old_labels_are_let_through() {
+        let mut old = usb();
+        old.parts[0].label = "backingfiles".into();
+        assert!(choose(std::slice::from_ref(&old), &chosen(), None).is_err());
+        let mut disks = [old.clone()];
+        ignore_old_labels(&mut disks);
+        assert!(choose(&disks, &chosen(), None).is_ok());
+        for change in [|d: &mut Disk| d.serial = "S2".into(), |d: &mut Disk| d.parts[0].mounts.push("/x".into())] {
+            let mut disks = [old.clone()];
+            change(&mut disks[0]);
+            ignore_old_labels(&mut disks);
+            assert!(choose(&disks, &chosen(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn a_failure_says_what_happened_to_the_drive() {
+        let e = anyhow::anyhow!("Error accessing specified device /dev/sda1\nUsage: mkfs.xfs\n[-b size=num]").context("mkfs.xfs failed");
+        let untouched = Run::default();
+        let erased = Run { erased: true, ..Default::default() };
+        let saved = Run { erased: true, saved: true, ..Default::default() };
+        assert!(failure_text(&e, &untouched, false).ends_with("/dev/sda1. Nothing on the drive was changed."));
+        let text = failure_text(&e, &erased, false);
+        assert!(text.contains("already erased") && !text.contains("Usage"), "{text}");
+        let text = failure_text(&e, &erased, true);
+        assert!(text.contains("disconnected") && text.contains("already erased") && !text.contains("mkfs"), "{text}");
+        assert!(failure_text(&e, &untouched, true).contains("Nothing on the drive was changed"));
+        assert!(failure_text(&e, &saved, true).contains("ready but could not be turned on"));
+        // The same directory in sysfs is the same connection.
+        assert_eq!(connection("/dev/no-such-disk"), None);
+        assert!(!untouched.gone());
+        assert!(Run { disk: "/dev/no-such-disk".into(), connection: Some(1), ..Default::default() }.gone());
+    }
+
+    #[test]
+    fn a_held_disk_is_tried_again() {
+        let e = |text: &'static str| anyhow::anyhow!(text).context("wipefs failed");
+        assert!(is_busy(&e("wipefs: error: /dev/sda: probing initialization failed: Device or resource busy")));
+        assert!(is_busy(&e("Error: Partition(s) 1 on /dev/sda have been written, but we have been unable to inform the kernel of the change")));
+        let gone = e("Error: Could not stat device /dev/sda - No such file or directory.");
+        assert!(!is_busy(&gone) && not_there(&gone));
+        let text = failure_text(&e("Device or resource busy"), &Run::default(), false);
+        assert!(text.contains("Unplug it") && !text.contains("wipefs") && text.contains("Nothing on the drive"), "{text}");
+    }
+
+    #[test]
+    fn the_cars_own_drive_is_refused_with_a_way_out() {
+        let mut d = usb();
+        d.parts[0].mounts = vec![stores::store_root(Store::Usb).into()];
+        assert!(refusal(&d, None).unwrap().contains("switch off"));
+        d.parts[0].mounts = vec![PREPARE_MOUNT.into()];
+        assert!(refusal(&d, None).unwrap().contains("last try"));
     }
 
     #[test]
