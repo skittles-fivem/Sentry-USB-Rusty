@@ -59,7 +59,8 @@ while IFS= read -r f; do
   (
     flock 9
     t=$(cat "$SYSFS/class/net/$iface/statistics/tx_bytes")
-    echo $((t + size * factor)) > "$SYSFS/class/net/$iface/statistics/tx_bytes"
+    # In one step: a reader must never see it empty (that reads as 0).
+    echo $((t + size * factor)) > "$work/tx.new" && mv -f "$work/tx.new" "$SYSFS/class/net/$iface/statistics/tx_bytes"
   ) 9> "$work/tx.lock"
   [ -z "$log" ] || echo "2026/12/20 10:00:00 [1] >f+++++++++ $size $f" >> "$log"
   n=$((n + 1))
@@ -147,6 +148,15 @@ copied_once() {
   dup=$(cut -d' ' -f2 "$work/copies" | sort | uniq -d)
   [[ -z $dup ]] || fail "copied twice: $dup"
 }
+# Every clip is still in the source or on the share. Not counted from
+# "copies": a fake copy stopped between removing the source and noting it
+# there would look like a lost clip.
+none_lost() {
+  local f
+  while IFS= read -r f; do
+    [[ -L $work/src/$f || -s $work/archive/$f ]] || fail "lost: $f"
+  done < "$work/list"
+}
 prepass() { ( dual_link_prepass "$work/src" "$work/list" ) || fail 'the first pass failed'; }
 
 # 1. Refusals: no first pass, nothing moved, the reason recorded.
@@ -201,7 +211,7 @@ grep -q '"links":1,.*"reason":"both links were not faster' "$work/links.json" ||
 grep -q 'Dual-link archive: one link: both links were not faster' "$work/log" || fail 'not-faster log'
 copied_once
 [[ $(left) -gt 0 ]] || fail 'the first pass went on after both links were not faster'
-[[ $(( $(left) + $(wc -l < "$work/copies") )) == 160 ]] || fail 'files lost'
+none_lost
 #    The slower link is stopped at once, not after its (big) chunk: it
 #    copied only during the 2 s test (40 files at most at 0.05 s each).
 [[ $(grep -c '^b ' "$work/copies") -lt 45 ]] || fail "the slow link went on alone: $(grep -c '^b ' "$work/copies") files"
@@ -218,7 +228,7 @@ echo 'PASS: not faster: one link at once, logged, the rest left to the usual pas
 world 160; echo 3 > "$work/ctl/b.fail"; prepass
 grep -q 'wlan0 copy stopped (rsync 12); its files go back to wlan1' "$work/log" || fail 'b failure log'
 copied_once
-[[ $(( $(left) + $(wc -l < "$work/copies") )) == 160 ]] || fail 'files lost'
+none_lost
 grep -q '^b ' "$work/copies" || fail 'b copied nothing before failing'
 #    The rest of its chunk (the folder it was copying) went to the other worker.
 folder=$(awk '$1 == "b" {print $2; exit}' "$work/copies"); folder=${folder%/*}
@@ -250,7 +260,7 @@ echo 'PASS: a stuck copy: its files are skipped while it lives, never copied twi
 world 160; ( sleep 1.2; touch "$work/ctl/unmounted" ) & prepass; wait
 copied_once
 n=$(grep -c '^a ' "$work/copies" || true)
-[[ $(( $(left) + $(wc -l < "$work/copies") )) == 160 ]] || fail 'files lost'
+none_lost
 grep -q 'wlan1 copy stopped (rsync unmounted)' "$work/log" || fail "unmounted stop: $(cat "$work/log")"
 [[ $n -lt 160 ]] || fail 'copied on after the share went away'
 echo 'PASS: an unmounted share ends its worker'
