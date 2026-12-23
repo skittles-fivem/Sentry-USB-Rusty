@@ -1570,7 +1570,7 @@ source /root/bin/mounted-archive-monitor.sh
 
 # Truncate before the monitor starts: a stale log from the previous run
 # would seed the monitor's completed-file counter with the old total.
-rm -f /tmp/archive-rsync-cmd.log /tmp/archive-error.log /tmp/archive-link-switch-cut
+rm -f /tmp/archive-rsync-cmd.log /tmp/archive-error.log /tmp/archive-link-switch-cut /tmp/archive-two-drives.ran
 # The skip list fences off files a stuck first-pass copy may still write;
 # it goes only once no such copy is alive.
 if ! pgrep -f 'rsync .*--log-file=.*/archive-rsync-[ab]\.log' > /dev/null 2>&1
@@ -1646,6 +1646,15 @@ do
     ( . /root/bin/archive-two-drives.sh && two_drives_prepass "$1" "$ARCHIVE_MOUNT" "$2" \
         ionice -c2 -n7 nice -n19 rsync -avhRL --no-o --no-g --remove-source-files --temp-dir="$rsynctmp" --no-perms --omit-dir-times --stats \
         --log-file=/tmp/archive-rsync-cmd.log --log-file-format='%i %b %n%L' --ignore-missing-args ) || true
+  fi
+  # MOUNTED_ARCHIVE_PARALLEL: several clips at once over the one connection
+  # (archive-parallel.sh), again only a first pass. It runs on what the
+  # dual-link pass left, but not after a copy of that pass failed or got
+  # stuck, nor after the two-drives pass, which is parallel itself.
+  if [ -r /root/bin/archive-parallel.sh ] && [ "$first_list" = yes ] && [ "$switch_retries" = 0 ] &&
+     [ ! -s /tmp/archive-dual/skip ] && [ ! -e /tmp/archive-dual/a.failed ] && [ ! -e /tmp/archive-two-drives.ran ]
+  then
+    ( . /root/bin/archive-parallel.sh && parallel_prepass "$1" "$2" "$copy_started" ) || true
   fi
   # Low I/O + CPU priority so the archive reads never starve the car's
   # dashcam writes on the same disk (see run/rsync_archive/archive-clips.sh

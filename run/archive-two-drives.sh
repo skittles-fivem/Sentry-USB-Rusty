@@ -17,6 +17,7 @@
 #
 # Both copies append to the caller's --log-file, so its connection watchdog
 # counts and stops both. ARCHIVE_TWO_DRIVES=no turns the pass off.
+# $TWO_DRIVES_DIR.ran tells the CIFS archive-clips.sh that this pass ran.
 
 TWO_DRIVES_DIR=${ARCHIVE_TWO_DRIVES_DIR:-/tmp/archive-two-drives}
 TWO_DRIVES_ACTIVE_FILE=${ACTIVE_STORE_FILE:-/run/sentryusb/active-store}
@@ -52,6 +53,7 @@ function two_drives_prepass {
     rm -rf "${TWO_DRIVES_DIR:?}"
     return 0
   fi
+  touch "$TWO_DRIVES_DIR.ran" || true
   n_usb=$(wc -l < "$TWO_DRIVES_DIR/usb") n_sd=$(wc -l < "$TWO_DRIVES_DIR/sd")
   if declare -F log > /dev/null; then log "Archive: copying from both drives at once ($n_usb files on the USB drive, $n_sd on the SD card)"; fi
   "$@" --files-from="$TWO_DRIVES_DIR/sd" "$src/" "$dest" > "$TWO_DRIVES_DIR/sd.out" 2>&1 &

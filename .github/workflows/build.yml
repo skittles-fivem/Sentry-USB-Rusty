@@ -394,6 +394,7 @@ jobs:
           bash test/archiveloop-drive-switch.test.sh
           bash test/archiveloop-drive-maintenance.test.sh
           bash test/archive-transport-recovery.test.sh
+          bash test/archive-parallel.test.sh
           bash test/drive-data-archive-sync.test.sh
           bash test/rsync-archive-reachable.test.sh
           bash test/wifi-watchdog.test.sh
