@@ -30,9 +30,10 @@ export SHARE_PASSWORD='password'
 # export SHARE_DOMAIN=domain
 # export CIFS_VERSION="3.0"
 # export CIFS_SEC="ntlm"
-# Several clips are copied at once, as many as are measured to be faster. The
-# most at a time (auto is 24, also the highest), or "no" for always one after
-# the other.
+# How many clips are copied at once: auto finds the fastest number (up to 24),
+# 2 to 24 copies that many, 1 is one after the other. Fewer are copied when
+# little memory is free, for a while after a failed copy, from the SD card (2)
+# and in Travel Mode (1).
 # export ARCHIVE_PARALLEL_CLIPS=auto
 
 # Variables for rsync archiving

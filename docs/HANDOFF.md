@@ -392,7 +392,11 @@ the SD card's own `cam_disk.bin`. Without the mode nothing changes.
   Clips that fail again wait for the usual pass, and if rsync copied the others (23) it may be as many as
   before again. A share that answers slowly (no temp folder within 10 s) is asked again, not a failure. The
   third failure in that time, a share that is gone, 30 s without progress or a Wi-Fi link switch ends the
-  pass and the usual pass copies the rest one at a time. `ARCHIVE_PARALLEL_CLIPS=<most at once>|no`.
+  pass and the usual pass copies the rest one at a time. `ARCHIVE_PARALLEL_CLIPS=auto|no|<1 to 24>`
+  (Settings > Footage & Archive > Clips uploaded at once, read at the start of each archive): a number is
+  used as it is, without the search and under 500 MB too, and the USB drive's clips get all of it once the SD card's are done; `no` and 1 also
+  keep `archive-two-drives.sh` off. The
+  dual-link pass (both Wi-Fi links) does not use it.
   Low voltage does not slow it down (owner's decision). `grep 'at a time' /mutable/archiveloop.log`
   shows the number used, the speed of each step, or why it was not used.
 - **Clips archived while the car was writing them** (every install): `/mutable/sentry_files_sent_sizes`

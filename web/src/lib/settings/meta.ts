@@ -115,6 +115,7 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   USB_DRIVE_HOT_C: live("footage", "USB drive too hot at"),
   USB_DRIVE_SMART: live("footage", "Read the USB drive's temperature", { values: ON_OFF }),
   USB_DRIVE_BOOT_WAIT: live("footage", "Wait for the USB drive at start"),
+  ARCHIVE_PARALLEL_CLIPS: live("footage", "Clips uploaded at once", { values: { auto: "Automatic", no: "1" } }),
   SNAPSHOT_INTERVAL: live("footage", "Snapshot interval"),
   ARCHIVE_DELAY: live("footage", "Archive delay"),
   DRIVE_MAP_WHILE_AWAY: live("footage", "Map drives while away", { values: ON_OFF }),

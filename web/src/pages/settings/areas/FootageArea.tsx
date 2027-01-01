@@ -1,4 +1,5 @@
 import { ArchiveDestination } from "@/components/settings/areas/footage/ArchiveDestination"
+import { ArchiveParallelRow } from "@/components/settings/areas/footage/ArchiveParallelRow"
 import { ArchiveNowButton } from "@/components/settings/areas/footage/ArchiveNowButton"
 import { CarDrives } from "@/components/settings/areas/footage/CarDrives"
 import { InputRow, SwitchRow } from "@/components/settings/areas/footage/controls"
@@ -38,6 +39,7 @@ export default function FootageArea() {
 
       <SettingsGroup title="Where it goes">
         <ArchiveDestination archive={archive} />
+        {system === "cifs" && <ArchiveParallelRow />}
       </SettingsGroup>
 
       <SettingsGroup title="Archive verification">

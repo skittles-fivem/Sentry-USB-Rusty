@@ -32,6 +32,7 @@ export const rows: SearchRow[] = [
   { id: "RCLONE_DRIVE", label: "Remote name", group: WHERE, keywords: "rclone" },
   { id: "RCLONE_PATH", label: "Remote path", group: WHERE, keywords: "rclone" },
   { id: "rclone-server", label: "Archive server", hint: "For connectivity checks", group: WHERE, keywords: "rclone" },
+  { id: "ARCHIVE_PARALLEL_CLIPS", label: "Clips uploaded at once", hint: "Automatic finds the fastest number", group: WHERE, keywords: "parallel simultaneous speed faster slow copies smb cifs upload" },
   { id: "archive-test", label: "Test connection", group: WHERE, keywords: "find shares nfs smb rsync rclone" },
 
   { id: "archive-verify", label: "Verify archived clips", hint: "Compare each clip on the archive server with the Pi’s copy (SHA-256)", group: VERIFY, keywords: "verify verification sha-256 sha256 checksum archive check" },

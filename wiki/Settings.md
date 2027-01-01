@@ -35,7 +35,9 @@ Some settings are applied by running setup, which restarts the Pi. Those are mar
 
 Nothing is saved as you change it. Your changes wait in a bar at the bottom of the page, which counts them.
 
-When none of them needs a restart, the bar offers **Discard** and **Save**. Save writes them at once: which clips are archived and **Archive delay** count from the next archive, **Snapshot interval** from the next snapshot, and the temperature settings within a minute. A new **Device hostname** applies on Save too: the Pi then answers at the new `<name>.local`, and the row links to it. A few switches outside the Pi's main settings file, such as the notification events and the Community features, still save as you flip them.
+When none of them needs a restart, the bar offers **Discard** and **Save**. Save writes them at once: which clips are archived, **Clips uploaded at once** and **Archive delay** count from the next archive, **Snapshot interval** from the next snapshot, and the temperature settings within a minute. A new **Device hostname** applies on Save too: the Pi then answers at the new `<name>.local`, and the row links to it. A few switches outside the Pi's main settings file, such as the notification events and the Community features, still save as you flip them.
+
+**Clips uploaded at once** (Footage & Archive, with an SMB share) sets how many clips an archive copies at the same time. **Automatic** finds the fastest number, up to 24. A number is used without searching. Fewer are copied when little memory is free, for 5 minutes after a failed copy, from the SD card (2 at most) and in Travel Mode (one at a time).
 
 When any of them is marked **Restart**, the bar offers these two buttons instead:
 

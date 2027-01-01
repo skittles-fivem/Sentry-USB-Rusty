@@ -230,13 +230,34 @@ says '^Archive: copied 1000 files, [0-9]+ at a time, at [0-9.]+ MB/s \(MB/s by c
 echo 'PASS: slow copies on a fast link: up to 24 at a time, also at low voltage'
 
 #    The setting, and little memory, set the most.
-the_setting() {
-  world 200; PER=40 ARCHIVE_PARALLEL_CLIPS=3 prepass
-  all_copied; [[ $(by 4) == 0 ]] || fail 'more than the setting'
-  says 'limit: ARCHIVE_PARALLEL_CLIPS=3\)$'
-  [[ $(by 3) -gt 0 ]]
+#    A number that is set is used at once and never changed, also for a small list.
+world 200; PER=40 ARCHIVE_PARALLEL_CLIPS=7 prepass
+all_copied; [[ $(by 7) -gt 0 && $(by 8) == 0 ]] || fail 'not the number that was set'
+[[ $(cat "$work/log") == 'Archive: copying 7 at a time (limit: set to 7)'$'\n''Archive: copied 200 files, 7 at a time, at '*' MB/s (limit: set to 7)' ]] || fail 'the log of a set number'
+world 300; PER=40 ARCHIVE_PARALLEL_CLIPS=24 prepass
+all_copied; [[ $(by 24) -gt 0 && $(by 25) == 0 ]] || fail 'not 24 as set'
+world 40; PER=40 ARCHIVE_PARALLEL_CLIPS=4 prepass
+all_copied; [[ $(by 4) -gt 0 ]] || fail 'a small list with a set number'
+world 20; PER=40 ARCHIVE_PARALLEL_CLIPS=12 prepass
+all_copied; [[ $(by 12) -gt 0 && $(by 13) == 0 ]] || fail 'a few clips with a larger set number'
+world 3; PER=40 ARCHIVE_PARALLEL_CLIPS=3 prepass
+all_copied; [[ $(by 1) == 1 && $(by 2) == 1 && $(by 3) == 1 ]] || fail 'three clips, three at a time'
+#    With both drives the number is the total, and the USB drive's clips get all
+#    of it once the SD card's are done.
+world 200 4; PER=40 ARCHIVE_PARALLEL_CLIPS=6 prepass
+all_copied; [[ $(by s1) -gt 0 && $(by 6) -gt 0 && $(by 7) == 0 ]] || fail 'the total with both drives'
+world 60 2; PER=40 ARCHIVE_PARALLEL_CLIPS=2 prepass
+all_copied; [[ $(by s1) == 2 && $(by 2) -gt 0 && $(by 3) == 0 ]] || fail 'two at a time with both drives'
+world 60 60; PER=40 ARCHIVE_PARALLEL_CLIPS=4 prepass
+all_copied; [[ $(by s2) -gt 0 && $(by 2) -gt 0 && $(by 5) == 0 ]] || fail 'four at a time with both drives'
+#    A failed copy: half as many, then the set number again.
+fixed_failure() {
+  world 800; echo 40 > "$work/ctl/per"; echo 3 > "$work/ctl/7.fail"; touch "$work/ctl/7.once"
+  ARCHIVE_PARALLEL_CLIPS=8 ARCHIVE_PARALLEL_FAIL_RESET_SECONDS=4 prepass
+  all_copied; says 'a copy failed .* going on with 4 at a time$'
+  [[ $(final) == 8 && $(by 9) == 0 ]]
 }
-tries the_setting
+tries fixed_failure
 echo 'MemAvailable: 100000 kB' > "$work/meminfo"
 little_memory() {
   world 300; PER=40 prepass
@@ -245,6 +266,8 @@ little_memory() {
   [[ $(by 6) -gt 0 ]]
 }
 tries little_memory
+world 200; PER=40 ARCHIVE_PARALLEL_CLIPS=12 prepass
+all_copied; [[ $(by 6) -gt 0 && $(by 7) == 0 ]] || fail 'a set number with little memory'
 echo 'MemAvailable: 4000000 kB' > "$work/meminfo"
 echo 'PASS: the setting and little memory limit it'
 
@@ -351,7 +374,7 @@ refused() {
 world 40; refused 'only 160 MB to copy'
 world 80; TRAVEL_MODE_ACTIVE=1 refused 'Travel Mode is on'
 for off in no off 0 1; do world 80; ARCHIVE_PARALLEL_CLIPS=$off refused "turned off (ARCHIVE_PARALLEL_CLIPS=$off)"; done
-world 1; truncate -s 900000000 "$(readlink "$work/src/$(cat "$work/list")")"; refused 'only one large file'
+world 1; truncate -s 900000000 "$(readlink "$work/src/$(cat "$work/list")")"; refused 'only one file to copy'
 world 100; date +%s > "$work/switched"; AGO=5 refused 'the Wi-Fi link has just switched'
 world 100; touch "$work/ctl/unmounted"; refused 'the share is not mounted'
 [[ ! -e $work/archive/SentryClips ]] || fail 'wrote to an unmounted share'
@@ -434,9 +457,14 @@ all_copied; [[ $(by main) == 0 ]] || fail 'must copy what the dual-link pass lef
 #    this one is not used.
 world 100 40; echo usb > "$ACTIVE_STORE_FILE"; clips || fail 'with clips on both drives'
 all_copied; [[ $(by usb) == 0 && $(by sd) == 0 && $(by main) == 0 && $(by s1) -gt 0 ]] || fail 'both drives in one pass'
-world 40 40; echo usb > "$ACTIVE_STORE_FILE"; echo 5 > "$work/ctl/sd.fail"
-ARCHIVE_PARALLEL_CLIPS=no clips || fail 'turned off, with clips on both drives'
-all_copied; [[ $(by usb) == 40 && $(by sd) == 5 && $(by main) == 35 ]] || fail 'two drives first, then the usual pass'
+world 20 20; echo usb > "$ACTIVE_STORE_FILE"; echo 5 > "$work/ctl/sd.fail"
+clips || fail 'a small list, with clips on both drives'
+all_copied; [[ $(by usb) == 20 && $(by sd) == 5 && $(by main) == 15 ]] || fail 'two drives first, then the usual pass'
+#    One at a time is one, with clips on both drives too.
+for one in 1 no; do
+  world 20 20; echo usb > "$ACTIVE_STORE_FILE"; ARCHIVE_PARALLEL_CLIPS=$one clips || fail 'one at a time'
+  all_copied; [[ $(by main) == 40 ]] || fail "more than one at a time ($one)"
+done
 #    Nor again after the usual pass reconnected the share.
 world 80; echo 'date +%s > "$work/switched"' > "$work/ctl/at-30"; clips || fail 'with a link switch'
 all_copied

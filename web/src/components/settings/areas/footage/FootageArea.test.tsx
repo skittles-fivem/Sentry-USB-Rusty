@@ -127,6 +127,19 @@ test("SMB: switching stages the method, shows the wizard's errors and the Advanc
   assert.ok(!area.text().includes("Export path"))
 }))
 
+test("Clips uploaded at once: for SMB only, and saved values read as the archive does", async () => {
+  await withArea(NFS, async (area) => assert.ok(!area.text().includes("Clips uploaded at once"), "not for NFS"))
+  const SMB = { ...NFS, ARCHIVE_SYSTEM: "cifs" }
+  for (const [saved, shown] of [["", "Automatic"], ["auto", "Automatic"], ["99", "Automatic"], ["no", "1"], ["8", "8"], ["5", "5"]]) {
+    const config = saved ? { ...SMB, ARCHIVE_PARALLEL_CLIPS: saved } : SMB
+    await withArea(config, async (area) => {
+      const menu = [...area.container.querySelectorAll("button")].find((item) => item.getAttribute("aria-label")?.startsWith("Clips uploaded at once"))
+      assert.ok(menu, "has the menu")
+      assert.equal(menu.textContent?.trim(), shown, `saved as "${saved}"`)
+    })
+  }
+})
+
 test("Archive now starts a sync", async () => withArea(NFS, async (area) => {
   const slot = area.container.ownerDocument.createElement("div")
   area.container.ownerDocument.body.append(slot)

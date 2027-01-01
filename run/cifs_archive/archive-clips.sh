@@ -96,8 +96,12 @@ do
     fi
   fi
   # Clips on both drives (removable USB drive), when the pass above was not
-  # used (it takes care of both): one copy from each at the same time.
+  # used (it takes care of both): one copy from each at the same time, unless
+  # one clip at a time is set.
+  two_drives=yes
+  case "${ARCHIVE_PARALLEL_CLIPS:-auto}" in no|false|off|0|1) two_drives=no ;; esac
   if [ -r /root/bin/archive-two-drives.sh ] && [ "$first_list" = yes ] && [ "$switch_retries" = 0 ] &&
+     [ "$two_drives" = yes ] &&
      [ ! -s /tmp/archive-dual/skip ] && [ ! -e /tmp/archive-parallel.ran ]
   then
     ( . /root/bin/archive-two-drives.sh && two_drives_prepass "$1" "$ARCHIVE_MOUNT" "$2" \
